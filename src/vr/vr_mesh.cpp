@@ -43,6 +43,16 @@ bool flatdiag() {   // B19 diagnostic: SKYO_VR_FLATDIAG=1 logs the distinct flat
     static const bool on = [] { const char *v = std::getenv("SKYO_VR_FLATDIAG"); return v && *v && !(v[0] == '0' && v[1] == 0); }();
     return on;
 }
+std::uint64_t rain_diag_field() { static const std::uint64_t f = [] { const char *e = std::getenv("SKYO_VR_RAIN_DIAG"); return e ? std::strtoull(e, nullptr, 10) : 0ull; }(); return f; }
+bool rain_on() {   // PF3 (SKYO_VR_RAIN, default 0): the game's rain is GS line prims (PATH1, untextured, alpha-blended, with real Z); drawn as thin camera-facing ribbons in the world
+    static const bool on = [] { const char *e = std::getenv("SKYO_VR_RAIN"); const bool b = e && e[0] == '1'; std::fprintf(stderr, "[skyo-vr] RAIN %s\n", b ? "ON (PATH1 line prims drawn as world ribbons; SKYO_VR_RAIN_WIDTH = width in PS2 pixels, default 1)" : "off"); return b; }();
+    return on;
+}
+float rain_width() { static const float w = [] { const char *e = std::getenv("SKYO_VR_RAIN_WIDTH"); return e ? std::strtof(e, nullptr) : 1.0f; }(); return w; }
+bool flat_keep_3d() {   // PF1 (SKYO_VR_FLAT_KEEP_3D, default 0): also keep equal-Z/Q textured triangles whose Z fits their Q (birds, glows), and do not send near-equal-Q ones to the sky
+    static const bool on = [] { const char *e = std::getenv("SKYO_VR_FLAT_KEEP_3D"); const bool b = e && e[0] == '1'; std::fprintf(stderr, "[skyo-vr] FLAT_KEEP_3D %s\n", b ? "ON" : "off"); return b; }();
+    return on;
+}
 bool flat_keep() {   // B19 (SKYO_VR_FLAT_KEEP, default 1; 0 = the old rule): a textured triangle with equal Z and Q (a marker facing the eye) is kept when it is a real 3D depth
     static const bool on = [] { const char *v = std::getenv("SKYO_VR_FLAT_KEEP"); return !(v && v[0] == '0' && v[1] == 0); }();
     return on;
@@ -760,11 +770,22 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
                 else add_panel_prim(out, rec, false);
             }
         }
+        if (rain_diag_field() && out.field >= rain_diag_field()) {   // PF3 diagnostic (SKYO_VR_RAIN_DIAG=<field>): every prim of the first mesh at or after the field that is not a PATH1 triangle
+            static bool done_hdr = false; static std::uint64_t fld = 0; static int lines = 0;
+            if (!done_hdr) { done_hdr = true; fld = out.field; }
+            if (out.field == fld && (path != 1 || (type != 3 && type != 4 && type != 5)) && lines < 3000) {
+                ++lines;
+                std::fprintf(stderr, "[skyo-raindiag] field %llu r %u path %d type %u need %d attr %llx tme %d fst %d tbp %x abe %d alpha %llx test %llx fb %llx", static_cast<unsigned long long>(out.field), r, path, type, need, static_cast<unsigned long long>(attr), int((attr >> 4) & 1), int((attr >> 8) & 1), static_cast<unsigned>(tex0 & 0x3FFF), int((attr >> 6) & 1), static_cast<unsigned long long>(alpha), static_cast<unsigned long long>(test), static_cast<unsigned long long>(frame));
+                for (int i = 0; i < std::min(need, 3); ++i) { const RecVert c = read_vert(rec, i); std::fprintf(stderr, " | %.2f %.2f z %06x q %.6g rgba %08x", c.x / 16.0, c.y / 16.0, c.z, static_cast<double>(c.q), c.rgba); }
+                std::fprintf(stderr, "\n");
+            }
+        }
         if (path != 1) { ++out.st.not_path1; continue; }
-        if (type != 3 && type != 4 && type != 5) { ++out.st.not_triangle; continue; }   // sprites, lines, points: not in step 1
-        if (need < 3) continue;
+        const bool rain_line = rain_on() && type == 1 && need >= 2 && !(attr & 0x10);   // PF3: an untextured line
+        if (!rain_line && type != 3 && type != 4 && type != 5) { ++out.st.not_triangle; continue; }   // sprites, lines, points: not in step 1
+        if (need < 3 && !rain_line) continue;
         if (attr & 0x100) { ++out.st.fst; continue; }   // FST (UV, no perspective): 2D / HUD style prims
-        RecVert v[3] = {read_vert(rec, 0), read_vert(rec, 1), read_vert(rec, 2)};
+        RecVert v[3] = {read_vert(rec, 0), read_vert(rec, 1), read_vert(rec, rain_line ? 1 : 2)};
         const bool tme = (attr & 0x10) != 0;
         if (tme && (tex0 & 0x3FFF) == 0x1A40) ++obj1a40;
         if (pd) {
@@ -780,19 +801,27 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
         if (near_keep() ? (!tme && nsat == 3) : nsat > 0) { ++out.st.flat; ++out.st.flat_sat; continue; }
         if (tme && (tex0 & 0x3FFF) == (farsea_fix() ? 0x3480 : 3480) && tex) g_sea_hash.store(tex), g_sea_vc.store(v[2].rgba & 0xFFFFFFu), g_sea_tex0.store(tex0);   // B13: TBP is hex (0x3480; the old test compared with decimal 3480 and never matched)   // the game's sea surface (docs\FAR_LAND.md)
         const bool zsame = v[0].z == v[1].z && v[1].z == v[2].z, qsame = v[0].q == v[1].q && v[1].q == v[2].q;
-        if (zsame && qsame) {
+        if (zsame && qsame && !rain_line) {
             if (flatdiag() && tme) {   // one line per distinct (tbp, z, q-bucket), first 200
                 static std::set<std::uint64_t> seen;
                 const std::uint64_t key = (tex0 & 0x3FFF) | (static_cast<std::uint64_t>(v[0].z) << 16) | (static_cast<std::uint64_t>(tme) << 40) | (static_cast<std::uint64_t>(static_cast<std::uint32_t>(std::min(1.0e6f, std::fabs(v[0].q) * 1.0e6f))) << 41);
                 if (seen.size() < 200 && seen.insert(key).second) std::fprintf(stderr, "[skyo-flatdiag] tme %d tbp %llx z %06x q %.6g rgba %08x xy %u,%u %u,%u %u,%u\n", tme ? 1 : 0, static_cast<unsigned long long>(tex0 & 0x3FFF), v[0].z, v[0].q, v[0].rgba, v[0].x, v[0].y, v[1].x, v[1].y, v[2].x, v[2].y);
             }
             const long long area2 = (static_cast<long long>(v[1].x) - v[0].x) * (static_cast<long long>(v[2].y) - v[0].y) - (static_cast<long long>(v[2].x) - v[0].x) * (static_cast<long long>(v[1].y) - v[0].y);   // doubled area in 1/16 px^2: 0 = a point / line (what the rule is for)
-            if (!(flat_keep() && tme && v[0].q > 0.0f && std::isfinite(v[0].q) && area2 != 0 && (tex0 & 0x3FFF) == 0x1A40 && 1.0f / v[0].q > 20.0f))   /* only the marker texture (TBP 0x1A40) with w > 20 m: HUD atlas prims have Q = 1 (w = 1); the other flat textured prims with an area (TBP 0x2D23, small puffs at w ~ 28 m) stay dropped as before */ { ++out.st.flat; ++out.st.flat_other; continue; }
+            const bool q_ok = v[0].q > 0.0f && std::isfinite(v[0].q);
+            const float zq = q_ok ? A * v[0].q + B : 0.0f;   // PF1 (SKYO_VR_FLAT_KEEP_3D, default 0): the depth that belongs to this Q. A billboard facing the camera (birds, marker glow) has it; HUD prims with Q = 1 do not
+            const bool world3d = flat_keep_3d() && q_ok && tme && area2 != 0 && 1.0f / v[0].q > 2.0f && std::fabs(static_cast<float>(v[0].z) - zq) <= std::max(4.0f, 0.02f * zq);
+            if (world3d) { static std::set<unsigned> seen; const unsigned tb = static_cast<unsigned>(tex0 & 0x3FFF); if (seen.size() < 100 && seen.insert(tb).second) std::fprintf(stderr, "[skyo-flat3d] field %llu tbp %x z %06x expected %.0f w %.1f m ALPHA %llx abe %d rgba %08x\n", static_cast<unsigned long long>(out.field), tb, v[0].z, zq, 1.0f / v[0].q, static_cast<unsigned long long>(alpha), int((attr >> 6) & 1), v[0].rgba); }
+            if (!world3d && !(flat_keep() && tme && v[0].q > 0.0f && std::isfinite(v[0].q) && area2 != 0 && (tex0 & 0x3FFF) == 0x1A40 && 1.0f / v[0].q > 20.0f))   /* only the marker texture (TBP 0x1A40) with w > 20 m: HUD atlas prims have Q = 1 (w = 1); the other flat textured prims with an area (TBP 0x2D23, small puffs at w ~ 28 m) stay dropped as before */ { ++out.st.flat; ++out.st.flat_other; continue; }
             ++out.st.flat_kept;
             { static std::atomic<std::uint64_t> n{0}; const std::uint64_t c = ++n; if (c == 1 || c % 2000 == 0) std::fprintf(stderr, "[skyo-flatkeep] SKYO_VR_FLAT_KEEP on: %llu equal-Z/Q marker-texture triangles kept so far (stock rule dropped them), last: z %06x w %.0f m\n", static_cast<unsigned long long>(c), v[0].z, 1.0f / v[0].q); }
         }
         // sky / cloud layer (docs\UNPROJECT_TEST.md k5): textured, one constant Z, Q varies. Position by Q, drawn at infinity.
         bool sky = tme && zsame && !qsame;
+        if (sky && flat_keep_3d() && v[0].q > 0.0f && std::isfinite(v[0].q)) {   // PF1: a billboard whose three Q differ only by rounding is not the sky layer (its Z belongs to its Q)
+            const float qmx = std::max({v[0].q, v[1].q, v[2].q}), qmn = std::min({v[0].q, v[1].q, v[2].q}), zq = A * qmx + B;
+            if (qmx - qmn <= 1.0e-4f * qmx && 1.0f / qmx > 2.0f && std::fabs(static_cast<float>(v[0].z) - zq) <= std::max(4.0f, 0.02f * zq)) sky = false;
+        }
         bool magenta = false;
         if (sky && (sky_debug() || sky_band())) {
             const float farm = skyo_far_m() > 0.0f ? skyo_far_m() : 2000.0f;
@@ -867,7 +896,7 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
         }
 
         // vertices
-        Vertex out_v[3];
+        Vertex out_v[6];
         bool bad = false;
         const bool edge = fog_re && fog_edge();
         float fe_s = 0.0f, fe_e = 1.0f;
@@ -935,6 +964,24 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
             ++out.st.wbin[big ? 1 : 0][bin];
         }
         if (!(attr & 8) && !magenta) out_v[0].rgba = out_v[1].rgba = out_v[2].rgba;   // IIP off: flat, the last vertex's colour
+        int nv = 3;
+        if (rain_line) {   // PF3: the segment P0-P1 as a ribbon facing the game camera, 1 PS2 pixel wide at its depth (x SKYO_VR_RAIN_WIDTH): two triangles
+            const Vertex a = out_v[0], b = out_v[1];
+            const float dx = b.x - a.x, dy = b.y - a.y, dz = b.z - a.z, mx = 0.5f * (a.x + b.x), my = 0.5f * (a.y + b.y), mz = 0.5f * (a.z + b.z);
+            float sx = dy * mz - dz * my, sy = dz * mx - dx * mz, sz = dx * my - dy * mx;   // cross(d, view direction)
+            const float sl = std::sqrt(sx * sx + sy * sy + sz * sz);
+            const float hw = 0.5f * rain_width() * 0.5f * (pw[0] + pw[1]) / fx * scale;
+            if (!(sl > 1.0e-9f) || !(hw > 0.0f)) { ++out.st.flat; continue; }   // a point
+            sx *= hw / sl, sy *= hw / sl, sz *= hw / sl;
+            Vertex q[4] = {a, a, b, b};
+            q[0].x -= sx, q[0].y -= sy, q[0].z -= sz, q[1].x += sx, q[1].y += sy, q[1].z += sz;
+            q[2].x += sx, q[2].y += sy, q[2].z += sz, q[3].x -= sx, q[3].y -= sy, q[3].z -= sz;
+            out_v[0] = q[0], out_v[1] = q[1], out_v[2] = q[2], out_v[3] = q[0], out_v[4] = q[2], out_v[5] = q[3];
+            nv = 6;
+            static std::atomic<std::uint64_t> n{0};
+            const std::uint64_t c = ++n;
+            if (c == 1 || c % 20000 == 0) std::fprintf(stderr, "[skyo-rain] SKYO_VR_RAIN: %llu line prims drawn as ribbons so far; field %llu, last: w %.1f / %.1f m, length %.2f m, width %.4f m\n", static_cast<unsigned long long>(c), static_cast<unsigned long long>(out.field), pw[0], pw[1], std::sqrt(dx * dx + dy * dy + dz * dz) / scale, 2.0f * hw / scale);
+        }
 
         const std::uint8_t own = (!sky && own_on && smooth::own_prim(rec)) ? 1 : 0;   // SKYO_VR_SMOOTH: the own aircraft's prims (tagged by the runtime) are kept out of the correction D
         out.st.own_prims += own;
@@ -947,8 +994,8 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
             d.first = static_cast<std::uint32_t>(out.verts.size());
             list.push_back(d);
         }
-        list.back().count += 3;
-        out.verts.insert(out.verts.end(), out_v, out_v + 3);
+        list.back().count += nv;
+        out.verts.insert(out.verts.end(), out_v, out_v + nv);
         ++out.st.prims;
         if (nsat) ++out.st.near_kept;
         if (sky) ++out.st.sky_prims;

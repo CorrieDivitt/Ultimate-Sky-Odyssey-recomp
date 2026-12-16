@@ -22,5 +22,5 @@ fi
 # SKYO_FAR_PNACH=1 (or the game name skyo_vf, skyo_vr (main), skyo_rg) also applies the run-time switchable far-distance words/hooks (tools/pnr_patches/far_cave, docs/FAR_BUILD.md); the stock game result with SKYO_FAR unset
 # the main build (skyo_vr), skyo_rg and skyo_hfr (smooth motion, docs/SMOOTH_MOTION.md) need the far cave too (docs/MAIN_BUILD.md); use another game name for a stock-ELF test build
 EXTRA=()
-if [ "${SKYO_FAR_PNACH:-0}" = 1 ] || [ "$GAME" = skyo_vf ] || [ "$GAME" = skyo_vr ] || [ "$GAME" = skyo_rg ] || [ "$GAME" = skyo_hfr ]; then EXTRA=(--pnach "$ROOT/tools/pnr_patches/far_cave/SLUS-20134_CD213E68.pnach"); fi
+if [ "${SKYO_FAR_PNACH:-0}" = 1 ] || [ "$GAME" = skyo_vf ] || [ "$GAME" = skyo_vr ] || [ "$GAME" = skyo_rg ] || [ "$GAME" = skyo_hfr ] || [ "$GAME" = skyo_hfr2 ]; then EXTRA=(--pnach "$ROOT/tools/pnr_patches/far_cave/SLUS-20134_CD213E68.pnach"); fi
 bash scripts/port.sh "$GAME" games/$GAME/disc.iso --native-only --no-explore --pnach "$ROOT/tools/pnr_patches/steer_cave/SLUS-20134_CD213E68.pnach" "${EXTRA[@]}"

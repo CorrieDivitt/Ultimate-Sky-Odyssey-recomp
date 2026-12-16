@@ -141,6 +141,9 @@ struct Eye {
     std::vector<VkImage> images;
     std::vector<VkImageView> views;
     std::vector<VkFramebuffer> fbs;
+    VkImage cimg = VK_NULL_HANDLE;   // PF2 copy path: our own UNORM image the eye is drawn into, copied into the swapchain image afterwards
+    VkDeviceMemory cmem = VK_NULL_HANDLE;
+    VkImageView cview = VK_NULL_HANDLE;
 };
 
 class Renderer {
@@ -386,9 +389,10 @@ private:
         for (VkFormat want : {VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_B8G8R8A8_SRGB})
             if (std::find(formats.begin(), formats.end(), std::int64_t(want)) != formats.end()) { format_ = want; break; }
         srgb_ = format_ != VK_FORMAT_UNDEFINED;
+        quad_srgb_ = srgb_, rt_format_ = format_;
         if (!srgb_) {
             if (formats.empty()) fail("the runtime offers no swapchain formats");
-            format_ = VkFormat(formats[0]);
+            format_ = VkFormat(formats[0]), rt_format_ = format_;
         }
         const double res = env_num("SKYO_VR_RES", 1.4);   // B9: 1.4 default (was 1.0); SKYO_VR_RES=1.0 restores the runtime's recommended size
         res_used_ = res;
@@ -399,21 +403,62 @@ private:
             if (views_cfg_[e].maxImageRectWidth && eye.w > views_cfg_[e].maxImageRectWidth) eye.w = views_cfg_[e].maxImageRectWidth & ~1u;
             if (views_cfg_[e].maxImageRectHeight && eye.h > views_cfg_[e].maxImageRectHeight) eye.h = views_cfg_[e].maxImageRectHeight & ~1u;
         }
-        create_render_pass();
-        for (int e = 0; e < 2; ++e) {
-            Eye &eye = eyes_[e];
-            XrSwapchainCreateInfo sc{XR_TYPE_SWAPCHAIN_CREATE_INFO};
-            sc.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
-            sc.format = format_;
-            sc.sampleCount = 1;
-            sc.width = eye.w, sc.height = eye.h, sc.faceCount = 1, sc.arraySize = 1, sc.mipCount = 1;
-            if (XR_FAILED(xrCreateSwapchain(session_, &sc, &eye.sc))) fail("xrCreateSwapchain");
-            std::uint32_t cnt = 0;
-            xrEnumerateSwapchainImages(eye.sc, 0, &cnt, nullptr);
-            std::vector<XrSwapchainImageVulkan2KHR> imgs(cnt, {XR_TYPE_SWAPCHAIN_IMAGE_VULKAN2_KHR});
-            xrEnumerateSwapchainImages(eye.sc, cnt, &cnt, reinterpret_cast<XrSwapchainImageBaseHeader *>(imgs.data()));
-            for (const auto &im : imgs) eye.images.push_back(im.image);
+        // PF2 (SKYO_VR_GAMMA_BLEND): both eye swapchains with the given usage; false (and nothing left behind) when the runtime refuses
+        auto make_scs = [&](XrSwapchainUsageFlags usage, XrResult &why) -> bool {
+            for (int e = 0; e < 2; ++e) {
+                Eye &eye = eyes_[e];
+                XrSwapchainCreateInfo sc{XR_TYPE_SWAPCHAIN_CREATE_INFO};
+                sc.usageFlags = usage;
+                sc.format = format_;
+                sc.sampleCount = 1;
+                sc.width = eye.w, sc.height = eye.h, sc.faceCount = 1, sc.arraySize = 1, sc.mipCount = 1;
+                why = xrCreateSwapchain(session_, &sc, &eye.sc);
+                if (XR_FAILED(why)) {
+                    eye.sc = XR_NULL_HANDLE;
+                    if (e == 1 && eyes_[0].sc) xrDestroySwapchain(eyes_[0].sc), eyes_[0].sc = XR_NULL_HANDLE, eyes_[0].images.clear();
+                    return false;
+                }
+                std::uint32_t cnt = 0;
+                xrEnumerateSwapchainImages(eye.sc, 0, &cnt, nullptr);
+                std::vector<XrSwapchainImageVulkan2KHR> imgs(cnt, {XR_TYPE_SWAPCHAIN_IMAGE_VULKAN2_KHR});
+                xrEnumerateSwapchainImages(eye.sc, cnt, &cnt, reinterpret_cast<XrSwapchainImageBaseHeader *>(imgs.data()));
+                for (const auto &im : imgs) eye.images.push_back(im.image);
+            }
+            return true;
+        };
+        gamma_path_ = 0;
+        const int gm = gamma_blend_mode();
+        bool have_sc = false;
+        XrResult why = XR_SUCCESS;
+        if (gm && !srgb_) std::fprintf(stderr, "[skyo-vr] GAMMA_BLEND %d requested but the swapchain format is not sRGB: path OFF (colours are written as they are)\n", gm);
+        if (gm && srgb_) {
+            const VkFormat unorm = format_ == VK_FORMAT_B8G8R8A8_SRGB ? VK_FORMAT_B8G8R8A8_UNORM : VK_FORMAT_R8G8B8A8_UNORM;
+            if (gm == 1) {
+                have_sc = make_scs(XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_MUTABLE_FORMAT_BIT, why);
+                std::fprintf(stderr, "[skyo-vr] GAMMA_BLEND: eye swapchains with XR_SWAPCHAIN_USAGE_MUTABLE_FORMAT_BIT: %s (XrResult %d)\n", have_sc ? "ACCEPTED" : "REFUSED", int(why));
+                if (have_sc) {   // prove that a UNORM view of the runtime's sRGB image can be made
+                    VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+                    vi.image = eyes_[0].images[0], vi.viewType = VK_IMAGE_VIEW_TYPE_2D, vi.format = unorm, vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                    VkImageView tv = VK_NULL_HANDLE;
+                    const VkResult vr = vkCreateImageView(dev_, &vi, nullptr, &tv);
+                    std::fprintf(stderr, "[skyo-vr] GAMMA_BLEND: test UNORM view of the sRGB swapchain image: VkResult %d (%s)\n", int(vr), vr == VK_SUCCESS ? "ok" : "FAILED");
+                    if (vr == VK_SUCCESS) vkDestroyImageView(dev_, tv, nullptr), gamma_path_ = 1;
+                    else {
+                        for (Eye &eye : eyes_) xrDestroySwapchain(eye.sc), eye.sc = XR_NULL_HANDLE, eye.images.clear();
+                        have_sc = false;
+                    }
+                }
+            }
+            if (!have_sc) {
+                have_sc = make_scs(XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT, why);
+                std::fprintf(stderr, "[skyo-vr] GAMMA_BLEND: fallback, eye swapchains with XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT (we draw into our own UNORM image and copy it): %s (XrResult %d)\n", have_sc ? "ACCEPTED" : "REFUSED", int(why));
+                if (have_sc) gamma_path_ = 2;
+            }
+            if (gamma_path_) rt_format_ = unorm, srgb_ = false;
         }
+        if (!have_sc && !make_scs(XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT, why)) fail("xrCreateSwapchain");
+        std::fprintf(stderr, "[skyo-vr] GAMMA_BLEND path: %s\n", gamma_path_name());
+        create_render_pass();
         std::fprintf(stderr, "[skyo-vr] swapchains: 2 x %ux%u (SKYO_VR_RES %.2f of the recommended size), %zu images each\n", eyes_[0].w, eyes_[0].h, res, eyes_[0].images.size());
     }
 
@@ -424,7 +469,12 @@ private:
     std::uint32_t family_ = 0;
     VkQueue queue_ = VK_NULL_HANDLE;
     std::string gpu_name_;
-    bool aniso_ = false, srgb_ = true;
+    bool aniso_ = false, srgb_ = true;   // srgb_: the eye pass converts to linear
+    bool quad_srgb_ = true;               // PF2: the HUD quad layer keeps its sRGB views
+    VkFormat rt_format_ = VK_FORMAT_R8G8B8A8_SRGB;   // PF2: the eye pass's attachment format (the UNORM twin of format_ when gamma_path_ != 0)
+    int gamma_path_ = 0;                  // PF2: 0 = old (blend in linear light), 1 = UNORM views on the sRGB swapchain, 2 = own UNORM image copied into it
+    static int gamma_blend_mode() { const char *v = std::getenv("SKYO_VR_GAMMA_BLEND"); return v && v[0] == '1' ? 1 : v && v[0] == '2' ? 2 : 0; }   // 1 = views (copy as the fallback), 2 = force the copy path (tests)
+    const char *gamma_path_name() const { return gamma_path_ == 1 ? "VIEWS (UNORM views on the sRGB swapchain, blending in gamma space)" : gamma_path_ == 2 ? "COPY (own UNORM image copied into the swapchain, blending in gamma space)" : gamma_blend_mode() ? "OLD (fallback or not sRGB: blending in linear light)" : "OLD (SKYO_VR_GAMMA_BLEND off: blending in linear light)"; }
     double res_used_ = 1.0;                       // B9 (docs\SMOOTHNESS_VISUALS.md): SKYO_VR_RES as used (headset only)
     float aniso_used_ = 0.0f, lodbias_used_ = 0.0f;
     bool a2c_on_ = false;
@@ -666,7 +716,7 @@ private:
         const bool ms = samples_ != VK_SAMPLE_COUNT_1_BIT;
         std::vector<VkAttachmentDescription> att;
         VkAttachmentDescription c{};
-        c.format = format_;
+        c.format = rt_format_;
         c.samples = samples_;
         c.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
         c.storeOp = ms ? VK_ATTACHMENT_STORE_OP_DONT_CARE : VK_ATTACHMENT_STORE_OP_STORE;
@@ -707,15 +757,19 @@ private:
     }
 
     void create_offscreen_targets() {
-        format_ = VK_FORMAT_R8G8B8A8_SRGB;
+        format_ = rt_format_ = VK_FORMAT_R8G8B8A8_SRGB;
         srgb_ = true;
+        gamma_path_ = gamma_blend_mode();   // PF2: the offscreen "swapchain" is an sRGB image like the headset's; 1 = drawn through UNORM views of it, 2 = drawn into a UNORM image and copied
+        if (gamma_path_) rt_format_ = VK_FORMAT_R8G8B8A8_UNORM, srgb_ = false;
+        std::fprintf(stderr, "[skyo-vr] GAMMA_BLEND path: %s\n", gamma_path_name());
         const std::uint32_t w = static_cast<std::uint32_t>(env_num("SKYO_VR_OFF_W", 1000)), h = static_cast<std::uint32_t>(env_num("SKYO_VR_OFF_H", 900));
         for (int e = 0; e < 2; ++e) eyes_[e].w = w, eyes_[e].h = h;
         create_render_pass();
         for (int e = 0; e < 2; ++e) {
             VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
             ii.imageType = VK_IMAGE_TYPE_2D, ii.format = format_, ii.extent = {w, h, 1}, ii.mipLevels = 1, ii.arrayLayers = 1, ii.samples = VK_SAMPLE_COUNT_1_BIT;
-            ii.tiling = VK_IMAGE_TILING_OPTIMAL, ii.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+            ii.tiling = VK_IMAGE_TILING_OPTIMAL, ii.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | (gamma_path_ == 2 ? VK_IMAGE_USAGE_TRANSFER_DST_BIT : 0);
+            if (gamma_path_ == 1) ii.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
             VkImage img;
             vk_check(vkCreateImage(dev_, &ii, nullptr, &img), "vkCreateImage(offscreen)");
             VkMemoryRequirements rq;
@@ -750,17 +804,20 @@ private:
     void create_msaa_depth() {
         const std::uint32_t w = eyes_[0].w, h = eyes_[0].h;
         if (eyes_[1].w != w || eyes_[1].h != h) std::fprintf(stderr, "[skyo-vr] the two eyes differ in size; using the first eye's size for both\n");
-        if (samples_ != VK_SAMPLE_COUNT_1_BIT) make_image(w, h, format_, samples_, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT, VK_IMAGE_ASPECT_COLOR_BIT, msaa_img_, msaa_mem_, msaa_view_);
+        if (samples_ != VK_SAMPLE_COUNT_1_BIT) make_image(w, h, rt_format_, samples_, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT, VK_IMAGE_ASPECT_COLOR_BIT, msaa_img_, msaa_mem_, msaa_view_);
         make_image(w, h, VK_FORMAT_D32_SFLOAT, samples_, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, depth_img_, depth_mem_, depth_view_);
+        if (gamma_path_ == 2)   // PF2 copy path: each eye is drawn into our own UNORM image first
+            for (Eye &eye : eyes_) make_image(w, h, rt_format_, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT, eye.cimg, eye.cmem, eye.cview);
     }
 
     void create_framebuffers() {
         for (Eye &eye : eyes_) {
             for (VkImage img : eye.images) {
                 VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-                vi.image = img, vi.viewType = VK_IMAGE_VIEW_TYPE_2D, vi.format = format_, vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                vi.image = img, vi.viewType = VK_IMAGE_VIEW_TYPE_2D, vi.format = rt_format_, vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
                 VkImageView v;
-                vk_check(vkCreateImageView(dev_, &vi, nullptr, &v), "vkCreateImageView(eye)");
+                if (gamma_path_ == 2) v = eye.cview;   // the copy path: every framebuffer of the eye draws into the same own image
+                else vk_check(vkCreateImageView(dev_, &vi, nullptr, &v), "vkCreateImageView(eye)");
                 eye.views.push_back(v);
                 std::vector<VkImageView> at;
                 if (samples_ != VK_SAMPLE_COUNT_1_BIT) at = {msaa_view_, depth_view_, v};
@@ -1353,6 +1410,23 @@ private:
             else if (mesh_ && mesh_->hud && panel_active() && !hud_.quad) record_present_eye(panel_vp_[e], cockpit_now_);
             record_dash_eye(e);   // B10: the dash tiles and the virtual stick (nothing unless SKYO_VR_DASH / SKYO_VR_VSTICK and first person)
             vkCmdEndRenderPass(cmd_);
+        }
+        if (gamma_path_ == 2) {   // PF2 copy path: our UNORM image into the swapchain image, byte for byte (same-size formats; no conversion in a copy)
+            for (int e = 0; e < 2; ++e) {
+                VkImageMemoryBarrier b[2] = {{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER}, {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER}};
+                b[0].oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, b[0].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, b[0].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, b[0].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+                b[0].srcQueueFamilyIndex = b[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, b[0].image = eyes_[e].cimg, b[0].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                b[1].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, b[1].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, b[1].srcAccessMask = 0, b[1].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;   // the whole image is overwritten
+                b[1].srcQueueFamilyIndex = b[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, b[1].image = eyes_[e].images[img[e]], b[1].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 2, b);
+                VkImageCopy rg{};
+                rg.srcSubresource = rg.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, rg.extent = {eyes_[0].w, eyes_[0].h, 1};
+                vkCmdCopyImage(cmd_, eyes_[e].cimg, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, eyes_[e].images[img[e]], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &rg);
+                VkImageMemoryBarrier d{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};   // back to the layout the runtime expects at release
+                d.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, d.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, d.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, d.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+                d.srcQueueFamilyIndex = d.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, d.image = eyes_[e].images[img[e]], d.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &d);
+            }
         }
         if (far_qp_) vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, far_qp_, 5);
         if (dump) {
@@ -3710,7 +3784,7 @@ private:
         vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, 1, &panel_set_, 0, nullptr);
         vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 1, 1, &smp_sets_[7], 0, nullptr);
         PushConstants pc{};
-        pc.q[0] = srgb_ ? 1.0f : 0.0f, pc.q[2] = 2.0f, pc.q[3] = hud_.premul ? 1.0f : 2.0f;
+        pc.q[0] = quad_srgb_ ? 1.0f : 0.0f, pc.q[2] = 2.0f, pc.q[3] = hud_.premul ? 1.0f : 2.0f;
         vkCmdPushConstants(cmd_, layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
         vkCmdDraw(cmd_, 3, 1, 0, 0);
         vkCmdEndRenderPass(cmd_);
