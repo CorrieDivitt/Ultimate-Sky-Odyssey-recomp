@@ -38,3 +38,9 @@ Replay checks (`build\main_build\out\{hotas_on,hotas_off,hotas_off2}\`, 8500 fie
 
 ## Confirmed
 Owner run 42 (2026-12-15): everything works: the flight, the HOTAS, unplugging it during play, and the gamepad alone. Known-good exe: `build\native-skyo_vr\ps2run.exe.good_run42`.
+
+## Main = the run48 version since 2026-12-16 (owner decision)
+`build\native-skyo_vr\ps2run.exe` is now a byte copy of the skyo_next3 exe flown in run 48 ("it was smooth"): new sea, smooth motion, birds, rain, gamma-space blending (docs\NEXT_BUILD.md), mission readouts (docs\HUD_MISSION.md), no disk waits (docs\HITCH.md).
+The log therefore says `(default next)`, `(default next3)`. The game folder `games\skyo_vr` is unchanged; it keeps the full HOTAS mapping (horizon lock, pitch lock, button 4 = L3), which `games\skyo_next3\hotas.ini` lacks.
+`tools\build_skyo_vr.sh` gives skyo_vr the same compile flags, so a later rebuild keeps these defaults (not rebuilt yet; a rebuild also compiles in the one extra VU1 program in games\skyo_vr\vu1).
+Go back: copy `ps2run.exe.good_run42` (same file as `ps2run.exe.bak_20261216_prenext3`) over `ps2run.exe`. This exe is kept as `ps2run.exe.good_run48`.
