@@ -5,6 +5,7 @@
 #include "vr_internal.h"
 #include "vr_cockpit.h"
 #include "vr_viewlock.h"
+#include "vr_smooth.h"
 
 #include <algorithm>
 #include <cmath>
@@ -18,6 +19,10 @@
 #include <atomic>
 #include "vr_dash.h"
 #include <mutex>
+#include <map>
+#include <chrono>
+
+extern "C" __declspec(dllimport) unsigned long __stdcall GetModuleFileNameA(void *, char *, unsigned long);
 
 // ---- Built-in defaults = the owner's "run 11" settings (2026-12-12), so this VR build runs correctly with no SKYO_* env vars set.
 // Every variable that is NOT set in the environment gets the value below, before any other code reads it (priority-101 constructor, so it runs
@@ -148,6 +153,9 @@ float lead_total_ms() {
     return ms;
 }
 
+std::mutex g_test_m;
+std::map<std::uint64_t, std::shared_ptr<const Mesh>> g_test_meshes;
+std::vector<std::uint64_t> g_test_fields;
 namespace {
 struct Raw {
     std::vector<std::uint8_t> bytes;
@@ -183,6 +191,10 @@ void builder_main() {
         g.build_ns_sum += mesh->built_ns;
         g.flat_sat_sum += mesh->st.flat_sat, g.flat_other_sum += mesh->st.flat_other, g.near_kept_sum += mesh->st.near_kept;
         ++g.meshes_built;
+        if (!g_test_fields.empty()) {
+            std::lock_guard<std::mutex> tl(g_test_m);
+            for (std::uint64_t a : g_test_fields) if (mesh->field == a || mesh->field == a + 1) g_test_meshes[mesh->field] = mesh;
+        }
         {
             std::lock_guard<std::mutex> l(g.m);
             g.latest = std::move(mesh);
@@ -193,6 +205,34 @@ void builder_main() {
             if (g_raw.bytes.capacity() < r.bytes.capacity()) g_raw.bytes.swap(r.bytes);
         }
     }
+}
+
+}  // namespace
+bool smooth_own_wanted() { return smooth::available(); }
+namespace smooth {
+bool exe_is_hfr() {
+    char b[1024] = {};
+    return GetModuleFileNameA(nullptr, b, sizeof b - 1) && std::strstr(b, "skyo_hfr");
+}
+}  // namespace smooth
+namespace {
+void smooth_push(const SkyoVrCamera *cam) {   // SKYO_VR_SMOOTH (docs\SMOOTH_MOTION.md): one camera pose per submitted field, with its arrival time
+    smooth::PoseIn in;
+    bool fin = true;
+    for (int i = 0; i < 16; ++i) fin = fin && std::isfinite(cam->view_pre[i]);
+    for (int i = 0; i < 3; ++i) fin = fin && std::isfinite(cam->far_eye[i]);
+    in.ok = cam->valid && cam->steer_valid && cam->far_valid && cam->mode_valid && fin;
+    in.mode = cam->mode;
+    in.flight = !(hud_enabled() && cam->flight_valid && !cam->flight);
+    in.lock_on = cam->lock_on != 0;
+    in.eye_reused = cam->far_reused != 0;
+    for (int i = 0; i < 3; ++i) in.eye[i] = cam->far_eye[i];
+    in.scale = world_scale();
+    in.seat_fwd = std::isfinite(cam->seat_fwd_m) ? cam->seat_fwd_m : 0.0f, in.seat_up = std::isfinite(cam->seat_up_m) ? cam->seat_up_m : 0.0f;
+    std::memcpy(in.view_pre, cam->view_pre, sizeof in.view_pre), std::memcpy(in.lock_r, cam->lock_R, sizeof in.lock_r);
+    static const smooth::Config cfg = smooth::config_from_env();
+    const double ns = static_cast<double>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count());
+    smooth::history().push(cam->field, ns, in, cfg);
 }
 
 void renderer_thread() {
@@ -1456,13 +1496,40 @@ int vl_pad(std::uint16_t *buttons, std::uint64_t frame) {
     for (const auto &t : tests) if (frame == t.first) vl_toggle(t.second == 'h' ? 0 : 1, "the scripted test press", frame);
     return swallowed;
 }
+
+// SKYO_VR_SMOOTH live toggle (docs\SMOOTH_MOTION.md): off -> interpolate -> extrapolate -> off. Keyboard F6 (any window focus; SKYO_VR_SMOOTH_KEY = virtual-key code, 0 = none) and, in first person flight,
+// the gamepad chord L3 + D-pad UP (the D-pad up is swallowed while L3 is held there). SKYO_VR_SMOOTH_KEYS=0 = no live toggle. F8 is the runtime's quick load, F9 the recentre, F7 hide parts, F3 / F4 view locks.
+void smooth_cycle(const char *how, std::uint64_t field) {
+    std::atomic<int> &m = smooth::mode_atomic();
+    const int nm = (m.load() + 1) % 3;
+    m = nm;
+    std::fprintf(stderr, "[skyo-smooth] %s: mode %s (%d) at field %llu\n", how, nm == 0 ? "OFF" : nm == 1 ? "INTERPOLATE" : "EXTRAPOLATE", nm, static_cast<unsigned long long>(field));
+}
+int smooth_pad(std::uint16_t *buttons, std::uint64_t frame) {
+    if (!smooth::available() || !smooth::keys_enabled()) return 0;
+    static bool init = false, c_last = false, k_last = false;
+    static int vk = 0x75;   // F6
+    if (!init) {
+        init = true;
+        if (const char *k = std::getenv("SKYO_VR_SMOOTH_KEY")) vk = std::atoi(k);
+        std::fprintf(stderr, "[skyo-smooth] live toggle: key %s | gamepad L3 + D-pad UP in first person | SKYO_VR_SMOOTH_KEYS=0 turns it off | start mode %d (SKYO_VR_SMOOTH)\n", vk ? "F6 (virtual-key code 117; SKYO_VR_SMOOTH_KEY changes it)" : "none", smooth::mode_atomic().load());
+    }
+    int swallowed = 0;
+    const bool chord = (*buttons & 2u) != 0 && (*buttons & 0x10u) != 0 && vl_first_person();
+    if (chord && !c_last) smooth_cycle("gamepad L3 + D-pad up", frame);
+    c_last = chord;
+    if (chord) { g_vl_combo = true; *buttons = static_cast<std::uint16_t>(*buttons & ~0x10u), swallowed = 1; }
+    if (vk) { const bool k = (GetAsyncKeyState(vk) & 0x8000) != 0; if (k && !k_last) smooth_cycle("the key F6", frame); k_last = k; }
+    return swallowed;
+}
 }  // namespace
 }  // namespace skyovr
 
 extern "C" int skyo_vr_pad_filter(uint16_t *buttons, uint8_t *axes, uint64_t frame) {
     using namespace skyovr;
     if (!skyo_vr_enabled() || !buttons || !axes) return 0;
-    const int vl_sw = vl_pad(buttons, frame);   // B25: view lock presses (L3 + D-pad), first person only
+    int vl_sw = vl_pad(buttons, frame);   // B25: view lock presses (L3 + D-pad), first person only
+    vl_sw |= smooth_pad(buttons, frame);   // SKYO_VR_SMOOTH: F6 / L3 + D-pad up
     if (!hp_on()) { const int r0 = pad_filter_inner(buttons, axes, frame); return r0 | vl_sw; }
     static bool l3_last = false, moved = false, key_last = false, init = false;
     static std::uint64_t l3_from = 0;
@@ -1940,6 +2007,7 @@ extern "C" void skyo_vr_fill_steer(SkyoVrCamera *cam) {
     using namespace skyovr;
     if (!cam || !skyo_vr_enabled()) return;
     cam->lock_on = 0;
+    cam->far_reused = 0;
     { static const float id[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1}; std::memcpy(cam->lock_R, id, sizeof id); }
     if (hud_enabled() || cockpit_enabled()) {   // slice step 3 (and the cockpit, step 4): flight or not (a field whose class is not in the ring yet keeps the previous field's class)
         std::lock_guard<std::mutex> l(g_fl_m);
@@ -1952,7 +2020,7 @@ extern "C" void skyo_vr_fill_steer(SkyoVrCamera *cam) {
         std::lock_guard<std::mutex> l(g_far_m);
         const FarRec *fp = &g_far_ring[cf & 7u];
         if (fp->frame != cf && farobj_requested())   // SKYO_VR_FAROBJ: no record for this field: reuse the newest earlier one instead of dropping the far land and every far object for a field
-            for (std::uint64_t k = 1; k < 7; ++k) if (g_far_ring[(cf - k) & 7u].frame == cf - k) { fp = &g_far_ring[(cf - k) & 7u]; ++g_far_reuse; break; }
+            for (std::uint64_t k = 1; k < 7; ++k) if (g_far_ring[(cf - k) & 7u].frame == cf - k) { fp = &g_far_ring[(cf - k) & 7u]; ++g_far_reuse, cam->far_reused = 1; break; }
         const FarRec &f = *fp;
         if (f.frame != ~0ull && (f.frame == cf || fp != &g_far_ring[cf & 7u])) {
             cam->far_valid = 1;
@@ -1997,6 +2065,8 @@ extern "C" void skyo_vr_fill_steer(SkyoVrCamera *cam) {
 
 extern "C" {
 
+int skyo_vr_smooth_available(void) { return skyovr::smooth::available() ? 1 : 0; }
+
 int skyo_vr_enabled(void) {
     static const int on = [] {
         const char *v = std::getenv("SKYO_VR");
@@ -2014,6 +2084,7 @@ int skyo_vr_wants_data(void) {
 void skyo_vr_start(void) {
     using namespace skyovr;
     if (!skyo_vr_enabled()) return;
+    if (const char *t = std::getenv("SKYO_VR_SMOOTH_TEST")) for (const char *q = t; *q;) { char *e = nullptr; const unsigned long long v = std::strtoull(q, &e, 10); if (e == q) break; g_test_fields.push_back(v); q = *e == ',' ? e + 1 : e; }
     bool expected = false;
     if (!g_started.compare_exchange_strong(expected, true)) return;
     g.state = kStarting;
@@ -2071,6 +2142,13 @@ void skyo_vr_submit_field(const uint8_t *records, uint32_t count, const SkyoVrCa
     if (s == kFailed || s == kOff || !records || !count) return;
     ++g.fields_submitted;
     if (cam) g.newest_field = cam->field;
+    if (!g_test_fields.empty()) {   // SKYO_VR_SMOOTH_TEST: do not let the builder skip a field
+        for (int i = 0; i < 3000; ++i) {
+            { std::lock_guard<std::mutex> l(g_raw_m); if (!g_raw.full) break; }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+    if (cam && smooth::available()) smooth_push(cam);   // SKYO_VR_SMOOTH: the camera pose of this field (every field, also those the builder skips)
     g.records_received += count;
     {
         std::lock_guard<std::mutex> l(g_raw_m);

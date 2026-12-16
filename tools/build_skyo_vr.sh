@@ -20,7 +20,7 @@ if [ ! -d games/$GAME/vu1 ]; then   # the game dir: the AOT VU set of skyo_aot, 
 fi
 # the head-steering code cave (slice step 2, docs/SLICE_STEP2.md) is applied to the ELF: run the game with games/$GAME/patched/SLUS_201.34 --patches games/$GAME/patches.txt
 # SKYO_FAR_PNACH=1 (or the game name skyo_vf, skyo_vr (main), skyo_rg) also applies the run-time switchable far-distance words/hooks (tools/pnr_patches/far_cave, docs/FAR_BUILD.md); the stock game result with SKYO_FAR unset
-# the main build (skyo_vr) and skyo_rg need the far cave too (docs/MAIN_BUILD.md); use another game name for a stock-ELF test build
+# the main build (skyo_vr), skyo_rg and skyo_hfr (smooth motion, docs/SMOOTH_MOTION.md) need the far cave too (docs/MAIN_BUILD.md); use another game name for a stock-ELF test build
 EXTRA=()
-if [ "${SKYO_FAR_PNACH:-0}" = 1 ] || [ "$GAME" = skyo_vf ] || [ "$GAME" = skyo_vr ] || [ "$GAME" = skyo_rg ]; then EXTRA=(--pnach "$ROOT/tools/pnr_patches/far_cave/SLUS-20134_CD213E68.pnach"); fi
+if [ "${SKYO_FAR_PNACH:-0}" = 1 ] || [ "$GAME" = skyo_vf ] || [ "$GAME" = skyo_vr ] || [ "$GAME" = skyo_rg ] || [ "$GAME" = skyo_hfr ]; then EXTRA=(--pnach "$ROOT/tools/pnr_patches/far_cave/SLUS-20134_CD213E68.pnach"); fi
 bash scripts/port.sh "$GAME" games/$GAME/disc.iso --native-only --no-explore --pnach "$ROOT/tools/pnr_patches/steer_cave/SLUS-20134_CD213E68.pnach" "${EXTRA[@]}"

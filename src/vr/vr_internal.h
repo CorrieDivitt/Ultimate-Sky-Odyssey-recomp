@@ -10,6 +10,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -73,6 +74,10 @@ struct FlatShared {
     std::atomic<std::uint64_t> skip_fields{0}, draw_fields{0};
 };
 extern FlatShared g_flat;
+// SKYO_VR_SMOOTH_TEST=<field>[,<field>...] (offscreen proof, docs\\SMOOTH_MOTION.md): the builder keeps the meshes of those fields and of field + 1, and the runtime thread waits for it so that no field is skipped
+extern std::mutex g_test_m;
+extern std::map<std::uint64_t, std::shared_ptr<const Mesh>> g_test_meshes;
+extern std::vector<std::uint64_t> g_test_fields;
 float skyo_far_m();                  // SKYO_FAR game metres (0 = stock 2000 m); docs\FAR_BUILD.md
 float world_scale();                 // metres per game unit (SKYO_VR_SCALE, default 1)
 bool steer_enabled();                // SKYO_VR_STEER (default on when SKYO_VR is on; 0 = step-1 behaviour)
