@@ -33,6 +33,8 @@ const DefEnv kDefaults[] = {
     // main build (docs\MAIN_BUILD.md): the rest of what the owner-confirmed run 40 (tools\play_skyo_vr.ps1 -Build skyo_vf) set by hand
     {"SKYO_FAR", "12000"}, {"SKYO_FAR_VU0", "0"}, {"SKYO_VR_SKY_BAND", "1"}, {"SKYO_VR_SKIP_GS3D", "1"}, {"SKYO_UNLOCK_PLANES", "all"}, {"SKYO_VR_FAROBJ", "1"},
     {"SKYO_RING_DIST", "8000"}, {"SKYO_MARKER_DIST", "8000"}, {"SKYO_ANIM_TRIGGER", "2200"},
+    // 2026-12-15: HOTAS input (Thrustmaster T.Flight Hotas X, hotas.ini in the game dir) on by default; SKYO_HOTAS=0 = off (read by the PNR host code at window start, after this constructor)
+    {"SKYO_HOTAS", "1"},
 };
 void put_env(const char *n, const char *v) {
 #ifdef _WIN32

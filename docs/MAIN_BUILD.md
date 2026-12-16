@@ -14,7 +14,7 @@ SteamVR: if XR_RUNTIME_JSON is unset and `C:\Program Files (x86)\Steam\steamapps
 (SKYO_VR_STEAMVR=0 = leave the system runtime; a value you set yourself is kept). Registry and system runtime are never touched.
 
 ## Not set by run 40 (so not defaults; reported, not changed)
-- SKYO_HOTAS is NOT set by the old script: run 40 had HOTAS input OFF (no `[hotas]` lines in its stderr). Still off in the main build. `config\hotas.ini` was copied to `games\skyo_vr\`.
+- SKYO_HOTAS: run 40 had HOTAS input OFF (no `[hotas]` lines). **Since 2026-12-15 it is a built-in default (`SKYO_HOTAS=1`) in the main build**; `SKYO_HOTAS=0` = off, and `tools\play_skyo_vr.ps1 -NoHotas` sets that for one run (main build only; `-Build skyo_vf` unchanged). See the HOTAS section below.
 - SKYO_PAD_ANALOG, PS2_SCALE, PS2_LOOK, SKYO_FIELD_FIX, PS2_VU_LIVE, PS2_EE_LIVE came from the built-in list in run 40 too (same values; see run40 stderr line 1).
 
 ## Game folder and build
@@ -26,3 +26,12 @@ Go back: `build\native-skyo_vr\ps2run.exe.bak_20261215_premain` is the previous 
 ## Checks (helper replay, muted and hidden, offscreen; build\main_build\replay.sh, 8500 fields of owner run 15 pads, dump of field 8400)
 main (no settings) vs vf (launcher's settings): the dumped pictures `eyes_8400.ppm`, `panelA_8400.ppm`, `panel_8400.ppm` are byte-identical; the shared effective-setting values agree;
 `[skyo-*]` log lines agree except timing (field numbers a few fields apart) and the farland path text. Evidence: `build\main_build\out\{main_none,vf_explicit}\`.
+
+## HOTAS on by default (2026-12-15)
+`kDefaults` in `src\vr\vr_bridge.cpp` has `{"SKYO_HOTAS","1"}`; the host code (PNR `host\window.cpp` `hotas_init`, called from `open_window`) reads the variable at window start, after the priority-101 constructor; empty or `0` = off. Mapping: `hotas.ini` in the game dir (`games\skyo_vr\hotas.ini`, identical to `config\hotas.ini`; `SKYO_HOTAS_INI` overrides). Log lines when on: `SKYO_HOTAS=1(default)` in the first stderr line, `[hotas] SKYO_HOTAS on ...`, `[hotas] mapping loaded from <ini>`, then `[hotas] OPENED "T.Flight Hotas X" ...` (device present) or `[hotas] no matching device found (yet); hot-plug is watched`.
+Gamepad with HOTAS on (code reading, PNR `host\window.cpp`; not tested with a device):
+- (a) no matching device: `g_hjoy` is null, so no axis, button, hat, twist or lever is read (`:1042`, `:1076`); sticks stay 0x80, `thr_lever = -1` makes the throttle loop send nothing (`:1093-1119`). The pad is untouched. Side effects: SDL background joystick events are allowed (hint, `hotas_init`), and `hotas.ini` is written with the default mapping if missing.
+- (b) unplugged in play: `SDL_JOYDEVICEREMOVED` -> `hotas_close` clears `g_hjoy` (`:986`, `:1746`); from the next pass it is case (a). At most the old values for the part of a pass before the event.
+- (c) both connected, only the pad used: sticks and buttons: the larger deflection wins, buttons are ORed (`:1080-1085`), so a HOTAS stick resting beyond its 5 % dead zone is sent past the game's own dead zone and beats a smaller pad deflection. **The lever keeps overriding the pad's throttle**: the pad's Square/Cross act only while held (`:1119`); when released, the loop drives the game's throttle (0x3765C0) back to the lever position in flight (`:1093-1119`). Twist beyond 0.40 sends L1/R1 unless the pad already holds L1/R1.
+Go back: `build\native-skyo_vr\ps2run.exe.bak_20261215_prehotas` (previous main exe); or run with `-NoHotas` / `SKYO_HOTAS=0`.
+Replay checks (`build\main_build\out\{hotas_on,hotas_off,hotas_off2}\`, 8500 fields, muted, hidden, offscreen; no HOTAS plugged in, only the Xbox pad): on = `SKYO_HOTAS=1(default)` + `[hotas]` lines + ini loaded from `config\hotas.ini` (via `SKYO_HOTAS_INI`) + `no matching device`; off = no `[hotas]` lines, `SKYO_HOTAS=0(env)`. Field 8400 pictures: on and off2 byte-identical to `main_none`; the first off run differed in `eyes_8400.ppm` only (88 kB of 5.4 MB, max 4/255, timing-dependent: the pipeline cache and field numbers differ between runs; `panel` files identical). A replay owns port 0, so this proves only no crash, no render change and the log lines, not pad or HOTAS input.

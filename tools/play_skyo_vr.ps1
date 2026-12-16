@@ -4,8 +4,9 @@
 #       -Build skyo_vf        the old test build, exactly as before (explicit settings kept below)
 #       -Build skyo_rg        any other build folder: started like the main build (built-in defaults)
 #       -Save <file>          another save card (default saves\skyo_owner.ps2)
+#       -NoHotas              main build: HOTAS input off for this run (sets SKYO_HOTAS=0; HOTAS is on by default since 2026-12-15, docs\MAIN_BUILD.md)
 #       -Pause                wait for Enter before closing the window on an error (used by "Play Sky Odyssey VR.cmd")
-param([string]$Run = ("run_" + (Get-Date -Format "yyyy-MM-dd_HH-mm")), [switch]$CheckOnly, [string]$Build = "skyo_vr", [string]$Save = "", [switch]$Pause)
+param([string]$Run = ("run_" + (Get-Date -Format "yyyy-MM-dd_HH-mm")), [switch]$CheckOnly, [string]$Build = "skyo_vr", [string]$Save = "", [switch]$Pause, [switch]$NoHotas)
 
 $root = Split-Path -Parent $PSScriptRoot
 $game = Join-Path $root "external\ps2-native-recomp"
@@ -49,6 +50,7 @@ if ($old) {
         SKYO_VR_STEER_LOG      = (Join-Path $out "steer.log")
     }
 }
+if ($NoHotas -and -not $old) { $settings["SKYO_HOTAS"] = "0" }   # the main build has HOTAS on by default; -Build skyo_vf keeps its own settings
 foreach ($k in $settings.Keys) { Set-Item ("Env:" + $k) $settings[$k] }
 
 $saveDefault = (Join-Path $root "saves\skyo_owner.ps2")
