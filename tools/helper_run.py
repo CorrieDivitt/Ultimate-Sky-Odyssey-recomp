@@ -67,6 +67,7 @@ def owner_playing():
         try:
             with open(lock) as f: pids = [int(x) for x in f.read().split()]
         except (OSError, ValueError): continue
+        if len(pids) > 1: pids = pids[1:]   # "launcher game": only the game counts; a launcher window can hang on after the game has closed (2026-12-16)
         if any(image(p) in ("powershell.exe", "pwsh.exe", "ps2run.exe") for p in pids): return True   # a lock left by a crash is ignored
     return False
 
