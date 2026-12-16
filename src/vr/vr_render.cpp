@@ -2092,6 +2092,7 @@ private:
     struct FoRec { int cx = 0, cz = 0, idx = 0, typ = 0, ovr = -1; std::uint32_t model = 0, v0 = 0, nv = 0; float sph[4] = {}; float pos[3] = {};
         // SKYO_VR_FAROBJ_ANIM: animated records (windmill 168 / waterwheel 56)
         int dyn = -1; std::uint32_t dv0 = 0; float r8 = 0.0f, rot[3] = {}, Mr[9] = {};
+        std::uint32_t pl0 = 0, npl = 0;   // SKYO_VR_FAROBJ_SORTCUT: this record's polygons of the game's sorted (see-through) draw path, in fo_polys_
         double ang_base = 0.0, anchor_ang = 0.0; std::uint64_t ang_t0 = 0, anchor_fr = 0; bool live = false, seen_live = false; };
     struct FoDyn { std::uint32_t mid = 0, kind = 0, nv = 0, g0 = 0, ng = 0; const std::uint8_t *v = nullptr; float p[3] = {}, B[9] = {}; };
     struct FoChunk { int x = 0, z = 0; std::uint32_t r0 = 0, nr = 0; };
@@ -2103,6 +2104,14 @@ private:
     std::vector<FoChunk> fo_chunks_;
     std::vector<FoDyn> fo_dyn_;
     std::vector<FoGroup> fo_dgroups_;
+    // SKYO_VR_FAROBJ_SORTCUT (docs\FAR_OBJECTS_SORTCUT.md): the game draws the nodes of object textures 325..335 (draw layers 0x45..0x4F) through its sorted (see-through) path, which drops every polygon whose nearest corner
+    // is 2000 m or more deep along the game camera's axis (VU0 0x338 / 0x460 return 3000, sort table 0x19C350 / 0x19C3B0 = 2400 slots). While the game's actor of such a record exists, ours draws exactly the polygons the game drops.
+    struct FoPoly { float p[4][3]; std::uint32_t first; std::uint16_t grp; std::uint8_t nc, ntri; };   // corners (chunk-local game metres), first vertex in fo_vb_, group index in the model, 3 / 4 corners, 1 / 2 triangles
+    std::vector<FoPoly> fo_polys_;
+    bool fo_sortcut_ = true, fo_sortcut_log_ = false;
+    float fo_cut_m_ = 2000.0f, fo_cut_margin_ = 0.0f;
+    std::vector<std::uint16_t> fo_cut_np_;   // SORTCUT_LOG: polygons drawn at the last logged field, per record (a line only when it changes)
+    std::uint32_t fo_stat_part_ = 0, fo_stat_part_tris_ = 0, fo_stat_part_all_ = 0, fo_cut_logs_ = 0;
     std::unordered_map<std::uint32_t, std::uint32_t> fo_key_rec_;   // (cz * 40 + cx) * 0x400 + idx -> index in fo_recs_
     std::vector<std::uint32_t> fo_live_;                            // records whose game actor is live (angle read from RAM)
     VkBuffer fo_dvb_ = VK_NULL_HANDLE;
@@ -2151,6 +2160,8 @@ private:
         fo_overlap_ = std::max(0, static_cast<int>(env_num("SKYO_VR_FAROBJ_OVERLAP", 3)));
         fo_bias_ = static_cast<float>(env_num("SKYO_VR_FAROBJ_BIAS", 3e-4));
         fo_dist_ = static_cast<float>(env_num("SKYO_VR_FAROBJ_DIST", 40000.0)), fo_t144_ = static_cast<float>(env_num("SKYO_VR_FAROBJ_T144", 2000.0));
+        fo_sortcut_ = env_num("SKYO_VR_FAROBJ_SORTCUT", 1.0) != 0.0, fo_sortcut_log_ = env_num("SKYO_VR_FAROBJ_SORTCUT_LOG", 0.0) != 0.0;
+        fo_cut_m_ = static_cast<float>(env_num("SKYO_VR_FAROBJ_SORTCUT_M", 2000.0)), fo_cut_margin_ = static_cast<float>(env_num("SKYO_VR_FAROBJ_SORTCUT_MARGIN", 0.0));
         {   // B6: filter mode, animation
             const char *fm = env("SKYO_VR_FAROBJ_FILTER");
             fo_game_filter_ = fm && std::strcmp(fm, "game") == 0;
@@ -2249,6 +2260,33 @@ private:
             for (int j = 0; j < 3; ++j) rec.sph[j] = 0.5f * (lo[j] + hi[j]);
             rec.sph[3] = 0.5f * std::sqrt((hi[0] - lo[0]) * (hi[0] - lo[0]) + (hi[1] - lo[1]) * (hi[1] - lo[1]) + (hi[2] - lo[2]) * (hi[2] - lo[2])) + 1.0f;
             if (rec.dyn >= 0 && fo_dyn_[rec.dyn].kind == 1) rec.sph[3] += 70.0f;   // the spinning blades are not in the static part (radius ~41 about the hub)
+            {   // SKYO_VR_FAROBJ_SORTCUT: the polygons of the groups whose (effective) texture is one of the game's sorted-path textures, AIM 325..335; a quad is two consecutive triangles 0-1-2 / 0-2-3 (build_farobj.py)
+                rec.pl0 = static_cast<std::uint32_t>(fo_polys_.size());
+                const FoModel &Mdl2 = fo_models_[mi];
+                for (std::uint32_t g = 0; g < Mdl2.ng; ++g) {
+                    const FoGroup &G = fo_groups_[Mdl2.g0 + g];
+                    std::uint32_t tx = G.tex;
+                    if (tx == 0xFFFFFFFEu || tx == 0xFFFFFFFFu) continue;
+                    if (rec.ovr >= 0) tx = static_cast<std::uint32_t>(rec.ovr);
+                    if (tx >= fo_tex_.size() || fo_tex_[tx].aim < 325u || fo_tex_[tx].aim > 335u) continue;
+                    const std::uint32_t nt = G.count / 3;
+                    for (std::uint32_t t = 0; t < nt;) {
+                        const FarVertex *a = &baked[rec.v0 + G.first + 3 * t];
+                        FoPoly q{};
+                        q.first = rec.v0 + G.first + 3 * t, q.grp = static_cast<std::uint16_t>(g), q.nc = 3, q.ntri = 1;
+                        for (int c = 0; c < 3; ++c) q.p[c][0] = a[c].x, q.p[c][1] = a[c].y, q.p[c][2] = a[c].z;
+                        if (t + 1 < nt) {
+                            const FarVertex *b = a + 3;
+                            if (b[0].x == a[0].x && b[0].y == a[0].y && b[0].z == a[0].z && b[1].x == a[2].x && b[1].y == a[2].y && b[1].z == a[2].z) {
+                                q.nc = 4, q.ntri = 2, q.p[3][0] = b[2].x, q.p[3][1] = b[2].y, q.p[3][2] = b[2].z;
+                            }
+                        }
+                        fo_polys_.push_back(q);
+                        t += q.ntri;
+                    }
+                }
+                rec.npl = static_cast<std::uint32_t>(fo_polys_.size()) - rec.pl0;
+            }
             fo_key_rec_[(static_cast<std::uint32_t>(cz) * 40u + cx) * 0x400u + idx] = static_cast<std::uint32_t>(fo_recs_.size());
             fo_recs_.push_back(rec);
             ++type_count[typ];
@@ -2260,7 +2298,7 @@ private:
         void *mp = nullptr;
         make_buffer(baked.size() * sizeof(FarVertex), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, fo_vb_, fo_mem_, &mp);
         std::memcpy(mp, baked.data(), baked.size() * sizeof(FarVertex));
-        fo_hid_run_.assign(fo_recs_.size(), 0), fo_hid_prev_.assign(fo_recs_.size(), 0);
+        fo_hid_run_.assign(fo_recs_.size(), 0), fo_hid_prev_.assign(fo_recs_.size(), 0), fo_cut_np_.assign(fo_recs_.size(), 0xFFFFu);
         if (fo_dtotal_ > 0) {
             void *dp = nullptr;
             make_buffer(static_cast<VkDeviceSize>(fo_dtotal_) * fo_dcopies_ * sizeof(FarVertex), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, fo_dvb_, fo_dmem_, &dp);
@@ -2283,6 +2321,15 @@ private:
                          fo_anim_ ? "ON" : "off", nd, fo_dyn_.size(), fo_dtotal_, fo_dcopies_, fo_upf_fixed_ ? "FIXED (SKYO_VR_FAROBJ_ANIM_UPF)" : "initial guess, replaced by the measured value once live actors are seen", static_cast<double>(fo_upf_), static_cast<double>(fo_anim_dir_), info.size());
             if (trig > 0.0f) std::fprintf(stderr, "[skyo-trigger] SKYO_ANIM_TRIGGER=%.0f (cap 2200): actor+0x1AC of live one-shot actors (types 36-44 48 51 66 169, rec+8 > 0) raised to min(value, 2200) when it still equals the record's rec+8 (written once per actor; mismatches are logged and left alone)\n", static_cast<double>(trig));
             else std::fprintf(stderr, "[skyo-trigger] SKYO_ANIM_TRIGGER unset: stock trigger distances\n");
+        }
+        {
+            std::map<int, std::pair<int, int>> st;   // type -> records, triangles
+            std::uint32_t nrec = 0, ntri = 0;
+            for (const FoRec &R : fo_recs_) if (R.npl) { std::uint32_t tr = 0; for (std::uint32_t i = 0; i < R.npl; ++i) tr += fo_polys_[R.pl0 + i].ntri; ++st[R.typ].first, st[R.typ].second += static_cast<int>(tr), ++nrec, ntri += tr; }
+            std::string sl;
+            for (const auto &kv : st) sl += (sl.empty() ? "" : ", ") + std::string("type ") + std::to_string(kv.first) + ": " + std::to_string(kv.second.first) + " records / " + std::to_string(kv.second.second) + " triangles";
+            std::fprintf(stderr, "[skyo-obj] SORTCUT %s (SKYO_VR_FAROBJ_SORTCUT=0 off): while the game's actor of a see-through record exists (object textures 325..335 = the game's sorted draw layers 0x45..0x4F) ours draws the polygons whose nearest corner is >= %.0f m (margin %.2f m) deep along the game camera axis (the game drops those) | %u records, %u triangles, %zu polygons%s%s\n",
+                         fo_sortcut_ ? "ON" : "off", static_cast<double>(fo_cut_m_), static_cast<double>(fo_cut_margin_), nrec, ntri, fo_polys_.size(), sl.empty() ? "" : " | ", sl.c_str());
         }
         fo_ready_ = true;
         std::string tl;
@@ -2497,7 +2544,7 @@ private:
         std::uint32_t fo_pipe = pk_fo;
         struct FarPC { float vp[16]; float q[4]; float tint[4]; } fpc{};
         fpc.q[0] = srgb_ ? 1.0f : 0.0f;
-        std::uint32_t drawn = 0, hidden = 0, overlap = 0, culled = 0, farc = 0, draws = 0;
+        std::uint32_t drawn = 0, hidden = 0, overlap = 0, culled = 0, farc = 0, draws = 0, part = 0, part_tris = 0, part_all = 0;
         std::uint64_t tris = 0;
         for (const FoChunk &ch : fo_chunks_) {
             const bool in_ring = ch.x < 40 && ch.z < 70 && game_draws[ch.z * 40 + ch.x];
@@ -2535,12 +2582,13 @@ private:
                     }
                     fo_hid_run_[ri] = run, fo_hid_prev_[ri] = hid ? 1 : 0;
                 }
-                bool ours = true;
+                bool ours = true, partial = false;
                 float bias = 0.0f;
                 if (overlay) bias = far_ring_lift_;
                 else if (hid) {
                     ++hidden;
                     if (fo_hid_run_[ri] <= fo_overlap_) bias = -fo_bias_, ++overlap;
+                    else if (fo_sortcut_ && R.npl > 0) partial = true;   // SKYO_VR_FAROBJ_SORTCUT: only the polygons the game's sorted path drops (>= 2000 m deep along its camera axis)
                     else ours = false;
                 }
                 if (!ours) continue;
@@ -2555,12 +2603,10 @@ private:
                 for (int p = 0; p < 4; ++p) if (pl[p][0] * ec[0] + pl[p][1] * ec[1] + pl[p][2] * ec[2] + pl[p][3] < -rad) { out = true; break; }
                 if (out) { ++culled; continue; }
                 fpc.q[1] = 0.0f, fpc.q[2] = 0.0f, fpc.q[3] = bias;
-                auto draw_groups = [&](const FoGroup *gs, std::uint32_t ng, std::uint32_t vbase, VkBuffer vb) {
-                    if (cur_vb != vb) { vkCmdBindVertexBuffers(cmd_, 0, 1, &vb, &zero); cur_vb = vb; }
-                    for (std::uint32_t g = 0; g < ng; ++g) {
-                        const FoGroup &G = gs[g];
+                // state of one group (pipeline, textures, push constants); false = nothing to draw
+                auto setup_group = [&](const FoGroup &G) -> bool {
                         std::uint32_t tex = G.tex;
-                        if (tex == 0xFFFFFFFEu) continue;
+                        if (tex == 0xFFFFFFFEu) return false;
                         if (tex != 0xFFFFFFFFu && R.ovr >= 0) tex = static_cast<std::uint32_t>(R.ovr);
                         VkDescriptorSet set = white_.set;
                         if (tex != 0xFFFFFFFFu) {
@@ -2573,11 +2619,54 @@ private:
                         if (set != cur_set) { vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, far_layout_, 0, 1, &set, 0, nullptr); cur_set = set; }
                         if (cur_smp != smp_idx) { vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, far_layout_, 1, 1, &smp_sets_[smp_idx], 0, nullptr); cur_smp = smp_idx; }
                         vkCmdPushConstants(cmd_, far_layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof fpc, &fpc);
+                        return true;
+                };
+                auto draw_groups = [&](const FoGroup *gs, std::uint32_t ng, std::uint32_t vbase, VkBuffer vb) {
+                    if (cur_vb != vb) { vkCmdBindVertexBuffers(cmd_, 0, 1, &vb, &zero); cur_vb = vb; }
+                    for (std::uint32_t g = 0; g < ng; ++g) {
+                        const FoGroup &G = gs[g];
+                        if (!setup_group(G)) continue;
                         vkCmdDraw(cmd_, G.count, 1, vbase + G.first, 0);
                         ++draws, tris += G.count / 3;
                     }
                 };
                 const FoModel &Md = fo_models_[R.model];
+                if (partial) {   // the polygons of R that the game does not draw: nearest corner >= limit deep along the game camera's axis (that axis: this field's own camera, the one its VU0 test used)
+                    if (cur_vb != fo_vb_) { vkCmdBindVertexBuffers(cmd_, 0, 1, &fo_vb_, &zero); cur_vb = fo_vb_; }
+                    const double m0 = ms.far_m[2], m1 = ms.far_m[5], m2 = ms.far_m[8];
+                    const double ox = ch.x * 4000.0 - ms.far_eye[0], oy = -ms.far_eye[1], oz = ch.z * 4000.0 - ms.far_eye[2];
+                    const double lim = static_cast<double>(fo_cut_m_) - static_cast<double>(fo_cut_margin_);
+                    std::uint32_t last_grp = ~0u, run_first = 0, run_cnt = 0, np = 0, nt = 0;
+                    double dlo = 1e30, dhi = -1e30;
+                    auto flush = [&]() {
+                        if (!run_cnt) return;
+                        vkCmdDraw(cmd_, run_cnt, 1, run_first, 0);
+                        ++draws, tris += run_cnt / 3, nt += run_cnt / 3, run_cnt = 0;
+                    };
+                    for (std::uint32_t i = 0; i < R.npl; ++i) {
+                        const FoPoly &q = fo_polys_[R.pl0 + i];
+                        double dm = 1e30;
+                        for (int c = 0; c < q.nc; ++c) dm = std::min(dm, (ox + q.p[c][0]) * m0 + (oy + q.p[c][1]) * m1 + (oz + q.p[c][2]) * m2);
+                        dlo = std::min(dlo, dm), dhi = std::max(dhi, dm);
+                        if (dm < lim) { flush(); continue; }
+                        ++np;
+                        if (q.grp != last_grp) {
+                            flush();
+                            last_grp = q.grp;
+                            if (!setup_group(fo_groups_[Md.g0 + q.grp])) { last_grp = ~0u; continue; }
+                        }
+                        if (run_cnt && run_first + run_cnt == q.first) run_cnt += 3u * q.ntri;
+                        else flush(), run_first = q.first, run_cnt = 3u * q.ntri;
+                    }
+                    flush();
+                    if (new_field && fo_sortcut_log_ && fo_cut_logs_ < 4000 && fo_cut_np_[ri] != np) {
+                        fo_cut_np_[ri] = static_cast<std::uint16_t>(np);
+                        ++fo_cut_logs_;
+                        std::fprintf(stderr, "[skyo-obj] SORTCUT field %llu chunk (%d,%d) rec %d type %d: %u of %u polygons drawn by ours (%u triangles), nearest-corner depth along the game axis %.1f .. %.1f m\n", static_cast<unsigned long long>(ms.field), R.cx, R.cz, R.idx, R.typ, np, R.npl, nt, dlo, dhi);
+                    }
+                    ++part, part_tris += nt, part_all += R.npl;
+                    continue;
+                }
                 if (R.dyn < 0 || fo_dyn_[R.dyn].kind == 1) draw_groups(&fo_groups_[Md.g0], Md.ng, R.v0, fo_vb_);
                 if (R.dyn >= 0 && fo_dmap_) {   // animated part: rebaked at this field's angle into this call's own buffer copy (the GPU may still read the earlier copies)
                     const FoDyn &D = fo_dyn_[R.dyn];
@@ -2588,12 +2677,14 @@ private:
                 ++drawn;
             }
         }
+        if (!overlay) fo_stat_part_ = part, fo_stat_part_tris_ = part_tris, fo_stat_part_all_ = part_all;
         if (!overlay) fo_stat_drawn_ = drawn, fo_stat_hidden_ = hidden, fo_stat_overlap_ = overlap, fo_stat_culled_ = culled, fo_stat_far_ = farc, fo_stat_draws_ = draws, fo_stat_tris_ = tris;
     }
     void print_farobj_stats() {
         if (!fo_ready_) return;
         std::fprintf(stderr, "[skyo-obj]   far objects per eye (last field): %u records drawn (%llu triangles, %u draw calls), %u game copies active (%u of them still drawn by us during the overlap), %u outside the view, %u beyond %.0f m | textures %s\n",
                      fo_stat_drawn_, static_cast<unsigned long long>(fo_stat_tris_), fo_stat_draws_, fo_stat_hidden_, fo_stat_overlap_, fo_stat_culled_, fo_stat_far_, static_cast<double>(fo_dist_), fo_tex_all_ ? "all resident" : "still uploading (nothing drawn yet)");
+        if (fo_sortcut_ && fo_stat_part_) std::fprintf(stderr, "[skyo-obj]   SORTCUT (last field, per eye): %u game-copied see-through records, ours draws %u triangles of their %u polygons\n", fo_stat_part_, fo_stat_part_tris_, fo_stat_part_all_);
     }
 
     std::unordered_map<std::uint64_t, std::array<float, 3>> tex_mean_;

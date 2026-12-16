@@ -23,6 +23,7 @@
 #include "vr_dash.h"
 #include <mutex>
 #include <map>
+#include <set>
 #include <chrono>
 
 extern "C" __declspec(dllimport) unsigned long __stdcall GetModuleFileNameA(void *, char *, unsigned long);
@@ -2361,6 +2362,26 @@ void far_land_vblank(std::uint64_t frame, std::uint8_t *ram) {
             const std::uint32_t slot = rd<std::uint16_t>(ram, b + 0x1BA), idx = rd<std::uint16_t>(ram, b + 0x1BC);
             if (slot >= 9 || idx >= 0x400 || !rd<std::uint32_t>(ram, b + 0x17C)) continue;
             if ((r.obj[slot * 0x400 + idx] & 1) && rd<std::uint16_t>(ram, b + 0x1B8) > 0) r.obj[slot * 0x400 + idx] |= 2;
+        }
+        {   // SKYO_VR_FAROBJ_SORTCUT_CHECK=1 (test only, read-only): the draw layer of every node of each live actor, logged once per actor type + layer set. Draw nodes: 0x3BC380, 0x40 B each, +4 = texture index (AIM entry) = layer + 0x100; the game draws layers 0x45..0x4F (textures 325..335) through its sorted path (2000 m cut)
+            static const bool chk = std::getenv("SKYO_VR_FAROBJ_SORTCUT_CHECK") && std::getenv("SKYO_VR_FAROBJ_SORTCUT_CHECK")[0] != '0';
+            static std::set<std::uint64_t> seen;
+            if (chk) for (std::uint32_t a = 0; a < 400; ++a) {
+                const std::uint32_t b = 0x458040u + a * 0x700u;
+                const std::uint32_t slot = rd<std::uint16_t>(ram, b + 0x1BA), idx = rd<std::uint16_t>(ram, b + 0x1BC), nn = rd<std::uint16_t>(ram, b + 0x1B8);
+                if (slot >= 9 || idx >= 0x400 || !rd<std::uint32_t>(ram, b + 0x17C) || nn == 0 || nn > 64) continue;
+                std::uint64_t key = rd<std::uint16_t>(ram, b + 0x188);
+                std::string ls;
+                for (std::uint32_t k = 0; k < nn; ++k) {
+                    const std::int16_t ni = static_cast<std::int16_t>(rd<std::uint16_t>(ram, b + 0x1C4u + 2u * k));
+                    if (ni < 0 || ni >= 0x200) continue;
+                    const std::uint32_t nb = 0x3BC380u + static_cast<std::uint32_t>(ni) * 0x40u, tx = rd<std::uint32_t>(ram, nb + 4);
+                    key = key * 1000003ull + tx;
+                    ls += (ls.empty() ? "" : " ") + std::to_string(tx);
+                }
+                if (!seen.insert(key).second) continue;
+                std::fprintf(stderr, "[skyo-obj] SORTCUT_CHECK actor type %u (chunk slot %u rec %u): %u nodes, draw-node +4 values (texture index = layer + 0x100): %s | sorted path = 325..335\n", rd<std::uint16_t>(ram, b + 0x188), slot, idx, nn, ls.c_str());
+            }
         }
     }
     far_anim_vblank(frame, ram, r.wanted, r.obj);
