@@ -638,6 +638,7 @@ void add_panel_prim(Mesh &out, const std::uint8_t *rec, bool flat, const FlareXf
             q[i].x = sx / fxf->fx * fxf->dist_m, q[i].y = -sy / fxf->fy * fxf->dist_m, q[i].z = -fxf->dist_m;
             q[i].fog = 1.0f;
         }
+        if (type == 1 && !out.sun_valid) out.sun_valid = true, out.sun_x = q[0].x, out.sun_y = q[0].y;   // the first ray's first vertex = the star's centre (docs\SUN_FLARE.md FAULT 19)
         if (out.flare.empty() || !(out.flare.back().key == k) || out.flare.back().first + out.flare.back().count != out.verts.size()) {
             Draw d;
             d.key = k;
@@ -748,7 +749,7 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
     const auto t0 = std::chrono::steady_clock::now();
     out.verts.clear();
     out.sky.clear();
-    out.flare.clear();
+    out.flare.clear(); out.sun_valid = false;
     out.banner.clear();
     out.popup.clear();
     out.wash_game.clear();

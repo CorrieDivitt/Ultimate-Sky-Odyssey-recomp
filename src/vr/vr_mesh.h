@@ -124,6 +124,8 @@ struct Mesh {
     std::vector<Vertex> verts;
     std::vector<Draw> sky, world;
     std::vector<Draw> flare;       // B15: the game's lens flare (additive 2D prims after the 3D), in the steered view space at 100 m, drawn rotation-only without depth after the world (SKYO_VR_FLARE_WORLD=0: not used)
+    bool sun_valid = false;        // SKYO_VR_SUN_OCCLUDE: the sun's place in the flare's space (view space at z = -100 m): the common start of the star's rays (first line of the flare); sun_x, sun_y in metres
+    float sun_x = 0, sun_y = 0;
     MeshStats st;
     // Slice step 2: how this field's game camera was steered. The vertices are in the STEERED camera's view space; `anchor` takes them to
     // the un-steered (cockpit / head-origin) camera's view space (both OpenXR axes, row-major 3x3). Identity when the field was not steered.

@@ -31,3 +31,8 @@
 #define SKYO_FLAT4_BUILD 0
 #endif
 #define SKYO_FLAT4_BUILD_ON (SKYO_FLAT4_BUILD != 0)
+// SKYO_SUN_BUILD (docs\SUN_FLARE.md "FAULT 19"): 1 only for the game name skyo_sun (which is also a SKYO_FLAT4 build): the sun occlusion (SKYO_VR_SUN_OCCLUDE=1) and the smaller flare (SKYO_VR_FLARE_SIZE=0.6) are ON by default there, OFF / 1.0 in every other build.
+#ifndef SKYO_SUN_BUILD
+#define SKYO_SUN_BUILD 0
+#endif
+#define SKYO_SUN_BUILD_ON (SKYO_SUN_BUILD != 0)
