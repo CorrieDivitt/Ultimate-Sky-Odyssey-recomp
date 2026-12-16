@@ -173,3 +173,11 @@ At 8x in a very dark forest (`pics\z_trees2.png`) the pack picture has faint gre
 
 ### Not checked
 A real keyboard press of F10 in a visible window; a headset; AMD or Intel GPUs; missions other than the two recordings; the UV rescale of the crop lookup in a picture; VR live toggle (the key is read in `feed()`, the same code, not run in VR); eye-pass GPU time on the pack-on VR run (0.65 ms on against 0.67 ms off, offscreen replay, 1 frame dumped).
+
+## 9. VR build `skyo_next4` (2026-12-16)
+`skyo_next4` = skyo_next3 flags + `SKYO_TEX_BUILD` (branch `vr4`; `tools\build_skyo_vr.sh`, now also usable from a worktree: it takes the runtime clone and OpenXR from the main repo). Packs are ON by default; F10 toggles live; `SKYO_VR_TEXPACK=0` / `SKYO_VR_TEXPACK_HUD=0` switch one pack off, a missing pack = one `[skyo-tex] ... UNUSABLE ... Original textures are used` line. The pack folder is `<project>\build\texpack\`, found from `SKYO_VR_FARLAND_FILE` or (added for this build, the launcher sets none) from the exe's place.
+Checks (offscreen replays, recordings in `build\recordings` copied, 1000x900 eyes unless stated, `build\vr4\`; pictures `build\vr4\pics\`):
+- Packs off vs skyo_next3: eyes byte-identical at fields 4750 and 5000, panels byte-identical at every field with the same number. Eyes at 5750-7000 differ only in the water / sky band, by the same amount as two runs of skyo_next3 differ from each other (clock-driven), so not the packs.
+- Packs on: pack textures on 99 % of the near draws (`draws pack 16.9 M / original 0.42 M` over the mission); land, runway, dial faces, throttle, HUD digits and compass use packs; the dash body and cockpit frame stay original (diff pictures `heat_eyes_5000.png`).
+- Whole mission (18,720 fields, validation layer loaded, proven by the loader log): 0 messages; one frame over 28 ms (field 1068, 33 ms, thread CPU, menu loading). GPU whole-eye-pass mean at 3472x3472: skyo_next3 1.72 / 1.77 ms, skyo_next4 1.75 / 1.75 ms. Video memory (GPU total used, rise during the run): next3 2.84 GB, next4 3.09 GB (packs resident 250-260 MB).
+- Not checked: headset, shimmer in motion, F10 in VR.
