@@ -94,4 +94,4 @@ def main():
             if not stop_job(job): print("[helper_run] WARNING: some processes did not stop", file=sys.stderr, flush=True)
             p.wait(); return why
 
-sys.exit(main())
+if __name__ == "__main__": sys.exit(main())
