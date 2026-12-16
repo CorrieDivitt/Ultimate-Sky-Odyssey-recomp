@@ -1647,7 +1647,7 @@ private:
                 sun_ptr_[n++] = v;
             }
             nd.count = n - nd.first;
-            if (occ) nd.key.depth_test = 1;
+            if (occ) nd.key.depth_test = (d.key.tme && !cfg.ghost_depth) ? 0 : 1;   // the star's rays always; the ghosts per SKYO_VR_FLARE_GHOST_DEPTH
             sun_flare_.push_back(nd);
         }
         for (const Draw &d : mesh_->fade) {   // the additive whole-screen fade = the sun's glow wash; a subtractive one (the game's fade pair) is kept as it is
