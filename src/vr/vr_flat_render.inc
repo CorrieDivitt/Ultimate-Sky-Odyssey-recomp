@@ -57,7 +57,7 @@
     std::uint64_t flat_first_nf_ = 0;                       // field of the first non-flight mesh after the last flight mesh
     bool flat_prev_flight_ = false, flat_rolled_ = false;
     bool flat_want_full_ = false, flat_margin_user_ = false;
-    float flat_margin_now_ = -1.0f;
+    float flat_margin_now_ = -1.0f, flat_margin_v_now_ = -1.0f;
     bool flat_ring_on_ = !std::getenv("SKYO_FLAT_DUMP_RING") || std::getenv("SKYO_FLAT_DUMP_RING")[0] != '0';   // SKYO_FLAT_DUMP_RING=0: no copy of every frame (no pictures around the hand-overs), only the asked fields: much faster
     VkDebugUtilsMessengerEXT flat_dbg_ = VK_NULL_HANDLE;
 
@@ -699,6 +699,10 @@
                     const float half_h = static_cast<float>(std::atan(thh) * 57.29578);
                     const float m = std::max(0.0f, std::min(static_cast<float>(fset_.cull_margin_deg), 76.0f - half_h));
                     if (!flat_margin_user_ && std::fabs(m - flat_margin_now_) > 0.01f) { char b[32]; std::snprintf(b, sizeof b, "%.3f", m); _putenv_s("SKYO_VR_GAMEFOV_MARGIN_DEG", b); flat_margin_now_ = m; }
+                    if (!flat_margin_user_ && fset_.cull_margin_v_deg >= 0.0) {   // skyo_flat4b: its own (larger) margin for the top and bottom
+                        const float half_v = static_cast<float>(std::atan(tv) * 57.29578), mv = std::max(0.0f, std::min(static_cast<float>(fset_.cull_margin_v_deg), 76.0f - half_v));
+                        if (std::fabs(mv - flat_margin_v_now_) > 0.01f) { char b[32]; std::snprintf(b, sizeof b, "%.3f", mv); _putenv_s("SKYO_VR_GAMEFOV_MARGIN_V_DEG", b); flat_margin_v_now_ = mv; }
+                    }
                 }
                 if (std::fabs(static_cast<float>(std::atan(thh) * 57.29578)) > 0.0f) publish_game_fov(static_cast<float>(std::atan(thh) * 57.29578), static_cast<float>(std::atan(tv) * 57.29578));
                 if (last_fovlog == 0) {

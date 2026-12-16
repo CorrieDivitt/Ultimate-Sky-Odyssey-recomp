@@ -48,7 +48,8 @@ struct Settings {
     double hud_scale = 1.0;       // SKYO_FLAT_HUD_SCALE: HUD size relative to the window height (1 = as the original fills a 4:3 screen's height)
     bool hud_edge = SKYO_FLAT4_BUILD_ON;   // SKYO_FLAT_HUD_EDGE (skyo_flat4: 1): the side gauges go to the window's edges at any shape (SKYO_FLAT_HUD_SAFE default 0), groups by tile name, the pop-up's group latched; 0 = the skyo_flat3 placement
     double hud_safe = 16.0 / 9.0; // SKYO_FLAT_HUD_SAFE: the widest picture the gauges may spread over ("16:9", "21:9", 0 = the window's edges); default 16:9, or 0 with hud_edge
-    double cull_margin_deg = 10.0; // SKYO_FLAT_CULL_MARGIN: extra angle (each side) the game's own culling is widened by beyond the view (kept under the GS range cap: half angle + margin <= 76 deg)
+    double cull_margin_deg = SKYO_FLAT4_BUILD_ON ? 25.0 : 10.0; // SKYO_FLAT_CULL_MARGIN: extra angle (each side) the game's own culling is widened by beyond the view (kept under the GS range cap: half angle + margin <= 76 deg); skyo_flat4b: 25 (was 10)
+    double cull_margin_v_deg = SKYO_FLAT4_BUILD_ON ? 35.0 : -1.0; // SKYO_FLAT_CULL_MARGIN_V: the same for the top and bottom (< 0 = as the sides); skyo_flat4b: 35. The smoothed camera sits behind the newest field's camera (87 m/s x ~50 ms) and the ground a low aircraft sees at the bottom edge was outside the game's clip: a wedge of sea in the runway (fault 22)
     bool validate = false;        // SKYO_FLAT_VALIDATE=1: Vulkan validation layer on (errors counted and printed)
     int enter_n = 6, leave_n = 4; // SKYO_FLAT_ENTER / SKYO_FLAT_LEAVE: consecutive flight / non-flight fields before the hand-over (a 3-field flicker of the flight flag is ignored)
     int warm = 3;                 // SKYO_FLAT_WARM: our pictures shown before the GS emulation is allowed to skip its 3D (SKYO_VR_SKIP_GS3D)
@@ -74,7 +75,8 @@ struct Settings {
             x.hud_scale = std::clamp(envd("SKYO_FLAT_HUD_SCALE", 1.0), 0.2, 2.0);
             x.hud_edge = envb("SKYO_FLAT_HUD_EDGE", SKYO_FLAT4_BUILD_ON);
             x.hud_safe = env_aspect("SKYO_FLAT_HUD_SAFE", x.hud_edge ? 0.0 : 16.0 / 9.0);
-            x.cull_margin_deg = std::clamp(envd("SKYO_FLAT_CULL_MARGIN", 10.0), 0.0, 40.0);
+            x.cull_margin_deg = std::clamp(envd("SKYO_FLAT_CULL_MARGIN", x.cull_margin_deg), 0.0, 40.0);
+            x.cull_margin_v_deg = std::clamp(envd("SKYO_FLAT_CULL_MARGIN_V", x.cull_margin_v_deg), -1.0, 60.0);
             x.validate = envb("SKYO_FLAT_VALIDATE", false);
             x.enter_n = std::clamp((int)envd("SKYO_FLAT_ENTER", 6), 1, 60), x.leave_n = std::clamp((int)envd("SKYO_FLAT_LEAVE", 4), 1, 60);
             x.warm = std::clamp((int)envd("SKYO_FLAT_WARM", 3), 0, 60), x.margin = std::clamp((int)envd("SKYO_FLAT_MARGIN", 3), 0, 30);

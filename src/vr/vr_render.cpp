@@ -1170,7 +1170,8 @@ private:
     // The game's clip must cover both eyes plus a margin: total angles in degrees (docs\SLICE_STEP2.md). Published to the EE thread.
     void publish_game_fov(float half_h_deg, float half_v_deg) {
         const float margin = static_cast<float>(env_num("SKYO_VR_GAMEFOV_MARGIN_DEG", 20.0));
-        float th = 2 * (half_h_deg + margin), tv = 2 * (half_v_deg + margin);
+        const float margin_v = static_cast<float>(env_num("SKYO_VR_GAMEFOV_MARGIN_V_DEG", margin));   // flat (skyo_flat4b): a separate margin for top and bottom; unset = as the sides
+        float th = 2 * (half_h_deg + margin), tv = 2 * (half_v_deg + margin_v);
         if (const char *e = env("SKYO_VR_GAMEFOV_DEG")) {   // total horizontal angle [, total vertical angle]
             float h = 0, v = 0;
             const int n = std::sscanf(e, "%f,%f", &h, &v);

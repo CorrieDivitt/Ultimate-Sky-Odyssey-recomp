@@ -621,6 +621,7 @@ float dead(float v, float dz) {
     return v < 0 ? -o : o;
 }
 
+bool g_dbg_on = std::getenv("SKYO_FLAT_STICK_DBG") != nullptr;
 void log_o_line(std::uint64_t frame, int mode, double yaw_deg, double k, double fwd, double moved_m, int clamped, int ground, double clear_m, int under, double side_m, double h, double el_deg = 0.0) {
     open_steer_log();
     if (!g_steer_log) return;
@@ -633,6 +634,53 @@ void log_o_line(std::uint64_t frame, int mode, double yaw_deg, double k, double 
     if (n > 0) g_steer_out.write(line, static_cast<std::size_t>(n));
 }
 
+// skyo_flat4b (docs\FLAT_MODE.md, "Stick camera and the ground"): the game's terrain functions find the surface that is near the point they are given. Asked from a point
+// 40 m under a runway on a plateau, 0x168490 / 0x169090 gave the sea at y = 0 instead of the runway (fault 21): the eye was "clamped" 40 m under the runway. So the surface is
+// searched from above: from y0 (the aircraft's / the game's height, above the ground) in steps of 2 m until a point is below the terrain; if y0 is already below (a hill), up
+// until it is clear, and the last point below is used. SKYO_FLAT_STICK_GROUND=0: the old single query at the eye.
+bool stick_ground_on() {
+    static const bool on = [] {
+        const char *v = std::getenv("SKYO_FLAT_STICK_GROUND");
+        const bool o = v && *v ? !(v[0] == '0' && !v[1]) : fmap_on();
+        std::fprintf(stderr, "[skyo-flat] SKYO_FLAT_STICK_GROUND=%d: stick camera %s\n", o ? 1 : 0, o ? "finds the ground from above, stops the elevation winding up under it and aims at the aircraft from the clamped eye" : "old ground query at the eye");
+        return o;
+    }();
+    return on;
+}
+bool stick_sea_on() {
+    static const bool on = [] {
+        const char *v = std::getenv("SKYO_FLAT_STICK_SEA");
+        const bool o = v && *v ? !(v[0] == '0' && !v[1]) : fmap_on();
+        std::fprintf(stderr, "[skyo-flat] SKYO_FLAT_STICK_SEA=%d: stick camera eye %s\n", o ? 1 : 0, o ? "stays 1.5 m above the new sea's plane (not lower than the aircraft)" : "no sea clamp");
+        return o;
+    }();
+    return on;
+}
+bool ground_find(SkyoTerrainFn terrain, void *ctx, std::int64_t x, std::int64_t z, std::int64_t y0, double margin_m, std::int64_t *g) {
+    const std::int64_t step = static_cast<std::int64_t>(2.0 * kUnit), mg = static_cast<std::int64_t>(margin_m * kUnit);
+    std::int64_t dummy = 0, y = y0;
+    if (terrain(ctx, 0, x, y + mg, z, &dummy)) {
+        std::int64_t last = y;
+        int i = 0;
+        for (; i < 40; ++i) {
+            y -= step;
+            if (!terrain(ctx, 0, x, y + mg, z, &dummy)) break;
+            last = y;
+        }
+        if (i >= 40) return false;
+        y = last;
+        if (!terrain(ctx, 0, x, y + mg, z, &dummy)) return false;
+    } else {
+        int i = 0;
+        for (; i < 40; ++i) {
+            y += step;
+            if (terrain(ctx, 0, x, y + mg, z, &dummy)) break;
+        }
+        if (i >= 40) return false;
+    }
+    return terrain(ctx, 1, x, y, z, g) != 0;
+}
+
 // phase 0: add the stick offset of the current camera mode to the eye of the camera record (before 0x1B5718 copies it to 0x57A820, which culling and drawing read)
 void rig_offset_eye(std::uint8_t *ram, std::uint32_t record, SkyoTerrainFn terrain, void *ctx) {
     const RigCfg &c = rig_cfg();
@@ -641,6 +689,14 @@ void rig_offset_eye(std::uint8_t *ram, std::uint32_t record, SkyoTerrainFn terra
     const std::int32_t mode = rd<std::int32_t>(ram, kMode);
     if (mode < 0 || mode > 3) return;
     g_last_mode = static_cast<std::uint32_t>(mode);
+    {   // SKYO_FLAT_STICK_STATE=1 (test only): the aircraft's position at each camera build, to compare flight with and without the stick
+        static const bool st = std::getenv("SKYO_FLAT_STICK_STATE") != nullptr;
+        if (st) {
+            std::uint32_t a0 = rd<std::uint32_t>(ram, kAircraftPtr);
+            if (a0 < 0x100000 || a0 > 0x1FF0000) a0 = kAircraft;
+            std::fprintf(stderr, "[skyo-state] f %llu %lld %lld %lld\n", static_cast<unsigned long long>(g_frame), static_cast<long long>(rd<std::int64_t>(ram, a0 + 0x30)), static_cast<long long>(rd<std::int64_t>(ram, a0 + 0x38)), static_cast<long long>(rd<std::int64_t>(ram, a0 + 0x40)));
+        }
+    }
     double dt = g_last_build_frame == ~0ull ? 0.0 : std::fmin(0.1, static_cast<double>(g_frame - g_last_build_frame) / 60.0);
     g_last_build_frame = g_frame;
     ModeOff &o = g_off[mode];
@@ -689,6 +745,10 @@ void rig_offset_eye(std::uint8_t *ram, std::uint32_t record, SkyoTerrainFn terra
     p[0] = rd<std::int64_t>(ram, ap + 0x30), p[1] = rd<std::int64_t>(ram, ap + 0x38), p[2] = rd<std::int64_t>(ram, ap + 0x40);
     double n[3] = {static_cast<double>(e[0]), static_cast<double>(e[1]), static_cast<double>(e[2])};
     double seat_dv[3] = {0, 0, 0};   // B11: the seat part of the eye move (record units)
+    const bool gnd = stick_ground_on() && fmap && mode != 2;
+    const double slide_deg = std::clamp(env_f("SKYO_FLAT_STICK_SLIDE_DEG", 30.0f), 0.0f, 80.0f);
+    bool tgt_after = false;   // gnd: the target is turned after the ground clamp
+    double tgt_cs = 1.0, tgt_sn = 0.0, tgt_hx = 0.0, tgt_hz = 1.0, tgt_el0 = 0.0, tgt_dgame = 0.0;
     double seat_dy = 0.0;   // y change (record units) of the seat itself (table + trim, not the stick): the ground clamp does not lift the eye above this
     if (mode == 2) {
         double f[3] = {static_cast<double>(t[0] - e[0]), static_cast<double>(t[1] - e[1]), static_cast<double>(t[2] - e[2])};
@@ -718,14 +778,36 @@ void rig_offset_eye(std::uint8_t *ram, std::uint32_t record, SkyoTerrainFn terra
             if (len > 1.0) {
                 if (hl > 1e-3 * len) hx = r[0] / hl, hz = r[2] / hl;
                 const double el0 = std::atan2(-r[1], hl), emax = fc.elev_max_deg * 3.14159265358979 / 180.0;
-                const double el1 = std::fmax(std::fmin(-emax, el0), std::fmin(std::fmax(emax, el0), el0 + o.el));
+                double el1 = std::fmax(std::fmin(-emax, el0), std::fmin(std::fmax(emax, el0), el0 + o.el));
+                if (gnd && terrain && el1 < el0 - 1e-4) {   // the ground: find the elevation at which the eye on this arc touches it, and let the wanted one go no more than slide_deg under that (the eye is then slid along the ground and the aircraft looked up at); beyond it the offset does not wind up
+                    const double kk = k;
+                    auto eye_below = [&](double el) {
+                        const double h2 = len * std::cos(el);
+                        const std::int64_t x = p[0] + static_cast<std::int64_t>(std::llround(kk * hx * h2)), z = p[2] + static_cast<std::int64_t>(std::llround(kk * hz * h2));
+                        const double y = static_cast<double>(p[1]) + kk * (-len * std::sin(el));
+                        std::int64_t g = 0;
+                        if (!ground_find(terrain, ctx, x, z, std::min(e[1], p[1]), c.margin_m, &g)) return false;
+                        return y > static_cast<double>(g) - c.margin_m * kUnit;
+                    };
+                    if (eye_below(el1)) {
+                        double hi = el0, lo = el1;
+                        if (!eye_below(hi)) {
+                            for (int it = 0; it < 9; ++it) { const double mid = 0.5 * (hi + lo); if (eye_below(mid)) lo = mid; else hi = mid; }
+                        }
+                        const double floor_el = hi - slide_deg * 3.14159265358979 / 180.0;
+                        if (el1 < floor_el) el1 = floor_el;
+                    }
+                }
                 if (el1 != el0 + o.el) o.el = el1 - el0;   // at the limit: no wind-up
                 const double h2 = len * std::cos(el1);
                 r[0] = hx * h2, r[2] = hz * h2, r[1] = -len * std::sin(el1);
                 el_delta = el1 - el0, hdx = hx, hdz = hz;
             }
         }
-        if (fmap) {   // the game looks at a target (the aircraft in modes 1 and 3, a point ahead of it in mode 0): turn it about the aircraft by the same yaw and elevation, so an orbit really goes round the aircraft
+        if (fmap && gnd) {   // the target is turned after the clamp, by the elevation the eye really has (below)
+            tgt_after = true, tgt_cs = cs, tgt_sn = sn, tgt_hx = hdx, tgt_hz = hdz;
+            tgt_el0 = std::atan2(-d[1], std::sqrt(d[0] * d[0] + d[2] * d[2])), tgt_dgame = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+        } else if (fmap) {   // the game looks at a target (the aircraft in modes 1 and 3, a point ahead of it in mode 0): turn it about the aircraft by the same yaw and elevation, so an orbit really goes round the aircraft
             double q[3] = {static_cast<double>(t[0] - p[0]), static_cast<double>(t[1] - p[1]), static_cast<double>(t[2] - p[2])};
             const double q0 = q[0] * cs + q[2] * sn, q2 = -q[0] * sn + q[2] * cs;
             const double a = q0 * hdx + q2 * hdz, u = -q[1], ce = std::cos(el_delta), se = std::sin(el_delta);
@@ -744,7 +826,9 @@ void rig_offset_eye(std::uint8_t *ram, std::uint32_t record, SkyoTerrainFn terra
         // as mode 0's own clamp (0x1E26D8): ask whether the point `margin` below the eye is under the terrain; if so the surface height gives the highest allowed y.
         std::int64_t g = 0, dummy = 0;
         const std::int64_t nx = static_cast<std::int64_t>(std::llround(n[0])), ny = static_cast<std::int64_t>(std::llround(n[1])), nz = static_cast<std::int64_t>(std::llround(n[2]));
-        if (terrain(ctx, 0, nx, ny + static_cast<std::int64_t>(c.margin_m * kUnit), nz, &dummy) && terrain(ctx, 1, nx, ny, nz, &g)) {
+        const bool found = gnd ? ground_find(terrain, ctx, nx, nz, std::min(e[1], p[1]), c.margin_m, &g)   // the surface found from above (skyo_flat4b)
+                               : terrain(ctx, 0, nx, ny + static_cast<std::int64_t>(c.margin_m * kUnit), nz, &dummy) && terrain(ctx, 1, nx, ny, nz, &g);
+        if (found) {
             ground = 1;
             // y points down: the eye must not be lower (larger y) than the ground minus the margin; where the game's own eye already sat lower than that margin it may stay
             // that low but never lower; and never closer to the ground than the hard margin
@@ -759,6 +843,27 @@ void rig_offset_eye(std::uint8_t *ram, std::uint32_t record, SkyoTerrainFn terra
             under = terrain(ctx, 0, static_cast<std::int64_t>(std::llround(n[0])), static_cast<std::int64_t>(std::llround(n[1])), static_cast<std::int64_t>(std::llround(n[2])), &dummy) ? 1 : 0;
             g_under += static_cast<std::uint64_t>(under);
         }
+    }
+    if (mode != 2 && fmap && stick_sea_on() && (o.yaw != 0 || o.logk != 0 || o.h != 0 || o.el != 0)) {   // the new sea: its plane is at the game's sea level (world y 0, the plane up to 0.3 m above it, docs\NEW_SEA.md): the eye stays 1.5 m above it, unless the aircraft itself is lower
+        const double cap = std::fmax(-(static_cast<double>(c.margin_m) + 0.3) * kUnit, static_cast<double>(p[1]));
+        if (n[1] > cap) n[1] = cap, clamped |= 2;
+    }
+    if (tgt_after) {   // the target (the aircraft, or the look-ahead point of mode 0) is turned about the aircraft by the yaw and by the elevation the CLAMPED eye has: the aircraft stays in the picture
+        double hx2 = tgt_hx, hz2 = tgt_hz;
+        const double dx = n[0] - static_cast<double>(p[0]), dz = n[2] - static_cast<double>(p[2]), hl = std::sqrt(dx * dx + dz * dz);
+        if (hl > 0.01 * kUnit) hx2 = dx / hl, hz2 = dz / hl;
+        const double el_f = std::atan2(-(n[1] - static_cast<double>(p[1])), hl), el_delta = el_f - tgt_el0;
+        double q[3] = {static_cast<double>(t[0] - p[0]), static_cast<double>(t[1] - p[1]), static_cast<double>(t[2] - p[2])};
+        {   // nearer than the game's own camera: the aim point (the game's modes 1 / 3 look 3 m above the aircraft) keeps its visual angle, else the aircraft drops out of the bottom of the picture
+            const double dn = std::sqrt((n[0] - static_cast<double>(p[0])) * (n[0] - static_cast<double>(p[0])) + (n[1] - static_cast<double>(p[1])) * (n[1] - static_cast<double>(p[1])) + dz * dz);
+            const double sc = tgt_dgame > 1.0 * kUnit ? std::fmin(1.0, dn / tgt_dgame) : 1.0;
+            for (double &v : q) v *= sc;
+        }
+        const double q0 = q[0] * tgt_cs + q[2] * tgt_sn, q2 = -q[0] * tgt_sn + q[2] * tgt_cs;
+        const double a = q0 * hx2 + q2 * hz2, u = -q[1], ce = std::cos(el_delta), se = std::sin(el_delta);
+        const double a2 = a * ce - u * se, u2 = a * se + u * ce, perp = -q0 * hz2 + q2 * hx2;
+        q[0] = a2 * hx2 - perp * hz2, q[2] = a2 * hz2 + perp * hx2, q[1] = -u2;
+        for (int i = 0; i < 3; ++i) wr<std::int64_t>(ram, record + 0x30 + 8 * i, p[i] + static_cast<std::int64_t>(std::llround(q[i])));
     }
     const std::int64_t ex = static_cast<std::int64_t>(std::llround(n[0])), ey = static_cast<std::int64_t>(std::llround(n[1])), ez = static_cast<std::int64_t>(std::llround(n[2]));
     if (ex != e[0] || ey != e[1] || ez != e[2]) {
@@ -798,6 +903,18 @@ void rig_offset_eye(std::uint8_t *ram, std::uint32_t record, SkyoTerrainFn terra
         side_m = (static_cast<double>(ex - e[0]) * sx + static_cast<double>(ey - e[1]) * sy + static_cast<double>(ez - e[2]) * sz) / kUnit;
     }
     log_o_line(g_frame, mode, o.yaw * 180.0 / 3.14159265358979, std::exp(o.logk), o.fwd, mv, clamped, ground, clear_m, under, side_m, o.h, o.el * 180.0 / 3.14159265358979);
+    if (g_dbg_on) {   // SKYO_FLAT_STICK_DBG=1: the game's eye / target, the aircraft, ours (metres, relative to the aircraft)
+        std::int64_t t2[3];
+        for (int i = 0; i < 3; ++i) t2[i] = rd<std::int64_t>(ram, record + 0x30 + 8 * i);
+        const std::int64_t e2[3] = {ex, ey, ez};
+        auto m = [&](std::int64_t v, int i) { return static_cast<double>(v - p[i]) / kUnit; };
+        std::int64_t ag = 0;
+        const bool agok = terrain && ground_find(terrain, ctx, p[0], p[2], p[1], 1.5, &ag);
+        if (g_frame % 30 == 0) std::fprintf(stderr, "[skyo-dbg] f %llu aircraft altitude above the ground %.1f m (found %d)\n", static_cast<unsigned long long>(g_frame), agok ? static_cast<double>(ag - p[1]) / kUnit : -1.0, agok ? 1 : 0);
+        std::fprintf(stderr, "[skyo-dbg] f %llu m%d game eye %.2f %.2f %.2f tgt %.2f %.2f %.2f | ours eye %.2f %.2f %.2f tgt %.2f %.2f %.2f | ac y %.2f nose %.2f %.2f %.2f | clamp %d clear %.2f\n", static_cast<unsigned long long>(g_frame), mode,
+                     m(e[0], 0), m(e[1], 1), m(e[2], 2), m(t[0], 0), m(t[1], 1), m(t[2], 2), m(e2[0], 0), m(e2[1], 1), m(e2[2], 2), m(t2[0], 0), m(t2[1], 1), m(t2[2], 2),
+                     static_cast<double>(p[1]) / kUnit, rd<float>(ram, ap + 0xD0), rd<float>(ram, ap + 0xD4), rd<float>(ram, ap + 0xD8), clamped, clear_m);
+    }
 }
 
 void steer_view(const float *pre, float a, float b, float *out) {   // view_post = view_pre * S (every row's x, y, z part), as the steering cave does in VU0; skyo_vr_fill_steer inverts it
@@ -815,6 +932,10 @@ void steer_view(const float *pre, float a, float b, float *out) {   // view_post
 void rig_finalize_prev(std::uint64_t frame, std::uint8_t *ram) {
     const bool built = g_build_cnt != g_seen_cnt;
     g_seen_cnt = g_build_cnt;
+    if (g_dbg_on && built) {
+        const float *v = reinterpret_cast<const float *>(ram + kView);
+        std::fprintf(stderr, "[skyo-dbg] view f %llu: %.3f %.3f %.3f %.3f | %.3f %.3f %.3f %.3f | %.3f %.3f %.3f %.3f | %.3f %.3f %.3f %.3f\n", static_cast<unsigned long long>(frame), v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11], v[12], v[13], v[14], v[15]);
+    }
     float ua = 0, ub = 0;
     int restored = 0;
     bool keep_lock = built;   // B25: the view lock's rotation of the build stays with the view that is still on screen
