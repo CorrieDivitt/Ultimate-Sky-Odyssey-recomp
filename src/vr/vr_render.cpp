@@ -22,6 +22,7 @@
 #include "vr_sea_spv.h"
 #include "vr_shaders_spv.h"
 #include "vr_smooth.h"
+#include "vr_sun.h"
 
 #include <algorithm>
 #include <array>
@@ -1381,7 +1382,7 @@ private:
             const DrawKey &k = d.key;
             if (sm_only_own_ && !d.own) continue;   // SKYO_VR_SMOOTH_TEST: pictures of the own aircraft alone
             if (vp_own) std::memcpy(pc.vp, (d.own == 3 && vp_sh ? *vp_sh : d.own == 4 && vp_tr ? *vp_tr : d.own ? *vp_own : vp).m, sizeof pc.vp);
-            const std::uint32_t pk = k.blend | ((sky ? 0u : k.depth_test) << 3) | ((sky ? 0u : k.depth_write) << 4) | (std::uint32_t(k.color_write) << 5) | (a2c_draw(k, sky) ? 1u << 13 : 0u);
+            const std::uint32_t pk = k.blend | ((sky && !flare_depth_ ? 0u : k.depth_test) << 3) | ((sky ? 0u : k.depth_write) << 4) | (std::uint32_t(k.color_write) << 5) | (a2c_draw(k, sky) ? 1u << 13 : 0u);
             if (pk != cur_pipe) {
                 vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_for(pk));
                 cur_pipe = pk;
@@ -1417,6 +1418,8 @@ private:
         dash_frame();
         sea2_frame_begin();
         if (far_qp_) { vkCmdResetQueryPool(cmd_, far_qp_, 0, 6); vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, far_qp_, 4); far_ts_pending_ = true; }
+        sun_prepare();   // SKYO_VR_SUN_OCCLUDE / SKYO_VR_FLARE_SIZE / SKYO_VR_FLARE_STRENGTH (nothing when all are at their off values)
+        if (sun_use_ && sun_ts_) { vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, sun_ts_, 0); sun_ts_pending_ = true; }
         const float clear_rgb = static_cast<float>(env_num("SKYO_VR_CLEAR", 0.03));
         for (int e = 0; e < eye_n_; ++e) {   // eye_n_ = 1 in the flat build
             VkClearValue cv[2] = {};
@@ -1460,12 +1463,25 @@ private:
                     record_list(cock_draws_, false, cock_vp_[e]);
                     vkCmdBindVertexBuffers(cmd_, 0, 1, &vb_, &zc);
                 }
-                if (!mesh_->flare.empty() && !sm_only_own_) {   // B15: the lens flare over the world and the cockpit, before the fade (the game's order)
+                if (sun_use_) {   // SKYO_VR_SUN_OCCLUDE etc.: the same flare from the scaled copies, depth-tested at infinity; the fade after it
+                    const VkDeviceSize zf = 0;
+                    if (sun_q_do_) sun_query_eye(e, proj[e], sky_view[e]);
+                    vkCmdBindVertexBuffers(cmd_, 0, 1, &sun_vb_, &zf);
+                    if (sun_f_ > 0.0f || !skyo::SunCfg::get().occlude) {
+                        Mat4 fv = mul(proj[e], sky_view[e]);
+                        if (skyo::SunCfg::get().occlude) fv.m[2] = fv.m[6] = fv.m[10] = fv.m[14] = 0.0f;
+                        flare_depth_ = skyo::SunCfg::get().occlude;
+                        record_list(sun_flare_, true, fv);
+                        flare_depth_ = false;
+                    }
+                    if (mesh_->hud) record_fade_eye(&sun_fade_);
+                    vkCmdBindVertexBuffers(cmd_, 0, 1, &vb_, &zf);
+                } else if (!mesh_->flare.empty() && !sm_only_own_) {   // B15: the lens flare over the world and the cockpit, before the fade (the game's order)
                     const VkDeviceSize zf = 0;
                     vkCmdBindVertexBuffers(cmd_, 0, 1, &vb_, &zf);
                     record_list(mesh_->flare, true, mul(proj[e], sky_view[e]));
                 }
-                if (mesh_->hud) record_fade_eye();
+                if (mesh_->hud && !sun_use_) record_fade_eye();
             }
             if (flat_) record_flat_hud();   // SKYO_FLAT: gauge tiles in screen space, anchored to the left / right edges (vr_flat_render.inc)
             else if (sphere_now()) record_sphere_eye(e);
@@ -1491,6 +1507,7 @@ private:
             }
         }
         if (far_qp_) vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, far_qp_, 5);
+        if (sun_use_ && sun_ts_) vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, sun_ts_, 1);
         if (dump) {
             for (int e = 0; e < 2; ++e) {
                 VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
@@ -1504,6 +1521,178 @@ private:
             }
         }
     }
+    // ---------------------------------------------------------------------------------------------- SKYO_VR_SUN_OCCLUDE (docs\SUN_FLARE.md "FAULT 19")
+    // The game's flare prims are z-tested by the GS against a depth picture that this renderer no longer draws, so they showed through land. Here: a small disc round the sun (1.5 deg) is drawn at infinity (clip z = 0 = the far plane)
+    // twice per eye, with occlusion queries: once without depth test (reference = the part inside the picture) and once depth-tested against the finished 3D picture (sky and clouds do not write depth). passed / reference = the free fraction,
+    // ONE fraction from both eyes' sums, read at the next frame (the fence is waited), smoothed over about 0.1 s in game time (field steps). The star, glow, ghosts and the additive fade get that fraction x the sun's elevation factor
+    // (none below the horizon, by L0) x SKYO_VR_FLARE_STRENGTH as vertex alpha; the star and ghosts are scaled about the sun by SKYO_VR_FLARE_SIZE; the flare prims are depth-tested at infinity so the covered part of the star is cut by depth.
+    bool flare_depth_ = false;
+    VkQueryPool sun_qp_ = VK_NULL_HANDLE, sun_ts_ = VK_NULL_HANDLE;
+    VkBuffer sun_vb_ = VK_NULL_HANDLE;
+    VkDeviceMemory sun_mem_ = VK_NULL_HANDLE;
+    Vertex *sun_ptr_ = nullptr;
+    static constexpr std::uint32_t kSunVerts = 16384, kSunDisc = 72;
+    bool sun_init_done_ = false, sun_use_ = false, sun_q_do_ = false, sun_q_pending_ = false, sun_ts_pending_ = false, sun_have_ = false, sun_raw_valid_ = false;
+    int sun_q_eyes_ = 0;
+    float sun_raw_ = 1.0f, sun_sm_ = 0.0f, sun_el_ = 1.0f, sun_f_ = 1.0f, sun_ref_n_ = 0.0f, sun_pass_n_ = 0.0f;
+    std::uint64_t sun_last_field_ = 0, sun_log_n_ = 0;
+    std::vector<Draw> sun_flare_, sun_fade_;
+    Percentiles sun_gpu_ms_;
+
+    // 0 below the horizon (L0 y down, ramp -0.5 .. +0.5 deg), 1 above; 1 when the light words read as zero
+    float sun_elevation_factor() const {
+        if (!mesh_) return 1.0f;
+        const float *L = mesh_->far_light;
+        const bool known = L[0] != 0.0f || L[4] != 0.0f || L[8] != 0.0f;
+        const float t = known ? std::min(1.0f, std::max(0.0f, (-L[4] + 0.0087f) / 0.0175f)) : 1.0f;
+        return t * t * (3.0f - 2.0f * t);
+    }
+    // the sea glitter wash follows the sun: its vertex alpha is scaled by the elevation factor (SKYO_VR_SUN_OCCLUDE)
+    std::uint32_t sun_wash_rgba(std::uint32_t rgba) const {
+        if (!skyo::SunCfg::get().occlude) return rgba;
+        const float e = sun_elevation_factor();
+        if (e >= 1.0f) return rgba;
+        static bool once = false;
+        if (!once) { once = true; std::fprintf(stderr, "[skyo-sun] glitter wash faded by the sun's elevation (first at factor %.3f, field %llu)\n", e, mesh_ ? static_cast<unsigned long long>(mesh_->field) : 0ull); }
+        return sun_alpha(rgba, e);
+    }
+    void sun_init() {
+        if (sun_init_done_) return;
+        sun_init_done_ = true;
+        make_buffer(sizeof(Vertex) * kSunVerts, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, sun_vb_, sun_mem_, reinterpret_cast<void **>(&sun_ptr_));
+        if (skyo::SunCfg::get().occlude) {
+            VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+            qi.queryType = VK_QUERY_TYPE_OCCLUSION, qi.queryCount = 4;
+            if (vkCreateQueryPool(dev_, &qi, nullptr, &sun_qp_) != VK_SUCCESS) sun_qp_ = VK_NULL_HANDLE;
+        }
+        if (far_qp_) {
+            VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+            qi.queryType = VK_QUERY_TYPE_TIMESTAMP, qi.queryCount = 2;
+            if (vkCreateQueryPool(dev_, &qi, nullptr, &sun_ts_) != VK_SUCCESS) sun_ts_ = VK_NULL_HANDLE;
+        }
+        std::fprintf(stderr, "[skyo-sun] sun flare path ready: occlusion queries %s, vertex buffer %u vertices\n", sun_qp_ ? "ON" : "off", kSunVerts);
+    }
+    // the previous frame's counts (called after the fence wait in begin_cmd)
+    void sun_poll() {
+        if (sun_q_pending_ && sun_qp_) {
+            std::uint64_t r[4] = {};
+            const std::uint32_t n = static_cast<std::uint32_t>(sun_q_eyes_) * 2;
+            if (vkGetQueryPoolResults(dev_, sun_qp_, 0, n, sizeof r, r, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+                double ref = 0, pas = 0;
+                for (int e = 0; e < sun_q_eyes_; ++e) ref += static_cast<double>(r[2 * e]), pas += static_cast<double>(r[2 * e + 1]);
+                sun_ref_n_ = static_cast<float>(ref), sun_pass_n_ = static_cast<float>(pas);
+                sun_raw_ = ref > 0.0 ? static_cast<float>(std::min(1.0, pas / ref)) : 1.0f;   // the disc is outside the picture: nothing known, as the game
+                sun_raw_valid_ = true;
+            }
+            sun_q_pending_ = false;
+        }
+        if (sun_ts_pending_ && sun_ts_) {
+            std::uint64_t r[2] = {};
+            if (vkGetQueryPoolResults(dev_, sun_ts_, 0, 2, sizeof r, r, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) sun_gpu_ms_.add(static_cast<double>(r[1] - r[0]) * far_ts_period_ * 1e-6);
+            sun_ts_pending_ = false;
+        }
+    }
+    static std::uint32_t sun_alpha(std::uint32_t rgba, float f) {
+        const float a = static_cast<float>(rgba >> 24) * f;
+        return (rgba & 0x00FFFFFFu) | (static_cast<std::uint32_t>(std::min(255.0f, std::max(0.0f, a + 0.5f))) << 24);
+    }
+    // before the eye passes (outside any render pass): the factors, the scaled copies of the flare and fade vertices, the query resets
+    void sun_prepare() {
+        const skyo::SunCfg &cfg = skyo::SunCfg::get();
+        sun_use_ = sun_q_do_ = false;
+        if (!cfg.active() || !mesh_ || stale_ || sm_only_own_ || mesh_->flare.empty()) { sun_have_ = false, sun_raw_valid_ = false; return; }
+        sun_init();
+        const bool occ = cfg.occlude;
+        float f = cfg.strength;
+        if (occ) {
+            // the sun's elevation from the game's light 0 (y down: a negative y is up). Words read as zero = unknown = no limit. Ramp -0.5 .. +0.5 deg.
+            sun_el_ = sun_elevation_factor();
+            const bool measure = sun_qp_ && mesh_->sun_valid;
+            if (measure && (mesh_->field != sun_last_field_ || !sun_have_)) {   // one smoothing step per game field (the replay and the 144 Hz display agree), tau 0.04 s
+                const long long df = static_cast<long long>(mesh_->field) - static_cast<long long>(sun_last_field_);
+                const float dt = sun_have_ && df > 0 ? std::min(0.2f, static_cast<float>(df) / 59.94f) : 0.0f;
+                if (sun_raw_valid_) {
+                    if (!sun_have_) sun_sm_ = sun_raw_, sun_have_ = true;
+                    else sun_sm_ += (sun_raw_ - sun_sm_) * (1.0f - std::exp(-dt / 0.04f));
+                }
+                sun_last_field_ = mesh_->field;
+            }
+            if (!measure) sun_sm_ = 1.0f;   // no sun place: the depth test alone
+            else if (!sun_have_) sun_sm_ = 0.0f;   // first picture of this appearance: nothing until the first count has come back
+            f *= sun_sm_ * sun_el_;
+            if (measure) {
+                vkCmdResetQueryPool(cmd_, sun_qp_, 0, 4);
+                sun_q_do_ = true, sun_q_eyes_ = eye_n_;
+                if (sun_ts_) vkCmdResetQueryPool(cmd_, sun_ts_, 0, 2);
+            }
+        }
+        sun_f_ = f;
+        // the disc (a fan of 24 triangles, 100 m ahead, radius for 1.5 deg), then the flare, then the fade
+        std::uint32_t n = 0;
+        auto put = [&](const Vertex &v) -> Vertex * { return n < kSunVerts ? &(sun_ptr_[n++] = v) : nullptr; };
+        const float sx = mesh_->sun_valid ? mesh_->sun_x : 0.0f, sy = mesh_->sun_valid ? mesh_->sun_y : 0.0f, rad = 100.0f * std::tan(1.5f * 3.14159265f / 180.0f);
+        for (int i = 0; i < 24; ++i) {
+            const float a0 = 6.2831853f * i / 24.0f, a1 = 6.2831853f * (i + 1) / 24.0f;
+            Vertex c{sx, sy, -100.0f, 0, 0, 0xFFFFFFFFu, 1.0f}, p0{sx + rad * std::cos(a0), sy + rad * std::sin(a0), -100.0f, 0, 0, 0xFFFFFFFFu, 1.0f}, p1{sx + rad * std::cos(a1), sy + rad * std::sin(a1), -100.0f, 0, 0, 0xFFFFFFFFu, 1.0f};
+            put(c), put(p0), put(p1);
+        }
+        sun_flare_.clear(), sun_fade_.clear();
+        const float S = cfg.size, ctrx = sx, ctry = sy;
+        for (const Draw &d : mesh_->flare) {
+            Draw nd = d;
+            nd.first = n;
+            for (std::uint32_t i = 0; i < d.count && n < kSunVerts; ++i) {
+                Vertex v = mesh_->verts[d.first + i];
+                if (mesh_->sun_valid && S != 1.0f) v.x = ctrx + S * (v.x - ctrx), v.y = ctry + S * (v.y - ctry);
+                v.rgba = sun_alpha(v.rgba, f);
+                sun_ptr_[n++] = v;
+            }
+            nd.count = n - nd.first;
+            if (occ) nd.key.depth_test = (d.key.tme && !cfg.ghost_depth) ? 0 : 1;   // the star's rays always; the ghosts per SKYO_VR_FLARE_GHOST_DEPTH
+            sun_flare_.push_back(nd);
+        }
+        for (const Draw &d : mesh_->fade) {   // the additive whole-screen fade = the sun's glow wash; a subtractive one (the game's fade pair) is kept as it is
+            Draw nd = d;
+            nd.first = n;
+            const bool add = d.key.blend == 2;
+            for (std::uint32_t i = 0; i < d.count && n < kSunVerts; ++i) {
+                Vertex v = mesh_->verts[d.first + i];
+                if (add) v.rgba = sun_alpha(v.rgba, f);
+                sun_ptr_[n++] = v;
+            }
+            nd.count = n - nd.first;
+            sun_fade_.push_back(nd);
+        }
+        if (n >= kSunVerts) std::fprintf(stderr, "[skyo-sun] WARNING: vertex buffer full (%u): part of the flare is not drawn\n", kSunVerts);
+        sun_use_ = true;
+        static const bool log_all = std::getenv("SKYO_VR_SUN_LOG") != nullptr;   // test: one line per picture
+        if (log_all || sun_log_n_ < 4 || (sun_log_n_ % 240) == 0)
+            std::fprintf(stderr, "[skyo-sun] field %llu: sun at (%.2f %.2f) m, ref %.0f passed %.0f samples, raw %.3f smoothed %.3f elevation factor %.3f (L0 y %.4f), strength %.2f size %.2f -> alpha factor %.3f (%zu flare draws, %zu fade draws)%s\n",
+                         static_cast<unsigned long long>(mesh_->field), sx, sy, sun_ref_n_, sun_pass_n_, sun_raw_, sun_sm_, sun_el_, mesh_->far_light[4], cfg.strength, S, f, sun_flare_.size(), sun_fade_.size(), mesh_->sun_valid ? "" : " (no star centre found)");
+        ++sun_log_n_;
+    }
+    // inside the eye's render pass: the two disc draws with occlusion queries
+    void sun_query_eye(int e, const Mat4 &proj, const Mat4 &sky_view) {
+        Mat4 v = mul(proj, sky_view);
+        v.m[2] = v.m[6] = v.m[10] = v.m[14] = 0.0f;   // clip z = 0: the far plane (reversed Z), where nothing but the sky is
+        PushConstants pc{};
+        std::memcpy(pc.vp, v.m, sizeof pc.vp);
+        pc.q[0] = srgb_ ? 1.0f : 0.0f;
+        const VkDeviceSize zero = 0;
+        vkCmdBindVertexBuffers(cmd_, 0, 1, &sun_vb_, &zero);
+        std::uint32_t cur_pipe = ~0u, cur_smp = ~0u;
+        VkDescriptorSet cur_set = VK_NULL_HANDLE;
+        for (int pass = 0; pass < 2; ++pass) {
+            DrawKey k;
+            k.color_write = 0, k.depth_write = 0, k.depth_test = static_cast<std::uint8_t>(pass);
+            push_draw(k, 0, pc, cur_pipe, cur_smp, cur_set, false);
+            vkCmdBeginQuery(cmd_, sun_qp_, static_cast<std::uint32_t>(e * 2 + pass), 0);
+            vkCmdDraw(cmd_, kSunDisc, 1, 0, 0);
+            vkCmdEndQuery(cmd_, sun_qp_, static_cast<std::uint32_t>(e * 2 + pass));
+        }
+        sun_q_pending_ = true;
+    }
+
     bool stale_ = false;
 
     void begin_cmd() {
@@ -1524,6 +1713,7 @@ private:
             if (vkGetQueryPoolResults(dev_, panel_qp_, 0, 2, sizeof r, r, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) panel_gpu_ms_.add(static_cast<double>(r[1] - r[0]) * far_ts_period_ * 1e-6);
             panel_ts_pending_ = false;
         }
+        sun_poll();
         sea2_poll();
         vkResetCommandBuffer(cmd_, 0);
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -2586,11 +2776,12 @@ private:
             double LU[12], LV[12];
             for (int i = 0; i < 12; ++i) LU[i] = (i < 6 ? Ul : Uh) + off[i], LV[i] = (i < 6 ? Vl : Vh) + off[i];
             const float yl = static_cast<float>(w.y);
+            const std::uint32_t wash_rgba = sun_wash_rgba(w.vc);
             static const bool wash_dbg = env_num("SKYO_VR_WASH_DEBUG", 0.0) != 0.0, wash_dbg3 = env_num("SKYO_VR_WASH_DEBUG", 0.0) == 3.0;   // debug 3: the cells coloured by their clamped UV (R = u, G = v), no texture   // debug: the extension drawn green only (the game's lattice keeps its colour)
             auto vtx = [&](int i, int j, bool inside) {   // inside: a vertex of the lattice rectangle itself: its true UV
                 const double U = LU[i], V = LV[j];
                 const double rx = (w.g[3] * (U - w.u0) - w.g[1] * (V - w.v0)) / det, rz = (-w.g[2] * (U - w.u0) + w.g[0] * (V - w.v0)) / det;
-                return Vertex{static_cast<float>(rx), yl, static_cast<float>(rz), static_cast<float>(inside ? U : std::min(Uhe, std::max(Ule, U))), static_cast<float>(inside ? V : std::min(Vhe, std::max(Vle, V))), wash_dbg3 ? (0x80000000u | std::uint32_t(std::min(Uh, std::max(Ul, U)) * 255.0) | std::uint32_t(std::min(Vh, std::max(Vl, V)) * 255.0) << 8) : wash_dbg ? (w.vc & 0xFF00FF00u) | 0x00000000u : w.vc, 1.0f};
+                return Vertex{static_cast<float>(rx), yl, static_cast<float>(rz), static_cast<float>(inside ? U : std::min(Uhe, std::max(Ule, U))), static_cast<float>(inside ? V : std::min(Vhe, std::max(Vle, V))), wash_dbg3 ? (0x80000000u | std::uint32_t(std::min(Uh, std::max(Ul, U)) * 255.0) | std::uint32_t(std::min(Vh, std::max(Vl, V)) * 255.0) << 8) : wash_dbg ? (w.vc & 0xFF00FF00u) | 0x00000000u : wash_rgba, 1.0f};
             };
             std::uint32_t n = wash_first;
             for (int j = 0; j < 11; ++j)
@@ -2874,6 +3065,7 @@ private:
                      static_cast<double>(far_tex_bytes_) / 1048576.0, far_alb_resident_, far_alb_.size(), static_cast<double>(far_alb_bytes_) / 1048576.0, static_cast<double>(far_vb_bytes_ + far_ib_bytes_) / 1048576.0);
         if (far_qp_) std::fprintf(stderr, "[skyo-far]   GPU time (timestamp period %.3f ns, both eyes): far land mean %.3f ms p95 %.3f max %.3f | whole eye pass (world, far land, HUD) mean %.3f ms p95 %.3f max %.3f\n", static_cast<double>(far_ts_period_), far_gpu_ms_.mean(), far_gpu_ms_.pct(0.95), far_gpu_ms_.max(), eyes_gpu_ms_.mean(), eyes_gpu_ms_.pct(0.95), eyes_gpu_ms_.max());
         far_gpu_ms_.clear(), eyes_gpu_ms_.clear();
+        if (sun_gpu_ms_.v.size() > 0) std::fprintf(stderr, "[skyo-sun]   GPU time of the whole eye passes in the frames with a flare (the timer spans all of record_eyes, so the sun part alone is not isolated): mean %.4f ms p95 %.4f max %.4f (%zu frames)\n", sun_gpu_ms_.mean(), sun_gpu_ms_.pct(0.95), sun_gpu_ms_.max(), sun_gpu_ms_.v.size()), sun_gpu_ms_.clear();
         far_ms_.clear();
     }
 
@@ -3717,13 +3909,13 @@ private:
     }
 
     // The game's fade over the world in an eye (additive / subtractive full-screen colour; approximate: added in linear light in an sRGB eye image).
-    void record_fade_eye() {
+    void record_fade_eye(const std::vector<Draw> *list = nullptr) {   // list: the sun path's copy (vertices in sun_vb_)
         if (!mesh_ || mesh_->fade.empty()) return;
         PushConstants pc{};
         pc.q[0] = srgb_ ? 1.0f : 0.0f, pc.q[2] = 2.0f;
         std::uint32_t cur_pipe = ~0u, cur_smp = ~0u;
         VkDescriptorSet cur_set = VK_NULL_HANDLE;
-        for (const Draw &d : mesh_->fade) {
+        for (const Draw &d : (list ? *list : mesh_->fade)) {
             push_draw(d.key, 0, pc, cur_pipe, cur_smp, cur_set, false);
             vkCmdDraw(cmd_, d.count, 1, d.first, 0);
         }
