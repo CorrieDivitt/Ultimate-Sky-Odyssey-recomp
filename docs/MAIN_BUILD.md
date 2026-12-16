@@ -44,3 +44,7 @@ Owner run 42 (2026-12-15): everything works: the flight, the HOTAS, unplugging i
 The log therefore says `(default next)`, `(default next3)`. The game folder `games\skyo_vr` is unchanged; it keeps the full HOTAS mapping (horizon lock, pitch lock, button 4 = L3), which `games\skyo_next3\hotas.ini` lacks.
 `tools\build_skyo_vr.sh` gives skyo_vr the same compile flags, so a later rebuild keeps these defaults (not rebuilt yet; a rebuild also compiles in the one extra VU1 program in games\skyo_vr\vu1).
 Go back: copy `ps2run.exe.good_run42` (same file as `ps2run.exe.bak_20261216_prenext3`) over `ps2run.exe`. This exe is kept as `ps2run.exe.good_run48`.
+
+## Main = the run50 version since 2026-12-16 (owner decision)
+`build\native-skyo_vr\ps2run.exe` is a byte copy of the skyo_next3 exe flown in run 50 (md5 a154f03f...). New against run48: F9 only recentres (Shift+F9 = problem report), clock keys in VR (docs\GAME_CLOCK.md), sun and flare hidden by land and a smaller flare (docs\SUN_FLARE.md). `games\skyo_vr` is unchanged.
+Go back: copy `ps2run.exe.good_run48` over `ps2run.exe`. This exe is kept as `ps2run.exe.good_run50`.
