@@ -195,6 +195,8 @@ struct Config {
     std::uint32_t verify = 0;
     std::string script, report;
     double log_s = 5.0;
+    int test_delay_ms = 0;
+    long test_corrupt_slot = -1;
     static const char *env(const char *n) { const char *v = std::getenv(n); return v && *v ? v : nullptr; }
     static std::string dirname2(std::string p) {   // <project>\build\farland\farland.bin -> <project>\build
         for (int i = 0; i < 2; ++i) { const std::size_t s = p.find_last_of("\\/"); if (s == std::string::npos) return ""; p.erase(s); }
@@ -217,6 +219,8 @@ struct Config {
         if (const char *v = env("SKYO_VR_TEXPACK_KEY")) c.key_vk = std::atoi(v);
         if (const char *v = env("SKYO_VR_TEXPACK_START")) c.start_on = !(v[0] == '0' && !v[1]);
         if (const char *v = env("SKYO_VR_TEXPACK_CRC")) c.crc = !(v[0] == '0' && !v[1]);
+        if (const char *v = env("SKYO_VR_TEXPACK_TEST_CORRUPT_SLOT")) c.test_corrupt_slot = std::atol(v);   // test only: flip a byte of this slot after reading, so the CRC check must reject it
+        if (const char *v = env("SKYO_VR_TEXPACK_TEST_READ_DELAY_MS")) c.test_delay_ms = std::max(0, std::atoi(v));   // test only: the loader thread sleeps this long before each file read
         if (const char *v = env("SKYO_VR_TEXPACK_VERIFY")) c.verify = static_cast<std::uint32_t>(std::atoi(v));
         if (const char *v = env("SKYO_VR_TEXPACK_SCRIPT")) c.script = v;
         if (const char *v = env("SKYO_VR_TEXPACK_REPORT")) c.report = v;
@@ -681,8 +685,10 @@ private:
                 const Entry &E = pf.ents[slots_[slot].idx];
                 const double t0 = now_ms();
                 ReadyItem r{slot, std::vector<std::uint8_t>(static_cast<std::size_t>(E.size)), true};
+                if (cfg_.test_delay_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(cfg_.test_delay_ms));   // test only: a slow disk
                 if (!pf.read_at(E.off, r.data.data(), r.data.size())) { r.ok = false; ++st_.load_fail; std::fprintf(stderr, "[skyo-tex] read error in %s, entry %u: kept the original texture\n", pf.path.c_str(), slots_[slot].idx); }
-                else if (cfg_.crc && crc32(r.data.data(), r.data.size()) != E.crc) { r.ok = false; ++st_.crc_fail; if (st_.crc_fail.load() <= 10) std::fprintf(stderr, "[skyo-tex] CRC32 mismatch in %s, entry %u (%ux%u): damaged data, kept the original texture\n", pf.path.c_str(), slots_[slot].idx, E.w0, E.h0); }
+                if (r.ok && cfg_.test_corrupt_slot == static_cast<long>(slot) && !r.data.empty()) r.data[r.data.size() / 2] ^= 0x5A;
+                if (r.ok && cfg_.crc && crc32(r.data.data(), r.data.size()) != E.crc) { r.ok = false; ++st_.crc_fail; if (st_.crc_fail.load() <= 10) std::fprintf(stderr, "[skyo-tex] CRC32 mismatch in %s, entry %u (%ux%u): damaged data, kept the original texture\n", pf.path.c_str(), slots_[slot].idx, E.w0, E.h0); }
                 st_.load_us += static_cast<std::uint64_t>((now_ms() - t0) * 1000.0), ++st_.loads, st_.load_bytes += E.size;
                 ready_bytes_ += r.data.size();
                 std::lock_guard<std::mutex> l(qm_);
