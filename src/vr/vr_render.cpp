@@ -23,6 +23,7 @@
 #include "vr_shaders_spv.h"
 #include "vr_smooth.h"
 #include "vr_sun.h"
+#include "vr_texpack.h"
 
 #include <algorithm>
 #include <array>
@@ -138,6 +139,11 @@ struct GpuTex {
     VkImageView view = VK_NULL_HANDLE;
     VkDescriptorSet set = VK_NULL_HANDLE;
     std::uint32_t w = 0, h = 0, levels = 1;
+    // texture pack (vr_texpack.h): pent = the pack slot that replaces this texture (kNone = none), pset = its descriptor set while it is resident, pus / pvs = UV scale of a cropped replacement
+    std::uint32_t pent = 0xFFFFFFFFu, pdraws = 0;
+    VkDescriptorSet pset = VK_NULL_HANDLE;
+    float pus = 1.0f, pvs = 1.0f;
+    std::uint64_t key = 0;
 };
 
 struct Eye {
@@ -352,6 +358,7 @@ private:
         vkGetPhysicalDeviceFeatures(gpu_, &supported);
         VkPhysicalDeviceFeatures enabled{};
         enabled.samplerAnisotropy = supported.samplerAnisotropy;
+        enabled.textureCompressionBC = supported.textureCompressionBC, bc_ok_ = supported.textureCompressionBC != 0;   // texture packs (BC7)
         aniso_ = supported.samplerAnisotropy != 0;
         const float pri = 1.0f;
         VkDeviceQueueCreateInfo qi{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
@@ -544,6 +551,8 @@ private:
     std::vector<Block> blocks_;
     std::unordered_map<std::uint64_t, GpuTex> tex_;
     GpuTex white_;
+    texpack::Manager<GpuTex> tp_;   // texture packs (SKYO_VR_TEXPACK, SKYO_VR_TEXPACK_HUD), vr_texpack.h
+    bool tp_inited_ = false, bc_ok_ = false;
     VkDeviceSize tex_bytes_ = 0;
     bool tex_cap_logged_ = false;
 
@@ -579,6 +588,7 @@ private:
         vkGetPhysicalDeviceFeatures(gpu_, &supported);
         VkPhysicalDeviceFeatures enabled{};
         enabled.samplerAnisotropy = supported.samplerAnisotropy;
+        enabled.textureCompressionBC = supported.textureCompressionBC, bc_ok_ = supported.textureCompressionBC != 0;   // texture packs (BC7)
         aniso_ = supported.samplerAnisotropy != 0;
         const float pri = 1.0f;
         VkDeviceQueueCreateInfo qi{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
@@ -1170,7 +1180,8 @@ private:
     // The game's clip must cover both eyes plus a margin: total angles in degrees (docs\SLICE_STEP2.md). Published to the EE thread.
     void publish_game_fov(float half_h_deg, float half_v_deg) {
         const float margin = static_cast<float>(env_num("SKYO_VR_GAMEFOV_MARGIN_DEG", 20.0));
-        float th = 2 * (half_h_deg + margin), tv = 2 * (half_v_deg + margin);
+        const float margin_v = static_cast<float>(env_num("SKYO_VR_GAMEFOV_MARGIN_V_DEG", margin));   // flat (skyo_flat4b): a separate margin for top and bottom; unset = as the sides
+        float th = 2 * (half_h_deg + margin), tv = 2 * (half_v_deg + margin_v);
         if (const char *e = env("SKYO_VR_GAMEFOV_DEG")) {   // total horizontal angle [, total vertical angle]
             float h = 0, v = 0;
             const int n = std::sscanf(e, "%f,%f", &h, &v);
@@ -1302,13 +1313,32 @@ private:
                      acq_ms_.mean(), acq_ms_.max(), rel_ms_.mean(), rel_ms_.max(), end_ms_.mean(), end_ms_.max(), wait_ms_.mean(), wait_ms_.max());
     }
 
+    void tp_init() {   // texture packs (vr_texpack.h): once, on the first frame (the device, the descriptor pools and the staging buffer exist)
+        tp_inited_ = true;
+        texpack::Env e;
+        e.dev = dev_;
+        e.mem_type = [this](std::uint32_t bits, VkMemoryPropertyFlags f) { return mem_type(bits, f); };
+        e.alloc_set = [this]() { return alloc_tex_set(); };
+        VkPhysicalDeviceProperties pr{};
+        vkGetPhysicalDeviceProperties(gpu_, &pr);
+        e.max_allocs = pr.limits.maxMemoryAllocationCount;
+        bool ok = bc_ok_;
+        if (ok) {
+            VkFormatProperties fp{};
+            vkGetPhysicalDeviceFormatProperties(gpu_, VK_FORMAT_BC7_UNORM_BLOCK, &fp);
+            const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+            ok = (fp.optimalTilingFeatures & need) == need;
+        }
+        tp_.init(e, ok);
+    }
+
     // Takes new textures and the newest mesh; uploads what fits (recorded into cmd_, which is already begun).
     void feed(bool &changed) {
         {
             ps2::blk::Lock<std::mutex> l(g.m, "g.m");
             for (PendingTexture &t : g.textures) todo_.push_back(std::move(t));
             g.textures.clear();
-            if (g.latest && g.latest.get() != mesh_.get() && !(flat_ && !(g.latest->flight_known && g.latest->flight))) {   // flat: only flight meshes are ever drawn (the hand-over to PNR's picture is decided by the gate)
+            if (g.latest && g.latest.get() != mesh_.get() && !(flat_ && !(g.latest->flight_known && g.latest->flight)) && !flat_skip_empty_mesh(*g.latest)) {   // flat: only flight meshes are ever drawn (the hand-over to PNR's picture is decided by the gate)
                 note_mesh_retired();
                 mesh_ = g.latest;
                 mesh_time_ = g.latest_time;
@@ -1318,6 +1348,8 @@ private:
             }
         }
         VkDeviceSize used = 0;
+        if (!tp_inited_) tp_init();
+        tp_.begin_frame(mesh_ ? mesh_->field : 0, tp_.key_vk() != 0 && (GetAsyncKeyState(tp_.key_vk()) & 0x8000) != 0);
         if (!have_white_) {
             upload_texture(white_pending_, used, white_);
             have_white_ = true;
@@ -1333,6 +1365,7 @@ private:
             GpuTex gt;
             if (!upload_texture(t, used, gt)) break;   // staging full: the rest next frame
             tex_[t.hash] = gt;
+            tp_.register_near(&tex_[t.hash], t.hash, t.w, t.h, t.px);   // texture pack: exact key, then the crop lookup (worker thread)
             if (const char *td = env("SKYO_VR_TEX_DUMP")) {   // B14 debug: every texture up to 512x512 as hash.ppm (rgb) and hash_a.pgm (alpha)
                 if (!t.px.empty() && t.w * t.h <= 512u * 512u) {
                     char nm[512];
@@ -1353,6 +1386,8 @@ private:
             todo_.pop_front();
         }
         far_upload_step(used);   // docs\FAR_TEX.md: far textures / albedo maps, within the frame's staging space
+        tp_.upload(cmd_, staging_, staging_ptr_, kStagingBytes, used);   // texture packs: BC7 images of the entries the loader thread has read, within SKYO_VR_TEXPACK_FRAME_MB
+        tp_.log_stats();
         if (changed && mesh_) upload_mesh_vb();
     }
     void upload_mesh_vb() {
@@ -1388,9 +1423,11 @@ private:
                 cur_pipe = pk;
             }
             VkDescriptorSet set = white_.set;
+            float tus = 1.0f, tvs = 1.0f;
+            bool tpk = false;   // the texture pack's BC7 image is used for this draw (alpha scale in the shader, UV scale for a cropped replacement)
             if (k.tme) {
                 auto it = tex_.find(k.tex);
-                if (it != tex_.end()) set = it->second.set;
+                if (it != tex_.end()) { set = it->second.set; tpk = tp_.pick(it->second, set, tus, tvs, k.filter == 0); }
                 else ++missing_tex_draws_;
             }
             if (set != cur_set) {
@@ -1403,8 +1440,9 @@ private:
                 cur_smp = si;
             }
             pc.p[0] = std::uint32_t(k.tme) | std::uint32_t(k.tfx) << 1 | std::uint32_t(k.tcc) << 3 | std::uint32_t(k.fge) << 4 | std::uint32_t(k.ate) << 5 | std::uint32_t(k.atst) << 6 |
-                      std::uint32_t(k.aref) << 9 | std::uint32_t(k.alpha_mode) << 17 | (a2c_draw(k, sky) ? 1u << 19 : 0u);
+                      std::uint32_t(k.aref) << 9 | std::uint32_t(k.alpha_mode) << 17 | (a2c_draw(k, sky) ? 1u << 19 : 0u) | (tpk ? 1u << 23 : 0u);
             pc.p[1] = k.fogcol;
+            pc.p[2] = tus != 1.0f ? texpack::float_bits(tus) : 0u, pc.p[3] = tvs != 1.0f ? texpack::float_bits(tvs) : 0u;
             pc.q[1] = static_cast<float>(k.alpha_fix) / 128.0f;
             vkCmdPushConstants(cmd_, layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
             vkCmdDraw(cmd_, d.count, 1, d.first, 0);
@@ -2017,6 +2055,7 @@ private:
             const VkDeviceSize before = tex_bytes_;
             if (!upload_texture(pt, used, t.gpu)) return false;
             far_tex_bytes_ += tex_bytes_ - before, ++far_tex_resident_;
+            tp_.register_index(0, &t.gpu, id, t.w, t.h, pt.px);   // texture pack, by index (the key of the pixels is checked against the pack's table)
             return true;
         };
         auto do_alb = [&](std::uint32_t ci) -> bool {
@@ -2332,6 +2371,7 @@ private:
             if (!fo_game_filter_) fo_build_chain(pt.px, t.w, t.h, chain, t.aim == 321);
             else if (t.aim == 321) fo_log_level(pt.px, 0, 0, "game (nearest, no mips)", true);
             if (!upload_texture(pt, used, t.gpu, fo_game_filter_ ? nullptr : &chain, fo_game_filter_)) return;
+            tp_.register_index(1, &t.gpu, fo_cur_tex_, t.w, t.h, pt.px, t.aim);   // texture pack, by index
             ++fo_cur_tex_;
         }
         fo_tex_all_ = true;
@@ -2526,6 +2566,7 @@ private:
                         if (tex != 0xFFFFFFFFu) {
                             set = fo_tex_[tex].gpu.set ? fo_tex_[tex].gpu.set : white_.set;
                             fpc.tint[0] = fpc.tint[1] = fpc.tint[2] = 1.0f, fpc.tint[3] = fo_game_filter_ ? 3.0f : (a2c_on_ ? 4.0f : 2.0f);
+                            if (fo_tex_[tex].gpu.set) { float tus = 1.0f, tvs = 1.0f; if (tp_.pick(fo_tex_[tex].gpu, set, tus, tvs, fo_game_filter_)) fpc.tint[1] = 128.0f / 255.0f; }   // texture pack: BC7 image, alpha stored x 255 / 128
                         } else fpc.tint[0] = fpc.tint[1] = fpc.tint[2] = 1.0f, fpc.tint[3] = 0.0f;
                         const std::uint32_t want_pipe = (tex != 0xFFFFFFFFu && a2c_on_ && !fo_game_filter_) ? pk_fo_a2c : pk_fo;
                         if (want_pipe != fo_pipe) { vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_for(want_pipe)); fo_pipe = want_pipe; }
@@ -3012,6 +3053,7 @@ private:
                         }
                         set = T.gpu.set, smp = 4 + (G.wrap & 1) * 2 + ((G.wrap >> 1) & 1);
                         fpc.tint[0] = fpc.tint[1] = fpc.tint[2] = 1.0f, fpc.tint[3] = 1.0f;
+                        { float tus = 1.0f, tvs = 1.0f; if (tp_.pick(T.gpu, set, tus, tvs, false)) fpc.tint[1] = 128.0f / 255.0f; }   // texture pack: BC7 image, alpha stored x 255 / 128
                         ++gtex;
                     } else {
                         for (int k = 0; k < 3; ++k) fpc.tint[k] = static_cast<float>(G.tint[k]) / 128.0f;
@@ -3877,10 +3919,13 @@ private:
             cur_pipe = pk;
         }
         VkDescriptorSet set = white_.set;
+        float tus = 1.0f, tvs = 1.0f;
+        bool tpk = false;
         if (k.tme) {
             auto it = tex_.find(k.tex);
             if (it != tex_.end()) {
                 set = it->second.set;
+                tpk = tp_.pick(it->second, set, tus, tvs, k.filter == 0);
                 if (panel_draw && k.pad && !size_logged_) {   // the FST UVs were divided by 2^TW x 2^TH: the uploaded texture must be that size
                     const GpuTex &t = it->second;
                     if (t.w != (1u << (k.pad & 15)) || t.h != (1u << (k.pad >> 4))) {
@@ -3902,8 +3947,9 @@ private:
             cur_smp = si;
         }
         pc.p[0] = std::uint32_t(k.tme) | std::uint32_t(k.tfx) << 1 | std::uint32_t(k.tcc) << 3 | std::uint32_t(k.fge) << 4 | std::uint32_t(k.ate) << 5 | std::uint32_t(k.atst) << 6 |
-                  std::uint32_t(k.aref) << 9 | std::uint32_t(k.alpha_mode) << 17 | (panel_draw && !k.blend ? 1u << 18 : 0u);
+                  std::uint32_t(k.aref) << 9 | std::uint32_t(k.alpha_mode) << 17 | (panel_draw && !k.blend ? 1u << 18 : 0u) | (tpk ? 1u << 23 : 0u);
         pc.p[1] = k.fogcol;
+        pc.p[2] = tus != 1.0f ? texpack::float_bits(tus) : 0u, pc.p[3] = tvs != 1.0f ? texpack::float_bits(tvs) : 0u;
         pc.q[1] = static_cast<float>(k.alpha_fix) / 128.0f;
         vkCmdPushConstants(cmd_, layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
     }
@@ -4863,6 +4909,8 @@ private:
         std::fprintf(stderr, "[skyo-vr] shutdown: stopping after %.1f s, %llu display frames, %llu meshes shown (display frames per mesh over the run: 1:%u 2:%u 3:%u 4:%u 5+:%u), session %s\n", ms_between(start_time_, t_exit) / 1000.0,
                      static_cast<unsigned long long>(frames_total_), static_cast<unsigned long long>(meshes_total_), uses_total_hist_[1], uses_total_hist_[2], uses_total_hist_[3], uses_total_hist_[4],
                      uses_total_hist_[5] + uses_total_hist_[6] + uses_total_hist_[7] + uses_total_hist_[8], session_ ? (running_ ? "running" : "not running") : "none");
+        tp_.log_stats(true);
+        tp_.stop();
         if (dev_) vkDeviceWaitIdle(dev_);
         if (dev_ && pcache_) {   // B9: save the pipeline cache (to a temp file, then rename)
             std::size_t n = 0;
