@@ -4,7 +4,7 @@ tools/play_skyo_vr.ps1 writes build/owner_playing.lock (process ids) while the o
 - waits until the owner has finished before it starts anything (at most --wait, default 4 h; exit 76 if still playing),
 - runs the command at low priority, muted and with a hidden window (PS2_MUTE=1, PS2_WINDOW_HIDDEN=1),
 - stops the command at once when the owner starts playing: exit 75 = run it again later, the result is not valid.
---build: for compiling and other work without the game, the GPU or sound: idle priority, not stopped, but it doesn't start while the owner plays."""
+--build: for compiling and other work without the game, the GPU or sound: idle priority. Also stopped (exit 75) when the owner starts playing: its disk load stalls drive F: and freezes their game (2026-12-16)."""
 import argparse, ctypes, os, subprocess, sys, time
 from ctypes import wintypes
 
@@ -87,7 +87,7 @@ def main():
     while True:
         try: return p.wait(1)
         except subprocess.TimeoutExpired: pass
-        why = 75 if not o.build and owner_playing() else 124 if o.timeout and time.time() - t0 > o.timeout else 0
+        why = 75 if owner_playing() else 124 if o.timeout and time.time() - t0 > o.timeout else 0
         if why:
             print("[helper_run] stopping pid %d: %s" % (p.pid, "the owner started playing" if why == 75 else "timeout"), file=sys.stderr, flush=True)
             if not stop_job(job): print("[helper_run] WARNING: some processes did not stop", file=sys.stderr, flush=True)
