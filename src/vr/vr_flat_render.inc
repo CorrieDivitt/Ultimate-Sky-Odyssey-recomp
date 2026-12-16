@@ -142,6 +142,7 @@
         vkGetPhysicalDeviceFeatures(gpu_, &supported);
         VkPhysicalDeviceFeatures enabled{};
         enabled.samplerAnisotropy = supported.samplerAnisotropy;
+        enabled.textureCompressionBC = supported.textureCompressionBC, bc_ok_ = supported.textureCompressionBC != 0;   // texture packs (BC7)
         aniso_ = supported.samplerAnisotropy != 0;
         const float pri = 1.0f;
         VkDeviceQueueCreateInfo qi{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};

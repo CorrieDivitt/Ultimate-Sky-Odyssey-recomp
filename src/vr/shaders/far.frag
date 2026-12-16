@@ -20,7 +20,8 @@ void main() {
     vec3 c = col.rgb * 255.0;
     float a = col.a * 255.0;
     if (pc.tint.a > 0.5) {
-        const vec4 t = texture(sampler2D(tex, smp), uv) * 255.0;
+        vec4 t = texture(sampler2D(tex, smp), uv) * 255.0;
+        if (pc.q.z <= 0.0) t.a *= pc.tint.g;   // texture pack (BC7): tint.g = 128 / 255 (the pack stores alpha as round(PS2 alpha * 255 / 128)); 1 for the RGBA8 textures
         if (pc.q.z > 0.0) c = c * t.rgb * pc.q.z / 128.0;   // albedo map (stored albedo / scale)
         else {
             // SKYO_VR_FAROBJ objects (docs\OBJECT_POPIN.md O5, I1): tint.a = 2: alpha-correct mips, alpha test at half opacity (64 of 128); tint.a = 3 (SKYO_VR_FAROBJ_FILTER=game): the game's ATST GREATER AREF 0 on nearest texels
