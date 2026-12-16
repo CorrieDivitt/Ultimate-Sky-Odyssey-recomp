@@ -22,7 +22,7 @@ One camera, our Vulkan renderer in the window, no headset, no OpenXR. Built from
 | `SKYO_FLAT_LIMIT` | 0 | limiter in Hz when vsync is 0 (high-resolution timer plus spin) |
 | `SKYO_FLAT_HUD_SCALE` | 1.0 | HUD size relative to the window height |
 | `SKYO_FLAT_HUD_SAFE` | 16:9 | the widest picture the side gauges spread over (`21:9`, a number, 0 = window edge) |
-| `SKYO_FLAT_CULL_MARGIN` | 4 | degrees added to the game's own culling beyond the view |
+| `SKYO_FLAT_CULL_MARGIN` | 10 | degrees added to the game's own culling beyond the view (cut back so half angle + margin stays under 76 deg, which only matters beyond 32:9); the game's culling at 4 deg showed a clipped smoke plume at the edge of a 32:9 picture, 12 did not |
 | `SKYO_FLAT_VALIDATE` | 0 | Vulkan validation layer, errors counted |
 | `SKYO_FLAT_ENTER`, `_LEAVE`, `_WARM`, `_MARGIN` | 6, 4, 3, 3 | gate debounce |
 | `SKYO_FLAT_GATE_LOG` | 1 | one log line per hand-over |
@@ -47,3 +47,21 @@ The 640x448 picture's gauges are the existing per-gauge tiles. The HUD box is 4:
 - The stock 1 m near plane is back (`GAME_NEAR=0`).
 - Known faults not touched: missing birds, light plane shadow, sea look, motion above 60 fields/s (a 144 Hz window repeats each field).
 - If the flat renderer fails to start, PNR's own picture (with its own 3D) is shown through SDL, and the log says so.
+
+## Build and run
+
+The runtime needs `tools/pnr_patches/skyo_trial_and_tap.patch` and then `tools/pnr_patches/skyo_flat.patch` applied (the second one on top of the first; it adds the asynchronous-picture tag, the per-field skip answer, the window handle hand-over and "no PNR surface" in flat mode; without `SKYO_FLAT` it changes nothing). The build script takes the runtime tree from `SKYO_FLAT_PNR` (default `external\ps2-native-recomp`). The game folder is `skyo_flat`, so `native-skyo_vr` and the others are never touched.
+
+```powershell
+# build (Git Bash through PowerShell; about 3 minutes)
+& "C:\Program Files\Git\usr\bin\bash.exe" "F:\Sky Odyssey\tools\build_skyo_flat.sh"
+# check what would start, then play (F11 = borderless full screen, drag the edge to resize)
+powershell -ExecutionPolicy Bypass -File "F:\Sky Odyssey\tools\play_skyo_flat.ps1" flat01 -CheckOnly
+powershell -ExecutionPolicy Bypass -File "F:\Sky Odyssey\tools\play_skyo_flat.ps1" flat01 -Width 2560 -Height 1080
+```
+
+Logs go to `build\flat_owner\<run>`. Lines to look for in `stderr.txt`: `[skyo-flat] flat mode on`, `swapchain ... present mode FIFO (vsync)`, `camera: vertical half angle 27.90 deg ... horizontal half angle ...`, `hand-over PNR -> OURS (flight)`, `hand-over leaving flight`, `hand-over OURS -> PNR`, and every 5 s `pacing: ...`.
+
+## Checks done (build\flat\, test only, not committed)
+
+`tools\flat_test.cpp` (camera angles, letterbox, HUD placement, gate with a 3-field flicker, skip history, mailbox threads) passes. Replays of an owner recording, hidden window, muted: flight pictures at 16:9, 21:9, 32:9 against PNR's own picture of the same field (same terrain, plane and trees at the same places); menu to flight to pause to flight to game over with three pictures either side of every hand-over (no flash, black or stale frame); Vulkan validation layer: 0 messages over 12000 fields; limiter 60 Hz: 60.0 presents/s, p99 interval 18.6 ms; with `SKYO_FLAT` unset the VR path's field 8400 pictures are byte-identical to the main build's.

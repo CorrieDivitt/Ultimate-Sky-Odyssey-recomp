@@ -53,7 +53,8 @@
     int flat_ring_n_ = 0, flat_post_left_ = 0, flat_dump_seq_ = 0;
     std::vector<std::uint64_t> flat_dump_fields_;
     std::size_t flat_next_dump_field_ = 0;
-    bool flat_want_full_ = false;
+    bool flat_want_full_ = false, flat_margin_user_ = false;
+    float flat_margin_now_ = -1.0f;
     bool flat_ring_on_ = !std::getenv("SKYO_FLAT_DUMP_RING") || std::getenv("SKYO_FLAT_DUMP_RING")[0] != '0';   // SKYO_FLAT_DUMP_RING=0: no copy of every frame (no pictures around the hand-overs), only the asked fields: much faster
     VkDebugUtilsMessengerEXT flat_dbg_ = VK_NULL_HANDLE;
 
@@ -372,7 +373,7 @@
         }
         if (!thumb_buf_) {
             make_buffer(64 * 36 * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, thumb_buf_, thumb_buf_mem_, reinterpret_cast<void **>(&thumb_ptr_));
-            make_image(64, 36, VK_FORMAT_R8G8B8A8_SRGB, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT, thumb_img_, thumb_mem_, thumb_view_);
+            make_image(64, 36, VK_FORMAT_R8G8B8A8_SRGB, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT, thumb_img_, thumb_mem_, thumb_view_);
         }
     }
     VkDeviceSize flat_rb_cap_ = 0;
@@ -497,7 +498,7 @@
             }
         }
         // the original camera everywhere: the game's own culling is widened to the window's aspect (published each frame from the window size and the newest mesh's focal length)
-        if (!std::getenv("SKYO_VR_GAMEFOV_MARGIN_DEG")) { char b[32]; std::snprintf(b, sizeof b, "%.3f", fset_.cull_margin_deg); _putenv_s("SKYO_VR_GAMEFOV_MARGIN_DEG", b); }
+        flat_margin_user_ = std::getenv("SKYO_VR_GAMEFOV_MARGIN_DEG") != nullptr;
         g.steer_ready = 1;
         std::fprintf(stderr, "[skyo-flat] loop start: FOV x%.2f, scale %.2f, MSAA %ux, HUD scale %.2f safe %.3f (x window height), gate enter %d leave %d warm %d margin %d, vsync %d limit %.0f\n", fset_.fov, fset_.scale, unsigned(samples_), fset_.hud_scale, fset_.hud_safe,
                      fset_.enter_n, fset_.leave_n, fset_.warm, fset_.margin, fset_.vsync ? 1 : 0, fset_.limit_hz);
@@ -593,6 +594,11 @@
                 proj[0] = projection(fov, 0.05f, host_far_plane());
                 view[0] = anchor4(), sky[0] = view[0];
                 proj[1] = proj[0], view[1] = view[0], sky[1] = sky[0];
+                {   // the game's own culling is widened by SKYO_FLAT_CULL_MARGIN beyond the view, but kept under the GS coordinate range (half angle <= ~77 deg): objects at the edge never pop
+                    const float half_h = static_cast<float>(std::atan(thh) * 57.29578);
+                    const float m = std::max(0.0f, std::min(static_cast<float>(fset_.cull_margin_deg), 76.0f - half_h));
+                    if (!flat_margin_user_ && std::fabs(m - flat_margin_now_) > 0.01f) { char b[32]; std::snprintf(b, sizeof b, "%.3f", m); _putenv_s("SKYO_VR_GAMEFOV_MARGIN_DEG", b); flat_margin_now_ = m; }
+                }
                 if (std::fabs(static_cast<float>(std::atan(thh) * 57.29578)) > 0.0f) publish_game_fov(static_cast<float>(std::atan(thh) * 57.29578), static_cast<float>(std::atan(tv) * 57.29578));
                 if (last_fovlog == 0) {
                     last_fovlog = 1;

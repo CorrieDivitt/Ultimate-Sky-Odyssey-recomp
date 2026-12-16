@@ -45,7 +45,7 @@ struct Settings {
     double limit_hz = 0.0;        // SKYO_FLAT_LIMIT: frame limiter in Hz when vsync is 0 (0 = none)
     double hud_scale = 1.0;       // SKYO_FLAT_HUD_SCALE: HUD size relative to the window height (1 = as the original fills a 4:3 screen's height)
     double hud_safe = 16.0 / 9.0; // SKYO_FLAT_HUD_SAFE: the widest picture the gauges may spread over ("16:9", "21:9", 0 = the window's edges)
-    double cull_margin_deg = 4.0; // SKYO_FLAT_CULL_MARGIN: extra angle (each side) the game's own culling is widened by beyond the view
+    double cull_margin_deg = 10.0; // SKYO_FLAT_CULL_MARGIN: extra angle (each side) the game's own culling is widened by beyond the view (kept under the GS range cap: half angle + margin <= 76 deg)
     bool validate = false;        // SKYO_FLAT_VALIDATE=1: Vulkan validation layer on (errors counted and printed)
     int enter_n = 6, leave_n = 4; // SKYO_FLAT_ENTER / SKYO_FLAT_LEAVE: consecutive flight / non-flight fields before the hand-over (a 3-field flicker of the flight flag is ignored)
     int warm = 3;                 // SKYO_FLAT_WARM: our pictures shown before the GS emulation is allowed to skip its 3D (SKYO_VR_SKIP_GS3D)
@@ -70,7 +70,7 @@ struct Settings {
             x.limit_hz = std::max(0.0, envd("SKYO_FLAT_LIMIT", 0.0));
             x.hud_scale = std::clamp(envd("SKYO_FLAT_HUD_SCALE", 1.0), 0.2, 2.0);
             x.hud_safe = env_aspect("SKYO_FLAT_HUD_SAFE", 16.0 / 9.0);
-            x.cull_margin_deg = std::clamp(envd("SKYO_FLAT_CULL_MARGIN", 4.0), 0.0, 40.0);
+            x.cull_margin_deg = std::clamp(envd("SKYO_FLAT_CULL_MARGIN", 10.0), 0.0, 40.0);
             x.validate = envb("SKYO_FLAT_VALIDATE", false);
             x.enter_n = std::clamp((int)envd("SKYO_FLAT_ENTER", 6), 1, 60), x.leave_n = std::clamp((int)envd("SKYO_FLAT_LEAVE", 4), 1, 60);
             x.warm = std::clamp((int)envd("SKYO_FLAT_WARM", 3), 0, 60), x.margin = std::clamp((int)envd("SKYO_FLAT_MARGIN", 3), 0, 30);
