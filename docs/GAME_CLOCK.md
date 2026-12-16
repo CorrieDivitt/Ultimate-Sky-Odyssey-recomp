@@ -71,3 +71,7 @@ Leave the weather words alone in the first version: mission scripts own them, an
 VR build; pause; music change; other missions and modes (one mission tested); the 06:00 and 18:00 steps in motion; stars, moon and sun flare in a picture with open sky; results screen; long play at 3600x.
 
 Pictures (not in git): `build\inv_clock\K.png` same view at 5 times, `L.png` accelerated day, `S.png` sea, `M.png` against the unchanged run, `W.png` weather.
+
+## In VR (2026-12-16)
+The clock control (Page Up / Page Down / Insert / Delete, SKYO_CLOCK_CTL) is on by default in the VR builds skyo_vr and skyo_next3 too; any window may have the focus, as for the other VR keys.
+O: hidden VR replay, three scripted Page Ups at field 7400: day to night in the eye pictures (`build\main_build\ck1.png`), heading, height and speed equal to the run without keys in all 8500 fields. Not checked: headset, real key presses in VR.

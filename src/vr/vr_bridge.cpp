@@ -1756,12 +1756,12 @@ int pic_pad(std::uint16_t *buttons, std::uint64_t frame) {
 // We write our own clock T there once per flight vblank (then T += speed / 59.94) after the player's first key press; nothing is written before that. The rate word 0x284304 and the weather words are NEVER written.
 // Keys: Page Up faster / Page Down slower along stop, 1x, 60x, 600x, 3600x; Insert = one hour later (eased over about 1 s); Delete = back to the mission's own time (written once, then we stop writing).
 // A shadow M of the mission's own clock is kept (before each write: the word equals what we wrote plus the rate = the game stepped it, M += rate; else a script set it, M = the word). Off again on a new mission / retry
-// (the clock word at flight re-entry is not what we left, apart from the game's own steps during the gap); T holds in pause (nothing is written outside flight). Default: on in skyo_flat4 (flat), off elsewhere.
+// (the clock word at flight re-entry is not what we left, apart from the game's own steps during the gap); T holds in pause (nothing is written outside flight). Default: on in skyo_flat4 (flat) and in the VR builds skyo_vr / skyo_next3, off elsewhere.
 constexpr std::uint32_t kClock = 0x284324, kClockRate = 0x284304;
 bool ck_cfg() {
     static const bool on = [] {
         const char *v = std::getenv("SKYO_CLOCK_CTL");
-        const bool o = v && *v ? !(v[0] == '0' && !v[1]) : (flat::Settings::get().on && SKYO_FLAT4_BUILD_ON);
+        const bool o = v && *v ? !(v[0] == '0' && !v[1]) : (flat::Settings::get().on ? SKYO_FLAT4_BUILD_ON : SKYO_HITCH_BUILD_ON);
         std::fprintf(stderr, "[skyo-clock] SKYO_CLOCK_CTL=%d%s: %s\n", o ? 1 : 0, v && *v ? " (env)" : " (default)", o ? "Page Up / Page Down = clock speed (stop, 1x, 60x, 600x, 3600x), Insert = one hour later, Delete = the mission's own time again; nothing is written until the first key" : "off");
         return o;
     }();

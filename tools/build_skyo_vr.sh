@@ -17,7 +17,8 @@ FLAGS_H="$ROOT/src/vr/vr_build_flags.h"; WANT="#define SKYO_NEXT_BUILD $([ "$GAM
 #define SKYO_HUD2_BUILD $([ "$GAME" = skyo_vr ] || [ "$GAME" = skyo_next2 ] || [ "$GAME" = skyo_next3 ] && echo 1 || echo 0)"
 # skyo_next3 (docs/HITCH.md): the block timer, log writer thread and disc image in memory are defaults there; a flag line is added only for that name, so the file of every other name is as before
 if [ "$GAME" = skyo_vr ] || [ "$GAME" = skyo_next3 ]; then WANT="$WANT
-#define SKYO_HITCH_BUILD 1"; fi
+#define SKYO_HITCH_BUILD 1
+#define SKYO_SUN_BUILD 1"; fi
 [ "$(cat "$FLAGS_H" 2>/dev/null)" = "$WANT" ] || printf '%s\n' "$WANT" > "$FLAGS_H"
 cd "$ROOT/external/ps2-native-recomp"
 if [ ! -d games/$GAME/vu1 ]; then   # the game dir: the AOT VU set of skyo_aot, a hard link of the same disc image
