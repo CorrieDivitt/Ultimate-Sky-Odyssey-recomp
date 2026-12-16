@@ -343,13 +343,14 @@
         const float el = std::asin(std::min(1.0f, std::max(-1.0f, sun[1])));
         const float min_el = static_cast<float>(env_num("SKYO_VR_SEA_SUN_MIN_EL", 1.5)) * rad, fade_lo = static_cast<float>(env_num("SKYO_VR_SEA_SUN_FADE_LO", -16.0)) * rad, fade_hi = static_cast<float>(env_num("SKYO_VR_SEA_SUN_FADE_HI", -2.0)) * rad;
         float sdir[3] = {sun[0], sun[1], sun[2]};
+        const float fade_lo_s = skyo::SunCfg::get().occlude ? -0.5f * rad : fade_lo, fade_hi_s = skyo::SunCfg::get().occlude ? 0.5f * rad : fade_hi;   // SKYO_VR_SUN_OCCLUDE: the glitter ends with the sun at the horizon (ramp -0.5 .. +0.5 deg, like the flare)
         if (el < min_el) {   // the game's sun is below the horizon at dusk and still lights the land: for the glitter it is held just above the horizon, and the glitter fades out with the true height
             float hx = sun[0], hz = sun[2];
             const float hl = std::sqrt(hx * hx + hz * hz);
             if (hl > 1e-4f) hx /= hl, hz /= hl; else hx = 1.0f, hz = 0.0f;
             sdir[0] = hx * std::cos(min_el), sdir[1] = std::sin(min_el), sdir[2] = hz * std::cos(min_el);
         }
-        const float x = std::min(1.0f, std::max(0.0f, (el - fade_lo) / std::max(1e-4f, fade_hi - fade_lo)));
+        const float x = std::min(1.0f, std::max(0.0f, (el - fade_lo_s) / std::max(1e-4f, fade_hi_s - fade_lo_s)));
         const float fade = x * x * (3.0f - 2.0f * x);
         const float c0max = std::max(C0[0], std::max(C0[1], C0[2])), c0min = std::min(C0[0], std::min(C0[1], C0[2]));
         float scol[3] = {C0[0] / c0max, C0[1] / c0max, C0[2] / c0max};

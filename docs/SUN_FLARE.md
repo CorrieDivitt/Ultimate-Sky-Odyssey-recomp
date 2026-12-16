@@ -69,3 +69,36 @@ O = observed. Replay of run 32 on skyo_rg (`build\inv_flare\run15.sh`, outputs `
 - **Switch:** `SKYO_VR_FLARE_WORLD=0` = old routing (flare prims on the panel). Log: `FLARE_WORLD ON` / `FLARE_WORLD OFF` once, and `FLARE_WORLD field N: 24 flare prims redrawn in the eyes, ... prims left on the HUD panel` (first 3 flare fields, then every 120th). `SKYO_VR_FLARE_DUMP=<file>` (+ `_FIELD`, `_EVERY`) dumps the post-PATH1 prims with the verdict.
 - Pictures: `obj_images\b15_flare_before_after_sheet.png` (left eye, before | after, fields 4080, 5040, 6000, 6960), `b15_flare_4320_full.png` (both eyes, before | after), `b15_flare_panel_4320_before_after.png` (HUD panel: the flare is gone, gauges identical).
 - Not verified: headset look (additive blend is done in linear light in the sRGB eye image, the GS did it in gamma space, so the glow may look a little stronger); non-FST triangles with varying Q would not be perspective-correct (none seen); other sun angles than this replay (sun straight ahead of the head, sun behind); the moon.
+
+## FAULT 19 / B40 (2026-12-16): the sun shows through mountains and level geometry
+O = observed, I = inferred. Replays of the owner's flat04 recording (`run_2026-12-16_09-05-53`), orbit camera (`SKYO_VR_STICK_TEST`) and clock control (`SKYO_CLOCK_TEST`) to put the sun low. Pictures (not in git): `build\sun1\final_1.png`, `final_3.png`, `final_exe.png`, `c1.png`.
+
+### Cause
+- O: every flare prim of the game (8 star rays, ghost fans, the fade sprites) is drawn with the GS z-test on (TEST 0x50000 = ZTE, ZTST GEQUAL; z 0xFFFFFD / 0xFFFFFE; `build\inv_flare\out\D1\flare_4320.txt`). I: the game hides the flare per pixel with its GS depth picture. That picture is no longer drawn (SKYO_VR_SKIP_GS3D), and our far land is not in it. B15 redraws the prims at infinity with no depth test, so they show through land, buildings and the aircraft.
+- O: with the sun BELOW the horizon (L0 y > 0; 17:20 = 1 deg below, 18:20 = 13 deg below) the old build still drew the full flare over the runway, houses and aircraft (`c1.png`). The game does not gate on elevation.
+- NOT observed: how the original game itself behaves when the sun is behind a ridge (no SKYO_VR=0 run was made). Marked not checked.
+
+### Fix (switch SKYO_VR_SUN_OCCLUDE; on in skyo_sun, off in every other build)
+- Sun place: first vertex of the first star ray (the flare's space, 100 m ahead). Elevation: L0 y (RAM 0x57A640 words, `Mesh::far_light`), ramp -0.5 .. +0.5 deg, so nothing below the horizon.
+- Free fraction: a 1.5 deg disc at infinity (clip z = 0) drawn twice per eye with occlusion queries (no depth test = reference; depth-tested against the finished 3D picture = passed). Both eyes' counts are added: ONE fraction. Read at the next frame; one smoothing step per game field, time constant 0.04 s (about 0.1 s to settle), independent of the display rate. Sky and clouds do not write depth, so they do not count. Disc outside the picture: reference 0, fraction 1 (as the game).
+- The fraction x elevation x SKYO_VR_FLARE_STRENGTH scales the vertex alpha of the flare prims and of the additive fade. The flare prims are depth-tested at infinity too, so the covered part of the star is cut by depth. Size: SKYO_VR_FLARE_SIZE scales the vertices about the star centre (default 0.6 in skyo_sun, 1.0 elsewhere).
+- The new sea's glitter ends with the sun at the horizon under the same switch (ramp -0.5 .. +0.5 deg instead of -16 .. -2 deg, `vr_sea.inc`). The B14/B16 wash path (when the new sea is off) is scaled by the same factor.
+- Off (SKYO_VR_SUN_OCCLUDE=0, size 1, strength 1): the old code path runs; no new draw.
+- Logs: `[skyo-sun] SUN_OCCLUDE ON ... FLARE_SIZE 0.600 ...`, `[skyo-sun] field N: sun at (x y) m, ref R passed P samples, raw ... smoothed ... elevation factor ...` (every field with SKYO_VR_SUN_LOG=1), `[skyo-sun] glitter wash faded ...`.
+
+### Checks
+- Off = unchanged: skyo_flat4 and skyo_sun (SUN_OCCLUDE=0, SIZE=1), run alone one after the other, SKYO_FLAT_SMOOTH=0, 1280x720, fields 7800 and 8420: byte-identical (`cmp`). VR offscreen, field 8400 (run 12-13 recording): panel, panelA and both eyes byte-identical between skyo_flat4 and skyo_sun-off. (Replays run in parallel are NOT pixel-identical to each other; compare only runs made alone.)
+- Sun free (16:20, 10 deg up; fields 4380, 4820): fraction 1.0 (ref = passed), flare drawn smaller (0.6).
+- Behind near land and buildings (17:07-17:09, sun 1.7 deg above the axis, fields 4320-4346): raw fraction 0.49 -> 0.02 -> 0 over 16 fields while the sun passes behind the roofline and hill; smoothed 0.46 -> 0.13 -> 0.005, largest step 0.07 per field: no pop. Flare gone in `final_1.png` (f4335) and `final_exe.png` (f4350).
+- Horizon (fields 4752-4789, the sun settling behind the shore and the sea horizon): the OPEN FAULT of the first report was not a bug: raw fraction 0.995 -> 0.66 -> 0.42 -> 0.52 as the disc meets the shore and the sea; elevation factor 1. The flare looked "gone" because the old pictures came from a first-frame blank (nothing is drawn until the first count returns) and the 0.6 size, where the ghosts are weak. The disc is half-covered when its centre is at the visible horizon, so the fade ends as the sun goes under the sea horizon.
+- Below the horizon (17:20, 18:20): no flare (`c1.png`); glitter column gone at 18:20 with the final exe (`final_exe.png`, bottom).
+- VR offscreen, two eyes, occlusion on (clock control forced with SKYO_CLOCK_CTL=1): `ref 4504 passed 910 ...` (sums of both eyes, about 2 x the flat count); fraction 0.2 -> 0.47 -> 0.007 as the sun goes behind the roofline. One fraction for both eyes by construction; the two eyes' separate counts were not logged.
+- Validation messages: 0 in the flat and VR runs (the runtime counter at shutdown; whether the layers were loaded was not checked).
+- Cost: the GPU timer span covers the whole eye pass in the flare frames (about 1.3-1.5 ms mean in this replay, the timer there reads at 1 ns period, I: not trustworthy); the sun part alone was NOT isolated. By construction: two 72-vertex draws per eye plus about 100-200 flare vertices copied per frame.
+
+### Other sun effects (listed, not changed)
+- Sea glitter: now gated by elevation (above). The new sea's sky reflection adds a sun glow (`sea.frag` `sky()`), also gated by the same sun factor; it is a reflection, not land-aware.
+- No light rays or other land-ignoring sun effect found in the draw lists seen (the game's own prims after the 3D are the flare and the fade).
+
+### Not checked
+- The original game's own hiding (no SKYO_VR=0 run). Sunrise (crossing the horizon upward). Far land, a tree and the partial star cut by depth were not seen in a picture (no replay put the sun behind them; the cut is the same depth test). A VR run at 144 Hz or in a headset. Cost of the sun part alone.

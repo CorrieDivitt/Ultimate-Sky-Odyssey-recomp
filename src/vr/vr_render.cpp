@@ -1538,6 +1538,23 @@ private:
     std::vector<Draw> sun_flare_, sun_fade_;
     Percentiles sun_gpu_ms_;
 
+    // 0 below the horizon (L0 y down, ramp -0.5 .. +0.5 deg), 1 above; 1 when the light words read as zero
+    float sun_elevation_factor() const {
+        if (!mesh_) return 1.0f;
+        const float *L = mesh_->far_light;
+        const bool known = L[0] != 0.0f || L[4] != 0.0f || L[8] != 0.0f;
+        const float t = known ? std::min(1.0f, std::max(0.0f, (-L[4] + 0.0087f) / 0.0175f)) : 1.0f;
+        return t * t * (3.0f - 2.0f * t);
+    }
+    // the sea glitter wash follows the sun: its vertex alpha is scaled by the elevation factor (SKYO_VR_SUN_OCCLUDE)
+    std::uint32_t sun_wash_rgba(std::uint32_t rgba) const {
+        if (!skyo::SunCfg::get().occlude) return rgba;
+        const float e = sun_elevation_factor();
+        if (e >= 1.0f) return rgba;
+        static bool once = false;
+        if (!once) { once = true; std::fprintf(stderr, "[skyo-sun] glitter wash faded by the sun's elevation (first at factor %.3f, field %llu)\n", e, mesh_ ? static_cast<unsigned long long>(mesh_->field) : 0ull); }
+        return sun_alpha(rgba, e);
+    }
     void sun_init() {
         if (sun_init_done_) return;
         sun_init_done_ = true;
@@ -1588,11 +1605,7 @@ private:
         float f = cfg.strength;
         if (occ) {
             // the sun's elevation from the game's light 0 (y down: a negative y is up). Words read as zero = unknown = no limit. Ramp -0.5 .. +0.5 deg.
-            const float *L = mesh_->far_light;
-            const float ly = -L[4];
-            const bool known = L[0] != 0.0f || L[4] != 0.0f || L[8] != 0.0f;
-            float t = known ? std::min(1.0f, std::max(0.0f, (ly + 0.0087f) / 0.0175f)) : 1.0f;
-            sun_el_ = t * t * (3.0f - 2.0f * t);
+            sun_el_ = sun_elevation_factor();
             const bool measure = sun_qp_ && mesh_->sun_valid;
             if (measure && (mesh_->field != sun_last_field_ || !sun_have_)) {   // one smoothing step per game field (the replay and the 144 Hz display agree), tau 0.04 s
                 const long long df = static_cast<long long>(mesh_->field) - static_cast<long long>(sun_last_field_);
@@ -2762,11 +2775,12 @@ private:
             double LU[12], LV[12];
             for (int i = 0; i < 12; ++i) LU[i] = (i < 6 ? Ul : Uh) + off[i], LV[i] = (i < 6 ? Vl : Vh) + off[i];
             const float yl = static_cast<float>(w.y);
+            const std::uint32_t wash_rgba = sun_wash_rgba(w.vc);
             static const bool wash_dbg = env_num("SKYO_VR_WASH_DEBUG", 0.0) != 0.0, wash_dbg3 = env_num("SKYO_VR_WASH_DEBUG", 0.0) == 3.0;   // debug 3: the cells coloured by their clamped UV (R = u, G = v), no texture   // debug: the extension drawn green only (the game's lattice keeps its colour)
             auto vtx = [&](int i, int j, bool inside) {   // inside: a vertex of the lattice rectangle itself: its true UV
                 const double U = LU[i], V = LV[j];
                 const double rx = (w.g[3] * (U - w.u0) - w.g[1] * (V - w.v0)) / det, rz = (-w.g[2] * (U - w.u0) + w.g[0] * (V - w.v0)) / det;
-                return Vertex{static_cast<float>(rx), yl, static_cast<float>(rz), static_cast<float>(inside ? U : std::min(Uhe, std::max(Ule, U))), static_cast<float>(inside ? V : std::min(Vhe, std::max(Vle, V))), wash_dbg3 ? (0x80000000u | std::uint32_t(std::min(Uh, std::max(Ul, U)) * 255.0) | std::uint32_t(std::min(Vh, std::max(Vl, V)) * 255.0) << 8) : wash_dbg ? (w.vc & 0xFF00FF00u) | 0x00000000u : w.vc, 1.0f};
+                return Vertex{static_cast<float>(rx), yl, static_cast<float>(rz), static_cast<float>(inside ? U : std::min(Uhe, std::max(Ule, U))), static_cast<float>(inside ? V : std::min(Vhe, std::max(Vle, V))), wash_dbg3 ? (0x80000000u | std::uint32_t(std::min(Uh, std::max(Ul, U)) * 255.0) | std::uint32_t(std::min(Vh, std::max(Vl, V)) * 255.0) << 8) : wash_dbg ? (w.vc & 0xFF00FF00u) | 0x00000000u : wash_rgba, 1.0f};
             };
             std::uint32_t n = wash_first;
             for (int j = 0; j < 11; ++j)
@@ -3050,7 +3064,7 @@ private:
                      static_cast<double>(far_tex_bytes_) / 1048576.0, far_alb_resident_, far_alb_.size(), static_cast<double>(far_alb_bytes_) / 1048576.0, static_cast<double>(far_vb_bytes_ + far_ib_bytes_) / 1048576.0);
         if (far_qp_) std::fprintf(stderr, "[skyo-far]   GPU time (timestamp period %.3f ns, both eyes): far land mean %.3f ms p95 %.3f max %.3f | whole eye pass (world, far land, HUD) mean %.3f ms p95 %.3f max %.3f\n", static_cast<double>(far_ts_period_), far_gpu_ms_.mean(), far_gpu_ms_.pct(0.95), far_gpu_ms_.max(), eyes_gpu_ms_.mean(), eyes_gpu_ms_.pct(0.95), eyes_gpu_ms_.max());
         far_gpu_ms_.clear(), eyes_gpu_ms_.clear();
-        if (sun_gpu_ms_.v.size() > 0) std::fprintf(stderr, "[skyo-sun]   GPU time of the sun part (queries + flare + fade, both eyes, in the flare frames of this interval): mean %.4f ms p95 %.4f max %.4f (%zu frames)\n", sun_gpu_ms_.mean(), sun_gpu_ms_.pct(0.95), sun_gpu_ms_.max(), sun_gpu_ms_.v.size()), sun_gpu_ms_.clear();
+        if (sun_gpu_ms_.v.size() > 0) std::fprintf(stderr, "[skyo-sun]   GPU time of the whole eye passes in the frames with a flare (the timer spans all of record_eyes, so the sun part alone is not isolated): mean %.4f ms p95 %.4f max %.4f (%zu frames)\n", sun_gpu_ms_.mean(), sun_gpu_ms_.pct(0.95), sun_gpu_ms_.max(), sun_gpu_ms_.v.size()), sun_gpu_ms_.clear();
         far_ms_.clear();
     }
 
