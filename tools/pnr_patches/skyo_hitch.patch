@@ -1,0 +1,1134 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -82,6 +82,8 @@
+         runtime/src/hw.cpp
+         runtime/src/cop.cpp
+         runtime/src/disc.cpp
++        runtime/src/blocklog.cpp
++        runtime/src/disc_ram.cpp
+         runtime/src/disc_folder.cpp
+         runtime/src/disc_bundle.cpp
+         runtime/src/inflate.cpp
+--- a/host/main.cpp
++++ b/host/main.cpp
+@@ -1,4 +1,5 @@
+ #include "crash.hpp"
++#include "ps2/blocklog.hpp"
+ #include "ps2/crash.hpp"
+ #include "ps2/disc.hpp"
+ #include "ps2/disc_bundle.hpp"
+@@ -486,6 +487,7 @@
+ // (a closed terminal writes the card file as usual), and the log copy gets everything; if the copy thread is stuck (or is the thread
+ // that crashed), the report's lines go into the log file from here. Only file handles and fixed buffers: another thread may hold a lock.
+ void after_crash([[maybe_unused]] bool crashed, [[maybe_unused]] const char *report, [[maybe_unused]] std::size_t size) {
++    ps2::alog::kick_and_wait(1200);  // SKYO_ASYNC_LOG: what the log writer holds goes to the files (no lock, no allocation)
+     static char all[8192 + 640];
+     std::size_t length = 0;
+ #ifdef _WIN32
+@@ -730,6 +732,7 @@
+     while (!done.load())
+         if (ps2::render_pending(false, pictures.empty() ? none : save, nullptr, 8.0) == ps2::Rendered::idle) ps2::wait_render_work(4);
+     emulation.join();
++    ps2::alog::shutdown(8000);  // SKYO_ASYNC_LOG (ps2/blocklog.hpp)
+     std::fflush(nullptr);
+     std::_Exit(result);
+ }
+--- a/host/window.cpp
++++ b/host/window.cpp
+@@ -50,6 +50,7 @@
+ #include "quickmenu.hpp"
+ #include "ps2/crash.hpp"
+ #include "ps2/hitch.hpp"
++#include "ps2/blocklog.hpp"
+ #include "ps2/os.hpp"
+ #include "ps2/video.hpp"
+ #include "stretch.hpp"
+@@ -1980,26 +1981,34 @@
+     std::FILE *file = nullptr;
+     std::uint64_t last_counter = 0, last_prims = 0, last_interpreted = 0;
+     double last_cpu = 0;
++    ps2::alog::Out out;  // SKYO_ASYNC_LOG: the file is written by the log writer thread (ps2/blocklog.hpp); off = written here as before
+     FrameLog() {
+         const std::string path = ps2::os::env("PS2_FRAME_LOG");
+         if (!path.empty()) {
+             file = ps2::os::open(path, "w");
+-            if (file) std::fprintf(file, "frame wall_ms cpu_ms wait_window_ms wait_sound_ms shapes interpreted audio_ms\n");
++            if (file) {
++                out.adopt(file, false, "frames.txt");
++                static const char header[] = "frame wall_ms cpu_ms wait_window_ms wait_sound_ms shapes interpreted audio_ms\n";
++                out.write(header, sizeof header - 1);
++            }
+         }
+     }
+     void frame(double wait_window_ms, double wait_sound_ms, double queued_ms) {
+         const std::uint64_t now = SDL_GetPerformanceCounter();
+         const double cpu = process_cpu_seconds();
+         const std::uint64_t prims = ps2::primitives_drawn(), interpreted = ps2::vu1_interpreted_calls();
+-        if (last_counter)
+-            std::fprintf(file, "%llu %.2f %.2f %.2f %.2f %llu %llu %.0f\n", static_cast<unsigned long long>(ps2::frames_run()),
++        if (last_counter) {
++            char line[256];
++            const int n = std::snprintf(line, sizeof line, "%llu %.2f %.2f %.2f %.2f %llu %llu %.0f\n", static_cast<unsigned long long>(ps2::frames_run()),
+                          static_cast<double>(now - last_counter) * 1000.0 / static_cast<double>(SDL_GetPerformanceFrequency()), (cpu - last_cpu) * 1000.0,
+                          wait_window_ms, wait_sound_ms, static_cast<unsigned long long>(prims - last_prims), static_cast<unsigned long long>(interpreted - last_interpreted), queued_ms);
++            if (n > 0) out.write(line, static_cast<std::size_t>(std::min<int>(n, sizeof line - 1)));
++        }
+         last_counter = now;
+         last_cpu = cpu;
+         last_prims = prims;
+         last_interpreted = interpreted;
+-        if (ps2::frames_run() % 60 == 0) std::fflush(file);
++        if (ps2::frames_run() % 60 == 0) out.flush();
+     }
+ };
+ FrameLog &frame_log() {  // made on first use, so switches.txt can set PS2_FRAME_LOG
+@@ -2492,6 +2501,7 @@
+         // The game runs on this thread, so while it waits for a live translation (15 to 35 s) it must still take the window's messages, or
+         // Windows marks the window "not responding" and ends the program when it is clicked (ee_live.cpp, while_pumping).
+         ps2::g_options.keep_alive = [] { poll(); };
++        ps2::blk::mark_emulation_thread();
+         const int result = emulate();
+         finish_audio();
+ #ifdef __APPLE__
+@@ -2504,6 +2514,7 @@
+         ps2::post_present();
+         const auto t1 = WaitLog::Clock::now();
+         pace();
++        const auto t_pace = WaitLog::Clock::now();
+         hold_for_menu();
+         if (ps2::hitch::on()) {  // PS2_HITCH_LOG=<ms>: a frame of the emulation thread that took long, and what it waited for (docs/hitches.md)
+             static auto last = WaitLog::Clock::now();
+@@ -2516,6 +2527,7 @@
+             last = now;
+             last_cpu = cpu;
+         }
++        ps2::blk::frame_end(ps2::frames_run(), std::chrono::duration<double, std::milli>(t1 - t0).count(), std::chrono::duration<double, std::milli>(t_pace - t1).count(), WaitLog::ms(t_pace));   // SKYO_BLOCK_LOG
+         if (frame_log().file)
+             frame_log().frame(std::chrono::duration<double, std::milli>(t1 - t0).count(), WaitLog::ms(t1), queued_ms());
+         if (waits().on) {
+@@ -2535,6 +2547,7 @@
+     std::atomic<bool> done{false};
+     int result = 0;
+     ps2::host::BigStackThread emulation([&] {
++        ps2::blk::mark_emulation_thread();
+         result = emulate();
+         done.store(true);
+         ps2::wake_render_thread();
+@@ -2574,6 +2587,7 @@
+     destroy_metal_view();
+ #endif
+     if (g_card.state.load() == 0) SDL_Quit();  // a key card still open is on a thread inside SDL: the program ends without taking SDL down under it
++    ps2::alog::shutdown(8000);  // SKYO_ASYNC_LOG: the log writer's queue goes to the files before the process ends (it ends with _Exit, no atexit)
+     if (ps2::g_options.on_exit) ps2::g_options.on_exit();  // the host's log copy hands over the last lines before the process ends
+     std::fflush(nullptr);
+     std::_Exit(result);
+--- a/runtime/src/disc.cpp
++++ b/runtime/src/disc.cpp
+@@ -1,4 +1,6 @@
+ #include "ps2/disc.hpp"
++#include "ps2/blocklog.hpp"
++#include "disc_ram.hpp"
+ #include "ps2/disc_bundle.hpp"
+ #include "ps2/hitch.hpp"
+ #include "ps2/os.hpp"
+@@ -6,7 +8,9 @@
+ #include "load_stats.hpp"
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <cctype>
++#include <chrono>
+ #include <cstdio>
+ #include <cstring>
+ #include <map>
+@@ -32,6 +36,8 @@
+ bool g_walking_layer1 = false;
+ bool g_indexed = false;  // the reads while the file system is being read are not the game's
+ 
++std::atomic<std::uint64_t> g_stat_reads{0}, g_stat_bytes{0}, g_stat_us{0}, g_stat_max_us{0};
++
+ std::uint32_t u32(const std::uint8_t *p) {
+     std::uint32_t v;
+     std::memcpy(&v, p, 4);
+@@ -110,6 +116,8 @@
+ 
+ }
+ 
++void print_read_stats();
++
+ bool open(const std::string &path) {
+     if ((path == kBundleSentinel && open_bundle(path)) || open_folder(path) || open_bundle(path)) {
+         if (g_file) {
+@@ -134,7 +142,21 @@
+     // leaked nor kept locked.
+     std::FILE *previous = g_file;
+     g_file = file;
++    // SKYO_DISC_RAM=1 (Sky Odyssey port, disc_ram.cpp): the image is read into memory in the background; a read whose blocks are all there is a memcpy
++    disc_ram::start(path, static_cast<std::uint64_t>(end));
++    alog::on_shutdown([] {
++        disc_ram::print_summary();
++        print_read_stats();
++    });
+     const bool opened = open(path, static_cast<std::uint64_t>(end), [file](std::uint64_t offset, void *out, std::size_t bytes) -> std::size_t {
++        std::size_t served = 0;
++        if (disc_ram::serve(offset, out, bytes, served)) return served;
++        struct Mark {   // a read that goes to the file: the background reader gives way until it is done
++            std::uint64_t t0 = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
++            explicit Mark(std::uint64_t offset) { disc_ram::game_read_begin(offset); }
++            ~Mark() { disc_ram::game_read_end(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()) - t0); }
++        } mark(offset);
++        blk::test_sleep(blk::kRead);   // SKYO_TEST_SLOW_DISK (test only)
+         // A failed seek reads nothing (read() then says "short read") instead of the sectors at the old position.
+ #if defined(_WIN32)
+         if (_fseeki64(file, static_cast<long long>(offset), SEEK_SET) != 0) return 0;
+@@ -178,13 +200,33 @@
+ 
+ bool is_open() { return static_cast<bool>(g_reader); }
+ 
++// SKYO_BLOCK_LOG: what the game's disc reads cost in all (printed at the end of the run)
++void print_read_stats() {
++    if (!blk::mode() || !g_stat_reads.load()) return;
++    std::fprintf(stderr, "[disc] reads this run: %llu, %.0f MB, %.1f ms in all (longest %.1f ms)\n", static_cast<unsigned long long>(g_stat_reads.load()),
++                 static_cast<double>(g_stat_bytes.load()) / 1048576.0, static_cast<double>(g_stat_us.load()) / 1000.0, static_cast<double>(g_stat_max_us.load()) / 1000.0);
++}
++
+ bool read(std::uint32_t sector, std::uint32_t count, void *out) {
+     if (!g_reader) return false;
+     const cost::Timer time_it(cost::kDisc);
+     const std::size_t want = static_cast<std::size_t>(count) * kSector;
+     if (cost::on()) cost::g_disc_bytes += want;
+     const auto started = hitch::on() ? hitch::Clock::now() : hitch::Clock::time_point{};
+-    const std::size_t got = g_reader(static_cast<std::uint64_t>(sector) * kSector, out, want);
++    std::size_t got;
++    {
++        blk::Scope timed(blk::kRead, "disc.iso", want, static_cast<std::int64_t>(sector) * kSector);   // SKYO_BLOCK_LOG
++        const auto t_read = blk::mode() ? blk::Clock::now() : blk::Clock::time_point{};
++        got = g_reader(static_cast<std::uint64_t>(sector) * kSector, out, want);
++        if (blk::mode()) {   // the totals of the run, printed at the end (print_read_stats)
++            const double ms = std::chrono::duration<double, std::milli>(blk::Clock::now() - t_read).count();
++            ++g_stat_reads;
++            g_stat_bytes += want;
++            g_stat_us += static_cast<std::uint64_t>(ms * 1000.0);
++            std::uint64_t seen = g_stat_max_us.load();
++            while (static_cast<std::uint64_t>(ms * 1000.0) > seen && !g_stat_max_us.compare_exchange_weak(seen, static_cast<std::uint64_t>(ms * 1000.0))) {}
++        }
++    }
+     if (hitch::on()) {  // PS2_HITCH_LOG=<ms>: a disc read that held the game up (one third of the limit, since a frame has other work too)
+         const double ms = hitch::ms_since(started);
+         if (ms > hitch::threshold_ms() / 3) std::fprintf(stderr, "[hitch] disc read of %u sectors at sector %u (%.1f MB) took %.1f ms\n", count, sector, want / 1048576.0, ms);
+--- a/runtime/src/iop/sio2.cpp
++++ b/runtime/src/iop/sio2.cpp
+@@ -2,6 +2,7 @@
+ 
+ #include "hw.hpp"
+ #include "iop.hpp"
++#include "ps2/blocklog.hpp"
+ #include "ps2/os.hpp"
+ #include "ps2/system.hpp"
+ 
+@@ -750,6 +751,7 @@
+ // but only after the file it replaces was copied, whatever the time since the last copy: so a whole card is never replaced by a
+ // broken one without a copy, and the next run finds the file damaged and goes back to that copy.
+ bool write_card_file(Card &c, bool hurry) {
++    blk::Scope timed(blk::kWrite, "memory card file (back-up, write, replace)", c.data.size());   // SKYO_BLOCK_LOG: measured only, the safe way of writing is unchanged
+     const std::string problem = card_problem(c.data.data(), c.data.size());
+     static bool said = false;
+     if (!problem.empty() && !said) std::fprintf(stderr, "[mc] warning: the card the game has now fails the check (%s); the card file is copied before it is replaced\n", problem.c_str());
+--- a/runtime/src/quick_keys.inc
++++ b/runtime/src/quick_keys.inc
+@@ -276,7 +276,9 @@
+ }
+ 
+ struct Recorder {
+-    std::FILE *file = nullptr;
++    std::FILE *file = nullptr;  // also the "a recording is open" flag; the writes go through `out` (SKYO_ASYNC_LOG: the log writer thread, ps2/blocklog.hpp; off: direct as before)
++    alog::Out out;
++    fs::path last_closed;
+     std::string buffer;
+     fs::path path;
+     fs::path state;  // the quick save it began from, empty for the power-on
+@@ -291,9 +293,9 @@
+ 
+ void rec_flush() {
+     if (!g_rec.file) return;
+-    if (!g_rec.buffer.empty()) std::fwrite(g_rec.buffer.data(), 1, g_rec.buffer.size(), g_rec.file);
++    if (!g_rec.buffer.empty()) g_rec.out.write(g_rec.buffer.data(), g_rec.buffer.size());
+     g_rec.buffer.clear();
+-    std::fflush(g_rec.file);
++    g_rec.out.flush();
+     g_rec.unflushed = 0;
+ }
+ 
+@@ -301,7 +303,8 @@
+     if (!g_rec.file) return;
+     g_rec.buffer += "e " + std::to_string(g_rec.last_frame) + "\n";
+     rec_flush();
+-    std::fclose(g_rec.file);
++    g_rec.out.close();
++    g_rec.last_closed = g_rec.path;
+     g_rec.file = nullptr;
+ }
+ 
+@@ -315,11 +318,13 @@
+     record_stop();
+     std::error_code error;
+     fs::create_directories(file.parent_path(), error);
++    if (file == g_rec.last_closed) alog::kick_and_wait(3000);  // the same file again: the writer closes the old one first
+     g_rec.file = os::open(os::utf8(file), "wb");
+     if (!g_rec.file) {
+         std::fprintf(stderr, "[replay] cannot write the recording %s\n", os::utf8(file).c_str());
+         return;
+     }
++    g_rec.out.adopt(g_rec.file, true, "recording");   // lossless: the pad recording is never dropped
+     g_rec.path = file;
+     g_rec.state = state;
+     g_rec.first = true;
+@@ -893,6 +898,7 @@
+     fs::path inputs_state, inputs_card;
+     if (!emergency && g_rec.file) {
+         rec_flush();
++        g_rec.out.sync();  // the file is read back below: the writer thread must have written it
+         std::vector<std::uint8_t> bytes;
+         if (read_whole(g_rec.path, bytes)) {
+             inputs.assign(bytes.begin(), bytes.end());
+--- a/runtime/src/system.cpp
++++ b/runtime/src/system.cpp
+@@ -14,6 +14,7 @@
+ #include "iop/sio2.hpp"
+ #include "iop/spu2.hpp"
+ #include "ipu/ipu.hpp"
++#include "ps2/blocklog.hpp"
+ #include "ps2/crash.hpp"
+ #include "ps2/disc.hpp"
+ #include "ps2/ee_live.hpp"
+--- a/runtime/src/vu_micro.cpp
++++ b/runtime/src/vu_micro.cpp
+@@ -5,6 +5,7 @@
+ #include "vif.hpp"
+ #include "vu_jit_web.hpp"
+ #include "hw.hpp"
++#include "ps2/blocklog.hpp"
+ #include "ps2/fpu.hpp"
+ #include "ps2/os.hpp"
+ #include "ps2/system.hpp"
+@@ -1436,6 +1437,7 @@
+             // read once: the keys of earlier runs (a file name starts with its 16 hex digits and an underscore; a file of the old kind,
+             // whose key counted the address, is listed too and only costs a second file of the same code under a key of the new kind)
+             listed = true;
++            ps2::blk::Scope timed(ps2::blk::kRead, "vu1 folder listing");
+             std::error_code error;
+             for (std::filesystem::directory_iterator it(dir, error), end; !error && it != end; it.increment(error)) {
+                 const std::string file = ps2::os::utf8(it->path().filename());
+@@ -1443,8 +1445,12 @@
+             }
+         }
+         if (recorded.insert(key).second) {
+-            std::filesystem::create_directories(dir);
+-            std::ofstream(dir / name, std::ios::binary).write(reinterpret_cast<const char *>(g_vu1_code), 16384);
++            // SKYO_ASYNC_LOG (ps2/blocklog.hpp): a new program's file is written by the log writer thread, so the game does not wait for the disk
++            if (!ps2::alog::write_file(ps2::os::utf8(dir / name), g_vu1_code, 16384)) {
++                ps2::blk::Scope timed(ps2::blk::kWrite, "new vu1 program", 16384);
++                std::filesystem::create_directories(dir);
++                std::ofstream(dir / name, std::ios::binary).write(reinterpret_cast<const char *>(g_vu1_code), 16384);
++            }
+         }
+     }
+     return e.function;
+--- /dev/null
++++ b/runtime/include/ps2/blocklog.hpp
+@@ -0,0 +1,122 @@
++#pragma once
++
++// Sky Odyssey port (docs/HITCH.md of the Sky Odyssey project, 2026-12-16), MIT like the rest of this runtime.
++// Two small helpers, both off unless their switch is set (the VR build sets them as defaults):
++//   ps2::blk   SKYO_BLOCK_LOG=1|2   a timer for everything that can hold the emulation thread: every file read, file write and lock wait
++//              over 8 ms is one "[block] ..." line (field, wall clock, duration, what, bytes, offset); every game frame over 28 ms is one
++//              "[block] frame ..." line with the sum of those waits and the rest as "unexplained". 2 = every thread, not only the emulation thread.
++//   ps2::alog  SKYO_ASYNC_LOG=1     one writer thread with a queue for the log files (steer.log, frames.txt, the pad recording, new vector
++//              programs, the timer's own lines): the game thread never waits for the disk. Lossy files drop (and count) writes when the
++//              queue is over 32 MB; the pad recording (lossless) never drops. Everything is written at a normal exit, and at most
++//              about 0.4 s is lost when the program crashes.
++//   SKYO_TEST_SLOW_DISK=<ms>[:<every Nth write>[:<every Nth read>]]  test only: a sleep before some writes and reads.
++#include <atomic>
++#include <chrono>
++#include <cstddef>
++#include <cstdint>
++#include <cstdio>
++#include <string>
++
++namespace ps2::blk {
++
++using Clock = std::chrono::steady_clock;
++enum Kind { kRead = 0, kWrite = 1, kLock = 2, kKinds = 3 };
++
++int mode();                      // 0 off, 1 emulation thread, 2 every thread
++void mark_emulation_thread();    // the calling thread is the emulation thread
++void test_sleep(Kind kind);      // SKYO_TEST_SLOW_DISK: sleeps when it is this operation's turn (kRead or kWrite); nothing when the variable is not set
++
++namespace detail {
++inline thread_local bool t_ee = false;
++inline thread_local int t_depth = 0;
++void finish(Kind kind, const char *what, std::uint64_t bytes, std::int64_t offset, Clock::time_point t0, Clock::time_point t1);
++}
++
++inline bool active() {
++    static const int m = mode();
++    return m == 2 || (m == 1 && detail::t_ee);
++}
++
++// times one operation; only the outermost one of a nest counts. `what` must stay valid until the end of the scope.
++class Scope {
++public:
++    Scope(Kind kind, const char *what, std::uint64_t bytes = 0, std::int64_t offset = -1) : kind_(kind), what_(what), bytes_(bytes), offset_(offset) {
++        if (active()) {
++            if (detail::t_depth++ == 0) t0_ = Clock::now(), on_ = true;
++            else inner_ = true;
++        }
++    }
++    ~Scope() {
++        if (on_) {
++            detail::finish(kind_, what_, bytes_, offset_, t0_, Clock::now());
++            --detail::t_depth;
++        } else if (inner_) {
++            --detail::t_depth;
++        }
++    }
++    Scope(const Scope &) = delete;
++    Scope &operator=(const Scope &) = delete;
++    void set_bytes(std::uint64_t bytes) { bytes_ = bytes; }
++
++private:
++    Kind kind_;
++    const char *what_;
++    std::uint64_t bytes_;
++    std::int64_t offset_;
++    Clock::time_point t0_{};
++    bool on_ = false, inner_ = false;
++};
++
++// std::lock_guard that times the wait (only when the lock was not free)
++template <class M>
++class Lock {
++public:
++    Lock(M &m, const char *what) : m_(m) {
++        if (!active() || m.try_lock()) {
++            if (!active()) m.lock();
++            return;
++        }
++        Scope s(kLock, what);
++        m.lock();
++    }
++    ~Lock() { m_.unlock(); }
++    Lock(const Lock &) = delete;
++    Lock &operator=(const Lock &) = delete;
++
++private:
++    M &m_;
++};
++
++// the emulation thread, once per game frame (the window's vblank callback): the time the frame waited for the window thread, in the frame
++// limiter / sound clock (pace) and in the quick menu's hold, in milliseconds. Prints the frame line when the frame took over 28 ms. Resets the sums.
++void frame_end(std::uint64_t frame, double window_ms, double pace_ms, double hold_ms);
++
++}  // namespace ps2::blk
++
++namespace ps2::alog {
++
++bool on();                                 // SKYO_ASYNC_LOG set and not 0
++void log_line(const char *text, std::size_t size);   // a line for stderr; through the writer when on (never blocks), else at once
++bool write_file(const std::string &path, const void *data, std::size_t size);   // a whole small file, created by the writer; false when off (the caller writes it)
++void kick_and_wait(int wait_ms);           // everything queued so far is written and flushed (or wait_ms passed). Lock-free to call from a crash handler: no allocation
++void shutdown(int wait_ms);                // the end of the program: drains, flushes, stops the writer; later writes go direct. Safe to call twice
++void on_shutdown(void (*callback)());      // called (once, on the calling thread) at the start of shutdown()
++
++// A file that is written through the writer thread when it is on, and directly (as before) when it is off.
++class Out {
++public:
++    void adopt(std::FILE *file, bool lossless, const char *name);   // takes over an open file; `name` must be a literal
++    void write(const void *data, std::size_t size);
++    void flush();                 // an fflush (queued when on)
++    void sync(int wait_ms = 3000);  // everything written to this file so far is out (a no-op when off)
++    void close();                 // an fclose after the queued data
++    std::FILE *file() const { return file_; }
++    explicit operator bool() const { return file_ != nullptr; }
++
++private:
++    std::FILE *file_ = nullptr;
++    void *sink_ = nullptr;
++    const char *name_ = "";
++};
++
++}  // namespace ps2::alog
+--- /dev/null
++++ b/runtime/src/blocklog.cpp
+@@ -0,0 +1,419 @@
++// Sky Odyssey port (docs/HITCH.md of the Sky Odyssey project, 2026-12-16): the block timer (ps2::blk) and the log writer thread (ps2::alog).
++// See ps2/blocklog.hpp. MIT, like the rest of this runtime.
++#include "ps2/blocklog.hpp"
++#include "ps2/hitch.hpp"
++#include "ps2/os.hpp"
++#include "ps2/system.hpp"
++
++#include <algorithm>
++#include <condition_variable>
++#include <cstdlib>
++#include <cstring>
++#include <ctime>
++#include <deque>
++#include <filesystem>
++#include <mutex>
++#include <string>
++#include <thread>
++#include <vector>
++
++#ifdef _WIN32
++#include <windows.h>
++#endif
++
++namespace ps2::blk {
++
++namespace {
++
++double ms_between(Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); }
++
++struct Sums {
++    double kind[kKinds] = {0, 0, 0};
++};
++Sums g_sums;  // only the emulation thread touches it
++
++constexpr double kBlockMs = 8.0, kFrameMs = 28.0;
++
++std::string wall_clock() {
++    const auto now = std::chrono::system_clock::now();
++    const std::time_t t = std::chrono::system_clock::to_time_t(now);
++    const int ms = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count() % 1000);
++    std::tm local{};
++#ifdef _WIN32
++    localtime_s(&local, &t);
++#else
++    localtime_r(&t, &local);
++#endif
++    char text[32];
++    std::snprintf(text, sizeof text, "%02d:%02d:%02d.%03d", local.tm_hour, local.tm_min, local.tm_sec, ms);
++    return text;
++}
++
++const char *kind_name(Kind k) { return k == kRead ? "read" : k == kWrite ? "write" : "lock"; }
++
++}  // namespace
++
++int mode() {
++    static const int value = [] {
++        const char *text = std::getenv("SKYO_BLOCK_LOG");
++        if (!text || !*text || !std::strcmp(text, "0")) return 0;
++        return std::strcmp(text, "2") == 0 ? 2 : 1;
++    }();
++    return value;
++}
++
++void mark_emulation_thread() { detail::t_ee = true; }
++
++namespace detail {
++
++void finish(Kind kind, const char *what, std::uint64_t bytes, std::int64_t offset, Clock::time_point t0, Clock::time_point t1) {
++    const double ms = ms_between(t0, t1);
++    if (t_ee) g_sums.kind[kind] += ms;
++    if (ms <= kBlockMs) return;
++    char line[400];
++    char off[32] = "-";
++    if (offset >= 0) std::snprintf(off, sizeof off, "%lld", static_cast<long long>(offset));
++    const int n = std::snprintf(line, sizeof line, "[block] field %llu time %s %s %.1f ms %s bytes %llu offset %s%s\n", static_cast<unsigned long long>(ps2::frames_run()),
++                                wall_clock().c_str(), kind_name(kind), ms, what ? what : "?", static_cast<unsigned long long>(bytes), off, t_ee ? "" : " (not the emulation thread)");
++    if (n > 0) alog::log_line(line, static_cast<std::size_t>(std::min<int>(n, sizeof line - 1)));
++}
++
++}  // namespace detail
++
++void frame_end(std::uint64_t frame, double window_ms, double pace_ms, double hold_ms) {
++    if (!mode()) return;
++    static Clock::time_point last{};
++    static double last_cpu = 0;
++    const auto now = Clock::now();
++    const double cpu = hitch::thread_cpu_ms();
++    if (last.time_since_epoch().count() != 0) {
++        const double wall = ms_between(last, now);
++        const double waits = g_sums.kind[kRead] + g_sums.kind[kWrite] + g_sums.kind[kLock];
++        if (wall > kFrameMs) {
++            const double unexplained = wall - waits - window_ms - pace_ms - hold_ms;
++            char line[480];
++            const int n = std::snprintf(line, sizeof line,
++                "[block] frame field %llu time %s took %.1f ms: waits %.1f ms (read %.1f, write %.1f, lock %.1f) + window thread %.1f + frame limiter / sound clock %.1f + menu hold %.1f; unexplained %.1f ms (thread cpu about %.0f ms, clock steps of 15.6 ms)\n",
++                static_cast<unsigned long long>(frame), wall_clock().c_str(), wall, waits, g_sums.kind[kRead], g_sums.kind[kWrite], g_sums.kind[kLock], window_ms, pace_ms, hold_ms,
++                unexplained < 0 ? 0.0 : unexplained, cpu - last_cpu);
++            if (n > 0) alog::log_line(line, static_cast<std::size_t>(std::min<int>(n, sizeof line - 1)));
++        }
++    }
++    last = now;
++    last_cpu = cpu;
++    g_sums = Sums{};
++}
++
++void test_sleep(Kind kind) {
++    struct Spec {
++        int ms = 0;
++        std::uint64_t every[2] = {100, 100};
++    };
++    static const Spec spec = [] {
++        Spec s;
++        const char *text = std::getenv("SKYO_TEST_SLOW_DISK");
++        if (!text || !*text) return s;
++        char *end = nullptr;
++        s.ms = static_cast<int>(std::strtol(text, &end, 10));
++        for (int i = 0; i < 2 && end && *end == ':'; ++i) {
++            const std::uint64_t v = std::strtoull(end + 1, &end, 10);
++            if (v) s.every[i] = v;
++        }
++        std::fprintf(stderr, "[skyo-test] SKYO_TEST_SLOW_DISK: %d ms before every %llu th write and every %llu th read\n", s.ms, static_cast<unsigned long long>(s.every[0]),
++                     static_cast<unsigned long long>(s.every[1]));
++        return s;
++    }();
++    if (spec.ms <= 0 || kind == kLock) return;
++    static std::atomic<std::uint64_t> counts[2];
++    const int i = kind == kWrite ? 0 : 1;
++    if (++counts[i] % spec.every[i] == 0) std::this_thread::sleep_for(std::chrono::milliseconds(spec.ms));
++}
++
++}  // namespace ps2::blk
++
++// ---------------------------------------------------------------------------------------------------------------------------------
++
++namespace ps2::alog {
++
++namespace {
++
++enum Op { kWriteOp, kFlushOp, kCloseOp, kLineOp, kFileOp, kRegisterOp };
++
++struct Sink {
++    std::FILE *file = nullptr;
++    bool lossless = false;
++    const char *name = "";
++    bool dirty = false;
++};
++
++struct Item {
++    Op op;
++    Sink *sink = nullptr;
++    std::string data;
++    std::string path;
++};
++
++constexpr std::size_t kLossyCap = 32u << 20;
++
++struct State {
++    std::mutex m;
++    std::condition_variable cv, done_cv;
++    std::deque<Item> q;
++    std::atomic<std::size_t> lossy_pending{0};
++    std::atomic<std::uint64_t> dropped{0}, kick{0}, done_kick{0};
++    std::atomic<bool> stop{false}, exited{false}, passthrough{false};
++    std::atomic<std::uint64_t> queued_bytes{0}, written_bytes{0};
++    std::thread thread;
++    std::once_flag started;
++    std::once_flag shut;
++    void (*callback)() = nullptr;
++};
++
++State &st() {
++    static State *s = new State;  // never destroyed: the process ends with _Exit
++    return *s;
++}
++
++void process(Item &it, std::vector<Sink *> &sinks) {
++    switch (it.op) {
++    case kRegisterOp: sinks.push_back(it.sink); break;
++    case kWriteOp:
++        if (!it.sink->lossless) st().lossy_pending -= it.data.size();
++        if (it.sink->file) {
++            blk::test_sleep(blk::kWrite);
++            std::fwrite(it.data.data(), 1, it.data.size(), it.sink->file);
++            it.sink->dirty = true;
++            st().written_bytes += it.data.size();
++        }
++        break;
++    case kFlushOp:
++        if (it.sink->file) {
++            std::fflush(it.sink->file);
++            it.sink->dirty = false;
++        }
++        break;
++    case kCloseOp:
++        if (it.sink->file) {
++            std::fflush(it.sink->file);
++            std::fclose(it.sink->file);
++            it.sink->file = nullptr;
++        }
++        sinks.erase(std::remove(sinks.begin(), sinks.end(), it.sink), sinks.end());
++        delete it.sink;
++        break;
++    case kLineOp:
++        st().lossy_pending -= it.data.size();
++        std::fwrite(it.data.data(), 1, it.data.size(), stderr);
++        break;
++    case kFileOp: {
++        blk::test_sleep(blk::kWrite);
++        std::error_code error;
++        const std::filesystem::path p(ps2::os::path(it.path));
++        std::filesystem::create_directories(p.parent_path(), error);
++        if (std::FILE *f = ps2::os::open(it.path, "wb")) {
++            std::fwrite(it.data.data(), 1, it.data.size(), f);
++            std::fclose(f);
++        }
++        break;
++    }
++    }
++}
++
++void writer_main() {
++    State &s = st();
++    std::vector<Sink *> sinks;
++    std::deque<Item> batch;
++    auto last_flush = blk::Clock::now();
++    std::uint64_t reported = 0;
++    auto last_report = blk::Clock::now() - std::chrono::seconds(10);
++    for (;;) {
++        std::uint64_t k;
++        bool stopping;
++        {
++            std::unique_lock<std::mutex> l(s.m);
++            s.cv.wait_for(l, std::chrono::milliseconds(100), [&] { return s.kick.load() != s.done_kick.load() || s.stop.load(); });
++            k = s.kick.load();
++            stopping = s.stop.load();
++            batch.swap(s.q);
++        }
++        for (Item &it : batch) process(it, sinks);
++        batch.clear();
++        const auto now = blk::Clock::now();
++        const bool force = k != s.done_kick.load() || stopping;
++        if (force || now - last_flush >= std::chrono::milliseconds(250)) {
++            for (Sink *sink : sinks)
++                if (sink->dirty && sink->file) std::fflush(sink->file), sink->dirty = false;
++            last_flush = now;
++        }
++        const std::uint64_t dropped = s.dropped.load();
++        if (dropped != reported && (force || now - last_report >= std::chrono::seconds(5))) {
++            last_report = now;
++            std::fprintf(stderr, "[alog] the log queue was over %zu MB: %llu log writes dropped so far (the pad recording is never dropped)\n", kLossyCap >> 20, static_cast<unsigned long long>(dropped));
++            reported = dropped;
++        }
++        if (force) {
++            s.done_kick.store(k);
++            std::lock_guard<std::mutex> l(s.m);  // wake the waiters without a lost wake-up
++            s.done_cv.notify_all();
++        }
++        if (stopping) {
++            bool empty;
++            {
++                std::lock_guard<std::mutex> l(s.m);
++                empty = s.q.empty();
++            }
++            if (empty) {
++                s.exited.store(true);
++                return;
++            }
++        }
++    }
++}
++
++void start() {
++    std::call_once(st().started, [] { st().thread = std::thread(writer_main); st().thread.detach(); });
++}
++
++void enqueue(Item &&it, bool lossy) {
++    State &s = st();
++    bool big = false;
++    {
++        std::lock_guard<std::mutex> l(s.m);
++        if (it.op == kWriteOp && !s.q.empty() && s.q.back().op == kWriteOp && s.q.back().sink == it.sink && s.q.back().data.size() < 65536) s.q.back().data += it.data;
++        else s.q.push_back(std::move(it));
++        big = s.q.size() > 4096;
++    }
++    (void)lossy;
++    if (big) s.cv.notify_one();
++}
++
++}  // namespace
++
++bool on() {
++    static const bool value = [] {
++        const char *text = std::getenv("SKYO_ASYNC_LOG");
++        return text && *text && std::strcmp(text, "0") != 0;
++    }();
++    return value;
++}
++
++void log_line(const char *text, std::size_t size) {
++    if (!on() || st().passthrough.load()) {
++        std::fwrite(text, 1, size, stderr);
++        return;
++    }
++    start();
++    State &s = st();
++    if (s.lossy_pending.load() > kLossyCap) {
++        ++s.dropped;
++        return;
++    }
++    s.lossy_pending += size;
++    Item it{kLineOp, nullptr, std::string(text, size), {}};
++    enqueue(std::move(it), true);
++}
++
++bool write_file(const std::string &path, const void *data, std::size_t size) {
++    if (!on() || st().passthrough.load()) return false;
++    start();
++    Item it{kFileOp, nullptr, std::string(static_cast<const char *>(data), size), path};
++    enqueue(std::move(it), false);
++    return true;
++}
++
++void kick_and_wait(int wait_ms) {
++    if (!on()) return;
++    State &s = st();
++    if (s.passthrough.load() || s.exited.load()) return;
++    const std::uint64_t mine = ++s.kick;
++    s.cv.notify_all();
++    for (int waited = 0; waited < wait_ms && s.done_kick.load() < mine && !s.exited.load(); ++waited) std::this_thread::sleep_for(std::chrono::milliseconds(1));
++}
++
++void on_shutdown(void (*callback)()) { st().callback = callback; }
++
++void shutdown(int wait_ms) {
++    if (!on()) {
++        if (st().callback) st().callback();  // the summary lines also when the writer is off
++        st().callback = nullptr;
++        return;
++    }
++    State &s = st();
++    std::call_once(s.shut, [&] {
++        if (s.callback) s.callback();
++        start();
++        s.stop.store(true);
++        s.cv.notify_all();
++        for (int waited = 0; waited < wait_ms && !s.exited.load(); ++waited) std::this_thread::sleep_for(std::chrono::milliseconds(1));
++        if (s.exited.load()) s.passthrough.store(true);
++        else std::fprintf(stderr, "[alog] the log writer did not finish in %d ms (the disk is slow): the last lines may be missing\n", wait_ms);
++    });
++}
++
++void Out::adopt(std::FILE *file, bool lossless, const char *name) {
++    file_ = file;
++    name_ = name;
++    sink_ = nullptr;
++    if (!file || !on() || st().passthrough.load()) return;
++    start();
++    static std::once_flag registered;
++    std::call_once(registered, [] { std::atexit([] { shutdown(8000); }); });
++    Sink *sink = new Sink;
++    sink->file = file;
++    sink->lossless = lossless;
++    sink->name = name;
++    sink_ = sink;
++    enqueue(Item{kRegisterOp, sink, {}, {}}, false);
++}
++
++void Out::write(const void *data, std::size_t size) {
++    if (!file_ || !size) return;
++    State &s = st();
++    if (!sink_ || s.passthrough.load()) {
++        blk::Scope scope(blk::kWrite, name_, size);
++        blk::test_sleep(blk::kWrite);
++        std::fwrite(data, 1, size, file_);
++        return;
++    }
++    Sink *sink = static_cast<Sink *>(sink_);
++    if (!sink->lossless) {
++        if (s.lossy_pending.load() > kLossyCap) {
++            ++s.dropped;
++            return;
++        }
++        s.lossy_pending += size;
++    }
++    enqueue(Item{kWriteOp, sink, std::string(static_cast<const char *>(data), size), {}}, !sink->lossless);
++}
++
++void Out::flush() {
++    if (!file_) return;
++    if (!sink_ || st().passthrough.load()) {
++        blk::Scope scope(blk::kWrite, name_);
++        std::fflush(file_);
++        return;
++    }
++    enqueue(Item{kFlushOp, static_cast<Sink *>(sink_), {}, {}}, false);
++}
++
++void Out::sync(int wait_ms) {
++    if (!sink_) return;
++    flush();
++    kick_and_wait(wait_ms);
++}
++
++void Out::close() {
++    if (!file_) return;
++    std::FILE *f = file_;
++    file_ = nullptr;
++    if (!sink_ || st().passthrough.load()) {
++        blk::Scope scope(blk::kWrite, name_);
++        std::fclose(f);
++        sink_ = nullptr;
++        return;
++    }
++    enqueue(Item{kCloseOp, static_cast<Sink *>(sink_), {}, {}}, false);
++    sink_ = nullptr;
++}
++
++}  // namespace ps2::alog
+--- /dev/null
++++ b/runtime/src/disc_ram.cpp
+@@ -0,0 +1,228 @@
++// Sky Odyssey port (docs/HITCH.md of the Sky Odyssey project, 2026-12-16): the disc image in memory. MIT, like the rest of this runtime.
++// SKYO_DISC_RAM=1: a background thread reads the whole image file into memory in 1 MiB blocks, the blocks after the last place the game read
++// from first; a game read whose blocks are all in memory is a memcpy, any other read goes to the file as before. The bytes are the same
++// (the thread reads the same file; a block that failed to read is never served), and the emulated timing does not depend on how long the
++// host took. The thread pauses while a game read is in progress and for 25 ms after it. Only with at least 8 GiB of free memory.
++#include "disc_ram.hpp"
++
++#include "ps2/blocklog.hpp"
++#include "ps2/os.hpp"
++
++#include <algorithm>
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <memory>
++#include <mutex>
++#include <thread>
++#include <vector>
++
++#ifdef _WIN32
++#include <windows.h>
++#endif
++
++namespace ps2::disc_ram {
++
++namespace {
++
++using Clock = std::chrono::steady_clock;
++constexpr std::uint64_t kBlock = 1u << 20;
++constexpr std::uint64_t kNeedFree = 8ull << 30;
++
++std::uint8_t *allocate(std::uint64_t size) {
++#ifdef _WIN32
++    return static_cast<std::uint8_t *>(VirtualAlloc(nullptr, static_cast<SIZE_T>(size), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
++#else
++    (void)size;
++    return nullptr;
++#endif
++}
++
++void release(std::uint8_t *p) {
++#ifdef _WIN32
++    if (p) VirtualFree(p, 0, MEM_RELEASE);
++#else
++    (void)p;
++#endif
++}
++
++struct Cache {
++    ~Cache() { release(base); }
++    std::string path;
++    std::uint64_t size = 0;
++    std::uint8_t *base = nullptr;
++    std::uint64_t blocks = 0;
++    std::unique_ptr<std::atomic<std::uint8_t>[]> state;   // 0 not read, 2 in memory, 3 failed
++    std::atomic<std::int64_t> cursor{0};                  // the block the thread reads next (moved by the game's reads that miss)
++    std::atomic<int> reading{0};                          // game reads in progress
++    std::atomic<std::int64_t> last_end_ns{0};
++    std::atomic<bool> stop{false}, complete{false};
++    std::atomic<std::uint64_t> hits{0}, misses{0}, hit_ns{0}, miss_ns{0}, loaded{0};
++    Clock::time_point began;
++    std::thread thread;
++};
++
++std::shared_ptr<Cache> g_cache;
++std::mutex g_m;
++
++std::int64_t now_ns() { return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count(); }
++
++std::uint64_t free_memory() {
++#ifdef _WIN32
++    MEMORYSTATUSEX status{};
++    status.dwLength = sizeof status;
++    if (GlobalMemoryStatusEx(&status)) return status.ullAvailPhys;
++#endif
++    return 0;
++}
++
++void loader(std::shared_ptr<Cache> c) {
++#ifdef _WIN32
++    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
++#endif
++    std::FILE *f = ps2::os::open(c->path, "rb");
++    if (!f) {
++        std::fprintf(stderr, "[disc-ram] the loader cannot open %s: the image stays on the disk\n", c->path.c_str());
++        return;
++    }
++    std::uint64_t remaining = c->blocks, failed = 0;
++    std::int64_t b = 0;
++    while (remaining && !c->stop.load()) {
++        // the next block that is not read yet, from the cursor on, then round to the start
++        std::int64_t pick = -1;
++        const std::int64_t from = std::min<std::int64_t>(c->cursor.load(), static_cast<std::int64_t>(c->blocks) - 1);
++        for (std::int64_t i = 0; i < static_cast<std::int64_t>(c->blocks); ++i) {
++            const std::int64_t k = (from + i) % static_cast<std::int64_t>(c->blocks);
++            if (c->state[static_cast<std::size_t>(k)].load(std::memory_order_acquire) == 0) {
++                pick = k;
++                break;
++            }
++        }
++        if (pick < 0) break;
++        b = pick;
++        // give way to the game's own reads
++        while (!c->stop.load() && (c->reading.load() > 0 || now_ns() - c->last_end_ns.load() < 25'000'000)) std::this_thread::sleep_for(std::chrono::milliseconds(2));
++        if (c->stop.load()) break;
++        const std::uint64_t offset = static_cast<std::uint64_t>(b) * kBlock, want = std::min<std::uint64_t>(kBlock, c->size - offset);
++#ifdef _WIN32
++        const bool seeked = _fseeki64(f, static_cast<long long>(offset), SEEK_SET) == 0;
++#else
++        const bool seeked = fseeko(f, static_cast<off_t>(offset), SEEK_SET) == 0;
++#endif
++        const std::size_t got = seeked ? std::fread(c->base + offset, 1, static_cast<std::size_t>(want), f) : 0;
++        const bool ok = got == want;
++        if (!ok) ++failed;
++        else c->loaded += want;
++        c->state[static_cast<std::size_t>(b)].store(ok ? 2 : 3, std::memory_order_release);
++        --remaining;
++        c->cursor.store(b + 1);
++    }
++    std::fclose(f);
++    if (c->stop.load()) return;
++    c->complete.store(true);
++    const double s = std::chrono::duration<double>(Clock::now() - c->began).count();
++    std::fprintf(stderr, "[disc-ram] the whole image is in memory: %.0f MB in %.1f s (%.0f MB/s)%s\n", static_cast<double>(c->loaded.load()) / 1048576.0, s,
++                 static_cast<double>(c->loaded.load()) / 1048576.0 / std::max(s, 0.001), failed ? " (some blocks failed and stay on the disk)" : "");
++}
++
++}  // namespace
++
++bool wanted() {
++    const char *text = std::getenv("SKYO_DISC_RAM");
++    return text && *text && std::strcmp(text, "0") != 0;
++}
++
++void start(const std::string &path, std::uint64_t size) {
++    stop();
++    if (!wanted()) return;
++    const std::uint64_t free_now = free_memory();
++    if (size == 0 || free_now < kNeedFree || free_now < size + (kNeedFree / 2)) {
++        std::fprintf(stderr, "[disc-ram] off: %.1f GB of memory free, %.1f GB needed (8 GB free and the image); the image stays on the disk\n", static_cast<double>(free_now) / 1073741824.0,
++                     static_cast<double>(std::max<std::uint64_t>(kNeedFree, size + kNeedFree / 2)) / 1073741824.0);
++        return;
++    }
++    auto c = std::make_shared<Cache>();
++    c->path = path;
++    c->size = size;
++    c->blocks = (size + kBlock - 1) / kBlock;
++    c->base = allocate(size);
++    if (!c->base) {
++        std::fprintf(stderr, "[disc-ram] off: cannot reserve %.2f GB (or not supported on this system); the image stays on the disk\n", static_cast<double>(size) / 1073741824.0);
++        return;
++    }
++    c->state.reset(new std::atomic<std::uint8_t>[static_cast<std::size_t>(c->blocks)]);
++    for (std::uint64_t i = 0; i < c->blocks; ++i) c->state[static_cast<std::size_t>(i)].store(0);
++    c->began = Clock::now();
++    c->last_end_ns.store(now_ns());
++    std::fprintf(stderr, "[disc-ram] SKYO_DISC_RAM on: reading %s (%.2f GB, %llu blocks of 1 MiB) into memory in the background; %.1f GB of memory was free\n", path.c_str(),
++                 static_cast<double>(size) / 1073741824.0, static_cast<unsigned long long>(c->blocks), static_cast<double>(free_now) / 1073741824.0);
++    {
++        std::lock_guard<std::mutex> l(g_m);
++        g_cache = c;
++    }
++    c->thread = std::thread(loader, c);
++    c->thread.detach();
++}
++
++void stop() {
++    std::shared_ptr<Cache> old;
++    {
++        std::lock_guard<std::mutex> l(g_m);
++        old.swap(g_cache);
++    }
++    if (old) old->stop.store(true);   // the memory is freed when the loader and the last reader are done with it (the destructor below)
++}
++
++static std::shared_ptr<Cache> current() {
++    std::lock_guard<std::mutex> l(g_m);
++    return g_cache;
++}
++
++bool serve(std::uint64_t offset, void *out, std::size_t bytes, std::size_t &got) {
++    // one pointer copy under a lock per read: a disc read is rare (a few per second at most) and a lot of work anyway
++    const std::shared_ptr<Cache> c = current();
++    if (!c) return false;
++    const auto t0 = now_ns();
++    if (offset >= c->size) {
++        got = 0;
++        return true;
++    }
++    const std::uint64_t end = std::min<std::uint64_t>(offset + bytes, c->size);
++    for (std::uint64_t b = offset / kBlock; b <= (end - 1) / kBlock; ++b)
++        if (c->state[static_cast<std::size_t>(b)].load(std::memory_order_acquire) != 2) return false;
++    std::memcpy(out, c->base + offset, static_cast<std::size_t>(end - offset));
++    c->cursor.store(static_cast<std::int64_t>(end / kBlock));
++    got = static_cast<std::size_t>(end - offset);
++    c->hit_ns += static_cast<std::uint64_t>(now_ns() - t0);
++    ++c->hits;
++    return true;
++}
++
++void game_read_begin(std::uint64_t offset) {
++    const std::shared_ptr<Cache> c = current();
++    if (!c) return;
++    ++c->reading;
++    // the next blocks to read are the ones after this place
++    c->cursor.store(static_cast<std::int64_t>(offset / kBlock));
++}
++
++void game_read_end(std::uint64_t ns) {
++    const std::shared_ptr<Cache> c = current();
++    if (!c) return;
++    c->last_end_ns.store(now_ns());
++    --c->reading;
++    ++c->misses;
++    c->miss_ns += ns;
++}
++
++void print_summary() {
++    const std::shared_ptr<Cache> c = current();
++    if (!c) return;
++    std::fprintf(stderr, "[disc-ram] summary: %.0f of %.0f MB in memory%s; game reads %llu from memory (%.1f ms in all), %llu from the file (%.1f ms in all)\n",
++                 static_cast<double>(c->loaded.load()) / 1048576.0, static_cast<double>(c->size) / 1048576.0, c->complete.load() ? " (complete)" : "",
++                 static_cast<unsigned long long>(c->hits.load()), static_cast<double>(c->hit_ns.load()) / 1e6, static_cast<unsigned long long>(c->misses.load()),
++                 static_cast<double>(c->miss_ns.load()) / 1e6);
++}
++
++}  // namespace ps2::disc_ram
+--- /dev/null
++++ b/runtime/src/disc_ram.hpp
+@@ -0,0 +1,17 @@
++#pragma once
++// Sky Odyssey port (2026-12-16): the disc image kept in memory (SKYO_DISC_RAM=1), see disc_ram.cpp and docs/HITCH.md of the Sky Odyssey project.
++#include <cstddef>
++#include <cstdint>
++#include <string>
++
++namespace ps2::disc_ram {
++
++bool wanted();                                          // SKYO_DISC_RAM set and not 0
++void start(const std::string &path, std::uint64_t size);  // begins reading `path` into memory (when wanted and 8 GB are free); stops an earlier image's
++void stop();
++bool serve(std::uint64_t offset, void *out, std::size_t bytes, std::size_t &got);   // true: the read was served from memory (fread's result in `got`)
++void game_read_begin(std::uint64_t offset);             // a read that goes to the file: the loader gives way until game_read_end
++void game_read_end(std::uint64_t ns);
++void print_summary();
++
++}  // namespace ps2::disc_ram
