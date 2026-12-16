@@ -45,6 +45,8 @@ const DefEnv kDefaults[] = {
 };
 // The skyo_next test build only (docs\NEXT_BUILD.md; compile-time flag SKYO_NEXT_BUILD from tools\build_skyo_vr.sh): the new picture work and the smooth motion are ON by default. Every other build: none of these is set (all 0).
 const DefEnv kNextDefaults[] = {{"SKYO_VR_SMOOTH", "1"}, {"SKYO_VR_FLAT_KEEP_3D", "1"}, {"SKYO_VR_GAMMA_BLEND", "1"}, {"SKYO_VR_RAIN", "1"}, {"SKYO_VR_SEA", "1"}};
+// The skyo_next2 build only (docs\HUD_MISSION.md; compile-time flag SKYO_HUD2_BUILD): the HUD clip at the game's scissor, the mission / checkpoint / catch-all tiles, a 2x panel image.
+const DefEnv kHud2Defaults[] = {{"SKYO_VR_HUD_CLIP", "1"}, {"SKYO_VR_HUD_MISSION", "1"}, {"SKYO_VR_HUD_PANEL_SCALE", "2"}};
 void put_env(const char *n, const char *v) {
 #ifdef _WIN32
     _putenv_s(n, v);
@@ -84,6 +86,12 @@ __attribute__((constructor(101))) void apply_default_env() {
         const bool set = cur && *cur;
         if (!set) put_env(d.name, d.value);
         line += std::string(" ") + d.name + "=" + (set ? cur : d.value) + (set ? "(env)" : "(default next)");
+    }
+    if (SKYO_HUD2_BUILD_ON) for (const DefEnv &d : kHud2Defaults) {
+        const char *cur = std::getenv(d.name);
+        const bool set = cur && *cur;
+        if (!set) put_env(d.name, d.value);
+        line += std::string(" ") + d.name + "=" + (set ? cur : d.value) + (set ? "(env)" : "(default next2)");
     }
     std::string xr;
     if (steamvr_runtime_default(xr)) { put_env("XR_RUNTIME_JSON", xr.c_str()); line += " XR_RUNTIME_JSON=" + xr + "(default: SteamVR, this process only; SKYO_VR_STEAMVR=0 = system runtime)"; }

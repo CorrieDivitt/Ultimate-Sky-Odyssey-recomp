@@ -1,5 +1,5 @@
 // Compile-time flag of the skyo_next test build (docs\NEXT_BUILD.md). tools\build_skyo_vr.sh writes vr_build_flags.h (not in git) with
-// "#define SKYO_NEXT_BUILD 1" for the game name skyo_next and 0 for every other game name; without the file the flag is 0.
+// "#define SKYO_NEXT_BUILD 1" for the game names skyo_next / skyo_next2 and 0 for every other game name; without the file the flag is 0.
 #pragma once
 #if defined(__has_include)
 #if __has_include("vr_build_flags.h")
@@ -10,3 +10,8 @@
 #define SKYO_NEXT_BUILD 0
 #endif
 #define SKYO_NEXT_BUILD_ON (SKYO_NEXT_BUILD != 0)
+// SKYO_HUD2_BUILD (docs\HUD_MISSION.md): 1 only for the game name skyo_next2 (which is also a SKYO_NEXT_BUILD): the HUD clip, the mission / checkpoint / catch-all tiles and the 2x panel image are ON by default there, OFF in every other build.
+#ifndef SKYO_HUD2_BUILD
+#define SKYO_HUD2_BUILD 0
+#endif
+#define SKYO_HUD2_BUILD_ON (SKYO_HUD2_BUILD != 0)

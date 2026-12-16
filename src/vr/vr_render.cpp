@@ -789,9 +789,9 @@ private:
     }
     std::vector<VkDeviceMemory> offscreen_mem_;
 
-    void make_image(std::uint32_t w, std::uint32_t h, VkFormat fmt, VkSampleCountFlagBits s, VkImageUsageFlags usage, VkImageAspectFlags aspect, VkImage &img, VkDeviceMemory &mem, VkImageView &view) {
+    void make_image(std::uint32_t w, std::uint32_t h, VkFormat fmt, VkSampleCountFlagBits s, VkImageUsageFlags usage, VkImageAspectFlags aspect, VkImage &img, VkDeviceMemory &mem, VkImageView &view, std::uint32_t mips = 1) {   // mips > 1 (HUD2 tile pictures): the view `view` is level 0 only
         VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
-        ii.imageType = VK_IMAGE_TYPE_2D, ii.format = fmt, ii.extent = {w, h, 1}, ii.mipLevels = 1, ii.arrayLayers = 1, ii.samples = s, ii.tiling = VK_IMAGE_TILING_OPTIMAL, ii.usage = usage;
+        ii.imageType = VK_IMAGE_TYPE_2D, ii.format = fmt, ii.extent = {w, h, 1}, ii.mipLevels = mips, ii.arrayLayers = 1, ii.samples = s, ii.tiling = VK_IMAGE_TILING_OPTIMAL, ii.usage = usage;
         vk_check(vkCreateImage(dev_, &ii, nullptr, &img), "vkCreateImage");
         VkMemoryRequirements rq;
         vkGetImageMemoryRequirements(dev_, img, &rq);
@@ -1462,6 +1462,11 @@ private:
             }
             far_ts_pending_ = false;
         }
+        if (panel_ts_pending_ && panel_qp_) {
+            std::uint64_t r[2] = {};
+            if (vkGetQueryPoolResults(dev_, panel_qp_, 0, 2, sizeof r, r, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) panel_gpu_ms_.add(static_cast<double>(r[1] - r[0]) * far_ts_period_ * 1e-6);
+            panel_ts_pending_ = false;
+        }
         sea2_poll();
         vkResetCommandBuffer(cmd_, 0);
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -1523,6 +1528,9 @@ private:
     float far_ts_period_ = 1.0f;
     bool far_ts_pending_ = false;
     Percentiles far_gpu_ms_, eyes_gpu_ms_;
+    VkQueryPool panel_qp_ = VK_NULL_HANDLE;   // HUD2: GPU timestamps around the panel passes (0 start, 1 end of record_panel), read at the next begin_cmd
+    bool panel_ts_pending_ = false;
+    Percentiles panel_gpu_ms_;
     float far_light_last_[28] = {};
     int far_light_logs_ = 0;
     bool far_light_zero_logged_ = false;
@@ -1574,6 +1582,7 @@ private:
             VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
             qi.queryType = VK_QUERY_TYPE_TIMESTAMP, qi.queryCount = 6;
             if (pr.limits.timestampComputeAndGraphics && far_ts_period_ > 0.0f) vkCreateQueryPool(dev_, &qi, nullptr, &far_qp_);
+            if (far_qp_) { qi.queryCount = 2; vkCreateQueryPool(dev_, &qi, nullptr, &panel_qp_); }
         }
         VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1};
         VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
@@ -2889,7 +2898,7 @@ private:
         float dist = 1.8f, size = 1.8f, y = 0.0f;   // metres: distance in front of the seat, width of the panel (height = width x 448 / 640), height above the head position of the recentre
     };
     HudCfg hud_;
-    static constexpr std::uint32_t kPanelW = 1280, kPanelH = 896;
+    std::uint32_t kPanelW = 1280, kPanelH = 896;   // HUD2: x SKYO_VR_HUD_PANEL_SCALE (set in read_hud_cfg before any image is made); the picture and the tile UVs are normalised, so nothing moves or resizes in the view
     VkRenderPass panel_rp_ = VK_NULL_HANDLE, quad_rp_ = VK_NULL_HANDLE;
     VkImage panel_img_ = VK_NULL_HANDLE, panel_depth_img_ = VK_NULL_HANDLE;
     VkDeviceMemory panel_mem_ = VK_NULL_HANDLE, panel_depth_mem_ = VK_NULL_HANDLE;
@@ -2899,7 +2908,8 @@ private:
     // B22 (SKYO_VR_TILE_OWNER): one picture per gauge tile, holding only the prims that belong to that tile's element (Draw::owner); the sphere layout and the dash sample these instead of the shared panel picture
     std::vector<VkImage> tile_img_;
     std::vector<VkDeviceMemory> tile_mem_;
-    std::vector<VkImageView> tile_view_;
+    std::vector<VkImageView> tile_view_, tile_sview_;   // tile_view_: level 0 (the framebuffer); tile_sview_: all levels (sampled by the eyes)
+    std::uint32_t tile_mips_ = 1;                       // HUD2: mip levels of the tile pictures (> 1 at panel scale 2 / 3, SKYO_VR_HUD_PANEL_MIPS=0 = 1)
     std::vector<VkFramebuffer> tile_fb_;
     std::vector<VkDescriptorSet> tile_set_;
     bool tiles_valid_ = false;   // the tile pictures were drawn for the panel that is current now
@@ -2929,7 +2939,7 @@ private:
     Clock::time_point layout_poll_ = Clock::now();
     Mat4 panel_base_ = identity();              // the frame the panel / sphere hangs in (the seat, or the head)
     std::array<Mat4, 2> hud_eye_vp_{};          // eye projection * eye view (no model)
-    static std::vector<Gauge> default_gauges() {
+    static std::vector<Gauge> default_gauges_base() {
         // name, picture rectangle (x0 y0 x1 y1 of 960 x 672), yaw, pitch, scale, on
         return {
             {"compass", 14, 16, 246, 236, 0.0f, -30.0f, 1.0f, true, tile_owner() ? 14.0f : 0.0f, 0.0f, tile_owner() ? 34.0f : 0.0f, tile_owner() ? 70.0f : 0.0f},      // radar / compass disc: low centre
@@ -2947,6 +2957,16 @@ private:
             Gauge{"points", 14, 236, 246, 302, 0.0f, -38.2f, 1.0f, acro_tile()},
             Gauge{"thrbar", 104, 510, 146, 650, -42.2f, -18.9f, 1.0f, acro_tile()},
         };
+    }
+    // HUD2 (SKYO_VR_HUD_MISSION): the tiles after thrbar (indices kGaugeMission.. in vr_mesh.h); a tile is drawn only in the fields that have prims for it. Rectangles in the 960 x 672 picture.
+    static std::vector<Gauge> default_gauges() {
+        std::vector<Gauge> g = default_gauges_base();
+        if (hud_mission()) {
+            g.push_back(Gauge{"mission", 300, 36, 564, 108, 0.0f, 21.0f, 1.2f, true});         // TIME LIMIT + countdown, AUTO PILOT! / REFUELING!, the weight icons: top centre, above the line of sight
+            g.push_back(Gauge{"checkpoint", 30, 556, 930, 640, 0.0f, -22.0f, 1.0f, true});    // "Checkpoint! n/ m": the whole line (the strips sweep out to x 30..930), clear of the points counter and the message box
+            g.push_back(Gauge{"other", 0, 0, 960, 672, 0.0f, 0.0f, 1.0f, true});              // whatever no other tile owns, where the game drew it, straight ahead
+        }
+        return g;
     }
     static std::string lower(std::string t) { for (char &c : t) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c))); return t; }
     static std::string trim(const std::string &t) {
@@ -3104,6 +3124,12 @@ private:
             if (dash_now_ && dash_tile(gauges_[i].name)) continue;   // B10: this tile is on the dashboard now
             if (!std::strcmp(gauges_[i].name, "thrbar") && thrbar_fp_hidden()) continue;   // B20: the bar beside the throttle is hidden in first person (SKYO_VR_THRBAR_FP=1 = shown there too)
             Gauge gm = gauges_[i];
+            if (new_tile(gm.name) && !((mesh_->owner_mask >> i) & 1u)) continue;   // HUD2: the mission / checkpoint / catch-all tile draws nothing when the game draws nothing for it
+            if (new_tile(gm.name)) {
+                static unsigned shown_logged = 0;
+                const unsigned bit = 1u << (gm.name[0] == 'm' ? 0 : gm.name[0] == 'c' ? 1 : 2);
+                if (!(shown_logged & bit)) { shown_logged |= bit; std::fprintf(stderr, "[skyo-hud] TILE '%s' SHOWN for the first time at field %llu (picture rect %.0f,%.0f-%.0f,%.0f, yaw %+.1f pitch %+.1f scale %.2f); drawn only in fields that have prims for it (SKYO_VR_HUD_MISSION=0 = no such tile)\n", gm.name, static_cast<unsigned long long>(mesh_->field), gm.x0, gm.y0, gm.x1, gm.y1, gm.yaw, gm.pitch, gm.scale); }
+            }
             if (!std::strcmp(gm.name, "points") || !std::strcmp(gm.name, "thrbar")) {
                 static unsigned acro_logged = 0;
                 const unsigned bit = gm.name[0] == 'p' ? 1u : 2u;
@@ -3442,6 +3468,7 @@ private:
 
     void read_hud_cfg() {
         hud_.on = hud_enabled();
+        kPanelW = 1280u * static_cast<std::uint32_t>(hud_panel_scale()), kPanelH = 896u * static_cast<std::uint32_t>(hud_panel_scale());
         if (const char *v = env("SKYO_VR_HUD_TARGET")) hud_.quad = std::strcmp(v, "eyes") != 0;
         hud_.dist = static_cast<float>(env_num("SKYO_VR_HUD_DIST", 1.8));
         hud_.size = static_cast<float>(env_num("SKYO_VR_HUD_SIZE", 1.8));
@@ -3459,20 +3486,28 @@ private:
             return;
         }
         const std::size_t n = std::min<std::size_t>(gauges_.size(), static_cast<std::size_t>(kMaxGauges));
-        tile_img_.assign(n, VK_NULL_HANDLE), tile_mem_.assign(n, VK_NULL_HANDLE), tile_view_.assign(n, VK_NULL_HANDLE), tile_fb_.assign(n, VK_NULL_HANDLE), tile_set_.assign(n, VK_NULL_HANDLE);
+        tile_img_.assign(n, VK_NULL_HANDLE), tile_mem_.assign(n, VK_NULL_HANDLE), tile_view_.assign(n, VK_NULL_HANDLE), tile_sview_.assign(n, VK_NULL_HANDLE), tile_fb_.assign(n, VK_NULL_HANDLE), tile_set_.assign(n, VK_NULL_HANDLE);
+        tile_mips_ = 1;
+        if (hud_panel_scale() > 1 && env_num("SKYO_VR_HUD_PANEL_MIPS", 1.0) != 0.0) { std::uint32_t m = 1; while ((std::max(kPanelW, kPanelH) >> m) > 0) ++m; tile_mips_ = m; }   // HUD2: the tile pictures are minified in the eyes: a mip chain (made after each tile's pass) keeps them calm
         for (std::size_t i = 0; i < n; ++i) {
-            make_image(kPanelW, kPanelH, VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT, tile_img_[i], tile_mem_[i], tile_view_[i]);
+            make_image(kPanelW, kPanelH, VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | (tile_mips_ > 1 ? VK_IMAGE_USAGE_TRANSFER_DST_BIT : 0u), VK_IMAGE_ASPECT_COLOR_BIT, tile_img_[i], tile_mem_[i], tile_view_[i], tile_mips_);
+            tile_sview_[i] = tile_view_[i];
+            if (tile_mips_ > 1) {
+                VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+                vi.image = tile_img_[i], vi.viewType = VK_IMAGE_VIEW_TYPE_2D, vi.format = VK_FORMAT_R8G8B8A8_UNORM, vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, tile_mips_, 0, 1};
+                vk_check(vkCreateImageView(dev_, &vi, nullptr, &tile_sview_[i]), "vkCreateImageView(tile mips)");
+            }
             const VkImageView at[2] = {tile_view_[i], panel_depth_view_};
             VkFramebufferCreateInfo fi{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
             fi.renderPass = panel_rp_, fi.attachmentCount = 2, fi.pAttachments = at, fi.width = kPanelW, fi.height = kPanelH, fi.layers = 1;
             vk_check(vkCreateFramebuffer(dev_, &fi, nullptr, &tile_fb_[i]), "vkCreateFramebuffer(tile)");
             tile_set_[i] = alloc_tex_set();
-            VkDescriptorImageInfo di{VK_NULL_HANDLE, tile_view_[i], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            VkDescriptorImageInfo di{VK_NULL_HANDLE, tile_sview_[i], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
             VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
             w.dstSet = tile_set_[i], w.descriptorCount = 1, w.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, w.pImageInfo = &di;
             vkUpdateDescriptorSets(dev_, 1, &w, 0, nullptr);
         }
-        std::fprintf(stderr, "[skyo-vr] TILE_OWNER: ON: %zu tile pictures of %ux%u (SKYO_VR_TILE_OWNER=0 = the shared panel picture as before B22)\n", n, kPanelW, kPanelH);
+        std::fprintf(stderr, "[skyo-vr] TILE_OWNER: ON: %zu tile pictures of %ux%u, %u mip level(s) (SKYO_VR_TILE_OWNER=0 = the shared panel picture as before B22; SKYO_VR_HUD_PANEL_MIPS=0 = no mips)\n", n, kPanelW, kPanelH, tile_mips_);
     }
     void create_hud() {
         read_hud_cfg();
@@ -3532,6 +3567,7 @@ private:
             for (Vertex &v : ov) v.rgba = 0xFFFFFFFFu, v.fog = 1.0f;
             std::memcpy(ov_ptr_, ov, sizeof ov);
         }
+        std::fprintf(stderr, "[skyo-hud] HUD2: SKYO_VR_HUD_CLIP %s | SKYO_VR_HUD_MISSION %s (tiles 'mission', 'checkpoint', 'other', the trick-letter group) | SKYO_VR_HUD_PANEL_SCALE %d = panel image and tile pictures %ux%u (1 = 1280x896)\n", hud_clip() ? "ON (prims cut at the game's GS scissor)" : "off", hud_mission() ? "ON" : "off", hud_panel_scale(), kPanelW, kPanelH);
         create_sphere();
         create_tile_images();
         if (offscreen_) make_buffer(static_cast<VkDeviceSize>(kPanelW) * kPanelH * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, panel_rb_, panel_rb_mem_, reinterpret_cast<void **>(&panel_rb_ptr_));
@@ -3636,10 +3672,51 @@ private:
         }
     }
 
+    // HUD2: the mip chain of a tile picture (level 0 was just drawn by the render pass and is SHADER_READ_ONLY); a linear blit chain, then every level SHADER_READ_ONLY again
+    void make_tile_mips(std::size_t i) {
+        const std::uint32_t n = tile_mips_;
+        auto bar = [&](std::uint32_t base, std::uint32_t cnt, VkImageLayout from, VkImageLayout to, VkAccessFlags sa, VkAccessFlags da) {
+            VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+            b.oldLayout = from, b.newLayout = to, b.srcAccessMask = sa, b.dstAccessMask = da, b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            b.image = tile_img_[i], b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, base, cnt, 0, 1};
+            vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+        };
+        bar(0, 1, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+        bar(1, n - 1, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+        std::int32_t w = static_cast<std::int32_t>(kPanelW), h = static_cast<std::int32_t>(kPanelH);
+        for (std::uint32_t l = 1; l < n; ++l) {
+            const std::int32_t nw = std::max(1, w / 2), nh = std::max(1, h / 2);
+            VkImageBlit bl{};
+            bl.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, l - 1, 0, 1}, bl.srcOffsets[1] = {w, h, 1};
+            bl.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, l, 0, 1}, bl.dstOffsets[1] = {nw, nh, 1};
+            vkCmdBlitImage(cmd_, tile_img_[i], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, tile_img_[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl, VK_FILTER_LINEAR);
+            if (l + 1 < n) bar(l, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+            w = nw, h = nh;
+        }
+        bar(0, n - 1, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT);
+        bar(n - 1, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+    }
+    // HUD2 (SKYO_VR_HUD_CLIP): one panel draw, cut at the GS scissor of its prims (Draw::sc, field px; the whole field when the switch is off), inside `base` (the pass's own clip, e.g. the banner's tile rectangle)
+    void panel_draw(const Draw &d, PushConstants &pc, std::uint32_t &cur_pipe, std::uint32_t &cur_smp, VkDescriptorSet &cur_set, VkRect2D &cur_sc, const VkRect2D &base) {
+        VkRect2D r = base;
+        if (d.sc[0] != 0 || d.sc[1] != 0 || d.sc[2] != 640 || d.sc[3] != 224) {
+            const std::int32_t sx = static_cast<std::int32_t>(kPanelW / 640u), sy = static_cast<std::int32_t>(kPanelH / 224u);
+            const std::int32_t x0 = std::max<std::int32_t>(base.offset.x, d.sc[0] * sx), y0 = std::max<std::int32_t>(base.offset.y, d.sc[1] * sy);
+            const std::int32_t x1 = std::min<std::int32_t>(base.offset.x + static_cast<std::int32_t>(base.extent.width), d.sc[2] * sx), y1 = std::min<std::int32_t>(base.offset.y + static_cast<std::int32_t>(base.extent.height), d.sc[3] * sy);
+            r.offset = {x0, y0};
+            r.extent = {static_cast<std::uint32_t>(std::max<std::int32_t>(0, x1 - x0)), static_cast<std::uint32_t>(std::max<std::int32_t>(0, y1 - y0))};
+        }
+        if (std::memcmp(&r, &cur_sc, sizeof r) != 0) { vkCmdSetScissor(cmd_, 0, 1, &r); cur_sc = r; }
+        push_draw(d.key, 1u << 8, pc, cur_pipe, cur_smp, cur_set, true);
+        vkCmdDraw(cmd_, d.count, 1, d.first, 0);
+    }
+    static bool new_tile(const char *n) { return !std::strcmp(n, "mission") || !std::strcmp(n, "checkpoint") || !std::strcmp(n, "other"); }
+
     // The panel: the HUD prims (or the whole flat picture) into the panel image; with `dump` the image is copied to the read-back buffer.
     void record_panel(bool dump) {
         if (!hud_.on || !mesh_ || !mesh_->hud) return;
         const auto t0 = Clock::now();
+        if (panel_qp_) { vkCmdResetQueryPool(cmd_, panel_qp_, 0, 2); vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, panel_qp_, 0); }
         VkClearValue cv[2] = {};
         cv[0].color = {{0.0f, 0.0f, 0.0f, 0.0f}};
         cv[1].depthStencil = {0.0f, 0};
@@ -3658,14 +3735,9 @@ private:
                 pc.q[0] = 0.0f, pc.q[2] = 1.0f;   // gamma-space output, panel vertex mode
                 std::uint32_t cur_pipe = ~0u, cur_smp = ~0u;
                 VkDescriptorSet cur_set = VK_NULL_HANDLE;
-                for (const Draw &d : mesh_->panel) {
-                    push_draw(d.key, 1u << 8, pc, cur_pipe, cur_smp, cur_set, true);
-                    vkCmdDraw(cmd_, d.count, 1, d.first, 0);
-                }
-                for (const Draw &d : mesh_->popup) {   // B18: the pop-up prims (kept apart from the gauge prims; they lie in no gauge tile), into the panel image like the rest
-                    push_draw(d.key, 1u << 8, pc, cur_pipe, cur_smp, cur_set, true);
-                    vkCmdDraw(cmd_, d.count, 1, d.first, 0);
-                }
+                VkRect2D cur_sc = sc;
+                for (const Draw &d : mesh_->panel) panel_draw(d, pc, cur_pipe, cur_smp, cur_set, cur_sc, sc);
+                for (const Draw &d : mesh_->popup) panel_draw(d, pc, cur_pipe, cur_smp, cur_set, cur_sc, sc);   // B18: the pop-up prims (kept apart from the gauge prims; they lie in no gauge tile), into the panel image like the rest
                 if (!mesh_->banner.empty()) {   // B16: the level-start banner: on the sphere layout only inside the warning tile's rectangle (so its wipe does not show in the other tiles); the flat panel shows it whole
                     VkRect2D bs = sc;
                     if (sphere_layout_ && !fullscreen_now())   // (B17: the flat full-screen layer shows the banner strips whole too)
@@ -3675,16 +3747,15 @@ private:
                                 bs.extent = {static_cast<std::uint32_t>((g.x1 - g.x0) * kPanelW / 960.0f), static_cast<std::uint32_t>((g.y1 - g.y0) * kPanelH / 672.0f)};
                             }
                     vkCmdSetScissor(cmd_, 0, 1, &bs);
-                    for (const Draw &d : mesh_->banner) {
-                        push_draw(d.key, 1u << 8, pc, cur_pipe, cur_smp, cur_set, true);
-                        vkCmdDraw(cmd_, d.count, 1, d.first, 0);
-                    }
+                    cur_sc = bs;
+                    for (const Draw &d : mesh_->banner) panel_draw(d, pc, cur_pipe, cur_smp, cur_set, cur_sc, bs);
                     vkCmdSetScissor(cmd_, 0, 1, &sc);
                     static bool once = false;
                     if (!once) { once = true; std::fprintf(stderr, "[skyo-vr] BANNER_TILE: field %llu: %u banner prims (%zu draws) kept apart from the gauge prims; %s (SKYO_VR_BANNER_TILE=0 = as before B16)\n", static_cast<unsigned long long>(mesh_->field), mesh_->st.banner_prims, mesh_->banner.size(), sphere_layout_ ? "drawn clipped to the warning tile rectangle" : "drawn whole on the flat panel"); }
                 }
             }
             {
+                vkCmdSetScissor(cmd_, 0, 1, &sc);   // HUD2: the panel draws above may have left a smaller scissor set
                 PushConstants pc{};
                 pc.q[0] = 0.0f, pc.q[2] = 2.0f;
                 std::uint32_t cur_pipe = ~0u, cur_smp = ~0u;
@@ -3702,6 +3773,7 @@ private:
             std::size_t pop_i = ~std::size_t(0), warn_i = ~std::size_t(0);
             for (std::size_t i = 0; i < gauges_.size(); ++i) { if (!std::strcmp(gauges_[i].name, "popup")) pop_i = i; if (!std::strcmp(gauges_[i].name, "warning")) warn_i = i; }
             for (std::size_t i = 0; i < tile_fb_.size(); ++i) {
+                if (i < gauges_.size() && new_tile(gauges_[i].name) && !((mesh_->owner_mask >> i) & 1u)) continue;   // HUD2: no prims for this new tile in this field: no pass (the tile is not drawn either)
                 bi.framebuffer = tile_fb_[i];
                 vkCmdBeginRenderPass(cmd_, &bi, VK_SUBPASS_CONTENTS_INLINE);
                 vkCmdSetViewport(cmd_, 0, 1, &vp);
@@ -3711,29 +3783,25 @@ private:
                 pc.q[0] = 0.0f, pc.q[2] = 1.0f;
                 std::uint32_t cur_pipe = ~0u, cur_smp = ~0u;
                 VkDescriptorSet cur_set = VK_NULL_HANDLE;
+                VkRect2D cur_sc = sc;
+                const bool nt = i < gauges_.size() && new_tile(gauges_[i].name);
                 for (const Draw &d : mesh_->panel)
-                    if (d.owner == i || d.owner == 254) {
-                        push_draw(d.key, 1u << 8, pc, cur_pipe, cur_smp, cur_set, true);
-                        vkCmdDraw(cmd_, d.count, 1, d.first, 0);
-                    }
+                    if (d.owner == i || (d.owner == 254 && !(nt && d.key.color_write))) panel_draw(d, pc, cur_pipe, cur_smp, cur_set, cur_sc, sc);   // HUD2: a full-field colour prim stays out of the new tiles (it would be a floating rectangle)
                 if (i == pop_i)
-                    for (const Draw &d : mesh_->popup) {
-                        push_draw(d.key, 1u << 8, pc, cur_pipe, cur_smp, cur_set, true);
-                        vkCmdDraw(cmd_, d.count, 1, d.first, 0);
-                    }
+                    for (const Draw &d : mesh_->popup) panel_draw(d, pc, cur_pipe, cur_smp, cur_set, cur_sc, sc);
                 if (i == warn_i)
-                    for (const Draw &d : mesh_->banner) {
-                        push_draw(d.key, 1u << 8, pc, cur_pipe, cur_smp, cur_set, true);
-                        vkCmdDraw(cmd_, d.count, 1, d.first, 0);
-                    }
+                    for (const Draw &d : mesh_->banner) panel_draw(d, pc, cur_pipe, cur_smp, cur_set, cur_sc, sc);
+                vkCmdSetScissor(cmd_, 0, 1, &sc);
                 pc = PushConstants{};
                 pc.q[0] = 0.0f, pc.q[2] = 2.0f;
                 cur_pipe = ~0u, cur_smp = ~0u, cur_set = VK_NULL_HANDLE;
-                for (const Draw &d : mesh_->fade) {
-                    push_draw(d.key, 1u << 9, pc, cur_pipe, cur_smp, cur_set, false);
-                    vkCmdDraw(cmd_, d.count, 1, d.first, 0);
-                }
+                if (!nt)   // HUD2: the game's fade is not laid over the new tiles (a catch-all tile as big as the picture would become a floating lit rectangle)
+                    for (const Draw &d : mesh_->fade) {
+                        push_draw(d.key, 1u << 9, pc, cur_pipe, cur_smp, cur_set, false);
+                        vkCmdDraw(cmd_, d.count, 1, d.first, 0);
+                    }
                 vkCmdEndRenderPass(cmd_);
+                if (tile_mips_ > 1) make_tile_mips(i);
             }
             tiles_valid_ = true;
             static unsigned logged = 0;
@@ -3744,6 +3812,7 @@ private:
                              static_cast<unsigned long long>(mesh_->field), mesh_->st.owned_prims, mesh_->st.owner_split, tile_fb_.size());
             }
         }
+        if (panel_qp_) { vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, panel_qp_, 1); panel_ts_pending_ = true; }
         if (dump && panel_rb_) {
             VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
             b.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, b.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, b.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
@@ -3812,12 +3881,13 @@ private:
         if (!hud_.on) return;
         const std::uint64_t n = panels_this_second_;
         if (mesh_)
-            std::fprintf(stderr, "[skyo-vr]   hud: field %llu is %s%s | panel: %u prims in %zu draws (not drawn: unsupported type %u, Z-only %u, other FRAME %u, never %u; full-screen add/sub sprites %u -> fade add %.2f %.2f %.2f sub %.2f %.2f %.2f) | panel renders this second %llu (record %.2f ms mean, %.2f max)%s | target %s\n",
+            std::fprintf(stderr, "[skyo-vr]   hud: field %llu is %s%s | panel: %u prims in %zu draws (not drawn: unsupported type %u, Z-only %u, other FRAME %u, never %u; full-screen add/sub sprites %u -> fade add %.2f %.2f %.2f sub %.2f %.2f %.2f) | panel renders this second %llu (record %.2f ms mean, %.2f max; GPU %.3f ms mean %.3f max, %ux%u image)%s | target %s\n",
                          static_cast<unsigned long long>(mesh_->field), mesh_->flight ? "FLIGHT" : "NOT flight (flat picture)", mesh_->flight_known ? "" : " (class unknown: counted as flight)", mesh_->st.hud_prims, mesh_->panel.size(),
                          mesh_->st.hud_unsupported, mesh_->st.hud_zonly, mesh_->st.hud_other_fb, mesh_->st.hud_never, mesh_->st.hud_fade_sprites, mesh_->fade_add[0], mesh_->fade_add[1], mesh_->fade_add[2], mesh_->fade_sub[0], mesh_->fade_sub[1],
-                         mesh_->fade_sub[2], static_cast<unsigned long long>(n), panel_ms_.mean(), panel_ms_.max(), stale_ ? " (stale: panel hidden)" : "", hud_.quad ? (offscreen_ ? "quad (not drawn offscreen)" : "quad layer") : "eyes");
+                         mesh_->fade_sub[2], static_cast<unsigned long long>(n), panel_ms_.mean(), panel_ms_.max(), panel_gpu_ms_.mean(), panel_gpu_ms_.max(), kPanelW, kPanelH, stale_ ? " (stale: panel hidden)" : "", hud_.quad ? (offscreen_ ? "quad (not drawn offscreen)" : "quad layer") : "eyes");
         panels_this_second_ = 0;
         panel_ms_.clear();
+        panel_gpu_ms_.clear();
     }
 
     void write_panel_ppm(std::uint64_t field) {
