@@ -4115,7 +4115,7 @@ private:
                 if (XR_FAILED(xrLocateViews(session_, &li, &vs, 2, &cnt, views.data()))) fail("xrLocateViews");
                 locate_ms_.add(ms_between(t_l0, Clock::now()));
                 const bool pose_ok = (vs.viewStateFlags & XR_VIEW_STATE_POSITION_VALID_BIT) && (vs.viewStateFlags & XR_VIEW_STATE_ORIENTATION_VALID_BIT);
-                const bool f9 = (GetAsyncKeyState(VK_F9) & 0x8000) != 0;
+                const bool f9 = (GetAsyncKeyState(VK_F9) & 0x8000) != 0 && !(GetAsyncKeyState(VK_SHIFT) & 0x8000);   // Shift+F9 = the runtime's problem report (host\window.cpp)
                 if (f9 && !f9_down_) recenter_now_ = true;
                 f9_down_ = f9;
                 if (pose_ok && (recenter_now_ || (recenter_at_ != Clock::time_point{} && Clock::now() >= recenter_at_))) {

@@ -1,0 +1,39 @@
+--- a/host/window.cpp
++++ b/host/window.cpp
+@@ -134,6 +134,18 @@
+     ps2::set_video_options(static_cast<std::uint32_t>(g_look) | (static_cast<std::uint32_t>(g_overscan) << 8));
+ }
+ 
++// Sky Odyssey VR: F9 is the headset's recentre key there (src\vr\vr_render.cpp), so a plain F9 must not also write a problem report (it stops the game for half a second and beeps): Shift+F9 does.
++// In the flat game, and with SKYO_F9_REPORT=1, F9 writes the report as before.
++bool f9_writes_report(const SDL_Event &e) {
++    static const bool recentres = [] {
++        const auto on = [](const char *name) { const char *v = std::getenv(name); return v && *v && std::string(v) != "0"; };
++        return on("SKYO_VR") && !on("SKYO_FLAT") && !on("SKYO_F9_REPORT");
++    }();
++    if (!recentres || (e.key.keysym.mod & KMOD_SHIFT)) return true;
++    std::fprintf(stderr, "[keys] F9: recentre only, no report (Shift+F9 writes one)\n");
++    return false;
++}
++
+ // The title shows the speed; for a few seconds after F5, F8 or F9 a message is put in front of it.
+ std::string g_speed_title = "ps2-native-recomp";
+ std::string g_game_title;  // optional PS2_WINDOW_TITLE, supplied by the launcher
+@@ -1593,7 +1605,7 @@
+         case SDL_SCANCODE_F5: if (!e.key.repeat) menu_command(Command::save, 1); break;
+         case SDL_SCANCODE_F8: if (!e.key.repeat) menu_command(Command::load, 1); break;
+         case SDL_SCANCODE_F9:
+-            if (!e.key.repeat) {
++            if (!e.key.repeat && f9_writes_report(e)) {
+                 close_menu("F9");
+                 ps2::quick_request(ps2::QuickKey::report);
+             }
+@@ -1717,7 +1729,7 @@
+             if (e.key.keysym.scancode == SDL_SCANCODE_F2) cycle_look();
+             if (e.key.keysym.scancode == SDL_SCANCODE_F5) ps2::quick_request(ps2::QuickKey::save);
+             else if (e.key.keysym.scancode == SDL_SCANCODE_F8) ps2::quick_request(ps2::QuickKey::load);
+-            else if (e.key.keysym.scancode == SDL_SCANCODE_F9) ps2::quick_request(ps2::QuickKey::report);
++            else if (e.key.keysym.scancode == SDL_SCANCODE_F9 && f9_writes_report(e)) ps2::quick_request(ps2::QuickKey::report);
+         }
+         if (e.type == SDL_WINDOWEVENT && e.window.event == SDL_WINDOWEVENT_SIZE_CHANGED && g_gpu_present) {
+             int w = 0, h = 0;
