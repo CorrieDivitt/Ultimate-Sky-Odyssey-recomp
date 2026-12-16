@@ -17,6 +17,8 @@
 #include <string>
 #include <vector>
 
+#include "vr_next.h"
+
 namespace skyovr {
 namespace flat {
 
@@ -44,7 +46,8 @@ struct Settings {
     bool vsync = true;            // SKYO_FLAT_VSYNC: 1 = FIFO (tied to the screen's refresh), 0 = mailbox / immediate (unlocked, optionally limited)
     double limit_hz = 0.0;        // SKYO_FLAT_LIMIT: frame limiter in Hz when vsync is 0 (0 = none)
     double hud_scale = 1.0;       // SKYO_FLAT_HUD_SCALE: HUD size relative to the window height (1 = as the original fills a 4:3 screen's height)
-    double hud_safe = 16.0 / 9.0; // SKYO_FLAT_HUD_SAFE: the widest picture the gauges may spread over ("16:9", "21:9", 0 = the window's edges)
+    bool hud_edge = SKYO_FLAT4_BUILD_ON;   // SKYO_FLAT_HUD_EDGE (skyo_flat4: 1): the side gauges go to the window's edges at any shape (SKYO_FLAT_HUD_SAFE default 0), groups by tile name, the pop-up's group latched; 0 = the skyo_flat3 placement
+    double hud_safe = 16.0 / 9.0; // SKYO_FLAT_HUD_SAFE: the widest picture the gauges may spread over ("16:9", "21:9", 0 = the window's edges); default 16:9, or 0 with hud_edge
     double cull_margin_deg = 10.0; // SKYO_FLAT_CULL_MARGIN: extra angle (each side) the game's own culling is widened by beyond the view (kept under the GS range cap: half angle + margin <= 76 deg)
     bool validate = false;        // SKYO_FLAT_VALIDATE=1: Vulkan validation layer on (errors counted and printed)
     int enter_n = 6, leave_n = 4; // SKYO_FLAT_ENTER / SKYO_FLAT_LEAVE: consecutive flight / non-flight fields before the hand-over (a 3-field flicker of the flight flag is ignored)
@@ -69,7 +72,8 @@ struct Settings {
             x.vsync = envb("SKYO_FLAT_VSYNC", true);
             x.limit_hz = std::max(0.0, envd("SKYO_FLAT_LIMIT", 0.0));
             x.hud_scale = std::clamp(envd("SKYO_FLAT_HUD_SCALE", 1.0), 0.2, 2.0);
-            x.hud_safe = env_aspect("SKYO_FLAT_HUD_SAFE", 16.0 / 9.0);
+            x.hud_edge = envb("SKYO_FLAT_HUD_EDGE", SKYO_FLAT4_BUILD_ON);
+            x.hud_safe = env_aspect("SKYO_FLAT_HUD_SAFE", x.hud_edge ? 0.0 : 16.0 / 9.0);
             x.cull_margin_deg = std::clamp(envd("SKYO_FLAT_CULL_MARGIN", 10.0), 0.0, 40.0);
             x.validate = envb("SKYO_FLAT_VALIDATE", false);
             x.enter_n = std::clamp((int)envd("SKYO_FLAT_ENTER", 6), 1, 60), x.leave_n = std::clamp((int)envd("SKYO_FLAT_LEAVE", 4), 1, 60);
@@ -86,6 +90,48 @@ struct Settings {
 // vertical half angle is atan(112 / fy) = 27.9 deg (55.8 total). The flat view keeps it and adds to the sides: half width = half height x window aspect.
 inline double view_half_tan_v(double fy, double fov_mult) { return (fy > 1.0 ? 112.0 / fy : 112.0 / 211.5) * fov_mult; }
 inline double view_half_tan_h(double fy, double fov_mult, double aspect) { return view_half_tan_v(fy, fov_mult) * aspect; }
+
+// ---- the right-stick camera in flat mode (skyo_flat4; docs\FLAT_MODE.md). Settings only: the maths and the state are in vr_bridge.cpp.
+//   SKYO_FLAT_STICK: unset / 1 = the flat mapping, 0 = off, vr = exactly the VR mapping (left / right = camera height, up / down = distance, first person: forward and up trims).
+//   Flat mapping: outside views: stick left / right = orbit round the aircraft, up / down = camera up / down round it, L3 held + up / down = distance. First person: the stick looks around (limited), back to straight ahead when released.
+//   R3 = back to the game's own view at once. Only in the skyo_flat4 build with SKYO_FLAT=1; every other build has mode 0 (the VR rig as it is, off by SKYO_VR_STICK_CAM=0 in flat).
+struct StickCfg {
+    int mode = 0;                       // 0 = not this feature, 1 = flat mapping, 2 = the VR mapping (SKYO_FLAT_STICK=vr); the feature is OFF when SKYO_FLAT_STICK=0 (mode 0 and SKYO_VR_STICK_CAM=0)
+    bool off = false;                   // SKYO_FLAT_STICK=0
+    bool inv_x = false, inv_y = false;  // SKYO_FLAT_STICK_INVERT_X / _Y
+    double speed = 1.0;                 // SKYO_FLAT_STICK_SPEED: multiplies the three rates below and the first-person return
+    double orbit_deg_s = 100.0;         // SKYO_FLAT_STICK_ORBIT_DEG_S: orbit at full deflection
+    double elev_deg_s = 55.0;           // SKYO_FLAT_STICK_ELEV_DEG_S: camera up / down round the aircraft at full deflection
+    double elev_max_deg = 75.0;         // SKYO_FLAT_STICK_ELEV_MAX: the camera's angle above / below the aircraft stays within this (never straight up or down)
+    double dist_rate = 0.8;             // SKYO_FLAT_STICK_DIST_RATE: e-folds per second of the distance at full deflection (L3 + stick up / down)
+    double dist_min = 0.4, dist_max = 4.0;   // SKYO_FLAT_STICK_DIST_MIN / _MAX: the distance factor against the game's own
+    double look_yaw_deg = 110.0, look_pitch_deg = 65.0;   // SKYO_FLAT_STICK_LOOK_YAW / _LOOK_PITCH: first person, the angle at full deflection (the limit)
+    double look_tau = 0.10;             // SKYO_FLAT_STICK_LOOK_TAU: seconds the look angle takes to follow the stick (and to come back when released)
+    double look_rate_deg_s = 360.0;     // SKYO_FLAT_STICK_LOOK_RATE: the look angle never turns faster than this (6 degrees per field; the smooth motion takes 10 degrees per field for a cut)
+    double dz = 0.15, curve = 1.6, tau = 0.05;   // SKYO_FLAT_STICK_DEADZONE; SKYO_FLAT_STICK_CURVE (the stick's travel is raised to this power: gentle near the middle); SKYO_FLAT_STICK_SMOOTH (seconds of low-pass: keys and the HOTAS hat are full deflection, this makes them ramp)
+    static const StickCfg &get() {
+        static const StickCfg c = [] {
+            StickCfg x;
+            const char *f = envs("SKYO_FLAT"), *s = envs("SKYO_FLAT_STICK");
+            const bool flat = f && !(f[0] == '0' && !f[1]);
+            if (!flat || !SKYO_FLAT4_BUILD_ON) return x;
+            if (s && (!std::strcmp(s, "0") || !std::strcmp(s, "off"))) { x.off = true; return x; }
+            x.mode = s && !std::strcmp(s, "vr") ? 2 : 1;
+            x.inv_x = envb("SKYO_FLAT_STICK_INVERT_X", false), x.inv_y = envb("SKYO_FLAT_STICK_INVERT_Y", false);
+            x.speed = std::clamp(envd("SKYO_FLAT_STICK_SPEED", 1.0), 0.1, 5.0);
+            x.orbit_deg_s = std::clamp(envd("SKYO_FLAT_STICK_ORBIT_DEG_S", x.orbit_deg_s), 5.0, 720.0);
+            x.elev_deg_s = std::clamp(envd("SKYO_FLAT_STICK_ELEV_DEG_S", x.elev_deg_s), 5.0, 360.0);
+            x.elev_max_deg = std::clamp(envd("SKYO_FLAT_STICK_ELEV_MAX", x.elev_max_deg), 10.0, 88.0);
+            x.dist_rate = std::clamp(envd("SKYO_FLAT_STICK_DIST_RATE", x.dist_rate), 0.05, 5.0);
+            x.dist_min = std::clamp(envd("SKYO_FLAT_STICK_DIST_MIN", x.dist_min), 0.1, 1.0), x.dist_max = std::clamp(envd("SKYO_FLAT_STICK_DIST_MAX", x.dist_max), 1.0, 20.0);
+            x.look_yaw_deg = std::clamp(envd("SKYO_FLAT_STICK_LOOK_YAW", x.look_yaw_deg), 10.0, 170.0), x.look_pitch_deg = std::clamp(envd("SKYO_FLAT_STICK_LOOK_PITCH", x.look_pitch_deg), 10.0, 85.0);
+            x.look_tau = std::clamp(envd("SKYO_FLAT_STICK_LOOK_TAU", x.look_tau), 0.01, 2.0), x.look_rate_deg_s = std::clamp(envd("SKYO_FLAT_STICK_LOOK_RATE", x.look_rate_deg_s), 30.0, 540.0);
+            x.dz = std::clamp(envd("SKYO_FLAT_STICK_DEADZONE", x.dz), 0.0, 0.6), x.curve = std::clamp(envd("SKYO_FLAT_STICK_CURVE", x.curve), 1.0, 4.0), x.tau = std::clamp(envd("SKYO_FLAT_STICK_SMOOTH", x.tau), 0.0, 1.0);
+            return x;
+        }();
+        return c;
+    }
+};
 
 struct Rect { int x = 0, y = 0, w = 0, h = 0; };
 // the largest rectangle of the given aspect (w / h) centred in a W x H window
@@ -104,15 +150,26 @@ inline int tile_group(double x0, double x1) {
     const double c = 0.5 * (x0 + x1);
     return c < 960.0 / 3.0 ? -1 : c > 960.0 * 2.0 / 3.0 ? 1 : 0;
 }
+// skyo_flat4: the group of a tile by its NAME, so that everything that belongs together moves as one (the rectangle's centre said "third" and a tile that crossed a third's border would have been torn from its mates):
+// left = compass + points counter + throttle icon/bar + its side bar; right = clock + aircraft ball + ALT tape + speed dial; the centre items (messages, warnings, mission readouts, checkpoint line, the catch-all) stay on the 4:3 box.
+// -2 = not a fixed tile (the pop-up: decided by its bounding box when it appears, see record_flat_hud). Names not in the list: by the rectangle.
+inline int tile_group_named(const char *name, double x0, double x1) {
+    static const char *const L[] = {"compass", "points", "throttle", "thrbar"}, *const R[] = {"clock", "icon", "altitude", "speed"}, *const C[] = {"messages", "warning", "mission", "checkpoint", "other"};
+    for (const char *n : L) if (!std::strcmp(name, n)) return -1;
+    for (const char *n : R) if (!std::strcmp(name, n)) return 1;
+    for (const char *n : C) if (!std::strcmp(name, n)) return 0;
+    if (!std::strcmp(name, "popup")) return -2;
+    return tile_group(x0, x1);
+}
 struct TilePlace { double cx = 0, cy = 0, w = 0, h = 0; };   // centre and size in window pixels, y down
 // Hw x Hh = the 4:3 box the HUD picture fills (height = window height x hud_scale, shrunk to fit a narrow window). The left group slides to the left edge of the
 // safe width, the right group to the right edge; the centre group stays. extra = margins (picture px) around the rectangle: the tile grows, its original rectangle stays put.
-inline TilePlace place_tile(double x0, double y0, double x1, double y1, double ml, double mt, double mr, double mb, int W, int H, double hud_scale, double safe_aspect, bool pin = true) {
+inline TilePlace place_tile(double x0, double y0, double x1, double y1, double ml, double mt, double mr, double mb, int W, int H, double hud_scale, double safe_aspect, bool pin = true, int group = -9) {
     double Hh = H * hud_scale, Hw = Hh * 4.0 / 3.0;
     if (Hw > W) Hw = W, Hh = Hw * 3.0 / 4.0;
     const double left = 0.5 * (W - Hw), top = 0.5 * (H - Hh);
     const double safe_half = safe_aspect > 0.0 ? std::min(0.5 * W, 0.5 * safe_aspect * H) : 0.5 * W;
-    const int grp = pin ? tile_group(x0, x1) : 0;
+    const int grp = !pin ? 0 : group != -9 ? group : tile_group(x0, x1);   // group -9: by the rectangle (as before), else the caller's (-1 left, 0 centre, 1 right)
     double dx = 0.0;
     if (grp < 0) dx = std::min(0.0, -(safe_half - 0.5 * Hw));
     else if (grp > 0) dx = std::max(0.0, safe_half - 0.5 * Hw);

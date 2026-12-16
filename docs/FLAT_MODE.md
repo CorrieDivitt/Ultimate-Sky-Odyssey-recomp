@@ -119,3 +119,20 @@ Logs go to `build\flat_owner\<run>`. Lines to look for in `stderr.txt`: `[skyo-f
 
 ## skyo_flat3: smooth motion above 60 pictures a second, outside views included (2026-12-16)
 Game name `skyo_flat3` (flag `SKYO_FLAT3_BUILD`): skyo_flat2's defaults plus `SKYO_VR_SMOOTH=1`, `SKYO_VR_SMOOTH_OUTSIDE=1`, `SKYO_VR_SMOOTH_ADAPT=1`; `SKYO_FLAT_SMOOTH=0` turns the three off. F6 cycles the mode live, Shift + F6 toggles the outside views. First person uses the old method, the chase and other outside views move world and aircraft separately. Design, switches, numbers, limits and what was not checked: `SMOOTH_OUTSIDE.md`. The flat picture with the switches off equals skyo_flat2 (field-exact on the recording without rain); VR with `SKYO_FLAT` unset equals main at field 8400.
+
+## skyo_flat4 (2026-12-16): HUD at the window edges, right-stick camera, day/night clock
+
+Build: `$env:SKYO_FLAT_PNR="F:\Sky Odyssey\build\wt_flat_pnr"; $env:SKYO_FLAT_GAME="skyo_flat4"; $env:SKYO_FLAT_SEED="games/skyo_flat"; & "C:\Program Files\Git\bin\bash.exe" "F:\Sky Odyssey\build\wt_flat_ctl\tools\build_skyo_flat.sh"`
+Run: `powershell -ExecutionPolicy Bypass -File "F:\Sky Odyssey\build\wt_flat_ctl\tools\play_skyo_flat.ps1" flat04 -Build skyo_flat4`
+
+### HUD at the edges (`SKYO_FLAT_HUD_EDGE`, default 1 in flat4; 0 = skyo_flat3 placement)
+Left group (compass+points, throttle+bar) and right group (clock+icon+ALT+tape, speed) are pinned to the window edge with the margin the game has from its 4:3 picture edge; centre items (warnings, mission readouts, checkpoint, banners, trick text) stay on the 4:3 box. A pop-up (LOW ALT! + numbers) is placed as one group, chosen when it appears (log line `HUD pop-up appears ...`). `SKYO_FLAT_HUD_SAFE` still limits the width (`16:9`, `21:9`, a number; default 0 = window edge when HUD_EDGE=1).
+
+### Right-stick camera (`SKYO_FLAT_STICK`, default on; `0` off; `vr` = exactly the VR mapping)
+Outside views: left/right = orbit round the aircraft (the aircraft stays in the middle of the picture), up/down = camera up/down (limit 75 deg, game's ground clamp), L3 held + up/down = distance (x0.4..x4), R3 = back to the game's own view. The offset stays where left. First person: stick looks round (110 deg yaw, 65 deg pitch), returns to straight ahead when released, R3 = at once. HOTAS hat and keys I/J/K/L feed the same stick. Variables: `SKYO_FLAT_STICK_INVERT_X/_Y`, `_SPEED`, `_ORBIT_DEG_S`, `_ELEV_DEG_S`, `_ELEV_MAX`, `_DIST_RATE`, `_DIST_MIN/_MAX`, `_LOOK_YAW/_PITCH/_TAU/_RATE`, `_DEADZONE`, `_CURVE`, `_SMOOTH`. Test scripts: `SKYO_VR_STICK_TEST`, `SKYO_VR_STICK_TEST_R3`, `SKYO_VR_STICK_TEST_NOPAD=1` (ignore the recording's own stick).
+
+### Clock control (`SKYO_CLOCK_CTL`; on only in flat4 flat mode, off elsewhere)
+Page Up faster / Page Down slower (stop, 1x, 60x, 600x, 3600x), Insert = +1 hour eased over about 1 s, Delete = back to the mission's own time. Writes only the clock float 0x284324 once per flight field (never the rate or weather words). Nothing is written before the first key. A new mission or retry switches it off. Keys are read only while the flat window has focus. No on-screen text (flat renderer has no text path): log lines `[skyo-clock] ...` only. Test: `SKYO_CLOCK_TEST="field:pu|pd|ins|del,..."`.
+
+### Checks (hidden replays, `build\flat4\`, not in git)
+See the report of the builder; pictures in `build\flat4\pics\`.

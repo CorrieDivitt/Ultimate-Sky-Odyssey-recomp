@@ -47,6 +47,29 @@ int main() {
         CHECK(m.w > a.w && m.h > a.h && near(m.cx - m.w / 2 + 14 * hw / 960.0, a.cx - a.w / 2, 0.01));
         CHECK(tile_group(14, 246) == -1 && tile_group(570, 814) == 1 && tile_group(158, 720) == 0 && tile_group(0, 960) == 0);
     }
+    // skyo_flat4: the side gauges at the window's edges at any shape, with the margin of the 4:3 picture; the groups by name
+    {
+        struct T { const char *n; double x0, y0, x1, y1; int grp; };
+        const T tiles[] = {{"compass", 14, 16, 246, 236, -1}, {"points", 14, 236, 246, 302, -1}, {"throttle", 14, 402, 104, 656, -1}, {"thrbar", 104, 510, 146, 650, -1},
+                           {"clock", 570, 30, 814, 112, 1}, {"icon", 814, 36, 916, 136, 1}, {"altitude", 745, 134, 932, 414, 1}, {"speed", 752, 416, 936, 652, 1},
+                           {"messages", 158, 425, 720, 620, 0}, {"warning", 235, 170, 730, 310, 0}, {"mission", 300, 36, 564, 108, 0}, {"checkpoint", 30, 556, 930, 640, 0}, {"other", 0, 0, 960, 672, 0}};
+        const int shapes[][2] = {{1920, 1080}, {3440, 1440}, {3840, 1080}, {5120, 1440}};
+        for (const auto &s : shapes)
+            for (const T &t : tiles) {
+                CHECK(tile_group_named(t.n, t.x0, t.x1) == t.grp);
+                const double hw = s[1] * 4.0 / 3.0, sx = hw / 960.0;
+                TilePlace p = place_tile(t.x0, t.y0, t.x1, t.y1, 0, 0, 0, 0, s[0], s[1], 1.0, 0.0, true, t.grp);
+                if (t.grp < 0) CHECK(near(p.cx - p.w / 2, t.x0 * sx, 0.01));                 // the margin from the window's left edge = the picture's own margin
+                if (t.grp > 0) CHECK(near(s[0] - (p.cx + p.w / 2), (960 - t.x1) * sx, 0.01));   // and from the right edge
+                if (t.grp == 0) CHECK(near(p.cx - p.w / 2, 0.5 * (s[0] - hw) + t.x0 * sx, 0.01));   // centre items stay on the box
+            }
+        // a tile that crosses a third's border moves with its group (by name), not by its rectangle
+        CHECK(tile_group(250, 400) == 0 && tile_group_named("compass", 250, 400) == -1 && tile_group_named("popup", 0, 100) == -2 && tile_group_named("zzz", 14, 246) == -1);
+        // the old placement is unchanged when no group is given
+        CHECK(near(place_tile(14, 16, 246, 236, 0, 0, 0, 0, 3440, 1440, 1.0, 16.0 / 9.0).cx, place_tile(14, 16, 246, 236, 0, 0, 0, 0, 3440, 1440, 1.0, 16.0 / 9.0, true, -9).cx, 1e-9));
+        // the stick settings: not the feature outside the flat4 build / without SKYO_FLAT
+        CHECK(StickCfg::get().mode == 0 || SKYO_FLAT4_BUILD_ON);
+    }
     // skip history and picture check
     {
         SkipHist h;

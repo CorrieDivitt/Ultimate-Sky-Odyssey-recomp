@@ -23,8 +23,9 @@ export VULKAN_SDK="${VULKAN_SDK:-C:\\VulkanSDK\\1.4.363.1}"
 # compile-time flag of the skyo_flat2 build (docs/FLAT_MODE.md): src/vr/vr_build_flags.h (not in git) says SKYO_FLAT2_BUILD 1 for that game name, 0 for every other; rewritten only when its content changes
 FLAGS_H="$ROOT/src/vr/vr_build_flags.h"; WANT="#define SKYO_NEXT_BUILD 0
 #define SKYO_HUD2_BUILD 0
-#define SKYO_FLAT2_BUILD $([ "$GAME" = skyo_flat2 ] || [ "$GAME" = skyo_flat3 ] && echo 1 || echo 0)
-#define SKYO_FLAT3_BUILD $([ "$GAME" = skyo_flat3 ] && echo 1 || echo 0)"
+#define SKYO_FLAT2_BUILD $([ "$GAME" = skyo_flat2 ] || [ "$GAME" = skyo_flat3 ] || [ "$GAME" = skyo_flat4 ] && echo 1 || echo 0)
+#define SKYO_FLAT3_BUILD $([ "$GAME" = skyo_flat3 ] || [ "$GAME" = skyo_flat4 ] && echo 1 || echo 0)
+#define SKYO_FLAT4_BUILD $([ "$GAME" = skyo_flat4 ] && echo 1 || echo 0)"
 [ "$(cat "$FLAGS_H" 2>/dev/null)" = "$WANT" ] || printf '%s\n' "$WANT" > "$FLAGS_H"
 cd "$PNR"
 if [ ! -d games/$GAME/vu1 ]; then

@@ -344,6 +344,8 @@
         m[5] = -2.0f * h / H, m[13] = 2.0f * cy / H - 1.0f;
         m[14] = 0.5f, m[15] = 1.0f;
     }
+    int flat_pop_grp_ = 0;                  // skyo_flat4: the pop-up's group (-1 left, 0 centre, 1 right), set when it appears
+    Clock::time_point flat_pop_seen_{};     // the last present that drew the pop-up
     void record_flat_hud() {
         if (!panel_active()) return;
         const float W = static_cast<float>(eyes_[0].w), H = static_cast<float>(eyes_[0].h);
@@ -384,7 +386,21 @@
             }
             // the trick-letter group (HUD2) flies over the whole picture: it stays on the 4:3 box where the game drew it (no edge pinning, which would move the letters sideways)
             const bool pin = !(!std::strcmp(gm.name, "popup") && mesh_->trick_group);
-            const flat::TilePlace t = flat::place_tile(gm.x0, gm.y0, gm.x1, gm.y1, gm.ml, gm.mt, gm.mr, gm.mb, static_cast<int>(W), static_cast<int>(H), fset_.hud_scale, fset_.hud_safe, pin);
+            int grp = -9;   // by the rectangle (the skyo_flat3 rule)
+            if (fset_.hud_edge) {   // skyo_flat4: the group by the tile's name; the pop-up's group is decided when it appears (by its bounding box) and kept while it shows, so a growing or fading pop-up never jumps between the edge and the box
+                grp = flat::tile_group_named(gm.name, gm.x0, gm.x1);
+                if (grp == -2) {
+                    const auto now_t = Clock::now();
+                    if (ms_between(flat_pop_seen_, now_t) > 500.0) {
+                        flat_pop_grp_ = flat::tile_group(gm.x0, gm.x1);
+                        static unsigned pop_logged = 0;
+                        if (pop_logged++ < 60) std::fprintf(stderr, "[skyo-flat] HUD pop-up appears at field %llu (picture rect %.0f,%.0f-%.0f,%.0f): group %s for as long as it shows (SKYO_FLAT_HUD_EDGE=0 = by the rectangle)\n", static_cast<unsigned long long>(mesh_->field), gm.x0, gm.y0, gm.x1, gm.y1, mesh_->trick_group ? "none: trick letters fly over the whole picture and stay on the box" : flat_pop_grp_ < 0 ? "LEFT edge" : flat_pop_grp_ > 0 ? "RIGHT edge" : "CENTRE (box)");
+                    }
+                    flat_pop_seen_ = now_t;
+                    grp = flat_pop_grp_;
+                }
+            }
+            const flat::TilePlace t = flat::place_tile(gm.x0, gm.y0, gm.x1, gm.y1, gm.ml, gm.mt, gm.mr, gm.mb, static_cast<int>(W), static_cast<int>(H), fset_.hud_scale, fset_.hud_safe, pin, grp);
             flat_quad_vp(static_cast<float>(t.cx), static_cast<float>(t.cy), static_cast<float>(t.w), static_cast<float>(t.h), pc.vp);
             vkCmdPushConstants(cmd_, layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
             vkCmdDraw(cmd_, 6, 1, 9 + 6 * static_cast<std::uint32_t>(i), 0);
