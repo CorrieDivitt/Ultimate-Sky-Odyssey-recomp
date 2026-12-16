@@ -21,6 +21,8 @@ Short facts are fine: addresses, file layouts, what a function does, and the few
 3. Say what you tested and what you didn't: VR, flat screen, which mission, which graphics card.
 4. Changes to the recompiler go in as a patch file in `tools/pnr_patches`, not as a copy of its source.
 
+By sending a change you agree that it is released under the [MIT licence](LICENSE). Name the source and licence of any code you didn't write yourself, and add it to [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
 ## Writing down findings
 
 Findings live in `docs`. Keep what you saw apart from what you think. Many notes use these marks: **O** observed, **I** inferred, **G** guess.

@@ -43,6 +43,6 @@ Known faults and what comes next: [docs/STATUS.md](docs/STATUS.md).
 
 The port is built on [ps2-native-recomp](https://github.com/exoteric33/ps2-native-recomp) by Samir Nuri and exoteric33. All borrowed code and its licences: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
-Our own code has no licence yet.
+Our own code and notes are under the [MIT licence](LICENSE). It covers our work only, not the game, and not a program built from the game: that contains the game's own code, so don't share it.
 
 Sky Odyssey belongs to its copyright holders. This is an unofficial fan project with no connection to them.
