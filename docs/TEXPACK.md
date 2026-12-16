@@ -86,3 +86,54 @@ At flying height there is no difference at all by design (levels 2 and up are th
 ## 6. Not checked
 Anything in the renderer or headset (BC7 upload, load time, VRAM at run time with 933 MB, shimmer, anisotropy); lit and oblique views; plane skins, HUD, effects, sky (not in this pack); a V4 inference build that can be shipped (the builder needs the PyTorch venv);
 AMD / Intel GPUs; the pack's mip level 1 and the wrap decision of object textures were judged only by the numbers above; CPU-only build time (`--device cpu`, V4 about 2.4 h by the trial's estimate, SPAN about 4 min, `--model lanczos` seconds).
+
+## 7. HUD and menu pack (2026-12-16)
+Owner's choice: "option 3" of the HUD art sheet = 4xTextureDAT2 with the original's colours put back (`docs\HUD_UPSCALE.md`). Tools (own code): `hudsrc.py` (decodes the 146 textures of GAGE, SYSIME, PT_ED, MENU0, MENU1 `.AIM`, the same 146 as HUD_UPSCALE.md),
+`hud_upscale.py` (the method of the sheet: network on the bled colour, `tone()` colour fix, alpha apart + `edge()`; it reproduces the sheet's option 2 and 3 pixel for pixel, checked on 5 textures), `hud_pack.py` (builder), `hud_keys.py` (key check), `hud_sheets.py` (sheets, mock-up), `verify_pack.py --hud`.
+**Pack format: version 1 unchanged.** Differences in use only: model text `hud/<model>_h1`, builder version 101, `strength` 0, `land` / `obj` tables empty, the `aim` table holds the 146 sources in decode order (index = line in `<pack>.names.txt`, a plain text list of name, key, size), sizes need not be powers of two
+(mip level `l` has size `max(1, (4w) >> l)`; level 2 is the original size, level 1 a box mean of level 0, levels 3 and up box means of the original with colour weighted by alpha; the unbled original colours are kept at level 2 and up).
+
+```powershell
+Set-Location "F:\Sky Odyssey"
+$py = "F:\Sky Odyssey\build\inv_tex\dl\torch312\v\Scripts\python.exe"
+# one pack per model (about 5 min on the RTX 4090; resumable; weights are read from build\inv_hud\dl, sha256 checked)
+python tools\helper_run.py -- $py -I tools\texpack\hud_pack.py --model o3 --out "F:\Sky Odyssey\build\texpack\skyo_hud_o3.pack"
+python tools\helper_run.py -- $py -I tools\texpack\hud_pack.py --model o2 --out "F:\Sky Odyssey\build\texpack\skyo_hud_o2.pack"
+& $py -I tools\texpack\verify_pack.py "F:\Sky Odyssey\build\texpack\skyo_hud_o3.pack" --hud
+& $py -I tools\texpack\hud_sheets.py --o2 build\texpack\skyo_hud_o2.pack --o3 build\texpack\skyo_hud_o3.pack --out build\texpack\hud_sheets --mock
+& $py -I tools\texpack\hud_keys.py --tex-dump "F:\Sky Odyssey\build\texpack\rundump\r1"
+```
+`--model o1|o2|o3|plain` is the setting (o1 = the two measured dials GAGE:703b0 and GAGE:163b0 redrawn from shapes and Arimo Bold (OFL, `build\inv_hud\dl\font`), everything else o2; checked to run, no pack built); `--weights DIR`, `--photos land|same`, `--plain FILE`, `--joins FILE`.
+Photographs and maps (13: nine PT_ED stage strips, the title photograph MENU0:2e820, the old map MENU0:e9c60, the weather sky MENU1:3a0, the island map MENU1:248460) use the land method (PBRify V4, CC0, strength 0.7, edge padding) in every HUD pack.
+Result: 146 entries, 146.7 MB per pack (BC7 uber 2, 64 partitions), 6.87 M source texels, build 316 s (o3) / 143 s (o2). `verify_pack.py --hud`: 0 problems; 146 keys recomputed from the disc equal the table; worst BC7 colour error of the original-size level 5.9 of 255 (a 32x32 icon); worst colour drift of the 4x level reduced against the source 14.4 (a 32x32 icon with thin lines; most are under 8).
+
+**Licence of the weights (read this before any release).** The tool neither ships nor bundles any weights: it only reads files the owner downloaded (`build\inv_hud\dl`, sha256 in `HUD_UPSCALE.md`). 4xTextureDAT2_otf is labelled CC BY 4.0 by its author, but it was trained on textures of a commercial game, so that label is doubtful: **a public release must not include
+a pack made with o3, nor the weights, nor a download link the project owns.** The clean fallback is **o2** (Real-ESRGAN x4plus-anime: BSD-3-Clause code, no separate statement for the weights, so the player downloads them from the official release himself), or `plain` (own bicubic code, no weights). Photographs use PBRify V4 (CC0).
+A pack is derived from the owner's disc and is never published in either case.
+
+**Textures that look worse than the original and get the plain enlargement** (`hud_plain.txt`, from the contact sheets `build\texpack\hud_sheets\sheet_00..25.png`, one row per texture: original smooth | o2 | o3):
+GAGE:14e30 (o3, o1: the blue dashes of the throttle bar break into dotted fragments), MENU1:47220 (weather icon cloud turns into a rock), MENU1:47b60 (o3: umbrella canopy scribbled), MENU1:293360 (32x32 cloud noise gets invented white veins). Seen and kept, with remarks: SYSIME:24fb0 ("NOW LOADING" paper) o2 draws extra scratch lines, o3 is nearer the original;
+the 9 PT_ED strips and the photographs gain grain and fine rock detail from V4 (invented, but it is the land look the owner chose); the unreadable small print on the dials stays unreadable in both (as before). 15 sheets were looked at in full (00 to 14, 16, 17, 19, 22, 24, 25); sheets 15, 18, 20, 21, 23 (menu text and weather drawings of the same kinds) were only seen as part of the numbers (drift list), not by eye.
+Mock-up of the HUD of one recorded gameplay field at 3440x1440 (sprites of key-matched textures only): `hud_sheets\mock_orig.png`, `mock_o2.png`, `mock_o3.png`.
+
+**Strips that belong together.** `hud_pack.py` can show a texture the real 16 neighbouring texels of a strip that continues in another texture (`hud_joins.txt`, `hud_upscale.with_context`). Test on real textures cut in two halves (SYSIME:1ac30, SYSIME:4beb0, GAGE:703b0): the join step of the two upscaled halves with the real neighbour equals that of the whole texture (dial: 7.18 against 7.17; without the neighbour 10.6).
+No real join was needed: a search for pairs whose edges continue found none; all sliced texts and banners lie inside one texture, which the network sees whole. HUD draws never repeat (no wrap; UVs stay inside 0..1 in the recorded draws), so every axis is a clamp axis and no texture is wrapped.
+
+### Run-time keys (the renderer half)
+Data: 37 recorded SKYO_TAP dump folders (3.75 M textured prims, 189 textures, `hud_keys.py`) and one texture dump of a full recorded run (`run_flat2.sh`, exe `native-skyo_flat2`, a copy of `run_2026-12-15_19-03-12`, `SKYO_VR_TEX_DUMP`, 30000 frames, 381 more textures of up to 512x512; no draw counts, 1024-wide textures are not dumped).
+- **Rule (observed on all 50 sources that were seen, 31 by key, 19 by crop):** the game's texture is the whole power-of-two window (TW x TH) at the TBP the image was uploaded to. A source whose two sides are powers of two (69 of the 146) is exactly the texture: **the key hits**.
+  A source with another size (77 of the 146: 296x108, 640x295, 256x217, 560x200, ...) lies in the top-left corner of a larger texture (512x128, 1024x512, ...); the rest of that texture is whatever else the GS memory holds there, so **the key misses**.
+- **Hits by key:** 13 textures, **136,992 draws (96.7 % of the draws of matched textures)**: gauge pieces, SYSIME digits / compass ring / altitude tape / NOW LOADING / icons, 8 more by the texture dump. All in gameplay and loading screens.
+- **Misses (crop):** 16 textures with draws (3.3 %, **4,684 draws**; 71 texture variants in the texture dump, 19 sources): the menu screens (MENU0 title logos, button lists, SYSIME:103b0 and 3bfb0 pop-ups). One source appears in up to 15 different game textures (MENU0:74d60), because the leftovers around it differ.
+  In all 71 the key of the top-left w0 x h0 corner equals the source key (checked), clamp mode is region clamp (WMS = WMT = 2) with the used rectangle in the CLAMP register.
+- **Not sources of this pack (35,019 draws of 49 textures through GIF path 2 / 3, never in the 146):** boot logos (Activision, Future Creates, copyright text), the 1024x1024 T4 font atlas (the text of messages; its top part holds the font, the rest is garbage), 1024x256 24-bit frame copies, the 512x512 cloud / sea picture, "Training mode" pages: they have no entry and are drawn as they are
+  (they need their own source files: LOGO.AIM, the font file, the PIC files; not done). Textures drawn through path 1 are 3D (land, objects, effects), covered by `skyo_tex_*.pack` or not at all.
+- Not yet seen at all in any dump: 96 of the 146 sources (menu screens, other planes' dials); the rule above predicts them.
+
+**The lookup the renderer needs.** Keep the exact-key lookup, then add a second try for every texture that misses and is larger than a pack entry: for each distinct pack size (w0, h0) with w0 <= w, h0 <= h and ceil_pow2(w0) = w and ceil_pow2(h0) = h (about 25 sizes, from the entry table), compute `skyo_key(w0, h0, top-left crop)` and look it up (a hit means: this texture is that entry, in its top-left corner).
+Cost: one hash of a crop per new texture (once per texture, the renderer already hashes the whole texture). Then draw with the pack texture and **scale the UVs by (w / w0, h / h0)** (the pack texture holds only the w0 x h0 image, normalised UVs of the game refer to the whole window); the clamp region stays inside the image. The mip levels need no change (level 2 is the original size).
+Alternatives (by source address, palette and rectangle) are not needed for these 146: no palette variant was found (0 textures with the same index picture and another palette), and the sub-rectangle is always at (0, 0). If a later run finds one, add a CLUT-independent key (hash of the index picture) as a third try.
+
+### Not checked (HUD pack)
+The look in the game, in motion, in the flat window or the headset (the HUD is first drawn into a 1280x896 picture in VR, so the 4x detail may not show; see HUD_UPSCALE.md); BC7 upload of non-multiple-of-4 mips in the renderer; the UV rescale of cropped textures in the renderer;
+that the needle still points at the redrawn ticks (model o1 only; o1 was run on three textures, no pack built); texture variants of screens no dump visited (96 sources unseen); alpha-0 colour handling when a draw ignores alpha (TCC = 0): levels 0 and 1 use bled colours; the 5 sheets named above; the weather screen at its real size; textures of the 1024-wide kind were not in the texture dump (only in the TAP dumps).

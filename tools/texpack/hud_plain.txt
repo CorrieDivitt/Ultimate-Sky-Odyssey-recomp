@@ -1,0 +1,7 @@
+# Textures that get the plain enlargement (bicubic 4x, no network) because the model made them look worse than the original.
+# "<file>:<hex offset of the upload in the file> [models]" as in <pack>.names.txt; no model list = every model (o1, o2, o3).
+# Chosen by looking at the contact sheets of the first full build (docs/TEXPACK.md section 7).
+GAGE:14e30 o3,o1        # throttle bar: the model breaks the blue dashes into dotted fragments
+MENU1:47220            # weather icon "cloud": turns into a rock
+MENU1:47b60 o3         # weather icon "umbrella": scribbled pattern on the canopy
+MENU1:293360           # 32x32 cloud noise: the model invents white vein lines

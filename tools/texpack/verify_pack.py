@@ -10,6 +10,7 @@ import texlib as tl
 
 def main():
     ap = argparse.ArgumentParser(); ap.add_argument('pack'); ap.add_argument('--sheet', default=''); ap.add_argument('--sources', action='store_true'); ap.add_argument('--run-dump', default='')
+    ap.add_argument('--hud', action='store_true', help='HUD pack: recompute the keys of the 146 decoded HUD sources, compare size / keys, level 2 (the original) against the source, the 4x box mean against the source')
     ap.add_argument('--alpha-sheet', default='', help='picture of cut-out / graded alpha entries: original size level (the original) against level 0'); ap.add_argument('--tiles', type=int, default=96, help='entries on the contact sheet'); a = ap.parse_args()
     P = tl.Pack(a.pack); bad = []; size = os.path.getsize(a.pack)
     print('pack %s: version %d, hash version %d, builder %d, model %s, strength %.2f, upscale x%d, source sha256 %s' % (a.pack, P.version, P.hash_version, P.builder_version, P.model, P.strength, P.upscale, P.source_sha256[:16]))
@@ -41,6 +42,25 @@ def main():
         import build_pack as bp
         T = tl.read_farland(); wrong = sum(1 for i, t in enumerate(T) if P.land[i][0] != t['key'])
         print('sources: %d land keys recomputed, %d differ' % (len(T), wrong)); bad += ['land key differs'] * wrong
+    if a.hud:
+        import hudsrc as hs
+        S = hs.load_all(); worst2 = 0.0; worst0 = 0.0; wn2 = wn0 = ''; nbad = 0
+        if len(S) != P.n_aim: bad.append('hud: %d sources decoded, pack lists %d' % (len(S), P.n_aim))
+        for i, s in enumerate(S):
+            key = tl.tex_key(s['w'], s['h'], s['rgba']); k, ei = P.aim[i]
+            if k != key: bad.append('hud %s: key differs' % s['name']); nbad += 1; continue
+            e = P.entries[ei]
+            if (e['w0'], e['h0']) != (s['w'], s['h']): bad.append('hud %s: size differs' % s['name']); continue
+            w2, h2, d2 = P.read_level(e, 2); o = tl.bc7_decode(d2, w2, h2).astype(np.float32); r = s['rgba'].astype(np.float32); al = r[:, :, 3] / 128.0
+            err2 = (np.abs(o[:, :, :3] - r[:, :, :3]).mean(2) * al).sum() / max(al.sum(), 1e-3)      # colour error of the original-size level (BC7 only), weighted by alpha
+            w0, h0, d0 = P.read_level(e, 0); u = tl.bc7_decode(d0, w0, h0).astype(np.float32)
+            ub = u.reshape(h2, 4, w2, 4, 4).mean((1, 3)); ua = ub[:, :, 3] / 255.0; wgt = np.minimum(al, ua)
+            err0 = (np.abs(ub[:, :, :3] - r[:, :, :3]).mean(2) * wgt).sum() / max(wgt.sum(), 1e-3)  # 4x level reduced against the source: colour drift of the upscale
+            aerr = np.abs(ub[:, :, 3] - r[:, :, 3] * 255 / 128).mean()
+            if err2 > worst2: worst2, wn2 = err2, s['name']
+            if err0 > worst0: worst0, wn0 = err0, s['name']
+            if err2 > 6 or err0 > 25 or aerr > 25: bad.append('hud %s: level 2 colour error %.1f, 4x reduced colour error %.1f, alpha error %.1f' % (s['name'], err2, err0, aerr))
+        print('hud: %d sources, keys equal in the aim table: %d; worst level-2 colour error %.2f (%s), worst 4x-reduced colour drift %.2f (%s) (0..255 levels)' % (len(S), len(S) - nbad, worst2, wn2, worst0, wn0))
     if a.run_dump:
         ks = [os.path.basename(f)[:16] for f in glob.glob(os.path.join(a.run_dump, '*.ppm'))]
         hit = sum(P.lookup(int(k, 16)) >= 0 for k in ks); print('recorded run: %d of %d textures would be answered by the pack' % (hit, len(ks)))

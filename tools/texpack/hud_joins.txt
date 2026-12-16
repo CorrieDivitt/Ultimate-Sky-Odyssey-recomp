@@ -1,0 +1,3 @@
+# Strips that belong together across TWO textures: "<left or top texture> <right or bottom texture> h|v".
+# The upscaler then shows each one the real neighbouring 16 texels instead of a replicated edge.
+# None found in the five files (docs/TEXPACK.md section 7: every sliced text / banner lies inside one texture, which the network sees whole).
