@@ -1,8 +1,55 @@
 diff --git a/host/window.cpp b/host/window.cpp
-index a7678a6..fd35b71 100644
+index a7678a6..78f090c 100644
 --- a/host/window.cpp
 +++ b/host/window.cpp
-@@ -1773,13 +1773,29 @@ void show_pixels(const std::uint32_t *rgba, std::uint32_t w, std::uint32_t h) {
+@@ -1692,8 +1692,46 @@ struct EventTimer {
+     }
+ };
+ 
++// PS2_TEST_WINDOW="<ms>:size:<w>x<h>,<ms>:full,<ms>:hide,..." (test only, SKYO flat build): window actions through SDL on the window thread at the given times after the
++// first call, without a key press and without taking focus; the state is logged. Used to exercise live resize and the F11 path on a hidden window.
++void test_window_script() {
++    static const char *spec = std::getenv("PS2_TEST_WINDOW");
++    if (!spec || !*spec) return;
++    static const Uint32 t0 = SDL_GetTicks();
++    static std::vector<std::pair<Uint32, std::string>> acts;
++    static bool parsed = false;
++    static std::size_t next = 0;
++    if (!parsed) {
++        parsed = true;
++        std::string s = spec;
++        std::size_t p = 0;
++        while (p < s.size()) {
++            const std::size_t c = s.find(',', p), e2 = c == std::string::npos ? s.size() : c;
++            const std::string item = s.substr(p, e2 - p);
++            const std::size_t k = item.find(':');
++            if (k != std::string::npos) acts.push_back({static_cast<Uint32>(std::strtoul(item.c_str(), nullptr, 10)), item.substr(k + 1)});
++            p = e2 + 1;
++        }
++    }
++    while (next < acts.size() && SDL_GetTicks() - t0 >= acts[next].first) {
++        const std::string &a = acts[next++].second;
++        if (a.compare(0, 5, "size:") == 0) {
++            int w = 0, h = 0;
++            std::sscanf(a.c_str() + 5, "%dx%d", &w, &h);
++            if (w > 0 && h > 0) SDL_SetWindowSize(g_window, w, h);
++        } else if (a == "full") {
++            toggle_fullscreen();
++        }
++        int ww = 0, wh = 0;
++        SDL_GetWindowSizeInPixels(g_window, &ww, &wh);
++        const Uint32 fl = SDL_GetWindowFlags(g_window);
++        std::fprintf(stderr, "[test-window] %s: window now %dx%d, %s, %s, %s\n", a.c_str(), ww, wh, (fl & SDL_WINDOW_FULLSCREEN) ? "borderless full screen" : "windowed", (fl & SDL_WINDOW_SHOWN) ? "SHOWN" : "hidden", (fl & SDL_WINDOW_INPUT_FOCUS) ? "HAS FOCUS" : "no focus");
++    }
++}
++
+ void poll() {
+     window_stage("window thread: starting a pass of poll()");
++    test_window_script();
+     if (!g_script.empty()) play_pad_script();
+     ps2::quick_watchdog();
+     take_key_card_answer();
+@@ -1773,13 +1811,29 @@ void show_pixels(const std::uint32_t *rgba, std::uint32_t w, std::uint32_t h) {
      SDL_RenderPresent(g_renderer);
  }
  
@@ -33,7 +80,7 @@ index a7678a6..fd35b71 100644
  }
  
  double audio_seconds() { return static_cast<double>(SDL_GetPerformanceCounter()) / static_cast<double>(SDL_GetPerformanceFrequency()); }
-@@ -2296,12 +2312,27 @@ bool open_window(bool fullscreen) {
+@@ -2296,12 +2350,27 @@ bool open_window(bool fullscreen) {
      // PS2_WINDOW_HIDDEN=1: the window is created hidden and is never shown or raised (helper test runs must not take the owner's focus)
      const bool hidden = ps2::os::env("PS2_WINDOW_HIDDEN") == "1";
      if (hidden) flags |= SDL_WINDOW_HIDDEN;
@@ -62,7 +109,7 @@ index a7678a6..fd35b71 100644
      if (!hidden) {
      SDL_ShowWindow(g_window);
      SDL_RaiseWindow(g_window);
-@@ -2483,9 +2514,10 @@ int run_window(const std::function<int()> &emulate) {
+@@ -2483,9 +2552,10 @@ int run_window(const std::function<int()> &emulate) {
  #else
      ps2::init_graphics();
  #endif
@@ -76,7 +123,7 @@ index a7678a6..fd35b71 100644
      const bool threads = !std::getenv("PS2_ONE_THREAD") && !std::getenv("PS2_TIME") && ps2::g_options.frames_dir.empty();
      if (!threads) {
          ps2::g_options.on_vblank = on_vblank;
-@@ -2539,7 +2571,7 @@ int run_window(const std::function<int()> &emulate) {
+@@ -2539,7 +2609,7 @@ int run_window(const std::function<int()> &emulate) {
          done.store(true);
          ps2::wake_render_thread();
      });
@@ -154,10 +201,10 @@ index 2830a05..17a39cb 100644
  void resize_surface(std::uint32_t width, std::uint32_t height);
  bool has_surface();
 diff --git a/runtime/src/gs/gs.cpp b/runtime/src/gs/gs.cpp
-index 34a6f48..7833295 100644
+index 117717b..1fa56f6 100644
 --- a/runtime/src/gs/gs.cpp
 +++ b/runtime/src/gs/gs.cpp
-@@ -1300,6 +1300,7 @@ bool g_fast = false;        // SKYO_TAP_FAST (default 1 in skyo_vf via vr_bridge
+@@ -1324,6 +1324,7 @@ bool g_fast = false;        // SKYO_TAP_FAST (default 1 in skyo_vf via vr_bridge
  bool g_prof = false;        // SKYO_TAP_PROF=1: exact per-prim clocks and a split line every SKYO_TAP_STATS fields
  bool g_skip3d = false;      // SKYO_VR_SKIP_GS3D=1 (VR only): world 3D prims are recorded but not drawn by the GS emulation
  bool g_skip_draw = false;   // set by prim() for the prim being kicked, read by kick()
@@ -165,7 +212,7 @@ index 34a6f48..7833295 100644
  std::uint64_t g_hash_field = ~0ull;   // SKYO_TAP_HASH=<field>: log the record count + hash of 3 fields from here
  struct Prof { double fb = 0, snap = 0, rec = 0, fld = 0, all = 0; std::uint64_t prims = 0, fields = 0, skipped = 0, p1tris = 0; } g_p;
  std::uint32_t g_main_fbp[2] = {0x200, 0x200};   // SKYO_VR_SKIP_GS3D: the FRAME base most world prims were drawn to, the last two fields
-@@ -1712,6 +1713,9 @@ void vr_field_end(std::uint64_t field) {
+@@ -1736,6 +1737,9 @@ void vr_field_end(std::uint64_t field) {
          g_cur = FieldStat{frame, 0, 0, 0, 0};
          g_mem_prims.clear();
          g_file_frame = frame;
@@ -175,7 +222,7 @@ index 34a6f48..7833295 100644
          g_seq = 0;
          g_cache.clear();
      }
-@@ -1758,7 +1762,7 @@ void vr_field_end(std::uint64_t field) {
+@@ -1783,7 +1787,7 @@ void vr_field_end(std::uint64_t field) {
                  if (!sat && !flat) {
                      const std::uint32_t fbp = static_cast<std::uint32_t>(c.frame) & 0x1FFu;
                      ++g_fbp_cnt[fbp], ++g_p.p1tris;
@@ -184,7 +231,7 @@ index 34a6f48..7833295 100644
                  }
              }
          }
-@@ -3019,6 +3023,10 @@ bool display(const DisplayRegs &r, std::vector<std::uint32_t> &rgba, std::uint32
+@@ -3045,6 +3049,10 @@ bool display(const DisplayRegs &r, std::vector<std::uint32_t> &rgba, std::uint32
  
  bool copy_frame(std::vector<std::uint32_t> &rgba, std::uint32_t &width, std::uint32_t &height) { return copy_frame(display_regs(), rgba, width, height); }
  
@@ -195,7 +242,7 @@ index 34a6f48..7833295 100644
  bool copy_frame(const DisplayRegs &r, std::vector<std::uint32_t> &rgba, std::uint32_t &width, std::uint32_t &height) {
      static std::vector<std::uint32_t> previous;
      bool got = false;
-@@ -3032,10 +3040,15 @@ bool copy_frame(const DisplayRegs &r, std::vector<std::uint32_t> &rgba, std::uin
+@@ -3058,10 +3066,15 @@ bool copy_frame(const DisplayRegs &r, std::vector<std::uint32_t> &rgba, std::uin
          if (!w || !h || w > 2048 || h > 2048) return false;
          const gpu::DisplaySource src{(static_cast<std::uint32_t>(fb) & 0x1FFu) * 32, static_cast<std::uint32_t>(fb >> 9) & 0x3Fu, static_cast<std::uint32_t>(fb >> 15) & 0x1Fu,
                                       static_cast<std::uint32_t>(fb >> 32) & 0x7FFu, static_cast<std::uint32_t>(fb >> 43) & 0x7FFu, w, h, (r.smode2 & 3u) == 3u, display_overlay(r.pmode, r.smode2, r.dispfb[0], r.display[0], r.display[1])};

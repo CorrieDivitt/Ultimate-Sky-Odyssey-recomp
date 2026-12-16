@@ -8,14 +8,29 @@
 #       -Pnr <folder>         the runtime folder (default external\ps2-native-recomp); -Data <folder> the project folder that holds saves\ and build\farland\ (default: this project)
 #       -Pause                wait for Enter before closing the window on an error
 # Other settings are SKYO_FLAT_* variables (FOV, resolution scale, MSAA, vsync, limiter, HUD safe width): see docs\FLAT_MODE.md. This script clears every SKYO_*/PS2_* variable first.
-param([string]$Run = ("flat_" + (Get-Date -Format "yyyy-MM-dd_HH-mm")), [switch]$CheckOnly, [int]$Width = 1600, [int]$Height = 900, [switch]$Windowed, [switch]$Fullscreen,
+param([string]$Run = ("flat_" + (Get-Date -Format "yyyy-MM-dd_HH-mm")), [switch]$CheckOnly, [int]$Width = 0, [int]$Height = 0, [switch]$Windowed, [switch]$Fullscreen,
       [string]$Save = "", [string]$Pnr = "", [string]$Data = "", [switch]$Pause)
 
 $root = Split-Path -Parent $PSScriptRoot
-$game = if ($Pnr) { $Pnr } else { Join-Path $root "external\ps2-native-recomp" }
 if ($Data) { $data = $Data }
 elseif (Test-Path -LiteralPath (Join-Path $root "build\farland\farland.bin")) { $data = $root }
 else { $data = (Resolve-Path (Join-Path $root "..\..") -ErrorAction SilentlyContinue).Path; if (-not $data) { $data = $root } }   # a git worktree under <project>\build\: the data lives in the project
+$exeRelPath = "build\native-skyo_flat\ps2run.exe"
+if ($Pnr) { $game = $Pnr }
+else {   # the runtime folder that holds the flat build: the worktree's own copy while the code is still in the worktree, else the shared one
+    $game = $null
+    foreach ($c in @((Join-Path $root "..\wt_flat_pnr"), (Join-Path $data "build\wt_flat_pnr"), (Join-Path $data "external\ps2-native-recomp"))) {
+        if (Test-Path -LiteralPath (Join-Path $c $exeRelPath)) { $game = (Resolve-Path $c).Path; break }
+    }
+    if (-not $game) { $game = Join-Path $data "external\ps2-native-recomp" }
+}
+# window size: 2560 x 1440, or smaller when the monitor's work area is smaller (a title bar fits under it); -Width / -Height override
+if ($Width -le 0 -or $Height -le 0) {
+    $aw = 2560; $ah = 1440
+    try { Add-Type -AssemblyName System.Windows.Forms; $wa = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea; $aw = [math]::Min(2560, $wa.Width); $ah = [math]::Min(1440, $wa.Height - 40) } catch { }
+    if ($Width -le 0) { $Width = $aw }
+    if ($Height -le 0) { $Height = $ah }
+}
 $out  = Join-Path $data "build\flat_owner\$Run"
 $Build = "skyo_flat"
 
@@ -42,7 +57,7 @@ $settings = [ordered]@{
 foreach ($k in $settings.Keys) { Set-Item ("Env:" + $k) $settings[$k] }
 
 $savePath = if ($Save) { $Save } else { Join-Path $data "saves\skyo_owner.ps2" }
-$exeRel = "build\native-$Build\ps2run.exe"
+$exeRel = $exeRelPath
 $files = @(
     @{ Path = (Join-Path $game $exeRel);                          What = "the game program ($exeRel)";                               Fix = "Build it first: bash tools/build_skyo_flat.sh (docs\FLAT_MODE.md)." },
     @{ Path = (Join-Path $game "games\$Build\patched\SLUS_201.34"); What = "the patched game file (games\$Build\patched\SLUS_201.34)"; Fix = "Build it first: bash tools/build_skyo_flat.sh." },
@@ -72,10 +87,10 @@ if ($missing.Count -gt 0) {
 # Tell background helpers to step aside (tools\helper_run.py stops its own runs when it sees this file), and give them a moment.
 $lock = Join-Path $data "build\owner_playing.lock"
 Set-Content -LiteralPath $lock -Value "$PID" -Encoding ascii
+try {
 for ($i = 0; $i -lt 20 -and (Get-Process ps2run -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Milliseconds 500 }
 
 if (Get-Process ps2run -ErrorAction SilentlyContinue) {
-    Remove-Item -LiteralPath $lock -ErrorAction SilentlyContinue
     Stop-WithMessage "The game is already running. Close it first, then start it again."
 }
 
@@ -89,5 +104,7 @@ $p = Start-Process -PassThru -FilePath ".\$exeRel" `
     -RedirectStandardError (Join-Path $out "stderr.txt") -RedirectStandardOutput (Join-Path $out "stdout.txt")
 Set-Content -LiteralPath $lock -Value "$PID $($p.Id)" -Encoding ascii
 $p.WaitForExit()
-Remove-Item -LiteralPath $lock -ErrorAction SilentlyContinue
 Write-Host "Game closed."
+} finally {   # the lock goes whatever happens: the game closing, an error, Ctrl+C
+    Remove-Item -LiteralPath $lock -ErrorAction SilentlyContinue
+}

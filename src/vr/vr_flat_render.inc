@@ -32,7 +32,7 @@
     std::uint64_t flat_last_gate_field_ = ~0ull, flat_panel_field_ = ~0ull;
     // pacing and log
     Clock::time_point flat_next_{}, flat_last_present_{}, flat_stat_t_{};
-    Percentiles flat_dt_, flat_cpu_ms_, flat_fence_ms_, flat_acq_ms_, flat_pres_ms_;
+    Percentiles flat_dt_, flat_cpu_ms_, flat_fence_ms_, flat_acq_ms_, flat_pres_ms_, flat_feed_ms_, flat_rec_ms_, flat_sub_ms_, flat_coll_ms_;
     std::uint64_t flat_presents_ = 0, flat_ours_ = 0, flat_pnr_ = 0, flat_new_mesh_ = 0, flat_new_pnr_ = 0, flat_resizes_ = 0, flat_last_mesh_field_ = ~0ull;
     std::uint64_t flat_dbg_errors_ = 0;
     int flat_src_prev_ = -1;
@@ -53,6 +53,9 @@
     int flat_ring_n_ = 0, flat_post_left_ = 0, flat_dump_seq_ = 0;
     std::vector<std::uint64_t> flat_dump_fields_;
     std::size_t flat_next_dump_field_ = 0;
+    std::deque<std::shared_ptr<const Mesh>> flat_ring_m_;   // recent flight meshes
+    std::uint64_t flat_first_nf_ = 0;                       // field of the first non-flight mesh after the last flight mesh
+    bool flat_prev_flight_ = false, flat_rolled_ = false;
     bool flat_want_full_ = false, flat_margin_user_ = false;
     float flat_margin_now_ = -1.0f;
     bool flat_ring_on_ = !std::getenv("SKYO_FLAT_DUMP_RING") || std::getenv("SKYO_FLAT_DUMP_RING")[0] != '0';   // SKYO_FLAT_DUMP_RING=0: no copy of every frame (no pictures around the hand-overs), only the asked fields: much faster
@@ -170,6 +173,7 @@
 
     // false = the window has no area (minimised): nothing to present to
     bool create_swapchain() {
+        vkDeviceWaitIdle(dev_);   // presents of the old swapchain and its semaphores must have finished before they are destroyed (the validation layer caught this on a live resize)
         VkSurfaceCapabilitiesKHR caps{};
         vk_check(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(gpu_, surf_, &caps), "vkGetPhysicalDeviceSurfaceCapabilitiesKHR");
         VkExtent2D ext = caps.currentExtent;
@@ -362,6 +366,22 @@
             vkCmdPushConstants(cmd_, layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
             vkCmdDraw(cmd_, 6, 1, 9 + 6 * static_cast<std::uint32_t>(i), 0);
         }
+        flat_remainder(pc);
+    }
+
+    // The "remainder" (docs\HUD_LAYOUT.md): every 2D prim of the flight HUD that no gauge tile owns (target markers, arrows, mission text, new warnings): its own picture (the last of the tile
+    // pictures: the prims with owner 255), drawn as one panel in the 4:3 box, so each item sits at its original place relative to the 3D picture, unstretched, and no gauge is drawn twice.
+    // SKYO_FLAT_REMAINDER=0 = off.
+    void flat_remainder(PushConstants pc) {
+        static const bool on = !std::getenv("SKYO_FLAT_REMAINDER") || std::getenv("SKYO_FLAT_REMAINDER")[0] != '0';
+        const std::size_t ng = std::min<std::size_t>(gauges_.size(), static_cast<std::size_t>(kMaxGauges));
+        if (!on || tile_set_.size() <= ng) return;
+        const float W = static_cast<float>(eyes_[0].w), H = static_cast<float>(eyes_[0].h);
+        const flat::Rect r = flat::fit_rect(static_cast<int>(W), static_cast<int>(H), 4.0 / 3.0);
+        flat_quad_vp(W * 0.5f, H * 0.5f, static_cast<float>(r.w * fset_.hud_scale), static_cast<float>(r.h * fset_.hud_scale), pc.vp);
+        vkCmdPushConstants(cmd_, layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
+        vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, 1, &tile_set_[ng], 0, nullptr);
+        vkCmdDraw(cmd_, 6, 1, 3, 0);
     }
 
     // ------------------------------------------------------------------------------------------------ flat: test output
@@ -476,7 +496,24 @@
         if (m && m->field != flat_last_gate_field_) {
             flat_last_gate_field_ = m->field;
             gate_->mesh(m->field, m->flight_known, m->flight);
+            const bool fl = m->flight_known && m->flight;
+            if (flat_prev_flight_ && m->flight_known && !fl) flat_first_nf_ = m->field;   // the pause or the end begins here (the flag is known late: see the roll-back below)
+            if (fl) flat_prev_flight_ = true, flat_rolled_ = false;
+            else if (m->flight_known) flat_prev_flight_ = false;
         }
+    }
+
+    // surface lost (or SKYO_FLAT_TEST_SURFACELOSS=<present>[,<present>...]: the same steps on purpose, for the test): everything that hangs on the surface goes, a new surface and swapchain follow
+    void flat_remake_surface(const char *why) {
+        vkDeviceWaitIdle(dev_);
+        for (VkSemaphore s : sc_done_) vkDestroySemaphore(dev_, s, nullptr);
+        sc_done_.clear();
+        if (acq_sem_) vkDestroySemaphore(dev_, acq_sem_, nullptr), acq_sem_ = VK_NULL_HANDLE;
+        if (sc_) vkDestroySwapchainKHR(dev_, sc_, nullptr), sc_ = VK_NULL_HANDLE;
+        vkDestroySurfaceKHR(inst_, surf_, nullptr), surf_ = VK_NULL_HANDLE;
+        std::fprintf(stderr, "[skyo-flat] %s: making a new surface and swapchain (present %llu)\n", why, static_cast<unsigned long long>(flat_presents_));
+        create_surface(g_flat.hwnd.load());
+        sc_dirty_ = true;
     }
 
     void loop_flat() {
@@ -512,6 +549,12 @@
                 if (flat_next_ < t_loop - std::chrono::milliseconds(100)) flat_next_ = t_loop;   // we fell far behind: do not burst
                 flat_sleep_until(flat_next_);
             }
+            if (const char *tl = std::getenv("SKYO_FLAT_TEST_SURFACELOSS")) {
+                static std::vector<std::uint64_t> at;
+                static bool parsed = false;
+                if (!parsed) { parsed = true; for (const char *c = tl; *c;) { char *e2 = nullptr; const unsigned long long v = std::strtoull(c, &e2, 10); if (e2 == c) break; at.push_back(v); c = e2; while (*c == ',') ++c; } }
+                if (std::find(at.begin(), at.end(), flat_presents_) != at.end()) flat_remake_surface("TEST: surface loss simulated");
+            }
             // the swapchain follows the window (minimised = nothing to do; a resize makes a new one; the picture of the last frame stays on the screen meanwhile)
             if (!sc_ || sc_dirty_) {
                 if (!create_swapchain()) { std::this_thread::sleep_for(std::chrono::milliseconds(20)); continue; }
@@ -530,31 +573,23 @@
             const auto t_f0 = Clock::now();
             vk_check(vkWaitForFences(dev_, 1, &fence_, VK_TRUE, UINT64_MAX), "vkWaitForFences");
             flat_fence_ms_.add(ms_between(t_f0, Clock::now()));
+            const auto t_c0 = Clock::now();
             flat_collect();
+            flat_coll_ms_.add(ms_between(t_c0, Clock::now()));
             std::uint32_t idx = 0;
             const auto t_a0 = Clock::now();
             {
                 const VkResult ar = vkAcquireNextImageKHR(dev_, sc_, 250ull * 1000 * 1000, acq_sem_, VK_NULL_HANDLE, &idx);
                 if (ar == VK_ERROR_OUT_OF_DATE_KHR) { sc_dirty_ = true; continue; }
                 if (ar == VK_TIMEOUT || ar == VK_NOT_READY) continue;
-                if (ar == VK_ERROR_SURFACE_LOST_KHR) {
-                    vkDeviceWaitIdle(dev_);
-                    for (VkSemaphore s : sc_done_) vkDestroySemaphore(dev_, s, nullptr);
-                    sc_done_.clear();
-                    if (acq_sem_) vkDestroySemaphore(dev_, acq_sem_, nullptr), acq_sem_ = VK_NULL_HANDLE;
-                    if (sc_) vkDestroySwapchainKHR(dev_, sc_, nullptr), sc_ = VK_NULL_HANDLE;
-                    vkDestroySurfaceKHR(inst_, surf_, nullptr), surf_ = VK_NULL_HANDLE;
-                    std::fprintf(stderr, "[skyo-flat] the window surface was lost: making a new one\n");
-                    create_surface(g_flat.hwnd.load());
-                    sc_dirty_ = true;
-                    continue;
-                }
+                if (ar == VK_ERROR_SURFACE_LOST_KHR) { flat_remake_surface("the window surface was lost"); continue; }
                 if (ar != VK_SUCCESS && ar != VK_SUBOPTIMAL_KHR) fail("vkAcquireNextImageKHR failed: VkResult " + std::to_string(int(ar)));
                 if (ar == VK_SUBOPTIMAL_KHR) sc_dirty_ = true;   // drawn this frame, the next one makes a new swapchain
             }
             flat_acq_ms_.add(ms_between(t_a0, Clock::now()));
             begin_cmd();   // (waits the fence again: signalled already) resets it and starts the command buffer
             bool changed = false;
+            const auto t_feed0 = Clock::now();
             flat_pump_mesh_for_gate();
             feed(changed);
             stale_ = !mesh_;
@@ -569,6 +604,7 @@
                     ++flat_new_pnr_;
                 }
             }
+            flat_feed_ms_.add(ms_between(t_feed0, Clock::now()));
             const bool ours_ready = mesh_ && mesh_->hud && mesh_->flight && mesh_->flight_known && !mesh_->verts.empty() && todo_.empty();
             const flat::Gate::Out go = gate_->step(ours_ready, g_flat.asked_field.load(), pnr_have_, pnr_tag_, g_flat.hist);
             g_flat.skip_want.store(go.skip_want, std::memory_order_release);
@@ -576,6 +612,20 @@
                 std::fprintf(stderr, "[skyo-flat] hand-over %s: present %llu, mesh field %llu, GS field %llu, PNR picture tag %u, skip3d %d, missing-texture draws so far %llu\n",
                              go.entered ? "PNR -> OURS (flight)" : go.left_start ? "leaving flight: skip released, our last picture held" : "OURS -> PNR (a complete PNR picture arrived)", static_cast<unsigned long long>(flat_presents_),
                              static_cast<unsigned long long>(mesh_ ? mesh_->field : 0), static_cast<unsigned long long>(g_flat.asked_field.load()), pnr_tag_, go.skip_want ? 1 : 0, static_cast<unsigned long long>(missing_tex_draws_));
+            }
+            // flight ends (pause, game over, results): the last flight meshes already carry the start of the game's overlay (the flight flag is known about 2 fields late), so the picture held
+            // until PNR's own picture is complete is an older one, 4 fields before the first non-flight mesh (SKYO_FLAT_ROLLBACK=0 = hold the newest)
+            if (go.left_start && !flat_rolled_) {
+                static const bool rb = !std::getenv("SKYO_FLAT_ROLLBACK") || std::getenv("SKYO_FLAT_ROLLBACK")[0] != '0';
+                flat_rolled_ = true;
+                if (rb) {
+                    for (auto it = flat_ring_m_.rbegin(); it != flat_ring_m_.rend(); ++it)
+                        if ((*it)->field + 4 <= flat_first_nf_) {
+                            if ((*it).get() != mesh_.get()) { mesh_ = *it; upload_mesh_vb(); }
+                            std::fprintf(stderr, "[skyo-flat] flight ended: holding the mesh of field %llu (4 fields before the first non-flight one, %llu)\n", static_cast<unsigned long long>(mesh_->field), static_cast<unsigned long long>(flat_first_nf_));
+                            break;
+                        }
+                }
             }
             const bool ours = go.show == flat::Gate::kOurs && mesh_;
 
@@ -606,7 +656,9 @@
                                  std::atan(thh) * 57.29578, sc_ext_.width, sc_ext_.height);
                 }
                 if (mesh_) age_fields_.add(static_cast<double>(g.newest_field.load() - mesh_->field));
+                const auto t_rec0 = Clock::now();
                 record_eyes({0, 0}, proj, view, sky, false);
+                flat_rec_ms_.add(ms_between(t_rec0, Clock::now()));
                 flat_barrier(eyes_[0].images[0], VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
                              VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
                 flat_barrier(sc_img_[idx], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
@@ -665,7 +717,9 @@
             const VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
             VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
             si.waitSemaphoreCount = 1, si.pWaitSemaphores = &acq_sem_, si.pWaitDstStageMask = &wait_stage, si.commandBufferCount = 1, si.pCommandBuffers = &cmd_, si.signalSemaphoreCount = 1, si.pSignalSemaphores = &sc_done_[idx];
+            const auto t_sub0 = Clock::now();
             vk_check(vkQueueSubmit(queue_, 1, &si, fence_), "vkQueueSubmit");
+            flat_sub_ms_.add(ms_between(t_sub0, Clock::now()));
             VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
             pi.waitSemaphoreCount = 1, pi.pWaitSemaphores = &sc_done_[idx], pi.swapchainCount = 1, pi.pSwapchains = &sc_, pi.pImageIndices = &idx;
             const auto t_p0 = Clock::now();
@@ -691,11 +745,11 @@
         if (ms_between(flat_stat_t_, now) < 5000.0) return;
         const double s = ms_between(flat_stat_t_, now) / 1000.0;
         flat_stat_t_ = now;
-        std::fprintf(stderr, "[skyo-flat] pacing: %.1f presents/s, interval ms mean %.2f p50 %.2f p99 %.2f max %.2f, loop cpu ms mean %.2f max %.2f (fence wait mean %.2f, acquire mean %.2f, present mean %.2f) | shown: ours %llu pnr %llu | new meshes %.1f/s, new PNR pictures %.1f/s | skip3d fields %llu, drawn fields %llu | window %ux%u, target %ux%u%s\n",
-                     static_cast<double>(flat_dt_.v.size()) / s, flat_dt_.mean(), flat_dt_.pct(0.5), flat_dt_.pct(0.99), flat_dt_.max(), flat_cpu_ms_.mean(), flat_cpu_ms_.max(), flat_fence_ms_.mean(), flat_acq_ms_.mean(), flat_pres_ms_.mean(), static_cast<unsigned long long>(flat_ours_), static_cast<unsigned long long>(flat_pnr_),
+        std::fprintf(stderr, "[skyo-flat] pacing: %.1f presents/s, interval ms mean %.2f p50 %.2f p99 %.2f max %.2f, loop cpu ms mean %.2f max %.2f (fence wait mean %.2f, acquire %.2f, present %.2f, feed+mesh upload %.2f max %.2f, record world+HUD %.2f max %.2f, submit %.2f, test readback %.2f) | shown: ours %llu pnr %llu | new meshes %.1f/s, new PNR pictures %.1f/s | skip3d fields %llu, drawn fields %llu | window %ux%u, target %ux%u%s\n",
+                     static_cast<double>(flat_dt_.v.size()) / s, flat_dt_.mean(), flat_dt_.pct(0.5), flat_dt_.pct(0.99), flat_dt_.max(), flat_cpu_ms_.mean(), flat_cpu_ms_.max(), flat_fence_ms_.mean(), flat_acq_ms_.mean(), flat_pres_ms_.mean(), flat_feed_ms_.mean(), flat_feed_ms_.max(), flat_rec_ms_.mean(), flat_rec_ms_.max(), flat_sub_ms_.mean(), flat_coll_ms_.mean(), static_cast<unsigned long long>(flat_ours_), static_cast<unsigned long long>(flat_pnr_),
                      static_cast<double>(flat_new_mesh_) / s, static_cast<double>(flat_new_pnr_) / s, static_cast<unsigned long long>(g_flat.skip_fields.load()), static_cast<unsigned long long>(g_flat.draw_fields.load()), sc_ext_.width, sc_ext_.height,
                      eyes_[0].w, eyes_[0].h, fset_.validate ? (flat_dbg_errors_ ? " | VALIDATION MESSAGES SEEN" : " | validation clean") : "");
-        flat_dt_.clear(), flat_cpu_ms_.clear(), flat_fence_ms_.clear(), flat_acq_ms_.clear(), flat_pres_ms_.clear();
+        flat_dt_.clear(), flat_cpu_ms_.clear(), flat_fence_ms_.clear(), flat_acq_ms_.clear(), flat_pres_ms_.clear(), flat_feed_ms_.clear(), flat_rec_ms_.clear(), flat_sub_ms_.clear(), flat_coll_ms_.clear();
         flat_ours_ = flat_pnr_ = flat_new_mesh_ = flat_new_pnr_ = 0;
     }
 

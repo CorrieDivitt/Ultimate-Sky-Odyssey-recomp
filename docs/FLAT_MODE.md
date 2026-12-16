@@ -26,8 +26,9 @@ One camera, our Vulkan renderer in the window, no headset, no OpenXR. Built from
 | `SKYO_FLAT_VALIDATE` | 0 | Vulkan validation layer, errors counted |
 | `SKYO_FLAT_ENTER`, `_LEAVE`, `_WARM`, `_MARGIN` | 6, 4, 3, 3 | gate debounce |
 | `SKYO_FLAT_GATE_LOG` | 1 | one log line per hand-over |
+| `SKYO_FLAT_REMAINDER`, `_ROLLBACK` | 1 | the remainder layer, the clean-picture roll-back |
 
-Test-only: `SKYO_FLAT_TRACE=<file>` (a 64x36 thumbnail brightness per presented frame), `SKYO_FLAT_DUMP=<dir>` with `_DUMP_FIELDS=a,b` / `_DUMP_EVERY=n` (full pictures, and 3 either side of each hand-over; slows the run).
+Test-only: `PS2_TEST_WINDOW="<ms>:size:<w>x<h>,<ms>:full,..."` (SDL window actions on the window thread, logged as `[test-window]`), `SKYO_FLAT_TEST_SURFACELOSS=<present>,...` (drops and rebuilds the surface and swapchain on purpose), `SKYO_FLAT_DUMP_RING=0`, `SKYO_FLAT_TRACE=<file>` (a 64x36 thumbnail brightness per presented frame), `SKYO_FLAT_DUMP=<dir>` with `_DUMP_FIELDS=a,b` / `_DUMP_EVERY=n` (full pictures, and 3 either side of each hand-over; slows the run).
 
 In flat mode these VR defaults are replaced (each can still be set by its variable): SHOW_PLANE, HIDE_PILOT, SEAT_TABLE, SEAT_Z, SEAT_Y, GAME_NEAR, PULLBACK, STICK_CAM, SCALE_LIVE = 0, SCALE = 1, VIEW_LOCK, DASH, VSTICK, HIDE_PARTS, COCKPIT = 0. `XR_RUNTIME_JSON` is not set. Far land, far objects, fog, sky band, unlock-planes, HOTAS defaults stay as in VR. The `[skyo-flat] effective settings` line prints what applies.
 
@@ -42,9 +43,10 @@ The 640x448 picture's gauges are the existing per-gauge tiles. The HUD box is 4:
 ## Known differences from the original picture and gaps
 
 - The F1 quick menu is not drawn (no PNR surface; its pixels exist but have nowhere to go). F2 look and the blit filter of PNR's own picture are not applied to the async-copy picture.
-- Target markers and course elements that are not inside a gauge tile are not drawn (as in the VR tiles).
+- Mission markers, rings, arrows, mission text and new warnings that lie in no gauge tile: drawn as the "remainder" (HUD_LAYOUT.md): one extra tile picture holding the HUD prims that no gauge owns (owner 255), drawn as a whole panel in the 4:3 box, so each item sits at its original place relative to the 3D picture and no gauge is drawn twice. Checked: with the points tile switched off (`SKYO_VR_ACRO_TILE=0`) the points counter appears at its box position; with the default tiles the picture is pixel-identical with the remainder on and off. `SKYO_FLAT_REMAINDER=0` turns it off. The VR build has the same gap (its sphere HUD draws tiles only and has no remainder element).
 - Far-land textures may still be streaming when flight starts.
-- The stock 1 m near plane is back (`GAME_NEAR=0`).
+- The game's near plane is set as in VR (`SKYO_VR_GAME_NEAR=0.1`). With the stock near plane the game's fog byte of the cloud layer was not corrected and the sky showed bright white clouds and a white horizon; with 0.1 the sky is soft like PNR's and VR's. Views other than the default chase view were not run.
+- When flight ends (pause, game over, results) the picture held until PNR's own is complete is the flight mesh from 4 fields before the first non-flight one, so the overlay's first ghost never shows (`SKYO_FLAT_ROLLBACK=0` = the newest). The jump to PNR's 4:3 picture, and with it the game's fade, remains.
 - Known faults not touched: missing birds, light plane shadow, sea look, motion above 60 fields/s (a 144 Hz window repeats each field).
 - If the flat renderer fails to start, PNR's own picture (with its own 3D) is shown through SDL, and the log says so.
 
@@ -56,8 +58,9 @@ The runtime needs `tools/pnr_patches/skyo_trial_and_tap.patch` and then `tools/p
 # build (Git Bash through PowerShell; about 3 minutes)
 & "C:\Program Files\Git\usr\bin\bash.exe" "F:\Sky Odyssey\tools\build_skyo_flat.sh"
 # check what would start, then play (F11 = borderless full screen, drag the edge to resize)
-powershell -ExecutionPolicy Bypass -File "F:\Sky Odyssey\tools\play_skyo_flat.ps1" flat01 -CheckOnly
-powershell -ExecutionPolicy Bypass -File "F:\Sky Odyssey\tools\play_skyo_flat.ps1" flat01 -Width 2560 -Height 1080
+powershell -ExecutionPolicy Bypass -File "F:\Sky Odyssey\tools\play_skyo_flat.ps1" -CheckOnly
+powershell -ExecutionPolicy Bypass -File "F:\Sky Odyssey\tools\play_skyo_flat.ps1"
+# optional: -Width 2560 -Height 1080 (default 2560 x 1440 or the monitor's work area if smaller), -Fullscreen, -Run name
 ```
 
 Logs go to `build\flat_owner\<run>`. Lines to look for in `stderr.txt`: `[skyo-flat] flat mode on`, `swapchain ... present mode FIFO (vsync)`, `camera: vertical half angle 27.90 deg ... horizontal half angle ...`, `hand-over PNR -> OURS (flight)`, `hand-over leaving flight`, `hand-over OURS -> PNR`, and every 5 s `pacing: ...`.

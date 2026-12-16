@@ -1213,6 +1213,7 @@ private:
                 note_mesh_retired();
                 mesh_ = g.latest;
                 mesh_time_ = g.latest_time;
+                if (flat_) { flat_ring_m_.push_back(mesh_); if (flat_ring_m_.size() > 16) flat_ring_m_.pop_front(); }   // the last flight meshes, for the clean picture held when flight ends
                 changed = true;
                 mesh_uses_ = 0;
             }
@@ -3393,7 +3394,7 @@ private:
             if (hud_.on) std::fprintf(stderr, "[skyo-vr] TILE_OWNER: OFF (%s): every tile shows whatever of the one shared panel picture lies in its rectangle\n", tile_owner() ? "panel layout" : "SKYO_VR_TILE_OWNER=0");
             return;
         }
-        const std::size_t n = std::min<std::size_t>(gauges_.size(), static_cast<std::size_t>(kMaxGauges));
+        const std::size_t n = std::min<std::size_t>(gauges_.size(), static_cast<std::size_t>(kMaxGauges)) + (flat_ ? 1 : 0);   // flat: one more picture, the "remainder": the prims no tile owns (owner 255)
         tile_img_.assign(n, VK_NULL_HANDLE), tile_mem_.assign(n, VK_NULL_HANDLE), tile_view_.assign(n, VK_NULL_HANDLE), tile_fb_.assign(n, VK_NULL_HANDLE), tile_set_.assign(n, VK_NULL_HANDLE);
         for (std::size_t i = 0; i < n; ++i) {
             make_image(kPanelW, kPanelH, VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT, tile_img_[i], tile_mem_[i], tile_view_[i]);
@@ -3647,7 +3648,7 @@ private:
                 std::uint32_t cur_pipe = ~0u, cur_smp = ~0u;
                 VkDescriptorSet cur_set = VK_NULL_HANDLE;
                 for (const Draw &d : mesh_->panel)
-                    if (d.owner == i || d.owner == 254) {
+                    if ((i < gauges_.size() && i < static_cast<std::size_t>(kMaxGauges) ? d.owner == i : d.owner == 255) || d.owner == 254) {   // (flat: the last picture holds what no tile owns)
                         push_draw(d.key, 1u << 8, pc, cur_pipe, cur_smp, cur_set, true);
                         vkCmdDraw(cmd_, d.count, 1, d.first, 0);
                     }

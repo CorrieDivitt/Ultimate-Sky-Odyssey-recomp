@@ -42,10 +42,10 @@ const DefEnv kDefaults[] = {
     {"SKYO_HOTAS", "1"},
 };
 // SKYO_FLAT=1 (docs\FLAT_MODE.md): the flat-screen build starts from the same table, then these entries replace the VR-only ones, so the game is seen through the ORIGINAL camera:
-// no seat offsets, no pull-back, no hidden pilot or shown plane, no right-stick camera move, no live world size, no view lock, world scale 1 (metres per game unit), the game's own near plane.
+// no seat offsets, no pull-back, no hidden pilot or shown plane, no right-stick camera move, no live world size, no view lock, world scale 1 (metres per game unit), the game's near plane as VR sets it (SKYO_VR_GAME_NEAR 0.1).
 // Far land, far objects, far distance, fog and the rest stay as in VR. A variable that is set in the environment still wins.
 const DefEnv kFlatDefaults[] = {
-    {"SKYO_VR_SHOW_PLANE", "0"}, {"SKYO_VR_HIDE_PILOT", "0"}, {"SKYO_VR_SEAT_TABLE", "0"}, {"SKYO_VR_SEAT_Z", "0"}, {"SKYO_VR_SEAT_Y", "0"}, {"SKYO_VR_GAME_NEAR", "0"}, {"SKYO_VR_PULLBACK", "0"},
+    {"SKYO_VR_SHOW_PLANE", "0"}, {"SKYO_VR_HIDE_PILOT", "0"}, {"SKYO_VR_SEAT_TABLE", "0"}, {"SKYO_VR_SEAT_Z", "0"}, {"SKYO_VR_SEAT_Y", "0"}, {"SKYO_VR_PULLBACK", "0"},
     {"SKYO_VR_STICK_CAM", "0"}, {"SKYO_VR_SCALE_LIVE", "0"}, {"SKYO_VR_SCALE", "1"},
 };
 const DefEnv kFlatExtra[] = {   // settings that are not in kDefaults and are switched off in the flat build
