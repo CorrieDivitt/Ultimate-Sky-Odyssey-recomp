@@ -82,7 +82,13 @@ if ($missing.Count -gt 0) {
     Stop-WithMessage $t
 }
 
+# Tell background helpers to step aside (tools\helper_run.py stops its own runs when it sees this file), and give them a moment.
+$lock = Join-Path $root "build\owner_playing.lock"
+Set-Content -LiteralPath $lock -Value "$PID" -Encoding ascii
+for ($i = 0; $i -lt 20 -and (Get-Process ps2run -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Milliseconds 500 }
+
 if (Get-Process ps2run -ErrorAction SilentlyContinue) {
+    Remove-Item -LiteralPath $lock -ErrorAction SilentlyContinue
     Stop-WithMessage "The game is already running. Close it first, then start it again."
 }
 
@@ -90,7 +96,10 @@ New-Item -ItemType Directory -Force $out | Out-Null
 Set-Location $game
 $card = if ($Save) { '"' + $savePath + '"' } else { "../../saves/skyo_owner.ps2" }
 Write-Host "Starting Sky Odyssey VR ($Build). Logs: $out"
-Start-Process -Wait -FilePath ".\$exeRel" `
+$p = Start-Process -PassThru -FilePath ".\$exeRel" `
     -ArgumentList "games/$Build/patched/SLUS_201.34 --disc games/$Build/disc.iso --window --game-dir games/$Build --memcard $card --patches games/$Build/patches.txt" `
     -RedirectStandardError (Join-Path $out "stderr.txt") -RedirectStandardOutput (Join-Path $out "stdout.txt")
+Set-Content -LiteralPath $lock -Value "$PID $($p.Id)" -Encoding ascii
+$p.WaitForExit()
+Remove-Item -LiteralPath $lock -ErrorAction SilentlyContinue
 Write-Host "Game closed."
