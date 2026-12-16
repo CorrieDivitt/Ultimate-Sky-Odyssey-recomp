@@ -2,6 +2,7 @@
 //   x_gs = cx + fx*X/w, y_gs = cy + fy*Y/w (GS pixels, vertex words are 12.4), Q = 1/w for textured prims, Zgs = A/w + B (untextured prims:
 //   Q is stale, w comes from Z). View space is x right, y down, z forward; the mesh is turned into x right, y up, -z forward (OpenXR).
 #include "vr_mesh.h"
+#include "vr_smooth.h"
 #include "vr_steer.h"
 
 #include <algorithm>
@@ -722,6 +723,8 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
             if (fd) std::fprintf(fd, "field %llu main_fbp %x first_idx %u last_p1 %u fx %.4f fy %.4f cx %.4f cy %.4f\n", static_cast<unsigned long long>(out.field), main_fbp, first_idx, last_p1, fx, fy, cx, cy);
         }
     }
+    const bool own_on = smooth_own_wanted() && smooth::own_enabled();
+    std::uint64_t own_h = 1469598103934665603ull;   // SKYO_VR_OWN_LOG: a hash of which prims (by their number among the drawn ones) were tagged own
     std::uint32_t obj1a40 = 0;   // SKYO_VR_FAROBJ_DIAG: textured triangles of the shared object texture slot (TBP 0x1A40)
     for (std::uint32_t r = 0; r < count; ++r) {
         const std::uint8_t *rec = records + static_cast<std::size_t>(r) * SKYO_VR_REC_BYTES;
@@ -933,10 +936,14 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
         }
         if (!(attr & 8) && !magenta) out_v[0].rgba = out_v[1].rgba = out_v[2].rgba;   // IIP off: flat, the last vertex's colour
 
+        const std::uint8_t own = (!sky && own_on && smooth::own_prim(rec)) ? 1 : 0;   // SKYO_VR_SMOOTH: the own aircraft's prims (tagged by the runtime) are kept out of the correction D
+        out.st.own_prims += own;
+        own_h = (own_h ^ (own ? static_cast<std::uint64_t>(out.st.prims + 1) : 0ull)) * 1099511628211ull;
         std::vector<Draw> &list = sky ? out.sky : (is_wash && wash_full()) ? out.wash_game : out.world;   // B16: the game's wash lattice apart (the renderer draws it itself over the whole plane, or as the fallback)
-        if (list.empty() || !(list.back().key == k) || list.back().first + list.back().count != out.verts.size()) {
+        if (list.empty() || !(list.back().key == k) || list.back().own != own || list.back().first + list.back().count != out.verts.size()) {
             Draw d;
             d.key = k;
+            d.own = own;
             d.first = static_cast<std::uint32_t>(out.verts.size());
             list.push_back(d);
         }
@@ -948,6 +955,7 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
     }
     if (pd) std::fclose(pd);
     if (fd) std::fclose(fd);
+    if (own_on) { static const bool lg = std::getenv("SKYO_VR_OWN_LOG") != nullptr; if (lg && out.mode_valid && out.mode == 2) std::fprintf(stderr, "[skyo-own] field %llu drawn %u own %u hash %016llx\n", static_cast<unsigned long long>(out.field), out.st.prims, out.st.own_prims, static_cast<unsigned long long>(own_h)); }
     if (hud && flight && !flare_world()) {
         static bool first = true;
         if (first) { first = false; std::fprintf(stderr, "[skyo-vr] FLARE_WORLD OFF (SKYO_VR_FLARE_WORLD=0): the lens-flare prims go to the HUD panel with the gauges, as before B15\n"); }

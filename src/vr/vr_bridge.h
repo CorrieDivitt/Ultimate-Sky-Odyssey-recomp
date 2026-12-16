@@ -61,6 +61,8 @@ typedef struct SkyoVrCamera {
     // B25 (docs\VIEW_LOCK.md): the first-person view lock of the flight-loop camera build this field was drawn with: lock_R = rotation from the plane camera's frame to the locked base frame (OpenXR axes, row-major, applied after the steering anchor); 0 = no lock (identity)
     uint32_t lock_on;
     float lock_R[9];
+    // SKYO_VR_SMOOTH (docs\SMOOTH_MOTION.md): 1 = far_eye is an OLDER record's eye (this field's record was missing; SKYO_VR_FAROBJ reuse): the smoothing must not interpolate across it. Filled by skyo_vr_fill_steer.
+    uint32_t far_reused;
 } SkyoVrCamera;
 
 // B10 Dash v1 (docs\COCKPIT_DESIGN.md): the live flight values read from the guest RAM at the newest vblank (read only; never written). valid = 0 until the first read.
@@ -77,6 +79,9 @@ typedef struct SkyoVrDash {
     int32_t seat_kind;
 } SkyoVrDash;
 void skyo_vr_get_dash(SkyoVrDash *out);
+
+// SKYO_VR_SMOOTH (docs\SMOOTH_MOTION.md): 1 when the smooth-motion feature exists in this run (the skyo_hfr exe, or SKYO_VR_SMOOTH set to something other than 0). The runtime's own-aircraft hook runs only then.
+int skyo_vr_smooth_available(void);
 
 // 1 when SKYO_VR is set (decided once at the first call).
 int skyo_vr_enabled(void);

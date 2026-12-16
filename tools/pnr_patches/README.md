@@ -69,3 +69,4 @@ Apply with: `git -C external\ps2-native-recomp apply ..\..\tools\pnr_patches\sky
   `[gs-perf]` line after each `[skyo-tap] shadow` stats line shows the switches and counters. Regenerated with: `git -C external\ps2-native-recomp diff HEAD -- <the 11 source files>` (CMakeLists.txt host/window.cpp runtime/include/ps2/system.hpp runtime/src/gs/gpu/{gpu.cpp,gpu.hpp,gs.wgsl} runtime/src/gs/gs.cpp runtime/src/iop/sio2.cpp runtime/src/kernel.cpp runtime/src/memory.cpp runtime/src/system.cpp) > tools\pnr_patches\skyo_trial_and_tap.patch; `git apply --check` on an extracted clean b33a00b tree passes.
 
 - B19 (2026-12-15): far_cave pnach now also holds the mission-marker (class 0x92) patch with stock values; run-time switch SKYO_MARKER_DIST=<m> (docs\COURSE_MARKERS.md B19).
+- B26 hfr (2026-12-16): the patch also holds runtime/src/dmac.cpp and runtime/src/gs/queue.hpp (own-aircraft tag for SKYO_VR_SMOOTH, docs\SMOOTH_MOTION.md): 13 source files now.

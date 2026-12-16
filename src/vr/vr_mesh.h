@@ -72,6 +72,7 @@ static_assert(sizeof(DrawKey) == 32, "DrawKey must have no hidden padding");
 struct Draw {
     DrawKey key;
     std::uint32_t first = 0, count = 0;   // vertices
+    std::uint8_t own = 0;                 // SKYO_VR_SMOOTH (docs\SMOOTH_MOTION.md): 1 = the prims of this draw were classified as the own aircraft / cockpit: they get no smoothing correction D (0 when the classifier is off)
     std::uint8_t owner = 255;             // B22: HUD panel draws in a flight field: the gauge tile (index in the sphere gauge list) whose element this prim belongs to; 255 = none / not assigned
 };
 
@@ -89,6 +90,7 @@ struct MeshStats {
     std::uint32_t popup_prims = 0;   // B18: panel prims in no gauge tile, in the central message zone (the points / trick pop-ups): drawn whole as the 'popup' tile
     std::uint32_t owned_prims = 0, owner_split = 0;   // B22: panel prims given an owner tile / of those, prims that also overlapped another tile's rectangle (their piece used to show in that tile too)
     std::uint32_t banner_prims = 0;  // B16: level-start banner prims kept apart from the gauges
+    std::uint32_t own_prims = 0;     // SKYO_VR_SMOOTH: prims classified as the own aircraft (kept out of the correction D)
     std::uint32_t flare_prims = 0;   // B15: lens-flare prims drawn in the eyes (not on the panel)
 };
 
@@ -160,6 +162,9 @@ struct Mesh {
     float eye_up_m = 0, seat_up_m = 0;   // metres (mesh scale applied): B12, the eye move along the camera up axis (+ = up), total and the seat part
     float eye_fwd_m = 0;                 // metres (mesh scale applied): how far the stick moved the eye forward along the view direction in first person
 };
+
+// SKYO_VR_SMOOTH (docs\SMOOTH_MOTION.md): true when the own-aircraft classifier is worth running (the smoothing switch or its live toggle is available: SKYO_VR_SMOOTH_KEYS != 0, or the mode is not 0). Defined in vr_bridge.cpp.
+bool smooth_own_wanted();
 
 // SKYO_VR_HUD (default 1; 0 = the all-views build's behaviour: no panel, no HUD records read)
 inline bool hud_enabled() {

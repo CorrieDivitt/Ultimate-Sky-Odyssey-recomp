@@ -17,6 +17,7 @@
 #include "vr_dash_default_planes.h"
 #include "vr_internal.h"
 #include "vr_shaders_spv.h"
+#include "vr_smooth.h"
 
 #include <algorithm>
 #include <array>
@@ -976,6 +977,68 @@ private:
     Mat4 anchor4() const { return mesh_ ? mat4_from_r3(mesh_->anchor) : identity(); }
     Mat4 lock4() const { return mesh_ && mesh_->lock_on ? mat4_from_r3(mesh_->lock_r) : identity(); }   // B25: the plane camera's frame -> the locked base frame (the cockpit and the dash follow the plane, so they are rotated by it)
 
+    // ---------------------------------------------------------------------------------------- SKYO_VR_SMOOTH (docs\SMOOTH_MOTION.md): the world at the display rate
+    smooth::Config sm_cfg_ = smooth::config_from_env();
+    smooth::Stats sm_st_;
+    int sm_last_mode_ = -1;
+    bool sm_active_ = false;       // this display frame: the correction D is applied to the world (and its rotation to the sky)
+    Mat4 sm_D_ = identity(), sm_Drot_ = identity();
+    double sm_phi_ = 0, sm_newest_ = 0, sm_dpred_ms_ = 8.0;
+    std::uint64_t sm_snap_log_ = 0;
+    static Mat4 sm_mat(const smooth::M3 &R, const double *t) {   // column-major 4x4 of p' = R p + t
+        Mat4 r = identity();
+        for (int i = 0; i < 3; ++i)
+            for (int j = 0; j < 3; ++j) r.m[j * 4 + i] = static_cast<float>(R.m[i * 3 + j]);
+        if (t) r.m[12] = static_cast<float>(t[0]), r.m[13] = static_cast<float>(t[1]), r.m[14] = static_cast<float>(t[2]);
+        return r;
+    }
+    // Once per display frame, before the eye matrices are built. t_display_ns: the predicted display time in the steady clock (ns). Sets sm_active_ / sm_D_ / sm_Drot_.
+    void smooth_frame(double t_display_ns) {
+        sm_active_ = false, sm_D_ = sm_Drot_ = identity();
+        if (!smooth::available()) return;
+        const int mode = smooth::mode_atomic().load();
+        if (mode != sm_last_mode_) {
+            std::fprintf(stderr, "[skyo-smooth] mode %s (%d)%s\n", mode == 0 ? "OFF" : mode == 1 ? "INTERPOLATE (the world one field plus the margin behind the render time)" : "EXTRAPOLATE (the world at the display time, predicted from the last two fields)", mode,
+                         sm_last_mode_ < 0 ? " at start" : "");
+            if (mode != 0) std::fprintf(stderr, "[skyo-smooth]   margin %.1f ms (SKYO_VR_SMOOTH_MARGIN_MS), own-aircraft rule: the runtime's draw-source tag %s (SKYO_VR_SMOOTH_OWN=none turns it off), toggle: key F6, gamepad L3 + D-pad up (first person)\n", sm_cfg_.margin_ms, smooth::own_enabled() ? "ON" : "OFF");
+            sm_last_mode_ = mode;
+        }
+        if (mode == 0 || !mesh_ || stale_) return;
+        ++sm_st_.frames;
+        smooth::Config cfg = sm_cfg_;
+        cfg.lead_ms = std::max(0.0, sm_dpred_ms_);   // the runtime's own horizon: the world sample is taken relative to the render time (= display time - lead)
+        smooth::Result r = smooth::solve(smooth::history(), mode, mesh_->field, t_display_ns, cfg);
+        if (r.why == 1) return;
+        if (!r.why && r.active && smooth::own_enabled() && smooth::show_plane_on() && mesh_->st.own_prims == 0) r.active = false, r.reason = smooth::kSnapNoOwn;   // the rule finds nothing during a crash although the mode stays 2: no smoothing then
+        if (r.hit) ++sm_st_.hits;
+        if (r.why) { ++sm_st_.inactive; return; }   // not first person / no data for the mesh: as before, not a snap
+        sm_phi_ = r.phi, sm_newest_ = r.newest;
+        if (!r.active) {
+            ++sm_st_.snaps;
+            for (int b = 0; b < 11; ++b) if (r.reason & (1u << b)) ++sm_st_.reasons[b];
+            return;
+        }
+        ++sm_st_.active;
+        const double lag = r.newest - r.phi;
+        sm_st_.phi_lag_sum += lag, sm_st_.phi_lag_max = std::max(sm_st_.phi_lag_max, lag);
+        sm_D_ = sm_mat(r.R, r.t);
+        sm_Drot_ = sm_mat(r.R, nullptr);
+        sm_active_ = true;
+    }
+    void print_smooth_stats() {
+        if (!smooth::available()) return;
+        const int mode = smooth::mode_atomic().load();
+        const smooth::Stats &s = sm_st_;
+        if (mode != 0 || s.frames) {
+            char rs[256] = "";
+            for (int b = 0; b < 11; ++b) if (s.reasons[b]) { char t[64]; std::snprintf(t, sizeof t, " %s x%u", smooth::snap_name(1u << b), s.reasons[b]); std::strncat(rs, t, sizeof rs - std::strlen(rs) - 1); }
+            std::fprintf(stderr, "[skyo-smooth] mode %d | display frames %u: corrected %u, snaps %u (%s), not first person / no data %u | margin hits (sample time without data) %u | sample %.2f fields behind the newest field (max %.2f), newest field %.0f, sample field %.2f | history pushed %llu, clock resyncs %llu | own prims in the newest mesh %u\n",
+                         mode, s.frames, s.active, s.snaps, s.snaps ? rs + 1 : "none", s.inactive, s.hits, s.active ? s.phi_lag_sum / s.active : 0.0, s.phi_lag_max, sm_newest_, sm_phi_, static_cast<unsigned long long>(smooth::history().pushed()),
+                         static_cast<unsigned long long>(smooth::history().resyncs()), mesh_ ? mesh_->st.own_prims : 0u);
+        }
+        sm_st_ = smooth::Stats{};
+    }
+
     Percentiles lat_ms_, begin_ms_, end_ms_, locate_ms_, acq_ms_, rel_ms_, hole_pct_, dpred_ms_, steer_pub_ms_;
     std::uint32_t uses_hist_[9] = {};     // display frames one mesh was shown for (index = count, 8 = 8 or more), this second
     std::uint32_t uses_total_hist_[9] = {};
@@ -1080,6 +1143,7 @@ private:
             noshow_frames_ = unfocused_frames_ = notrunning_ms_ = 0;
         }
         print_steer_stats();
+        print_smooth_stats();
         print_hud_stats();
         print_cockpit_stats();
         print_dash_stats();
@@ -1172,24 +1236,26 @@ private:
             todo_.pop_front();
         }
         far_upload_step(used);   // docs\FAR_TEX.md: far textures / albedo maps, within the frame's staging space
-        if (changed && mesh_) {
-            const VkDeviceSize need = mesh_->verts.size() * sizeof(Vertex);
-            if (need > vb_cap_) {   // the GPU is idle here (the frame fence has been waited): replace the buffer
-                vkDeviceWaitIdle(dev_);
-                vkDestroyBuffer(dev_, vb_, nullptr);
-                vkFreeMemory(dev_, vb_mem_, nullptr);
-                vb_cap_ = std::max<VkDeviceSize>(need * 2, vb_cap_ * 2);
-                make_buffer(vb_cap_, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, vb_, vb_mem_, reinterpret_cast<void **>(&vb_ptr_));
-            }
-            if (need) std::memcpy(vb_ptr_, mesh_->verts.data(), need);
-            ++mesh_swaps_;
+        if (changed && mesh_) upload_mesh_vb();
+    }
+    void upload_mesh_vb() {
+        const VkDeviceSize need = mesh_->verts.size() * sizeof(Vertex);
+        if (need > vb_cap_) {   // the GPU is idle here (the frame fence has been waited): replace the buffer
+            vkDeviceWaitIdle(dev_);
+            vkDestroyBuffer(dev_, vb_, nullptr);
+            vkFreeMemory(dev_, vb_mem_, nullptr);
+            vb_cap_ = std::max<VkDeviceSize>(need * 2, vb_cap_ * 2);
+            make_buffer(vb_cap_, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, vb_, vb_mem_, reinterpret_cast<void **>(&vb_ptr_));
         }
+        if (need) std::memcpy(vb_ptr_, mesh_->verts.data(), need);
+        ++mesh_swaps_;
     }
 
     // B9: alpha-to-coverage for the game's own alpha-tested cut-outs (opaque blend, ATST >= / >): the shader turns the test into a sharpened coverage (world.frag flag bit 19)
     bool a2c_draw(const DrawKey &k, bool sky) const { return a2c_on_ && !sky && k.ate && k.tme && !k.blend && k.color_write && !k.alpha_mode && (k.atst == 5 || k.atst == 6); }
 
-    void record_list(const std::vector<Draw> &list, bool sky, const Mat4 &vp) {
+    // vp_own (SKYO_VR_SMOOTH): the matrix of the draws classified as the own aircraft (no correction D); null = the same as vp
+    void record_list(const std::vector<Draw> &list, bool sky, const Mat4 &vp, const Mat4 *vp_own = nullptr) {
         std::uint32_t cur_pipe = ~0u, cur_smp = ~0u;
         VkDescriptorSet cur_set = VK_NULL_HANDLE;
         PushConstants pc{};
@@ -1197,6 +1263,8 @@ private:
         pc.q[0] = srgb_ ? 1.0f : 0.0f;
         for (const Draw &d : list) {
             const DrawKey &k = d.key;
+            if (sm_only_own_ && !d.own) continue;   // SKYO_VR_SMOOTH_TEST: pictures of the own aircraft alone
+            if (vp_own) std::memcpy(pc.vp, (d.own ? *vp_own : vp).m, sizeof pc.vp);
             const std::uint32_t pk = k.blend | ((sky ? 0u : k.depth_test) << 3) | ((sky ? 0u : k.depth_write) << 4) | (std::uint32_t(k.color_write) << 5) | (a2c_draw(k, sky) ? 1u << 13 : 0u);
             if (pk != cur_pipe) {
                 vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_for(pk));
@@ -1227,7 +1295,7 @@ private:
     }
 
     // Draws both eyes into image indices img[0], img[1]. eye_view: eye-from-mesh (full), sky_view: rotation only.
-    void record_eyes(const std::array<std::uint32_t, 2> &img, const std::array<Mat4, 2> &proj, const std::array<Mat4, 2> &view, const std::array<Mat4, 2> &sky_view, bool dump) {
+    void record_eyes(const std::array<std::uint32_t, 2> &img, const std::array<Mat4, 2> &proj, const std::array<Mat4, 2> &view, const std::array<Mat4, 2> &sky_view, bool dump, const std::array<Mat4, 2> *view_own = nullptr) {
         poll_layout();
         sphere_state_log();
         dash_frame();
@@ -1251,17 +1319,18 @@ private:
             if (mesh_ && !mesh_->verts.empty() && !stale_) {
                 const VkDeviceSize zero = 0;
                 vkCmdBindVertexBuffers(cmd_, 0, 1, &vb_, &zero);
-                record_list(mesh_->sky, true, mul(proj[e], sky_view[e]));
+                if (!sm_only_own_) record_list(mesh_->sky, true, mul(proj[e], sky_view[e]));
                 wash_replaced_ = false, wash_late_n_ = 0;   // B16: set again by the far sea below
-                if (far_ready_) {   // far land under the game's own world (depth tested against it), then back to the mesh buffer
+                if (far_ready_ && !sm_only_own_) {   // far land under the game's own world (depth tested against it), then back to the mesh buffer
                     if (far_qp_) vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, far_qp_, 2 * e);
                     record_farland(proj[e], view[e]);
                     if (far_qp_) vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, far_qp_, 2 * e + 1);
                     vkCmdBindVertexBuffers(cmd_, 0, 1, &vb_, &zero);
                 }
-                record_list(mesh_->world, false, mul(proj[e], view[e]));
+                if (view_own) { const Mat4 vpo = mul(proj[e], (*view_own)[e]); record_list(mesh_->world, false, mul(proj[e], view[e]), &vpo); }   // SKYO_VR_SMOOTH: the own aircraft keeps the uncorrected view
+                else record_list(mesh_->world, false, mul(proj[e], view[e]));
                 if (wash_replaced_) record_wash_late();   // B16: the whole glitter wash in place of the game's own prims
-                else if (!mesh_->wash_game.empty()) record_list(mesh_->wash_game, false, mul(proj[e], view[e]));   // the game's own wash prims (held back by the mesh), as the game drew them
+                else if (!mesh_->wash_game.empty() && !sm_only_own_) record_list(mesh_->wash_game, false, mul(proj[e], view[e]));   // the game's own wash prims (held back by the mesh), as the game drew them
                 if (far_ready_ && far_ring_) {   // SKYO_VR_FARLAND_RING=1 (test): our L0 over the game's own chunks, for the comparison pictures
                     record_farland(proj[e], view[e], true);
                     vkCmdBindVertexBuffers(cmd_, 0, 1, &vb_, &zero);
@@ -1273,7 +1342,7 @@ private:
                     record_list(cock_draws_, false, cock_vp_[e]);
                     vkCmdBindVertexBuffers(cmd_, 0, 1, &vb_, &zc);
                 }
-                if (!mesh_->flare.empty()) {   // B15: the lens flare over the world and the cockpit, before the fade (the game's order)
+                if (!mesh_->flare.empty() && !sm_only_own_) {   // B15: the lens flare over the world and the cockpit, before the fade (the game's order)
                     const VkDeviceSize zf = 0;
                     vkCmdBindVertexBuffers(cmd_, 0, 1, &vb_, &zf);
                     record_list(mesh_->flare, true, mul(proj[e], sky_view[e]));
@@ -3851,6 +3920,16 @@ private:
                     ipd_logged = true;
                 }
                 if (pose_ok && steer_enabled()) publish_steering(views, fs);
+                if (smooth::available()) {   // SKYO_VR_SMOOTH: how far ahead of now the predicted display time is (the runtime's own horizon)
+                    double dp = fs.predictedDisplayPeriod > 0 ? static_cast<double>(fs.predictedDisplayPeriod) / 1e6 : 8.33;
+                    if (qpc_to_xr_) {
+                        LARGE_INTEGER c;
+                        QueryPerformanceCounter(&c);
+                        XrTime xn = 0;
+                        if (XR_SUCCEEDED(qpc_to_xr_(xi_, &c, &xn))) dp = static_cast<double>(fs.predictedDisplayTime - xn) / 1e6;
+                    }
+                    sm_dpred_ms_ = dp > 0 && dp < 100 ? dp : 8.33;
+                }
                 const auto t_rec = Clock::now();
                 begin_cmd();
                 bool changed = false;
@@ -3873,14 +3952,18 @@ private:
                 cockpit_frame_begin();
                 const Mat4 cock_model = cockpit_now_ ? cockpit_model(mul(local_from_mesh_, lock4())) : identity();
                 const Mat4 a4 = anchor4();   // the mesh's vertices are in the STEERED game camera's frame; a4 takes them to the un-steered (anchor) frame
+                smooth_frame(static_cast<double>(now_ns()) + sm_dpred_ms_ * 1e6);   // SKYO_VR_SMOOTH: sm_active_ + the correction D for this display frame
+                std::array<Mat4, 2> view_own;
                 double hole = 0;
                 for (int e = 0; e < 2; ++e) {
                     proj[e] = projection(views[e].fov, 0.05f, far_z);
                     const Mat4 world_from_eye = from_pose(views[e].pose.orientation, views[e].pose.position);
                     const Mat4 eye_from_world = inverse_rigid(world_from_eye);
                     view[e] = mul(eye_from_world, mul(local_from_mesh_, a4));
+                    view_own[e] = view[e];
+                    if (sm_active_) view[e] = mul(eye_from_world, mul(local_from_mesh_, mul(sm_D_, a4)));
                     if (cockpit_now_) cock_vp_[e] = mul(proj[e], mul(eye_from_world, cock_model));
-                    sky[e] = mul(inverse_rigid(rotation_only(world_from_eye)), mul(sky_from_mesh_, a4));
+                    sky[e] = mul(inverse_rigid(rotation_only(world_from_eye)), mul(sky_from_mesh_, sm_active_ ? mul(sm_Drot_, a4) : a4));
                     if (hud_.on) {   // the panel: seat-locked = in front of the recentre pose; head-locked = in front of the head
                         if (e == 0) set_panel_world(hud_.seat ? local_from_mesh_ : from_pose(views[0].pose.orientation, {(views[0].pose.position.x + views[1].pose.position.x) * 0.5f, (views[0].pose.position.y + views[1].pose.position.y) * 0.5f, (views[0].pose.position.z + views[1].pose.position.z) * 0.5f}));
                         panel_vp_[e] = mul(proj[e], mul(eye_from_world, panel_world_));
@@ -3891,7 +3974,7 @@ private:
                 note_hole(hole);
                 note_head_for_log(views[0].pose.orientation);
                 if (mesh_) age_fields_.add(static_cast<double>(g.newest_field.load() - mesh_->field));
-                record_eyes(img, proj, view, sky, false);
+                record_eyes(img, proj, view, sky, false, sm_active_ ? &view_own : nullptr);
                 std::uint32_t quad_img = 0;
                 const bool quad_now = hud_.on && hud_.quad && quad_sc_ && panel_active() && pose_ok && !sphere_now();
                 if (quad_now) {   // the panel image into the quad layer's own swapchain image
@@ -4060,6 +4143,7 @@ private:
             }
         }
         std::size_t next_at = 0;
+        sm_dpred_ms_ = env_num("SKYO_VR_SMOOTH_DPRED_MS", 8.0);
         const double off_hz = env_num("SKYO_VR_OFF_HZ", fake.kind ? 120.0 : 33.0);
         const double min_ms = 1000.0 / std::max(1.0, off_hz);
         const std::uint64_t cov_every = static_cast<std::uint64_t>(env_num("SKYO_VR_COVERAGE", 0));   // read back every n-th frame and count clear-colour pixels
@@ -4139,9 +4223,10 @@ private:
             const bool want_cov = cov_every && mesh_ && mesh_->has_bg && !stale_ && (frame_no % cov_every) == 0;
             const Mat4 head = mul(translation(px, py, pz), mul(rot_y(cur_yaw * d2r), rot_x(cur_pitch * d2r)));
             const Mat4 a4 = anchor4();
+            smooth_frame(static_cast<double>(now_ns()) + sm_dpred_ms_ * 1e6);   // SKYO_VR_SMOOTH (offscreen: the display time is now + SKYO_VR_SMOOTH_DPRED_MS)
             cockpit_frame_begin();
             const Mat4 cock_model = cockpit_now_ ? cockpit_model(lock4()) : identity();
-            std::array<Mat4, 2> proj, view, sky;
+            std::array<Mat4, 2> proj, view, sky, view_own;
             double hole = 0;
             if (hud_.on) set_panel_world(hud_.seat ? identity() : head);
             for (int e = 0; e < 2; ++e) {
@@ -4150,15 +4235,17 @@ private:
                 XrFovf fov{-hfov * 0.5f * d2r, hfov * 0.5f * d2r, vfov * 0.5f * d2r, -vfov * 0.5f * d2r};
                 proj[e] = projection(fov, 0.05f, host_far_plane());
                 view[e] = mul(inverse_rigid(world_from_eye), a4);
+                view_own[e] = view[e];
+                if (sm_active_) view[e] = mul(inverse_rigid(world_from_eye), mul(sm_D_, a4));
                 if (cockpit_now_) cock_vp_[e] = mul(proj[e], mul(inverse_rigid(world_from_eye), cock_model));
-                sky[e] = mul(inverse_rigid(rotation_only(world_from_eye)), a4);
+                sky[e] = mul(inverse_rigid(rotation_only(world_from_eye)), sm_active_ ? mul(sm_Drot_, a4) : a4);
                 if (hud_.on) panel_vp_[e] = mul(proj[e], mul(inverse_rigid(world_from_eye), panel_world_)), hud_eye_vp_[e] = mul(proj[e], inverse_rigid(world_from_eye));
                 hole += uncovered_fraction(view[e], fov) * 0.5;
             }
             note_hole(hole);
             head_yaw_deg_ = -cur_yaw, head_pitch_deg_ = cur_pitch;
             if (mesh_) age_fields_.add(static_cast<double>(g.newest_field.load() - mesh_->field));
-            record_eyes({0, 0}, proj, view, sky, want_dump || time_dump || want_cov);
+            record_eyes({0, 0}, proj, view, sky, want_dump || time_dump || want_cov, sm_active_ ? &view_own : nullptr);
             end_submit();
             vk_check(vkQueueWaitIdle(queue_), "vkQueueWaitIdle");
             record_ms_.add(ms_between(t0, Clock::now()));
@@ -4178,7 +4265,176 @@ private:
                              fake_t, -cur_yaw, cur_pitch, static_cast<unsigned long long>(mesh_->field), mesh_->steer_a * 57.29578f, mesh_->steer_b * 57.29578f, mesh_->steer_valid ? 1 : 0,
                              std::atan(mesh_->tan_w) * 57.29578f, std::atan(mesh_->tan_h) * 57.29578f, hole * 100.0);
             }
+            smooth_test_step(cur_yaw, cur_pitch, px, py, pz, hfov, vfov, ipd);   // SKYO_VR_SMOOTH_TEST
             print_stats();
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------- SKYO_VR_SMOOTH_TEST (offscreen proof 2, docs\SMOOTH_MOTION.md)
+    // For each listed field A (meshes A and A + 1 kept by the builder): mesh A drawn normally, mesh A + 1 drawn with D set exactly to the camera of field A, the same head pose; the two pictures
+    // are compared (pixel differences, a difference image) and the own-aircraft classifier is scored against the prims that are fixed in the un-steered camera frame between the two fields.
+    std::vector<std::uint64_t> sm_test_done_;
+    bool sm_only_own_ = false;
+    std::vector<std::uint8_t> sm_pic_[2];
+    static void cell_key(const double *p, std::int64_t c[3]) { for (int i = 0; i < 3; ++i) c[i] = static_cast<std::int64_t>(std::floor(p[i] / 0.02)); }
+    void sm_unsteer(const Mesh &m, const Vertex &v, double out[3]) const {   // vertex (steered frame, mesh metres) -> un-steered frame in game metres
+        const R3 an = anchor_from_steered(m.steer_a, m.steer_b);
+        const double k = 1.0 / static_cast<double>(m.far_scale > 0 ? m.far_scale : 1.0f);
+        for (int i = 0; i < 3; ++i) out[i] = (an.m[i * 3] * v.x + an.m[i * 3 + 1] * v.y + an.m[i * 3 + 2] * v.z) * k;
+    }
+    void smooth_pair_test(std::uint64_t A, float yaw, float pitch, float px, float py, float pz, float hfov, float vfov, float ipd) {
+        std::shared_ptr<const Mesh> ma, mb;
+        {
+            std::lock_guard<std::mutex> l(g_test_m);
+            auto ia = g_test_meshes.find(A), ib = g_test_meshes.find(A + 1);
+            if (ia == g_test_meshes.end() || ib == g_test_meshes.end()) return;
+            ma = ia->second, mb = ib->second;
+        }
+        sm_test_done_.push_back(A);
+        const float d2r = 3.14159265f / 180.0f;
+        const Mat4 head = mul(translation(px, py, pz), mul(rot_y(yaw * d2r), rot_x(pitch * d2r)));
+        const smooth::Config cfg = sm_cfg_;
+        std::shared_ptr<const Mesh> keep = mesh_;
+        smooth::Result res;
+        for (int pass = 0; pass < 2; ++pass) {
+            mesh_ = pass == 0 ? ma : mb;
+            stale_ = false;
+            begin_cmd();
+            upload_mesh_vb();
+            if (hud_.on && mesh_->hud) record_panel(false);
+            const Mat4 a4 = anchor4();
+            Mat4 D = identity(), Drot = identity();
+            bool act = false;
+            if (pass == 1) {
+                res = smooth::solve_at(smooth::history(), 1, mb->field, static_cast<double>(A), cfg);
+                if (res.active) D = sm_mat(res.R, res.t), Drot = sm_mat(res.R, nullptr), act = true;
+                std::fprintf(stderr, "[skyo-smooth-test] field %llu: mesh %llu drawn with D to the camera of field %llu: %s (reason %u, why %d); |t| = %.3f m, rotation %.4f deg\n", static_cast<unsigned long long>(A),
+                             static_cast<unsigned long long>(mb->field), static_cast<unsigned long long>(A), res.active ? "active" : "NOT active", res.reason, res.why, std::sqrt(res.t[0] * res.t[0] + res.t[1] * res.t[1] + res.t[2] * res.t[2]),
+                             smooth::m3_angle_deg(smooth::m3_identity(), res.R));
+            }
+            cockpit_frame_begin();
+            std::array<Mat4, 2> proj, view, sky, view_own;
+            for (int e = 0; e < 2; ++e) {
+                const float side = (e == 0 ? -0.5f : 0.5f) * ipd;
+                const Mat4 world_from_eye = mul(head, translation(side, 0, 0));
+                XrFovf fov{-hfov * 0.5f * d2r, hfov * 0.5f * d2r, vfov * 0.5f * d2r, -vfov * 0.5f * d2r};
+                proj[e] = projection(fov, 0.05f, host_far_plane());
+                view[e] = mul(inverse_rigid(world_from_eye), a4);
+                view_own[e] = view[e];
+                if (act) view[e] = mul(inverse_rigid(world_from_eye), mul(D, a4));
+                sky[e] = mul(inverse_rigid(rotation_only(world_from_eye)), act ? mul(Drot, a4) : a4);
+            }
+            record_eyes({0, 0}, proj, view, sky, true, act ? &view_own : nullptr);
+            end_submit();
+            vk_check(vkQueueWaitIdle(queue_), "vkQueueWaitIdle");
+            const std::size_t n = static_cast<std::size_t>(eyes_[0].w) * eyes_[0].h * 4 * 2;
+            sm_pic_[pass].assign(readback_ptr_, readback_ptr_ + n);
+            write_ppm(A, pass == 0 ? "smooth_A" : "smooth_B_toA");
+        }
+        {   // the own aircraft alone: A as drawn; B with the classifier (no D: as it is drawn when smoothing); B as if it were NOT separated (D applied)
+            std::vector<std::uint8_t> own_pic[3];
+            sm_only_own_ = true;
+            for (int pass = 0; pass < 3; ++pass) {
+                mesh_ = pass == 0 ? ma : mb;
+                begin_cmd();
+                upload_mesh_vb();
+                const Mat4 a4 = anchor4();
+                Mat4 D = identity();
+                if (pass == 2 && res.active) D = sm_mat(res.R, res.t);
+                std::array<Mat4, 2> proj, view, sky;
+                for (int e = 0; e < 2; ++e) {
+                    const float side = (e == 0 ? -0.5f : 0.5f) * ipd;
+                    const Mat4 world_from_eye = mul(head, translation(side, 0, 0));
+                    XrFovf fov{-hfov * 0.5f * d2r, hfov * 0.5f * d2r, vfov * 0.5f * d2r, -vfov * 0.5f * d2r};
+                    proj[e] = projection(fov, 0.05f, host_far_plane());
+                    view[e] = mul(inverse_rigid(world_from_eye), mul(D, a4));
+                    sky[e] = view[e];
+                }
+                record_eyes({0, 0}, proj, view, sky, true, nullptr);
+                end_submit();
+                vk_check(vkQueueWaitIdle(queue_), "vkQueueWaitIdle");
+                own_pic[pass].assign(readback_ptr_, readback_ptr_ + static_cast<std::size_t>(eyes_[0].w) * eyes_[0].h * 4 * 2);
+                if (pass == 0) write_ppm(A, "smooth_ownonly_A");
+            }
+            sm_only_own_ = false;
+            const std::uint32_t w = eyes_[0].w, h = eyes_[0].h;
+            std::size_t covered = 0, d_on = 0, d_off = 0, d_off32 = 0;
+            for (std::size_t i = 0; i < static_cast<std::size_t>(w) * h * 2; ++i) {
+                const std::uint8_t *a = &own_pic[0][i * 4], *b = &own_pic[1][i * 4], *c = &own_pic[2][i * 4];
+                const std::uint8_t *g0 = &own_pic[0][0], *g1 = &own_pic[1][0];   // the clear colour = pixel 0 of each picture
+                const bool cov = std::abs(int(a[0]) - g0[0]) > 4 || std::abs(int(a[1]) - g0[1]) > 4 || std::abs(int(a[2]) - g0[2]) > 4 || std::abs(int(b[0]) - g1[0]) > 4 || std::abs(int(b[1]) - g1[1]) > 4 || std::abs(int(b[2]) - g1[2]) > 4;
+                covered += cov;
+                int m1 = 0, m2 = 0;
+                for (int k = 0; k < 3; ++k) m1 = std::max(m1, std::abs(int(a[k]) - int(b[k]))), m2 = std::max(m2, std::abs(int(a[k]) - int(c[k])));
+                d_on += m1 > 8, d_off += m2 > 8, d_off32 += m2 > 32;
+            }
+            std::fprintf(stderr, "[skyo-smooth-test] field %llu OWN-ONLY pictures (the aircraft alone, 2 eyes %ux%u): pixels that are not background %zu | A vs B drawn with the classifier (no D): %zu differ by > 8/255 (%.2f%%) = the aircraft's own move between the two fields | A vs B drawn WITHOUT the classifier (D applied): %zu differ by > 8 (%.2f%%), %zu by > 32\n",
+                         static_cast<unsigned long long>(A), w, h, covered, d_on, covered ? 100.0 * static_cast<double>(d_on) / static_cast<double>(covered) : 0.0, d_off, covered ? 100.0 * static_cast<double>(d_off) / static_cast<double>(covered) : 0.0, d_off32);
+        }
+        // pixel comparison
+        const std::uint32_t w = eyes_[0].w, h = eyes_[0].h;
+        std::vector<std::uint8_t> diff(static_cast<std::size_t>(w) * 2 * h * 3);
+        std::size_t tot = 0, gt8 = 0, gt32 = 0, ctot = 0, cgt8 = 0, cgt32 = 0;
+        double sum = 0, csum = 0;
+        for (std::uint32_t e = 0; e < 2; ++e)
+            for (std::uint32_t y = 0; y < h; ++y)
+                for (std::uint32_t x = 0; x < w; ++x) {
+                    const std::size_t i = (static_cast<std::size_t>(e) * w * h + static_cast<std::size_t>(y) * w + x) * 4;
+                    int mx = 0;
+                    for (int c = 0; c < 3; ++c) mx = std::max(mx, std::abs(int(sm_pic_[0][i + c]) - int(sm_pic_[1][i + c])));
+                    const bool centre = x >= w / 10 && x < w - w / 10 && y >= h / 10 && y < h - h / 10;
+                    ++tot, sum += mx, gt8 += mx > 8, gt32 += mx > 32;
+                    if (centre) ++ctot, csum += mx, cgt8 += mx > 8, cgt32 += mx > 32;
+                    std::uint8_t *o = &diff[(static_cast<std::size_t>(y) * w * 2 + e * w + x) * 3];
+                    o[0] = o[1] = o[2] = static_cast<std::uint8_t>(std::min(255, mx * 4));
+                }
+        char name[512];
+        std::snprintf(name, sizeof name, "%s/smooth_diff_%llu.ppm", dump_dir_.c_str(), static_cast<unsigned long long>(A));
+        if (std::FILE *f = std::fopen(name, "wb")) { std::fprintf(f, "P6\n%u %u\n255\n", w * 2, h); std::fwrite(diff.data(), 1, diff.size(), f); std::fclose(f); }
+        std::fprintf(stderr, "[skyo-smooth-test] field %llu PIXELS (A normal vs B moved to A, both eyes %ux%u): all: mean |d| %.3f, >8/255 %.3f%%, >32/255 %.3f%% | centre 80%%: mean %.3f, >8 %.3f%%, >32 %.3f%% | difference image x4: %s\n",
+                     static_cast<unsigned long long>(A), w, h, sum / static_cast<double>(tot), 100.0 * static_cast<double>(gt8) / static_cast<double>(tot), 100.0 * static_cast<double>(gt32) / static_cast<double>(tot),
+                     csum / static_cast<double>(ctot), 100.0 * static_cast<double>(cgt8) / static_cast<double>(ctot), 100.0 * static_cast<double>(cgt32) / static_cast<double>(ctot), name);
+        // classifier score: a prim of B is "fixed" when all three vertices coincide (1 cm) with a vertex of A in the un-steered frame
+        std::unordered_multimap<std::uint64_t, std::array<double, 3>> cells;
+        auto hk = [](const std::int64_t c[3]) { return static_cast<std::uint64_t>(c[0] * 73856093LL ^ c[1] * 19349663LL ^ c[2] * 83492791LL); };
+        for (const Draw &d : ma->world)
+            for (std::uint32_t i = 0; i < d.count; ++i) { double p[3]; sm_unsteer(*ma, ma->verts[d.first + i], p); std::int64_t c[3]; cell_key(p, c); cells.insert({hk(c), {p[0], p[1], p[2]}}); }
+        std::size_t prims = 0, fixed = 0, own = 0, tp = 0;
+        double fixed_far = 0;
+        for (const Draw &d : mb->world)
+            for (std::uint32_t i = 0; i + 2 < d.count + 0u; i += 3) {
+                ++prims;
+                bool all = true;
+                for (int k = 0; k < 3 && all; ++k) {
+                    double p[3];
+                    sm_unsteer(*mb, mb->verts[d.first + i + k], p);
+                    std::int64_t c[3];
+                    cell_key(p, c);
+                    bool hit = false;
+                    for (int dx = -1; dx <= 1 && !hit; ++dx)
+                        for (int dy = -1; dy <= 1 && !hit; ++dy)
+                            for (int dz = -1; dz <= 1 && !hit; ++dz) {
+                                const std::int64_t cc[3] = {c[0] + dx, c[1] + dy, c[2] + dz};
+                                auto r = cells.equal_range(hk(cc));
+                                for (auto it = r.first; it != r.second; ++it)
+                                    if (std::fabs(it->second[0] - p[0]) < 0.01 && std::fabs(it->second[1] - p[1]) < 0.01 && std::fabs(it->second[2] - p[2]) < 0.01) { hit = true; break; }
+                            }
+                    all = hit;
+                }
+                const bool is_own = d.own != 0;
+                fixed += all, own += is_own, tp += all && is_own;
+                if (all) { double p[3]; sm_unsteer(*mb, mb->verts[d.first + i], p); fixed_far = std::max(fixed_far, std::sqrt(p[0] * p[0] + p[1] * p[1] + p[2] * p[2])); }
+            }
+        std::fprintf(stderr, "[skyo-smooth-test] field %llu CLASSIFIER: world prims in mesh B %zu | fixed in the un-steered camera frame between the two fields (= attached to the aircraft) %zu (farthest %.1f m from the eye) | classified own %zu | both %zu | fixed but not classified %zu | classified but not fixed %zu\n",
+                     static_cast<unsigned long long>(A), prims, fixed, fixed_far, own, tp, fixed - tp, own - tp);
+        mesh_ = keep;
+        if (mesh_) { begin_cmd(); upload_mesh_vb(); end_submit(); vk_check(vkQueueWaitIdle(queue_), "vkQueueWaitIdle"); }
+    }
+    void smooth_test_step(float yaw, float pitch, float px, float py, float pz, float hfov, float vfov, float ipd) {
+        if (g_test_fields.empty() || dump_dir_.empty()) return;
+        for (std::uint64_t A : g_test_fields) {
+            if (std::find(sm_test_done_.begin(), sm_test_done_.end(), A) != sm_test_done_.end()) continue;
+            smooth_pair_test(A, yaw, pitch, px, py, pz, hfov, vfov, ipd);
         }
     }
 
