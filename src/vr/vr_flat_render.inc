@@ -250,6 +250,21 @@
         eyes_[0].w = eyes_[1].w = w, eyes_[0].h = eyes_[1].h = h;
         VkImage img;
         VkImageView view;
+        if (gamma_path_ == 1) {   // SKYO_VR_GAMMA_BLEND: the image is sRGB (the blit reads it so) and may be viewed as UNORM (the render target view)
+            VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+            ii.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT, ii.imageType = VK_IMAGE_TYPE_2D, ii.format = format_, ii.extent = {w, h, 1}, ii.mipLevels = 1, ii.arrayLayers = 1, ii.samples = VK_SAMPLE_COUNT_1_BIT;
+            ii.tiling = VK_IMAGE_TILING_OPTIMAL, ii.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+            vk_check(vkCreateImage(dev_, &ii, nullptr, &img), "vkCreateImage(flat target)");
+            VkMemoryRequirements rq;
+            vkGetImageMemoryRequirements(dev_, img, &rq);
+            VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+            ai.allocationSize = rq.size, ai.memoryTypeIndex = mem_type(rq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            vk_check(vkAllocateMemory(dev_, &ai, nullptr, &eye_mem_), "vkAllocateMemory(flat target)");
+            vkBindImageMemory(dev_, img, eye_mem_, 0);
+            VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+            vi.image = img, vi.viewType = VK_IMAGE_VIEW_TYPE_2D, vi.format = rt_format_, vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            vk_check(vkCreateImageView(dev_, &vi, nullptr, &view), "vkCreateImageView(flat target)");
+        } else
         make_image(w, h, format_, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT, img, eye_mem_, view);
         eyes_[0].images.push_back(img), eyes_[0].views.push_back(view);
         create_msaa_depth();
@@ -351,8 +366,14 @@
         }
         for (std::size_t i = 0; i < gauges_.size() && i < static_cast<std::size_t>(kMaxGauges); ++i) {
             if (!gauges_[i].on) continue;
+            if (new_tile(gauges_[i].name) && !((mesh_->owner_mask >> i) & 1u)) continue;   // HUD2: the mission / checkpoint / catch-all tile has no pass (and no picture) in a field where the game draws nothing for it
             if (i < tile_set_.size()) vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, 1, &tile_set_[i], 0, nullptr);
             Gauge gm = gauges_[i];
+            if (new_tile(gm.name)) {
+                static unsigned shown_logged = 0;
+                const unsigned bit = 1u << (gm.name[0] == 'm' ? 0 : gm.name[0] == 'c' ? 1 : 2);
+                if (!(shown_logged & bit)) { shown_logged |= bit; std::fprintf(stderr, "[skyo-flat] HUD2 tile '%s' shown for the first time at field %llu (picture rect %.0f,%.0f-%.0f,%.0f; placed on the 4:3 box, SKYO_VR_HUD_MISSION=0 = no such tile)\n", gm.name, static_cast<unsigned long long>(mesh_->field), gm.x0, gm.y0, gm.x1, gm.y1); }
+            }
             if (!std::strcmp(gm.name, "popup")) {   // shown only while the field has pop-up prims; the tile is their bounding box
                 if (!popup_now()) continue;
                 gm.x0 = std::max(0.0f, mesh_->popup_rect[0] - 2.0f), gm.y0 = std::max(0.0f, mesh_->popup_rect[1] - 2.0f), gm.x1 = std::min(960.0f, mesh_->popup_rect[2] + 2.0f), gm.y1 = std::min(672.0f, mesh_->popup_rect[3] + 2.0f);
@@ -361,7 +382,9 @@
                 const float uv[6][2] = {{u0, v0}, {u1, v0}, {u0, v1}, {u1, v0}, {u1, v1}, {u0, v1}};
                 for (int k = 0; k < 6; ++k) ov[9 + 6 * i + k].u = uv[k][0], ov[9 + 6 * i + k].v = uv[k][1];
             }
-            const flat::TilePlace t = flat::place_tile(gm.x0, gm.y0, gm.x1, gm.y1, gm.ml, gm.mt, gm.mr, gm.mb, static_cast<int>(W), static_cast<int>(H), fset_.hud_scale, fset_.hud_safe);
+            // the trick-letter group (HUD2) flies over the whole picture: it stays on the 4:3 box where the game drew it (no edge pinning, which would move the letters sideways)
+            const bool pin = !(!std::strcmp(gm.name, "popup") && mesh_->trick_group);
+            const flat::TilePlace t = flat::place_tile(gm.x0, gm.y0, gm.x1, gm.y1, gm.ml, gm.mt, gm.mr, gm.mb, static_cast<int>(W), static_cast<int>(H), fset_.hud_scale, fset_.hud_safe, pin);
             flat_quad_vp(static_cast<float>(t.cx), static_cast<float>(t.cy), static_cast<float>(t.w), static_cast<float>(t.h), pc.vp);
             vkCmdPushConstants(cmd_, layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
             vkCmdDraw(cmd_, 6, 1, 9 + 6 * static_cast<std::uint32_t>(i), 0);
@@ -615,10 +638,16 @@
             }
             // flight ends (pause, game over, results): the last flight meshes already carry the start of the game's overlay (the flight flag is known about 2 fields late), so the picture held
             // until PNR's own picture is complete is an older one, 4 fields before the first non-flight mesh (SKYO_FLAT_ROLLBACK=0 = hold the newest)
+            // SKYO_FLAT_HOLD_FIX (default 1; 0 = the old behaviour, the roll-back below). Cause of the flicker at the pause and before the results menu (proved with consecutive pictures, docs\FLAT_MODE.md): the flight flag
+            // is known 2 fields late, so the last 2 flight meshes already carry the first (faint) fields of the game's overlay and are shown (the overlay appears); at the gate's decision to leave, the roll-back swapped them for
+            // an older mesh without the overlay for 4 to 9 pictures (the overlay disappears); then PNR's own picture arrived with the overlay (it returns). With the fix the newest flight mesh stays up until PNR's picture
+            // is complete, so the overlay appears once and stays (SKYO_FLAT_ROLLBACK is only looked at when the fix is off).
+            static const bool hold_fix = !std::getenv("SKYO_FLAT_HOLD_FIX") || std::getenv("SKYO_FLAT_HOLD_FIX")[0] != '0';
             if (go.left_start && !flat_rolled_) {
                 static const bool rb = !std::getenv("SKYO_FLAT_ROLLBACK") || std::getenv("SKYO_FLAT_ROLLBACK")[0] != '0';
                 flat_rolled_ = true;
-                if (rb) {
+                if (hold_fix) std::fprintf(stderr, "[skyo-flat] flight ended: holding the newest flight mesh, field %llu (first non-flight mesh %llu), until PNR's picture is complete (SKYO_FLAT_HOLD_FIX=0 = the old roll-back)\n", static_cast<unsigned long long>(mesh_ ? mesh_->field : 0), static_cast<unsigned long long>(flat_first_nf_));
+                else if (rb) {
                     for (auto it = flat_ring_m_.rbegin(); it != flat_ring_m_.rend(); ++it)
                         if ((*it)->field + 4 <= flat_first_nf_) {
                             if ((*it).get() != mesh_.get()) { mesh_ = *it; upload_mesh_vb(); }
@@ -687,6 +716,13 @@
                     while (flat_next_dump_field_ < flat_dump_fields_.size() && mesh_->field >= flat_dump_fields_[flat_next_dump_field_]) ++flat_next_dump_field_, flat_want_full_ = true;
                 }
                 if (fset_.dump_dir && fset_.dump_every > 0 && present_no % static_cast<std::uint64_t>(fset_.dump_every) == 0) flat_want_full_ = true;
+                {   // SKYO_FLAT_DUMP_GS=a-b (test only): a full picture of EVERY present while the GS field is in a..b (the consecutive pictures around a hand-over); repeatable: a-b,c-d
+                    static std::vector<std::pair<std::uint64_t, std::uint64_t>> rg2;
+                    static bool parsed = false;
+                    if (!parsed) { parsed = true; if (const char *e = std::getenv("SKYO_FLAT_DUMP_GS")) for (const char *c = e; *c;) { char *e1 = nullptr, *e2 = nullptr; const unsigned long long a = std::strtoull(c, &e1, 10); if (e1 == c) break; const unsigned long long b = *e1 == '-' ? std::strtoull(e1 + 1, &e2, 10) : a; rg2.push_back({a, b}); c = e2 ? e2 : e1; while (*c == ',') ++c; } }
+                    const std::uint64_t gf = g_flat.asked_field.load();
+                    if (fset_.dump_dir) for (const auto &r2 : rg2) if (gf >= r2.first && gf <= r2.second) flat_want_full_ = true;
+                }
                 full_copy = fset_.dump_dir && (ring_on || flat_want_full_);
                 flat_barrier(sc_img_[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
                 if (full_copy) {

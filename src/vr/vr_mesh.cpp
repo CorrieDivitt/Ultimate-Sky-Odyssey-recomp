@@ -2,6 +2,7 @@
 //   x_gs = cx + fx*X/w, y_gs = cy + fy*Y/w (GS pixels, vertex words are 12.4), Q = 1/w for textured prims, Zgs = A/w + B (untextured prims:
 //   Q is stale, w comes from Z). View space is x right, y down, z forward; the mesh is turned into x right, y up, -z forward (OpenXR).
 #include "vr_mesh.h"
+#include "vr_next.h"
 #include "vr_smooth.h"
 #include "vr_steer.h"
 
@@ -34,6 +35,32 @@ bool farobj_diag() {
 }
 std::atomic<std::uint64_t> g_sea_hash{0};
 std::atomic<std::uint32_t> g_sea_vc{0x808080u};
+std::atomic<bool> g_sea2_active{false};
+// ---- The new picture work (docs\NEXT_BUILD.md): birds (SKYO_VR_FLAT_KEEP_3D), rain (SKYO_VR_RAIN), the new sea (SKYO_VR_SEA) and the blending space (SKYO_VR_GAMMA_BLEND, fixed at start).
+// The first three are atomics that a key / gamepad chord can flip in flight (vr_bridge.cpp); the builder reads them for every field. Everything is read once, here, at the first use.
+PicState &pic() {
+    static PicState st = [] {
+        PicState p;
+        auto one = [](const char *n) { const char *v = std::getenv(n); return v && v[0] == '1' && v[1] == 0; };
+        auto first1 = [](const char *n) { const char *v = std::getenv(n); return v && v[0] == '1'; };
+        p.keep0 = first1("SKYO_VR_FLAT_KEEP_3D");
+        p.rain0 = first1("SKYO_VR_RAIN");
+        p.sea0 = one("SKYO_VR_SEA");
+        { const char *g = std::getenv("SKYO_VR_GAMMA_BLEND"); p.gamma = g && (g[0] == '1' || g[0] == '2') ? g[0] - '0' : 0; }
+        const char *k = std::getenv("SKYO_VR_PIC_KEYS");
+        const bool keys_off = k && k[0] == '0' && !k[1];
+        p.avail = !keys_off && (SKYO_NEXT_BUILD_ON || p.keep0 || p.rain0 || p.sea0 || p.gamma || (k && k[0] == '1'));
+        p.keep.store(p.keep0), p.rain.store(p.rain0), p.sea.store(p.sea0);
+        std::fprintf(stderr, "[skyo-vr] FLAT_KEEP_3D %s\n", p.keep0 ? "ON" : "off");
+        std::fprintf(stderr, "[skyo-vr] RAIN %s\n", p.rain0 ? "ON (PATH1 line prims drawn as world ribbons; SKYO_VR_RAIN_WIDTH = width in PS2 pixels, default 1)" : "off");
+        std::fprintf(stderr, "[skyo-pic] new picture work at start: birds %s, rain %s, new sea %s, blending in gamma space %s (fixed at start: SKYO_VR_GAMMA_BLEND) | live toggles %s (SKYO_VR_PIC_KEYS=0 removes them)\n",
+                     p.keep0 ? "ON" : "off", p.rain0 ? "ON" : "off", p.sea0 ? "ON" : "off", p.gamma ? "ON" : "off", p.avail ? "AVAILABLE" : "not available (all switches off)");
+        return p;
+    }();
+    return st;
+}
+bool sea2_requested() { return pic().sea.load(std::memory_order_relaxed); }   // SKYO_VR_SEA = 0: the game's own sea, output unchanged; 1: the new sea (live: the sea key)
+bool sea2_capable() { return pic().sea0 || pic().avail; }                       // the new sea's resources are made at start (waves, bed map) when it is on or can be switched on
 std::atomic<std::uint64_t> g_sea_tex0{0};
 bool farsea_fix() {
     static const bool on = [] { const char *v = std::getenv("SKYO_VR_FARSEA_FIX"); return !(v && v[0] == '0' && v[1] == 0); }();
@@ -43,6 +70,10 @@ bool flatdiag() {   // B19 diagnostic: SKYO_VR_FLATDIAG=1 logs the distinct flat
     static const bool on = [] { const char *v = std::getenv("SKYO_VR_FLATDIAG"); return v && *v && !(v[0] == '0' && v[1] == 0); }();
     return on;
 }
+std::uint64_t rain_diag_field() { static const std::uint64_t f = [] { const char *e = std::getenv("SKYO_VR_RAIN_DIAG"); return e ? std::strtoull(e, nullptr, 10) : 0ull; }(); return f; }
+bool rain_on() { return pic().rain.load(std::memory_order_relaxed); }   // PF3 (SKYO_VR_RAIN, default 0): the game's rain is GS line prims (PATH1, untextured, alpha-blended, with real Z); drawn as thin camera-facing ribbons in the world
+float rain_width() { static const float w = [] { const char *e = std::getenv("SKYO_VR_RAIN_WIDTH"); return e ? std::strtof(e, nullptr) : 1.0f; }(); return w; }
+bool flat_keep_3d() { return pic().keep.load(std::memory_order_relaxed); }   // PF1 (SKYO_VR_FLAT_KEEP_3D, default 0): also keep equal-Z/Q textured triangles whose Z fits their Q (birds, glows), and do not send near-equal-Q ones to the sky
 bool flat_keep() {   // B19 (SKYO_VR_FLAT_KEEP, default 1; 0 = the old rule): a textured triangle with equal Z and Q (a marker facing the eye) is kept when it is a real 3D depth
     static const bool on = [] { const char *v = std::getenv("SKYO_VR_FLAT_KEEP"); return !(v && v[0] == '0' && v[1] == 0); }();
     return on;
@@ -74,6 +105,19 @@ bool tile_owner() {
 bool banner_tile() {
     static const bool on = [] { const char *v = std::getenv("SKYO_VR_BANNER_TILE"); return !(v && v[0] == '0' && v[1] == 0); }();
     return on;
+}
+// HUD2 (docs\HUD_MISSION.md). All three are OFF unless the environment (or the skyo_next2 built-in defaults, vr_bridge.cpp) turns them on.
+bool hud_clip() {
+    static const bool on = [] { const char *v = std::getenv("SKYO_VR_HUD_CLIP"); return v && v[0] == '1' && v[1] == 0; }();
+    return on;
+}
+bool hud_mission() {
+    static const bool on = [] { const char *v = std::getenv("SKYO_VR_HUD_MISSION"); return v && v[0] == '1' && v[1] == 0; }();
+    return on;
+}
+int hud_panel_scale() {
+    static const int s = [] { const char *v = std::getenv("SKYO_VR_HUD_PANEL_SCALE"); const int n = v && *v ? std::atoi(v) : 1; return n < 1 ? 1 : n > 3 ? 3 : n; }();
+    return s;
 }
 
 // B16 (SKYO_VR_WASH_FULL, default 1; needs FARSEA_WASH): the game's wash lattice is held back (Mesh::wash_game) and our own copy of it (the fitted UV map) is drawn over the WHOLE plane
@@ -352,7 +396,7 @@ float hud_tile_share(float fx0, float fy0, float fx1, float fy1) {
 // Rule: (1) the compass owns the area its disc AND its direction pointer cover (picture x 0-256, y 0-236: the pointer is a wide band whose ends swing out past the disc);
 // (2) an untextured triangle drawn right after a compass prim and still near the compass (the pointer's lower pieces, below the disc, in the 'points' rectangle) is the compass's too;
 // (3) otherwise the tile whose rectangle holds the prim's centre. A prim that also overlaps another tile's rectangle is counted in `split` (its piece in that tile is the stray this removes).
-int hud_owner(float fx0, float fy0, float fx1, float fy1, bool tme, unsigned type, int prev, bool *split) {
+int hud_owner(float fx0, float fy0, float fx1, float fy1, bool tme, unsigned type, int prev, bool *split, bool colour = true) {
     static const float T[][4] = {{14, 16, 246, 236}, {570, 30, 814, 112}, {814, 36, 916, 136}, {745, 134, 932, 414}, {752, 416, 936, 652}, {14, 402, 104, 656}, {158, 425, 720, 620}, {235, 170, 730, 310}, {14, 236, 246, 302}, {104, 510, 146, 650}};
     static const int G[] = {0, 1, 2, 3, 4, 5, 6, 7, 9, 10};
     const float x0 = fx0 * 1.5f, x1 = fx1 * 1.5f, y0 = fy0 * 3.0f, y1 = fy1 * 3.0f, cx = (x0 + x1) * 0.5f, cy = (y0 + y1) * 0.5f;
@@ -368,11 +412,136 @@ int hud_owner(float fx0, float fy0, float fx1, float fy1, bool tme, unsigned typ
         for (int ti = 0; ti < nt && own >= 0; ++ti)
             if (G[ti] != own && !(x1 <= T[ti][0] || x0 >= T[ti][2] || y1 <= T[ti][1] || y0 >= T[ti][3])) *split = true;
     }
+    if (own < 0 && hud_mission() && colour) {   // HUD2: the mission readouts (TIME LIMIT, AUTO PILOT! / REFUELING!, the weight icons: picture 300,36-564,108); then everything else that no tile owns goes to the catch-all tile
+        own = (cx >= 300.0f && cx <= 564.0f && cy >= 36.0f && cy <= 108.0f) ? kGaugeMission : kGaugeOther;
+        if (split) *split = false;
+    }
     return own < 0 ? 255 : own;
 }
 std::FILE *popup_diag_file() {
     static std::FILE *f = [] { const char *p = std::getenv("SKYO_VR_POPUP_DIAG"); return p && *p ? std::fopen(p, "w") : nullptr; }();
     return f;
+}
+
+// HUD2: one panel prim after the GS state was turned into a DrawKey and the vertices into the panel's field-pixel space; route_prim() decides where it goes (banner / pop-up / one gauge tile / the catch-all).
+struct PrimInfo {
+    DrawKey k;
+    Vertex q[6];
+    int n = 0;
+    float x0 = 0, y0 = 0, x1 = 0, y1 = 0;   // bounding box, field px
+    bool tme = false, lineish = false, sprite = false, flat = false, fst = false;
+    unsigned type = 0;
+    std::uint16_t sc[4] = {0, 0, 640, 224};
+    std::uint64_t tbp = 0, tex = 0;
+    std::uint32_t rgba = 0;
+    std::uint8_t kind = 0;   // held back: 1 = a trick-letter candidate, 2 = a glyph that may belong to the "Checkpoint! n/ m" line
+};
+// HUD2: prims held back until the end of the field, because whether they belong to the "Checkpoint! n/ m" line (or to a trick-letter group) is known only after the strips / letters were seen
+std::vector<PrimInfo> g_pend;
+std::vector<std::pair<PrimInfo, const char *>> g_logq;   // 'unknown item' log entries of this field; written at the end of the field, and only when no full-screen 2D layer (pause, results) is up: those are shown flat, not by tiles
+std::uint64_t g_points_font = 0;
+bool g_letters_seen = false;   // texture hash of the ACROBATIC POINTS counter's glyphs (the first textured sprite wholly inside the counter's rectangle in a field); the trick letters are drawn with the same font
+
+// HUD2: "Checkpoint! n/ m": the words are 8-px-wide textured triangle strips (hundreds per field, two layers); the strips sweep in and out over the whole width. Centre in picture y 540-650.
+bool hud_checkpoint_strip(const PrimInfo &p) {
+    const float w = (p.x1 - p.x0) * 1.5f, h = (p.y1 - p.y0) * 3.0f, cy = (p.y0 + p.y1) * 1.5f;
+    return p.tme && !p.lineish && !p.sprite && p.type == 4 && w <= 30.0f && h >= 30.0f && h <= 90.0f && cy >= 540.0f && cy <= 650.0f;
+}
+// HUD2: a prim that is held back until the field is complete. Trick letters: a sprite of the points counter's font that is not in the counter and is big (the counter's own glyphs are first in the field;
+// a letter wholly inside the counter's rectangle counts as the counter's, unless letters outside it were already seen). The group is used when one letter has its centre left of picture x 250 (the letters fly in from the left too).. The "n/ m" glyphs of the checkpoint line: a textured sprite 25-100 px tall at picture x 560-800, y 550-622.
+bool hud_group_candidate(PrimInfo &p) {
+    if (!p.tme || !p.sprite || p.type != 6) return false;
+    const float x0 = p.x0 * 1.5f, x1 = p.x1 * 1.5f, y0 = p.y0 * 3.0f, y1 = p.y1 * 3.0f, cx = (x0 + x1) * 0.5f, cy = (y0 + y1) * 0.5f;
+    const bool in_counter = x0 >= 14.0f && x1 <= 246.0f && y0 >= 230.0f && y1 <= 304.0f;
+    if (in_counter && g_points_font == 0) g_points_font = p.tex;
+    if (in_counter && p.tex == g_points_font && !g_letters_seen) return false;
+    if (p.tex != 0 && p.tex == g_points_font) { g_letters_seen = true; p.kind = 1; return true; }   // the trick letters fly in from every side, large, fading, partly outside the picture: all of them are one group
+    if ((y1 - y0) >= 25.0f && (y1 - y0) <= 100.0f && (x1 - x0) <= 60.0f && x0 >= 560.0f && x1 <= 800.0f && y0 >= 550.0f && y1 <= 622.0f) { p.kind = 2; return true; }
+    return false;
+}
+
+void push_panel(std::vector<Draw> &list, Mesh &out, const PrimInfo &p, std::uint8_t owner) {
+    if (list.empty() || !(list.back().key == p.k) || list.back().owner != owner || std::memcmp(list.back().sc, p.sc, sizeof p.sc) != 0 || list.back().first + list.back().count != out.verts.size()) {
+        Draw d;
+        d.key = p.k;
+        d.owner = owner;
+        std::memcpy(d.sc, p.sc, sizeof d.sc);
+        d.first = static_cast<std::uint32_t>(out.verts.size());
+        list.push_back(d);
+    }
+    list.back().count += static_cast<std::uint32_t>(p.n);
+    out.verts.insert(out.verts.end(), p.q, p.q + p.n);
+}
+
+// HUD2: the first time each kind of item ends up in the catch-all tile (or the mission / checkpoint tile) it is logged: field, rectangle in the 960 x 672 picture, texture. At most 120 lines.
+void log_new_item(std::uint64_t field, const PrimInfo &p, const char *what) {
+    static std::set<std::uint64_t> seen;
+    static int lines = 0;
+    const std::uint64_t key = (p.tex * 1099511628211ull) ^ (p.tbp << 8) ^ (static_cast<std::uint64_t>(p.type) << 4) ^ (static_cast<std::uint64_t>(p.tme) << 3) ^ (static_cast<std::uint64_t>(static_cast<int>((p.x0 + p.x1) * 0.75f) / 48) << 40) ^
+                              (static_cast<std::uint64_t>(static_cast<int>((p.y0 + p.y1) * 1.5f) / 48) << 52) ^ (what[0] == 'o' ? 1ull << 63 : 0ull) ^ (what[0] == 'm' ? 1ull << 62 : 0ull);
+    if (lines >= 120 || !seen.insert(key).second) return;
+    ++lines;
+    std::fprintf(stderr, "[skyo-hud] %s: first seen at field %llu: picture rect %.0f,%.0f-%.0f,%.0f (960 x 672), %s type %u, TBP 0x%llx, texture %08llx, colour %08x, %s%s\n", what, static_cast<unsigned long long>(field), p.x0 * 1.5f, p.y0 * 3.0f, p.x1 * 1.5f,
+                 p.y1 * 3.0f, p.tme ? "textured" : "plain", p.type, static_cast<unsigned long long>(p.tbp), static_cast<unsigned long long>(p.tex & 0xFFFFFFFFull), p.rgba, p.k.blend ? "blended" : "opaque", lines == 120 ? " (log full: no more lines)" : "");
+}
+
+// the final routing of a panel prim (B16 banner, B18 pop-up, B22 owner tile, HUD2 mission / checkpoint / catch-all)
+void route_prim(Mesh &out, const PrimInfo &p, int forced_owner = -1) {
+    const bool flat = p.flat;
+    if (forced_owner == -2) {   // HUD2: a trick letter of the group: into the pop-up list whatever its size and place (the group is shown whole by the pop-up tile)
+        push_panel(out.popup, out, p, 255);
+        float *r = out.popup_rect;
+        if (!out.st.popup_prims) r[0] = p.x0 * 1.5f, r[1] = p.y0 * 3.0f, r[2] = p.x1 * 1.5f, r[3] = p.y1 * 3.0f;
+        else r[0] = std::fmin(r[0], p.x0 * 1.5f), r[1] = std::fmin(r[1], p.y0 * 3.0f), r[2] = std::fmax(r[2], p.x1 * 1.5f), r[3] = std::fmax(r[3], p.y1 * 3.0f);
+        ++out.st.hud_prims, ++out.st.popup_prims, ++out.st.trick_prims;
+        out.trick_group = true;
+        return;
+    }
+    if (forced_owner < 0 && !flat && p.tme && !p.lineish && !p.sprite && banner_tile() && p.x1 - p.x0 >= 200.0f) {   // B16: a textured triangle at least 200 field px wide (the banner strips: 360 px at rest, up to 866 while wiping in; no gauge element is that wide and textured)
+        push_panel(out.banner, out, p, 255);
+        ++out.st.hud_prims, ++out.st.banner_prims;
+        return;
+    }
+    if (forced_owner < 0 && !flat && !p.lineish && popup_tile()) {   // B18: a prim that lies in no gauge tile at all, centred in the message zone between the top gauges and the message box (the "MISS!" / points / trick pop-ups): it would be lost on the sphere layout
+        const float cx = (p.x0 + p.x1) * 0.75f, cy = (p.y0 + p.y1) * 1.5f;   // picture px
+        if (p.x1 - p.x0 >= 3.0f && p.y1 - p.y0 >= 3.0f && p.x1 - p.x0 <= 300.0f && p.y1 - p.y0 <= 45.0f && hud_tile_share(p.x0, p.y0, p.x1, p.y1) < 0.35f && cx >= kPopZone[0] && cx <= kPopZone[2] && cy >= kPopZone[1] && cy <= kPopZone[3]) {
+            push_panel(out.popup, out, p, 255);
+            float *r = out.popup_rect;
+            if (!out.st.popup_prims) r[0] = p.x0 * 1.5f, r[1] = p.y0 * 3.0f, r[2] = p.x1 * 1.5f, r[3] = p.y1 * 3.0f;
+            else r[0] = std::fmin(r[0], p.x0 * 1.5f), r[1] = std::fmin(r[1], p.y0 * 3.0f), r[2] = std::fmax(r[2], p.x1 * 1.5f), r[3] = std::fmax(r[3], p.y1 * 3.0f);
+            ++out.st.hud_prims, ++out.st.popup_prims;
+            return;
+        }
+    }
+    std::uint8_t owner = 255;
+    if (!flat && tile_owner()) {   // B22: this prim belongs to one tile
+        bool split = false;
+        owner = forced_owner >= 0 ? static_cast<std::uint8_t>(forced_owner) : static_cast<std::uint8_t>(hud_owner(p.x0, p.y0, p.x1, p.y1, p.tme, p.type, out.prev_owner, &split, p.k.color_write != 0));
+        out.prev_owner = owner;
+        if (owner < 254) {
+            ++out.st.owned_prims;
+            if (split) ++out.st.owner_split;
+            out.owner_mask |= 1u << owner;
+            if (owner == kGaugeMission) ++out.st.mission_prims, g_logq.emplace_back(p, "mission");
+            else if (owner == kGaugeCheckpoint) ++out.st.checkpoint_prims;
+            else if (owner == kGaugeOther) ++out.st.other_prims, g_logq.emplace_back(p, "other");
+        }
+    }
+    push_panel(out.panel, out, p, owner);
+    ++out.st.hud_prims;
+}
+
+// end of a flight field: the held-back prims go where the whole field says (trick letters that fly in from the left: one pop-up group; the checkpoint line's counter glyphs: the checkpoint tile when its strips were seen)
+void hud_flush_pending(Mesh &out) {
+    bool trick = false;
+    for (const PrimInfo &p : g_pend)
+        if (p.kind == 1 && (p.x0 + p.x1) * 0.75f < 250.0f) trick = true;
+    for (const PrimInfo &p : g_pend) {
+        if (p.kind == 2) route_prim(out, p, out.cp_seen ? kGaugeCheckpoint : -1);
+        else route_prim(out, p, trick ? -2 : -1);
+    }
+    g_pend.clear();
+    g_points_font = 0, g_letters_seen = false;
 }
 
 void add_panel_prim(Mesh &out, const std::uint8_t *rec, bool flat, const FlareXf *fxf = nullptr) {
@@ -454,7 +623,8 @@ void add_panel_prim(Mesh &out, const std::uint8_t *rec, bool flat, const FlareXf
         float bx0 = pv[0].x, bx1 = pv[0].x, by0 = pv[0].y, by1 = pv[0].y;
         for (int i = 1; i < nv; ++i) bx0 = std::fmin(bx0, pv[i].x), bx1 = std::fmax(bx1, pv[i].x), by0 = std::fmin(by0, pv[i].y), by1 = std::fmax(by1, pv[i].y);
         const int c = hud_tile_class(bx0, by0, bx1, by1);
-        if (c != 2) std::fprintf(pd, "f %llu cls %d type %u tme %d tbp %llx abe %d bbox %.0f %.0f %.0f %.0f rgba %08x\n", static_cast<unsigned long long>(out.field), c, type, tme ? 1 : 0, static_cast<unsigned long long>(tex0 & 0x3FFF), (attr & 0x40) ? 1 : 0, bx0, by0, bx1, by1, v[nv - 1].rgba);
+        if (c != 2) std::fprintf(pd, "f %llu cls %d type %u tme %d tbp %llx abe %d bbox %.0f %.0f %.0f %.0f rgba %08x scissor %u,%u,%u,%u\n", static_cast<unsigned long long>(out.field), c, type, tme ? 1 : 0, static_cast<unsigned long long>(tex0 & 0x3FFF), (attr & 0x40) ? 1 : 0, bx0, by0, bx1, by1, v[nv - 1].rgba,
+                                    static_cast<unsigned>(regs[10] & 0x7FF), static_cast<unsigned>((regs[10] >> 32) & 0x7FF), static_cast<unsigned>((regs[10] >> 16) & 0x7FF), static_cast<unsigned>((regs[10] >> 48) & 0x7FF));
     }
     if (!flat && !fxf && fullscreen_panel() && k.color_write && (attr & 0x40)) {   // B17: a full-screen alpha-blended 2D layer in a flight field (the mission-results dimmer: two black triangles of 640 x 224 field px, alpha 0x64). No flight gauge is that big and blended.
         float bx0 = pv[0].x, bx1 = pv[0].x, by0 = pv[0].y, by1 = pv[0].y;
@@ -479,61 +649,30 @@ void add_panel_prim(Mesh &out, const std::uint8_t *rec, bool flat, const FlareXf
         ++out.st.flare_prims;
         return;
     }
-    if (!flat && tme && !lineish && !sprite && banner_tile()) {   // B16: a textured triangle at least 200 field px wide (the banner strips: 360 px at rest, up to 866 while wiping in; no gauge element is that wide and textured)
-        float x0 = pv[0].x, x1 = pv[0].x;
-        for (int i = 1; i < nv; ++i) x0 = std::fmin(x0, pv[i].x), x1 = std::fmax(x1, pv[i].x);
-        if (x1 - x0 >= 200.0f) {
-            if (out.banner.empty() || !(out.banner.back().key == k) || out.banner.back().first + out.banner.back().count != out.verts.size()) {
-                Draw d;
-                d.key = k;
-                d.first = static_cast<std::uint32_t>(out.verts.size());
-                out.banner.push_back(d);
-            }
-            out.banner.back().count += static_cast<std::uint32_t>(n);
-            out.verts.insert(out.verts.end(), q, q + n);
-            ++out.st.hud_prims, ++out.st.banner_prims;
-            return;
+    PrimInfo pi;
+    pi.k = k, pi.n = n, pi.flat = flat, pi.tme = tme, pi.lineish = lineish, pi.sprite = sprite, pi.fst = fst, pi.type = type, pi.tbp = tex0 & 0x3FFF, pi.tex = tex, pi.rgba = v[nv - 1].rgba;
+    std::memcpy(pi.q, q, sizeof(Vertex) * n);
+    pi.x0 = pi.x1 = pv[0].x, pi.y0 = pi.y1 = pv[0].y;
+    for (int i = 1; i < nv; ++i) pi.x0 = std::fmin(pi.x0, pv[i].x), pi.x1 = std::fmax(pi.x1, pv[i].x), pi.y0 = std::fmin(pi.y0, pv[i].y), pi.y1 = std::fmax(pi.y1, pv[i].y);
+    if (!flat && hud_clip()) {   // HUD2 (SKYO_VR_HUD_CLIP): the GS SCISSOR of the prim (window coordinates after the offset = the panel's field px). SCAX0 bits 0-10, SCAX1 16-26, SCAY0 32-42, SCAY1 48-58, all inclusive.
+        const std::uint64_t scr = regs[10];
+        const unsigned sx0 = scr & 0x7FF, sx1 = (scr >> 16) & 0x7FF, sy0 = (scr >> 32) & 0x7FF, sy1 = (scr >> 48) & 0x7FF;
+        if (sx1 >= sx0 && sy1 >= sy0) {
+            pi.sc[0] = static_cast<std::uint16_t>(std::min(sx0, 640u)), pi.sc[1] = static_cast<std::uint16_t>(std::min(sy0, 224u));
+            pi.sc[2] = static_cast<std::uint16_t>(std::min(sx1 + 1, 640u)), pi.sc[3] = static_cast<std::uint16_t>(std::min(sy1 + 1, 224u));
+        } else {   // an empty scissor: nothing of this prim is drawn
+            pi.sc[0] = pi.sc[1] = pi.sc[2] = pi.sc[3] = 0;
+        }
+        if (pi.sc[0] != 0 || pi.sc[1] != 0 || pi.sc[2] != 640 || pi.sc[3] != 224) {
+            ++out.st.clip_prims;
+            if (pi.x1 <= pi.sc[0] || pi.x0 >= pi.sc[2] || pi.y1 <= pi.sc[1] || pi.y0 >= pi.sc[3]) { ++out.st.clip_dropped; return; }   // no pixel of it is inside the scissor: the GS draws nothing, and it must not own or log anything
         }
     }
-    if (!flat && !lineish && popup_tile()) {   // B18: a prim that lies in no gauge tile at all, centred in the message zone between the top gauges and the message box (the "MISS!" / points / trick pop-ups): it would be lost on the sphere layout
-        float x0 = pv[0].x, x1 = pv[0].x, y0 = pv[0].y, y1 = pv[0].y;
-        for (int i = 1; i < nv; ++i) x0 = std::fmin(x0, pv[i].x), x1 = std::fmax(x1, pv[i].x), y0 = std::fmin(y0, pv[i].y), y1 = std::fmax(y1, pv[i].y);
-        const float cx = (x0 + x1) * 0.75f, cy = (y0 + y1) * 1.5f;   // picture px
-        if (x1 - x0 >= 3.0f && y1 - y0 >= 3.0f && x1 - x0 <= 300.0f && y1 - y0 <= 45.0f && hud_tile_share(x0, y0, x1, y1) < 0.35f && cx >= kPopZone[0] && cx <= kPopZone[2] && cy >= kPopZone[1] && cy <= kPopZone[3]) {
-            if (out.popup.empty() || !(out.popup.back().key == k) || out.popup.back().first + out.popup.back().count != out.verts.size()) {
-                Draw d;
-                d.key = k;
-                d.first = static_cast<std::uint32_t>(out.verts.size());
-                out.popup.push_back(d);
-            }
-            out.popup.back().count += static_cast<std::uint32_t>(n);
-            out.verts.insert(out.verts.end(), q, q + n);
-            float *r = out.popup_rect;
-            if (!out.st.popup_prims) r[0] = x0 * 1.5f, r[1] = y0 * 3.0f, r[2] = x1 * 1.5f, r[3] = y1 * 3.0f;
-            else r[0] = std::fmin(r[0], x0 * 1.5f), r[1] = std::fmin(r[1], y0 * 3.0f), r[2] = std::fmax(r[2], x1 * 1.5f), r[3] = std::fmax(r[3], y1 * 3.0f);
-            ++out.st.hud_prims, ++out.st.popup_prims;
-            return;
-        }
+    if (!flat && hud_mission()) {   // HUD2: the "Checkpoint! n/ m" line and the trick-letter group (decided at the end of the field)
+        if (hud_group_candidate(pi)) { g_pend.push_back(pi); return; }
+        if (hud_checkpoint_strip(pi)) { out.cp_seen = true; route_prim(out, pi, kGaugeCheckpoint); return; }
     }
-    std::uint8_t owner = 255;
-    if (!flat && tile_owner()) {   // B22: this prim belongs to one tile
-        float x0 = pv[0].x, x1 = pv[0].x, y0 = pv[0].y, y1 = pv[0].y;
-        for (int i = 1; i < nv; ++i) x0 = std::fmin(x0, pv[i].x), x1 = std::fmax(x1, pv[i].x), y0 = std::fmin(y0, pv[i].y), y1 = std::fmax(y1, pv[i].y);
-        bool split = false;
-        owner = static_cast<std::uint8_t>(hud_owner(x0, y0, x1, y1, tme, type, out.prev_owner, &split));
-        out.prev_owner = owner;
-        if (owner < 254) { ++out.st.owned_prims; if (split) ++out.st.owner_split; }
-    }
-    if (out.panel.empty() || !(out.panel.back().key == k) || out.panel.back().owner != owner || out.panel.back().first + out.panel.back().count != out.verts.size()) {
-        Draw d;
-        d.key = k;
-        d.owner = owner;
-        d.first = static_cast<std::uint32_t>(out.verts.size());
-        out.panel.push_back(d);
-    }
-    out.panel.back().count += static_cast<std::uint32_t>(n);
-    out.verts.insert(out.verts.end(), q, q + n);
-    ++out.st.hud_prims;
+    route_prim(out, pi);
 }
 
 // B15: one post-PATH1 record as text (registers: TEX0 incl. CBP / CPSM / CSA, ALPHA, CLAMP, TEST, FRAME, ZBUF; per vertex x y z rgba s t q u v)
@@ -697,6 +836,7 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
             if (cnt[i] > cnt[main_fbp]) main_fbp = i;
         if (cnt[0] > cnt[main_fbp]) main_fbp = 0;
     }
+    g_pend.clear(), g_logq.clear(), g_points_font = 0, g_letters_seen = false;   // HUD2: build state of the held-back prims
     std::FILE *pd = nullptr;
     {
         PrimDump &d = prim_dump();
@@ -725,6 +865,10 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
     }
     const bool own_on = smooth_own_wanted() && smooth::own_enabled();
     std::uint64_t own_h = 1469598103934665603ull;   // SKYO_VR_OWN_LOG: a hash of which prims (by their number among the drawn ones) were tagged own
+    const bool sea2_drop = sea2_requested() && g_sea2_active.load() && out.far_valid;   // docs\NEW_SEA.md: the game's sea prims are dropped (our own sea is drawn instead)
+    out.sea2_dropped_on = sea2_drop;
+    std::uint32_t sea2_dropped = 0;
+    std::uint32_t rain_n_field = 0;   // SKYO_VR_RAIN_LOG: rain ribbons of this field
     std::uint32_t obj1a40 = 0;   // SKYO_VR_FAROBJ_DIAG: textured triangles of the shared object texture slot (TBP 0x1A40)
     for (std::uint32_t r = 0; r < count; ++r) {
         const std::uint8_t *rec = records + static_cast<std::size_t>(r) * SKYO_VR_REC_BYTES;
@@ -760,11 +904,22 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
                 else add_panel_prim(out, rec, false);
             }
         }
+        if (rain_diag_field() && out.field >= rain_diag_field()) {   // PF3 diagnostic (SKYO_VR_RAIN_DIAG=<field>): every prim of the first mesh at or after the field that is not a PATH1 triangle
+            static bool done_hdr = false; static std::uint64_t fld = 0; static int lines = 0;
+            if (!done_hdr) { done_hdr = true; fld = out.field; }
+            if (out.field == fld && (path != 1 || (type != 3 && type != 4 && type != 5)) && lines < 3000) {
+                ++lines;
+                std::fprintf(stderr, "[skyo-raindiag] field %llu r %u path %d type %u need %d attr %llx tme %d fst %d tbp %x abe %d alpha %llx test %llx fb %llx", static_cast<unsigned long long>(out.field), r, path, type, need, static_cast<unsigned long long>(attr), int((attr >> 4) & 1), int((attr >> 8) & 1), static_cast<unsigned>(tex0 & 0x3FFF), int((attr >> 6) & 1), static_cast<unsigned long long>(alpha), static_cast<unsigned long long>(test), static_cast<unsigned long long>(frame));
+                for (int i = 0; i < std::min(need, 3); ++i) { const RecVert c = read_vert(rec, i); std::fprintf(stderr, " | %.2f %.2f z %06x q %.6g rgba %08x", c.x / 16.0, c.y / 16.0, c.z, static_cast<double>(c.q), c.rgba); }
+                std::fprintf(stderr, "\n");
+            }
+        }
         if (path != 1) { ++out.st.not_path1; continue; }
-        if (type != 3 && type != 4 && type != 5) { ++out.st.not_triangle; continue; }   // sprites, lines, points: not in step 1
-        if (need < 3) continue;
+        const bool rain_line = rain_on() && type == 1 && need >= 2 && !(attr & 0x10);   // PF3: an untextured line
+        if (!rain_line && type != 3 && type != 4 && type != 5) { ++out.st.not_triangle; continue; }   // sprites, lines, points: not in step 1
+        if (need < 3 && !rain_line) continue;
         if (attr & 0x100) { ++out.st.fst; continue; }   // FST (UV, no perspective): 2D / HUD style prims
-        RecVert v[3] = {read_vert(rec, 0), read_vert(rec, 1), read_vert(rec, 2)};
+        RecVert v[3] = {read_vert(rec, 0), read_vert(rec, 1), read_vert(rec, rain_line ? 1 : 2)};
         const bool tme = (attr & 0x10) != 0;
         if (tme && (tex0 & 0x3FFF) == 0x1A40) ++obj1a40;
         if (pd) {
@@ -780,19 +935,27 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
         if (near_keep() ? (!tme && nsat == 3) : nsat > 0) { ++out.st.flat; ++out.st.flat_sat; continue; }
         if (tme && (tex0 & 0x3FFF) == (farsea_fix() ? 0x3480 : 3480) && tex) g_sea_hash.store(tex), g_sea_vc.store(v[2].rgba & 0xFFFFFFu), g_sea_tex0.store(tex0);   // B13: TBP is hex (0x3480; the old test compared with decimal 3480 and never matched)   // the game's sea surface (docs\FAR_LAND.md)
         const bool zsame = v[0].z == v[1].z && v[1].z == v[2].z, qsame = v[0].q == v[1].q && v[1].q == v[2].q;
-        if (zsame && qsame) {
+        if (zsame && qsame && !rain_line) {
             if (flatdiag() && tme) {   // one line per distinct (tbp, z, q-bucket), first 200
                 static std::set<std::uint64_t> seen;
                 const std::uint64_t key = (tex0 & 0x3FFF) | (static_cast<std::uint64_t>(v[0].z) << 16) | (static_cast<std::uint64_t>(tme) << 40) | (static_cast<std::uint64_t>(static_cast<std::uint32_t>(std::min(1.0e6f, std::fabs(v[0].q) * 1.0e6f))) << 41);
                 if (seen.size() < 200 && seen.insert(key).second) std::fprintf(stderr, "[skyo-flatdiag] tme %d tbp %llx z %06x q %.6g rgba %08x xy %u,%u %u,%u %u,%u\n", tme ? 1 : 0, static_cast<unsigned long long>(tex0 & 0x3FFF), v[0].z, v[0].q, v[0].rgba, v[0].x, v[0].y, v[1].x, v[1].y, v[2].x, v[2].y);
             }
             const long long area2 = (static_cast<long long>(v[1].x) - v[0].x) * (static_cast<long long>(v[2].y) - v[0].y) - (static_cast<long long>(v[2].x) - v[0].x) * (static_cast<long long>(v[1].y) - v[0].y);   // doubled area in 1/16 px^2: 0 = a point / line (what the rule is for)
-            if (!(flat_keep() && tme && v[0].q > 0.0f && std::isfinite(v[0].q) && area2 != 0 && (tex0 & 0x3FFF) == 0x1A40 && 1.0f / v[0].q > 20.0f))   /* only the marker texture (TBP 0x1A40) with w > 20 m: HUD atlas prims have Q = 1 (w = 1); the other flat textured prims with an area (TBP 0x2D23, small puffs at w ~ 28 m) stay dropped as before */ { ++out.st.flat; ++out.st.flat_other; continue; }
+            const bool q_ok = v[0].q > 0.0f && std::isfinite(v[0].q);
+            const float zq = q_ok ? A * v[0].q + B : 0.0f;   // PF1 (SKYO_VR_FLAT_KEEP_3D, default 0): the depth that belongs to this Q. A billboard facing the camera (birds, marker glow) has it; HUD prims with Q = 1 do not
+            const bool world3d = flat_keep_3d() && q_ok && tme && area2 != 0 && 1.0f / v[0].q > 2.0f && std::fabs(static_cast<float>(v[0].z) - zq) <= std::max(4.0f, 0.02f * zq);
+            if (world3d) { static std::set<unsigned> seen; const unsigned tb = static_cast<unsigned>(tex0 & 0x3FFF); if (seen.size() < 100 && seen.insert(tb).second) std::fprintf(stderr, "[skyo-flat3d] field %llu tbp %x z %06x expected %.0f w %.1f m ALPHA %llx abe %d rgba %08x\n", static_cast<unsigned long long>(out.field), tb, v[0].z, zq, 1.0f / v[0].q, static_cast<unsigned long long>(alpha), int((attr >> 6) & 1), v[0].rgba); }
+            if (!world3d && !(flat_keep() && tme && v[0].q > 0.0f && std::isfinite(v[0].q) && area2 != 0 && (tex0 & 0x3FFF) == 0x1A40 && 1.0f / v[0].q > 20.0f))   /* only the marker texture (TBP 0x1A40) with w > 20 m: HUD atlas prims have Q = 1 (w = 1); the other flat textured prims with an area (TBP 0x2D23, small puffs at w ~ 28 m) stay dropped as before */ { ++out.st.flat; ++out.st.flat_other; continue; }
             ++out.st.flat_kept;
             { static std::atomic<std::uint64_t> n{0}; const std::uint64_t c = ++n; if (c == 1 || c % 2000 == 0) std::fprintf(stderr, "[skyo-flatkeep] SKYO_VR_FLAT_KEEP on: %llu equal-Z/Q marker-texture triangles kept so far (stock rule dropped them), last: z %06x w %.0f m\n", static_cast<unsigned long long>(c), v[0].z, 1.0f / v[0].q); }
         }
         // sky / cloud layer (docs\UNPROJECT_TEST.md k5): textured, one constant Z, Q varies. Position by Q, drawn at infinity.
         bool sky = tme && zsame && !qsame;
+        if (sky && flat_keep_3d() && v[0].q > 0.0f && std::isfinite(v[0].q)) {   // PF1: a billboard whose three Q differ only by rounding is not the sky layer (its Z belongs to its Q)
+            const float qmx = std::max({v[0].q, v[1].q, v[2].q}), qmn = std::min({v[0].q, v[1].q, v[2].q}), zq = A * qmx + B;
+            if (qmx - qmn <= 1.0e-4f * qmx && 1.0f / qmx > 2.0f && std::fabs(static_cast<float>(v[0].z) - zq) <= std::max(4.0f, 0.02f * zq)) sky = false;
+        }
         bool magenta = false;
         if (sky && (sky_debug() || sky_band())) {
             const float farm = skyo_far_m() > 0.0f ? skyo_far_m() : 2000.0f;
@@ -867,7 +1030,7 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
         }
 
         // vertices
-        Vertex out_v[3];
+        Vertex out_v[6];
         bool bad = false;
         const bool edge = fog_re && fog_edge();
         float fe_s = 0.0f, fe_e = 1.0f;
@@ -914,7 +1077,7 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
             if ((tex0 & 0x3FFF) == 0x1A40) {   // TBP 0x1A40 is also terrain / objects: only triangles lying in the sea plane count (the streak layer)
                 bool planar = true;
                 for (std::size_t i = sea_first; i < sea_pts.size(); ++i) planar &= std::fabs(sea_pts[i].y) < 3.0;
-                if (planar && wash_full()) {   // B16: only the big glitter lattice is the wash (UV density 1 / (4469 x 2419 m)); a planar 0x1A40 triangle of the small repeat (80 x 80 m, other ground details) is not: it stays in the world draws and out of the wash fit
+                if (planar && (wash_full() || sea2_drop)) {   // B16: only the big glitter lattice is the wash (UV density 1 / (4469 x 2419 m)); a planar 0x1A40 triangle of the small repeat (80 x 80 m, other ground details) is not: it stays in the world draws and out of the wash fit
                     const SeaPt &a = sea_pts[sea_first], &b = sea_pts[sea_first + 1], &c = sea_pts[sea_first + 2];
                     const double dxz = (b.x - a.x) * (c.z - a.z) - (b.z - a.z) * (c.x - a.x), duv = (b.u - a.u) * (c.v - a.v) - (b.v - a.v) * (c.u - a.u);
                     if (!(std::fabs(dxz) > 1.0 && std::fabs(duv) / std::fabs(dxz) < 4.0e-6)) { planar = false; ++out.st.wash_decoy; }
@@ -927,6 +1090,24 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
                 }
             }
         }
+        if (sea2_drop) {   // docs\NEW_SEA.md: recognise the game's sea prims by what they are, in WORLD coordinates (cam = off * M, off = M * cam)
+            double wy[3], wx[3], wz[3];
+            for (int i = 0; i < 3; ++i) {
+                const double cam3[3] = {px[i], py[i], pw[i]};
+                double off[3];
+                for (int j = 0; j < 3; ++j) off[j] = out.far_m[j * 3 + 0] * cam3[0] + out.far_m[j * 3 + 1] * cam3[1] + out.far_m[j * 3 + 2] * cam3[2];
+                wx[i] = off[0], wy[i] = out.far_eye[1] + off[1], wz[i] = off[2];
+            }
+            bool drop = false;
+            if (tme && (tex0 & 0x3FFF) == 0x3480) drop = std::fabs(wy[0]) < 3.0 && std::fabs(wy[1]) < 3.0 && std::fabs(wy[2]) < 3.0;   // the two translucent sea layers: textured TBP 0x3480 triangles lying in the sea plane (a lake or river above the sea keeps its own height)
+            else if (is_wash) drop = true;                                                                                            // the glitter wash (planar TBP 0x1A40, the big lattice, UV density test above)
+            else if (!tme && v[0].rgba == 0x80000000u && v[1].rgba == 0x80000000u && v[2].rgba == 0x80000000u) {                      // the untextured black sheet 70..120 m under the sea (colour 0x80000000, edges 40..900 m)
+                const double e = std::max({std::hypot(wx[0] - wx[1], wz[0] - wz[1]), std::hypot(wx[1] - wx[2], wz[1] - wz[2]), std::hypot(wx[0] - wx[2], wz[0] - wz[2])});
+                drop = e >= 30.0;
+                for (int i = 0; i < 3; ++i) drop = drop && wy[i] > 40.0 && wy[i] < 260.0;
+            }
+            if (drop) { ++sea2_dropped; continue; }
+        }
         if (!sky) {   // far statistics: max w per drawn prim; "big" (longest edge >= 40 m in view space) is a guess for terrain, the rest for objects
             const float wm = std::max(pw[0], std::max(pw[1], pw[2]));
             auto e2 = [&](int a, int b) { const float dx = px[a] - px[b], dy = py[a] - py[b], dz = pw[a] - pw[b]; return dx * dx + dy * dy + dz * dz; };
@@ -935,6 +1116,25 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
             ++out.st.wbin[big ? 1 : 0][bin];
         }
         if (!(attr & 8) && !magenta) out_v[0].rgba = out_v[1].rgba = out_v[2].rgba;   // IIP off: flat, the last vertex's colour
+        int nv = 3;
+        if (rain_line) {   // PF3: the segment P0-P1 as a ribbon facing the game camera, 1 PS2 pixel wide at its depth (x SKYO_VR_RAIN_WIDTH): two triangles
+            const Vertex a = out_v[0], b = out_v[1];
+            const float dx = b.x - a.x, dy = b.y - a.y, dz = b.z - a.z, mx = 0.5f * (a.x + b.x), my = 0.5f * (a.y + b.y), mz = 0.5f * (a.z + b.z);
+            float sx = dy * mz - dz * my, sy = dz * mx - dx * mz, sz = dx * my - dy * mx;   // cross(d, view direction)
+            const float sl = std::sqrt(sx * sx + sy * sy + sz * sz);
+            const float hw = 0.5f * rain_width() * 0.5f * (pw[0] + pw[1]) / fx * scale;
+            if (!(sl > 1.0e-9f) || !(hw > 0.0f)) { ++out.st.flat; continue; }   // a point
+            sx *= hw / sl, sy *= hw / sl, sz *= hw / sl;
+            Vertex q[4] = {a, a, b, b};
+            q[0].x -= sx, q[0].y -= sy, q[0].z -= sz, q[1].x += sx, q[1].y += sy, q[1].z += sz;
+            q[2].x += sx, q[2].y += sy, q[2].z += sz, q[3].x -= sx, q[3].y -= sy, q[3].z -= sz;
+            out_v[0] = q[0], out_v[1] = q[1], out_v[2] = q[2], out_v[3] = q[0], out_v[4] = q[2], out_v[5] = q[3];
+            nv = 6;
+            ++rain_n_field;
+            static std::atomic<std::uint64_t> n{0};
+            const std::uint64_t c = ++n;
+            if (c == 1 || c % 20000 == 0) std::fprintf(stderr, "[skyo-rain] SKYO_VR_RAIN: %llu line prims drawn as ribbons so far; field %llu, last: w %.1f / %.1f m, length %.2f m, width %.4f m\n", static_cast<unsigned long long>(c), static_cast<unsigned long long>(out.field), pw[0], pw[1], std::sqrt(dx * dx + dy * dy + dz * dz) / scale, 2.0f * hw / scale);
+        }
 
         const std::uint8_t own = (!sky && own_on && smooth::own_prim(rec)) ? 1 : 0;   // SKYO_VR_SMOOTH: the own aircraft's prims (tagged by the runtime) are kept out of the correction D
         out.st.own_prims += own;
@@ -947,15 +1147,21 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
             d.first = static_cast<std::uint32_t>(out.verts.size());
             list.push_back(d);
         }
-        list.back().count += 3;
-        out.verts.insert(out.verts.end(), out_v, out_v + 3);
+        list.back().count += nv;
+        out.verts.insert(out.verts.end(), out_v, out_v + nv);
         ++out.st.prims;
         if (nsat) ++out.st.near_kept;
         if (sky) ++out.st.sky_prims;
     }
+    if (rain_n_field) { static const bool lg = std::getenv("SKYO_VR_RAIN_LOG") != nullptr; static std::uint64_t last = 0; if (lg && out.field >= last + 100) { last = out.field; std::fprintf(stderr, "[skyo-rain] field %llu: %u ribbons, camera mode %d%s\n", static_cast<unsigned long long>(out.field), rain_n_field, out.mode_valid ? out.mode : -1, out.mode_valid && out.mode == 2 ? " (first person)" : ""); } }
     if (pd) std::fclose(pd);
     if (fd) std::fclose(fd);
     if (own_on) { static const bool lg = std::getenv("SKYO_VR_OWN_LOG") != nullptr; if (lg && out.mode_valid && out.mode == 2) std::fprintf(stderr, "[skyo-own] field %llu drawn %u own %u hash %016llx\n", static_cast<unsigned long long>(out.field), out.st.prims, out.st.own_prims, static_cast<unsigned long long>(own_h)); }
+    if (sea2_drop) {   // docs\NEW_SEA.md: how many of the game's sea prims were left out (first mesh with some, then every 1200 meshes)
+        static std::uint64_t meshes = 0, total = 0, with = 0;
+        ++meshes, total += sea2_dropped, with += sea2_dropped ? 1 : 0;
+        if ((sea2_dropped && with == 1) || meshes % 1200 == 0) std::fprintf(stderr, "[skyo-sea] field %llu: %u of the game's sea prims dropped (TBP 0x3480 layers in the sea plane, the black sheet, the planar glitter wash); %llu meshes so far, %llu with a sea, %llu prims dropped in all\n", static_cast<unsigned long long>(out.field), sea2_dropped, static_cast<unsigned long long>(meshes), static_cast<unsigned long long>(with), static_cast<unsigned long long>(total));
+    }
     if (hud && flight && !flare_world()) {
         static bool first = true;
         if (first) { first = false; std::fprintf(stderr, "[skyo-vr] FLARE_WORLD OFF (SKYO_VR_FLARE_WORLD=0): the lens-flare prims go to the HUD panel with the gauges, as before B15\n"); }
@@ -1107,7 +1313,24 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
             sum_re = sum_skip = 0;
         }
     }
-    if (hud && flight) settle_popup(out);
+    if (hud && flight && hud_mission()) hud_flush_pending(out);
+    if (out.st.fullscreen_prims == 0) for (const auto &e : g_logq) log_new_item(out.field, e.first, e.second);
+    g_logq.clear();
+    if (hud && flight && hud_clip() && out.st.clip_prims) {
+        static int logged = 0;
+        static std::uint64_t last = 0;
+        if (logged < 6 && (logged == 0 || out.field > last + 3000)) { ++logged, last = out.field; std::fprintf(stderr, "[skyo-hud] HUD_CLIP: field %llu: %u panel prims carry a GS scissor smaller than the field; %u of them have no pixel inside it and are dropped (SKYO_VR_HUD_CLIP=0 = drawn uncut as before)\n", static_cast<unsigned long long>(out.field), out.st.clip_prims, out.st.clip_dropped); }
+    }
+    if (hud && flight && hud_mission() && out.st.trick_prims) {
+        static int logged = 0;
+        static std::uint64_t last = 0;
+        if (logged < 6 && (logged == 0 || out.field > last + 600)) { ++logged, last = out.field; std::fprintf(stderr, "[skyo-hud] TRICK_GROUP: field %llu: %u trick-letter prims kept together as one pop-up group (picture rect %.0f,%.0f-%.0f,%.0f)\n", static_cast<unsigned long long>(out.field), out.st.trick_prims, out.popup_rect[0], out.popup_rect[1], out.popup_rect[2], out.popup_rect[3]); }
+    }
+    if (hud && flight && hud_mission() && out.cp_seen) {
+        static bool logged = false;
+        if (!logged) { logged = true; std::fprintf(stderr, "[skyo-hud] CHECKPOINT: field %llu: the \"Checkpoint! n/ m\" line (%u strip / glyph prims) goes to the 'checkpoint' tile\n", static_cast<unsigned long long>(out.field), out.st.checkpoint_prims); }
+    }
+    if (hud && flight && !out.trick_group) settle_popup(out);
     if (hud && flight) add_fade_draws(out);
     out.built_ns = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
 }

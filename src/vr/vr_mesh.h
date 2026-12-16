@@ -33,9 +33,26 @@ bool fullscreen_panel();                              // B17: SKYO_VR_FULLSCREEN
 bool acro_tile();                                       // B18b: SKYO_VR_ACRO_TILE (default 1; 0 = the points counter and the bar beside the throttle stay outside every tile = not shown)
 bool popup_tile();                                      // B18: SKYO_VR_POPUP_TILE (default 1; 0 = a pop-up outside every gauge tile is lost on the sphere layout)
 bool tile_owner();                                      // B22: SKYO_VR_TILE_OWNER (default 1; 0 = every tile shows whatever of the one shared panel picture lies in its rectangle, neighbours' pieces included)
+bool hud_clip();                                        // HUD2 (docs\HUD_MISSION.md): SKYO_VR_HUD_CLIP (1 = every flight-field panel prim is cut at the game's own GS SCISSOR; default off, on in skyo_next2)
+bool hud_mission();                                     // HUD2: SKYO_VR_HUD_MISSION (1 = the 'mission' / 'checkpoint' / 'other' tiles and the pop-up grouping; default off, on in skyo_next2)
+int hud_panel_scale();                                  // HUD2: SKYO_VR_HUD_PANEL_SCALE (1 = 1280 x 896 panel image, 2 / 3 = x2 / x3 in both directions; default 1, 2 in skyo_next2)
+constexpr int kGaugeMission = 11, kGaugeCheckpoint = 12, kGaugeOther = 13;   // HUD2: indices of the new tiles in the sphere gauge list (vr_render.cpp default_gauges), after thrbar (10)
 bool banner_tile();                                     // B16: SKYO_VR_BANNER_TILE (default 1; 0 = the banner stays among the gauge prims and bleeds into every tile it overlaps)
 bool farsea_wash();                                      // B14: SKYO_VR_FARSEA_WASH (default 1; 0 = the B13 state: the game's glitter wash only inside its own rectangle)
 bool farsea_tex();                                        // B13: SKYO_VR_FARSEA_TEX (default 1; 0 = the far sea stays one flat colour)
+// New sea (docs\NEW_SEA.md): SKYO_VR_SEA=1 draws our own world-fixed sea and drops the game's sea prims (its translucent layers TBP 0x3480, the black sheet under them, the glitter wash TBP 0x1A40). g_sea2_active is set by the renderer once the new sea can be drawn.
+bool sea2_requested();   // the LIVE switch (SKYO_VR_SEA at start, then the sea key / chord): the builder drops the game's sea prims while it is on
+bool sea2_capable();     // the new sea's resources are made at start: it was asked for, or live toggles are available (docs\NEXT_BUILD.md)
+extern std::atomic<bool> g_sea2_active;
+// The new picture work as live switches (docs\NEXT_BUILD.md). keep = SKYO_VR_FLAT_KEEP_3D (birds), rain = SKYO_VR_RAIN, sea = SKYO_VR_SEA; gamma = SKYO_VR_GAMMA_BLEND (0 / 1 / 2, fixed at start, cannot be switched live).
+struct PicState {
+    std::atomic<bool> keep{false}, rain{false}, sea{false};
+    bool keep0 = false, rain0 = false, sea0 = false, avail = false;   // start values; avail = the live keys exist (a switch is on, SKYO_VR_PIC_KEYS=1, or the skyo_next build)
+    int gamma = 0;
+    PicState() = default;
+    PicState(const PicState &o) : keep0(o.keep0), rain0(o.rain0), sea0(o.sea0), avail(o.avail), gamma(o.gamma) { keep = o.keep.load(), rain = o.rain.load(), sea = o.sea.load(); }
+};
+PicState &pic();
 extern std::atomic<std::uint32_t> g_sea_vc;                // their vertex colour r | g<<8 | b<<16 (PS2 scale, 0x80 = 1.0)
 bool fog_radial();                                  // SKYO_VR_FOG_RADIAL (default 1; 0 = fade by view depth w): edge fog uses sqrt(X^2+Y^2+w^2) from the head centre, per vertex
 float fog_far_m();                                   // SKYO_FAR if > 0 else 2000
@@ -73,6 +90,7 @@ struct Draw {
     DrawKey key;
     std::uint32_t first = 0, count = 0;   // vertices
     std::uint8_t own = 0;                 // SKYO_VR_SMOOTH (docs\SMOOTH_MOTION.md): 1 = the prims of this draw were classified as the own aircraft / cockpit: they get no smoothing correction D (0 when the classifier is off)
+    std::uint16_t sc[4] = {0, 0, 640, 224};   // HUD2 (SKYO_VR_HUD_CLIP): the GS SCISSOR of the panel prims of this draw, field px x0 y0 x1 y1 (x1 / y1 exclusive); the whole field when the switch is off
     std::uint8_t owner = 255;             // B22: HUD panel draws in a flight field: the gauge tile (index in the sphere gauge list) whose element this prim belongs to; 255 = none / not assigned
 };
 
@@ -89,6 +107,9 @@ struct MeshStats {
     std::uint32_t fullscreen_prims = 0;   // B17: full-field (>= 560 x 180 px) alpha-blended prims in a flight field = a full-screen 2D screen (mission results) is up
     std::uint32_t popup_prims = 0;   // B18: panel prims in no gauge tile, in the central message zone (the points / trick pop-ups): drawn whole as the 'popup' tile
     std::uint32_t owned_prims = 0, owner_split = 0;   // B22: panel prims given an owner tile / of those, prims that also overlapped another tile's rectangle (their piece used to show in that tile too)
+    std::uint32_t clip_dropped = 0;  // HUD2: of those, prims with no pixel inside the scissor (dropped: the GS draws nothing)
+    std::uint32_t clip_prims = 0;    // HUD2: panel prims whose GS scissor is smaller than the field (cut by SKYO_VR_HUD_CLIP)
+    std::uint32_t mission_prims = 0, checkpoint_prims = 0, other_prims = 0, trick_prims = 0;   // HUD2: prims given to the mission / checkpoint / other tiles, and gathered as one trick-letter group
     std::uint32_t banner_prims = 0;  // B16: level-start banner prims kept apart from the gauges
     std::uint32_t own_prims = 0;     // SKYO_VR_SMOOTH: prims classified as the own aircraft (kept out of the correction D)
     std::uint32_t flare_prims = 0;   // B15: lens-flare prims drawn in the eyes (not on the panel)
@@ -125,6 +146,8 @@ struct Mesh {
     std::vector<Draw> wash_game;   // B16: the game's own glitter-wash prims (planar TBP 0x1A40), apart from `world` (SKYO_VR_WASH_FULL=0: in `world` as before)
     std::vector<Draw> banner;  // B16: the level-start text banner ("Take Off", wide textured strips of the HUD atlas, up to 866 field px wide while it wipes in): its own draw list on the panel; the sphere layout clips it to its tile (SKYO_VR_BANNER_TILE=0: in `panel` as before)
     std::vector<Draw> popup;   // B18: 2D pop-ups of the flight HUD that lie in no gauge tile (SKYO_VR_POPUP_TILE=0: in `panel` as before); drawn into the panel image like `panel`, shown by the sphere layout as one extra tile
+    bool cp_seen = false, trick_group = false;   // HUD2 (build state / result): the "Checkpoint!" strips were seen in this field; the trick letters of this field were gathered into the pop-up group
+    std::uint32_t owner_mask = 0;   // HUD2: bit i = a panel prim of this field is owned by gauge tile i (the new tiles are shown only when their bit is set)
     float popup_rect[4] = {};  // B18: bounding box of `popup` in the 960 x 672 picture (x0 y0 x1 y1)
     std::vector<Draw> fade;    // full-screen NDC triangles (additive, subtractive): the game's full-screen add / subtract sprite pair, applied to the world and the panel
     float fade_add[3] = {}, fade_sub[3] = {};
@@ -134,6 +157,7 @@ struct Mesh {
     float pullback = 0;                  // SKYO_VR_PULLBACK: game metres the game camera of this field was moved back along its view axis (taken off the depth; 0 = off)
     // far land: this field's game eye (game metres), view 3x3 (row vectors, as cam->view) and ring words; far_scale = the world scale the vertices were built with
     bool far_valid = false;
+    bool sea2_dropped_on = false;   // docs\NEXT_BUILD.md: this mesh was built with the game's sea prims dropped, so the renderer draws the new sea for it (and not otherwise)
     double far_eye[3] = {};
     float far_m[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1}, far_scale = 1.0f;
     std::int32_t far_wanted[9] = {}, far_resident[9] = {};

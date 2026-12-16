@@ -107,12 +107,12 @@ inline int tile_group(double x0, double x1) {
 struct TilePlace { double cx = 0, cy = 0, w = 0, h = 0; };   // centre and size in window pixels, y down
 // Hw x Hh = the 4:3 box the HUD picture fills (height = window height x hud_scale, shrunk to fit a narrow window). The left group slides to the left edge of the
 // safe width, the right group to the right edge; the centre group stays. extra = margins (picture px) around the rectangle: the tile grows, its original rectangle stays put.
-inline TilePlace place_tile(double x0, double y0, double x1, double y1, double ml, double mt, double mr, double mb, int W, int H, double hud_scale, double safe_aspect) {
+inline TilePlace place_tile(double x0, double y0, double x1, double y1, double ml, double mt, double mr, double mb, int W, int H, double hud_scale, double safe_aspect, bool pin = true) {
     double Hh = H * hud_scale, Hw = Hh * 4.0 / 3.0;
     if (Hw > W) Hw = W, Hh = Hw * 3.0 / 4.0;
     const double left = 0.5 * (W - Hw), top = 0.5 * (H - Hh);
     const double safe_half = safe_aspect > 0.0 ? std::min(0.5 * W, 0.5 * safe_aspect * H) : 0.5 * W;
-    const int grp = tile_group(x0, x1);
+    const int grp = pin ? tile_group(x0, x1) : 0;
     double dx = 0.0;
     if (grp < 0) dx = std::min(0.0, -(safe_half - 0.5 * Hw));
     else if (grp > 0) dx = std::max(0.0, safe_half - 0.5 * Hw);

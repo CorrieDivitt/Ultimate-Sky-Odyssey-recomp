@@ -8,7 +8,10 @@ tools/play_skyo_vr.ps1 writes build/owner_playing.lock (process ids) while the o
 import argparse, ctypes, os, subprocess, sys, time
 from ctypes import wintypes
 
-LOCK = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "build", "owner_playing.lock")
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+LOCKS = [os.path.join(ROOT, "build", "owner_playing.lock")]
+if os.path.basename(os.path.dirname(ROOT)).lower() == "build":   # a git worktree under <project>\build\: the launchers write the lock in the project's own build folder
+    LOCKS.append(os.path.join(os.path.dirname(os.path.dirname(ROOT)), "build", "owner_playing.lock"))
 K = ctypes.WinDLL("kernel32", use_last_error=True)
 K.OpenProcess.restype = wintypes.HANDLE
 K.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
@@ -27,10 +30,12 @@ def image(pid):
     finally: K.CloseHandle(h)
 
 def owner_playing():
-    try:
-        with open(LOCK) as f: pids = [int(x) for x in f.read().split()]
-    except (OSError, ValueError): return False
-    return any(image(p) in ("powershell.exe", "pwsh.exe", "ps2run.exe") for p in pids)   # a lock left by a crash is ignored
+    for lock in LOCKS:
+        try:
+            with open(lock) as f: pids = [int(x) for x in f.read().split()]
+        except (OSError, ValueError): continue
+        if any(image(p) in ("powershell.exe", "pwsh.exe", "ps2run.exe") for p in pids): return True   # a lock left by a crash is ignored
+    return False
 
 def main():
     a = argparse.ArgumentParser(); a.add_argument("--build", action="store_true"); a.add_argument("--timeout", type=float, default=0)

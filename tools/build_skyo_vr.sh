@@ -11,6 +11,10 @@ export CXX=x86_64-w64-mingw32-clang++.exe
 export PS2_SHARED_RUNTIME=0          # own runtime copy: the other build dirs and the shared runtime stay untouched
 export SKYO_VR_DIR="$ROOT/src/vr"    # makes CMakeLists.txt compile the VR renderer into the runtime (SKYO_VR_BUILD)
 export VULKAN_SDK="${VULKAN_SDK:-C:\\VulkanSDK\\1.4.363.1}"
+# compile-time flag of the skyo_next test build (docs/NEXT_BUILD.md): src/vr/vr_build_flags.h (not in git) says SKYO_NEXT_BUILD 1 for that game name, 0 for every other; rewritten only when its content changes
+FLAGS_H="$ROOT/src/vr/vr_build_flags.h"; WANT="#define SKYO_NEXT_BUILD $([ "$GAME" = skyo_next ] || [ "$GAME" = skyo_next2 ] && echo 1 || echo 0)
+#define SKYO_HUD2_BUILD $([ "$GAME" = skyo_next2 ] && echo 1 || echo 0)"
+[ "$(cat "$FLAGS_H" 2>/dev/null)" = "$WANT" ] || printf '%s\n' "$WANT" > "$FLAGS_H"
 cd "$ROOT/external/ps2-native-recomp"
 if [ ! -d games/$GAME/vu1 ]; then   # the game dir: the AOT VU set of skyo_aot, a hard link of the same disc image
   mkdir -p games/$GAME
@@ -22,5 +26,5 @@ fi
 # SKYO_FAR_PNACH=1 (or the game name skyo_vf, skyo_vr (main), skyo_rg) also applies the run-time switchable far-distance words/hooks (tools/pnr_patches/far_cave, docs/FAR_BUILD.md); the stock game result with SKYO_FAR unset
 # the main build (skyo_vr), skyo_rg and skyo_hfr (smooth motion, docs/SMOOTH_MOTION.md) need the far cave too (docs/MAIN_BUILD.md); use another game name for a stock-ELF test build
 EXTRA=()
-if [ "${SKYO_FAR_PNACH:-0}" = 1 ] || [ "$GAME" = skyo_vf ] || [ "$GAME" = skyo_vr ] || [ "$GAME" = skyo_rg ] || [ "$GAME" = skyo_hfr ]; then EXTRA=(--pnach "$ROOT/tools/pnr_patches/far_cave/SLUS-20134_CD213E68.pnach"); fi
+if [ "${SKYO_FAR_PNACH:-0}" = 1 ] || [ "$GAME" = skyo_vf ] || [ "$GAME" = skyo_vr ] || [ "$GAME" = skyo_rg ] || [ "$GAME" = skyo_hfr ] || [ "$GAME" = skyo_hfr2 ] || [ "$GAME" = skyo_next ] || [ "$GAME" = skyo_next2 ]; then EXTRA=(--pnach "$ROOT/tools/pnr_patches/far_cave/SLUS-20134_CD213E68.pnach"); fi
 bash scripts/port.sh "$GAME" games/$GAME/disc.iso --native-only --no-explore --pnach "$ROOT/tools/pnr_patches/steer_cave/SLUS-20134_CD213E68.pnach" "${EXTRA[@]}"
