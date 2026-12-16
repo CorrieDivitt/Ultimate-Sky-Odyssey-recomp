@@ -2,7 +2,7 @@
 // Sky Odyssey VR step 1: the rebuilt world, one triangle per 3 vertices. Positions are metres in the game camera's frame; vp = eye projection * eye view.
 layout(push_constant) uniform PC {
     mat4 vp;
-    uvec4 p;   // x: flags (see world.frag), y: fog colour rgb, z: aref/alpha fix, w: unused
+    uvec4 p;   // x: flags (see world.frag), y: fog colour rgb, z, w: texture pack UV scale (float bits, 0 = 1.0)
     vec4 q;    // x: 1 = convert to linear (sRGB swapchain), y: fixed alpha, z: vertex mode (0 world, 1 HUD panel, 2 NDC pass-through), w: fragment mode (see world.frag)
 } pc;
 layout(location = 0) in vec3 in_pos;
@@ -24,6 +24,7 @@ void main() {
         gl_Position = pc.vp * vec4(in_pos, 1.0);
         fog = in_fog;
     }
-    uv = in_uv;
+    // texture pack (vr_texpack.h): a texture that lives in the top-left corner of the game's power-of-two window is replaced by one that holds only that corner, so the UVs are scaled (p.z, p.w = float bits; 0 = 1.0)
+    uv = in_uv * vec2(pc.p.z != 0u ? uintBitsToFloat(pc.p.z) : 1.0, pc.p.w != 0u ? uintBitsToFloat(pc.p.w) : 1.0);
     col = in_col;
 }

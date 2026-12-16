@@ -32,6 +32,7 @@ void main() {
     float a = col.a * 255.0;
     if ((f & 1u) != 0u) {
         vec4 t = texture(sampler2D(tex, smp), uv) * 255.0;
+        if (((f >> 23) & 1u) != 0u) t.a *= 128.0 / 255.0;   // texture pack (BC7): the pack stores alpha as round(PS2 alpha * 255 / 128)
         const uint tfx = (f >> 1) & 3u;
         const bool tcc = ((f >> 3) & 1u) != 0u;
         if (tfx == 0u) {            // MODULATE
