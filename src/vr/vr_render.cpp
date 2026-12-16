@@ -13,6 +13,7 @@
 #include <openxr/openxr_platform.h>
 
 #include "vr_bridge.h"
+#include "ps2/blocklog.hpp"   // SKYO_BLOCK_LOG / SKYO_ASYNC_LOG: the runtime's block timer and log writer (docs/HITCH.md)
 #include "vr_cockpit.h"
 #include "vr_dash.h"
 #include "vr_dash_default_planes.h"
@@ -1186,7 +1187,7 @@ private:
         }
     }
     void publish_head(const Q4 &q, const float omega[3], float ref_yaw, float lead_ms) {
-        std::lock_guard<std::mutex> l(g.steer_m);
+        ps2::blk::Lock<std::mutex> l(g.steer_m, "g.steer_m");
         HeadSample &h = g.head;
         h.valid = true, h.q = q, h.omega[0] = omega[0], h.omega[1] = omega[1], h.omega[2] = omega[2], h.host_ns = now_ns(), h.ref_yaw = ref_yaw, h.lead_ms = lead_ms;
     }
@@ -1273,7 +1274,7 @@ private:
     void print_steer_stats() {
         Shared::SteerStats st;
         {
-            std::lock_guard<std::mutex> l(g.steer_m);
+            ps2::blk::Lock<std::mutex> l(g.steer_m, "g.steer_m");
             st = g.steer_st;
             auto &r = g.steer_st;
             r.fields = r.on = r.stale = r.not_fp = 0, r.sum_abs_a = r.sum_abs_b = 0, r.max_abs_a = r.max_abs_b = 0;
@@ -1303,7 +1304,7 @@ private:
     // Takes new textures and the newest mesh; uploads what fits (recorded into cmd_, which is already begun).
     void feed(bool &changed) {
         {
-            std::lock_guard<std::mutex> l(g.m);
+            ps2::blk::Lock<std::mutex> l(g.m, "g.m");
             for (PendingTexture &t : g.textures) todo_.push_back(std::move(t));
             g.textures.clear();
             if (g.latest && g.latest.get() != mesh_.get() && !(flat_ && !(g.latest->flight_known && g.latest->flight))) {   // flat: only flight meshes are ever drawn (the hand-over to PNR's picture is decided by the gate)
@@ -4373,7 +4374,7 @@ private:
             bool want_dump = false;
             std::uint64_t mesh_field = 0;
             {
-                std::lock_guard<std::mutex> l(g.m);
+                ps2::blk::Lock<std::mutex> l(g.m, "g.m");
                 if (g.latest) mesh_field = g.latest->field;
                 if (g.latest && g.latest.get() != mesh_.get() && !dump_dir_.empty()) {
                     if (next_dump_ < dump_fields_.size() && mesh_field >= dump_fields_[next_dump_]) want_dump = true;
@@ -4497,7 +4498,7 @@ private:
     void smooth_pair_test(std::uint64_t A, float yaw, float pitch, float px, float py, float pz, float hfov, float vfov, float ipd) {
         std::shared_ptr<const Mesh> ma, mb;
         {
-            std::lock_guard<std::mutex> l(g_test_m);
+            ps2::blk::Lock<std::mutex> l(g_test_m, "g_test_m");
             auto ia = g_test_meshes.find(A), ib = g_test_meshes.find(A + 1);
             if (ia == g_test_meshes.end() || ib == g_test_meshes.end()) return;
             ma = ia->second, mb = ib->second;

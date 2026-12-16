@@ -1,6 +1,7 @@
 // Sky Odyssey VR: the runtime-facing side of the VR renderer (see vr_bridge.h). Cheap copies on the calling thread; a builder thread turns
 // a field's records into a mesh; the renderer thread (vr_render.cpp) draws the newest mesh at the headset's rate.
 #include "vr_bridge.h"
+#include "ps2/blocklog.hpp"   // SKYO_BLOCK_LOG / SKYO_ASYNC_LOG: the runtime's block timer and log writer (docs/HITCH.md)
 
 #include "vr_internal.h"
 #include "vr_cockpit.h"
@@ -70,6 +71,8 @@ const char *flat_value(const char *name) {
 const DefEnv kNextDefaults[] = {{"SKYO_VR_SMOOTH", "1"}, {"SKYO_VR_FLAT_KEEP_3D", "1"}, {"SKYO_VR_GAMMA_BLEND", "1"}, {"SKYO_VR_RAIN", "1"}, {"SKYO_VR_SEA", "1"}};
 // The skyo_next2 build only (docs\HUD_MISSION.md; compile-time flag SKYO_HUD2_BUILD): the HUD clip at the game's scissor, the mission / checkpoint / catch-all tiles, a 2x panel image.
 const DefEnv kHud2Defaults[] = {{"SKYO_VR_HUD_CLIP", "1"}, {"SKYO_VR_HUD_MISSION", "1"}, {"SKYO_VR_HUD_PANEL_SCALE", "2"}};
+// The skyo_next3 build only (docs\HITCH.md; compile-time flag SKYO_HITCH_BUILD): the block timer, the log writer thread, the disc image in memory (runtime: ps2/blocklog.hpp, disc_ram.cpp).
+const DefEnv kHitchDefaults[] = {{"SKYO_BLOCK_LOG", "1"}, {"SKYO_ASYNC_LOG", "1"}, {"SKYO_DISC_RAM", "1"}};
 void put_env(const char *n, const char *v) {
 #ifdef _WIN32
     _putenv_s(n, v);
@@ -123,6 +126,12 @@ __attribute__((constructor(101))) void apply_default_env() {
         const bool set = cur && *cur;
         if (!set) put_env(d.name, d.value);
         line += std::string(" ") + d.name + "=" + (set ? cur : d.value) + (set ? "(env)" : "(default next2)");
+    }
+    if (SKYO_HITCH_BUILD_ON) for (const DefEnv &d : kHitchDefaults) {
+        const char *cur = std::getenv(d.name);
+        const bool set = cur && *cur;
+        if (!set) put_env(d.name, d.value);
+        line += std::string(" ") + d.name + "=" + (set ? cur : d.value) + (set ? "(env)" : "(default next3)");
     }
     if (flat && SKYO_FLAT3_BUILD_ON) {
         auto sw3 = [](const char *n) { const char *v = std::getenv(n); return !(v && v[0] == '0' && !v[1]); };
@@ -243,16 +252,16 @@ void builder_main() {
         g.flat_sat_sum += mesh->st.flat_sat, g.flat_other_sum += mesh->st.flat_other, g.near_kept_sum += mesh->st.near_kept;
         ++g.meshes_built;
         if (!g_test_fields.empty()) {
-            std::lock_guard<std::mutex> tl(g_test_m);
+            ps2::blk::Lock<std::mutex> tl(g_test_m, "g_test_m");
             for (std::uint64_t a : g_test_fields) if (mesh->field == a || mesh->field == a + 1) g_test_meshes[mesh->field] = mesh;
         }
         {
-            std::lock_guard<std::mutex> l(g.m);
+            ps2::blk::Lock<std::mutex> l(g.m, "g.m");
             g.latest = std::move(mesh);
             g.latest_time = Clock::now();
         }
         {   // give the allocation back so the producer's next copy needs no allocation
-            std::lock_guard<std::mutex> l(g_raw_m);
+            ps2::blk::Lock<std::mutex> l(g_raw_m, "g_raw_m");
             if (g_raw.bytes.capacity() < r.bytes.capacity()) g_raw.bytes.swap(r.bytes);
         }
     }
@@ -318,7 +327,8 @@ struct SteerRec {
 };
 SteerRec g_ring[8];
 std::mutex g_ring_m;
-std::FILE *g_steer_log = nullptr;
+std::FILE *g_steer_log = nullptr;   // also the "log is open" flag; the lines go through g_steer_out
+ps2::alog::Out g_steer_out;       // SKYO_ASYNC_LOG: written by the runtime's log writer thread (the EE thread never waits for the disk); off: written at once as before
 std::mutex g_steer_log_m;   // the EE thread (v lines) and the render thread (c lines) share the file: one fwrite per line
 bool g_steer_log_tried = false;
 float g_stock_w = 0, g_stock_h = 0;
@@ -408,6 +418,7 @@ void open_steer_log() {
     g_steer_log_tried = true;
     if (const char *p = std::getenv("SKYO_VR_STEER_LOG")) {
         g_steer_log = std::fopen(p, "w");
+        g_steer_out.adopt(g_steer_log, false, "steer.log");
         std::fprintf(stderr, "[skyo-vr] SKYO_VR_STEER_LOG %s: %s\n", p, g_steer_log ? "writing" : "CANNOT OPEN");
         if (g_steer_log) std::fprintf(stderr, "[skyo-vr]   (log columns: v <frame> mode a b W H focal hs vs | heading pitch posx posz | alt (m, -(A+0x38)/32768) kmh (HUD struct P+0x610) of the player aircraft; c <field> = the camera record)\n");
     }
@@ -427,8 +438,8 @@ void steer_log_v(std::uint64_t frame, std::int32_t mode, float a, float b, float
     char line[320];
     const int n = std::snprintf(line, sizeof line, "v %llu %d %.6f %.6f %.2f %.2f %.2f %.4f %.4f | %.4f %.4f %lld %lld | alt %.2f kmh %.1f\n", static_cast<unsigned long long>(frame), mode, a, b, W, H, d, hs, vs, hdg, pit,
                                 static_cast<long long>(px), static_cast<long long>(pz), -static_cast<double>(py) / 32768.0, kmh);
-    std::lock_guard<std::mutex> l(g_steer_log_m);
-    if (n > 0) std::fwrite(line, 1, static_cast<std::size_t>(n), g_steer_log);
+    ps2::blk::Lock<std::mutex> l(g_steer_log_m, "g_steer_log_m");
+    if (n > 0) g_steer_out.write(line, static_cast<std::size_t>(n));
 }
 }  // namespace
 }  // namespace skyovr
@@ -618,8 +629,8 @@ void log_o_line(std::uint64_t frame, int mode, double yaw_deg, double k, double 
                           clamped, ground, clear_m, under, side_m, h);
     if (fmap_on() && n > 0 && n < 250) n += std::snprintf(line + n, sizeof line - static_cast<std::size_t>(n), " el %.2f", el_deg);
     if (n > 0 && n < 288) line[n++] = '\n';
-    std::lock_guard<std::mutex> l(g_steer_log_m);
-    if (n > 0) std::fwrite(line, 1, static_cast<std::size_t>(n), g_steer_log);
+    ps2::blk::Lock<std::mutex> l(g_steer_log_m, "g_steer_log_m");
+    if (n > 0) g_steer_out.write(line, static_cast<std::size_t>(n));
 }
 
 // phase 0: add the stick offset of the current camera mode to the eye of the camera record (before 0x1B5718 copies it to 0x57A820, which culling and drawing read)
@@ -774,7 +785,7 @@ void rig_offset_eye(std::uint8_t *ram, std::uint32_t record, SkyoTerrainFn terra
                     g_used_seatup = static_cast<float>((seat_dv[0] * u[0] + seat_dv[1] * u[1] + seat_dv[2] * u[2]) / ul / kUnit);
                 }
             }
-            std::lock_guard<std::mutex> l(g_ring_m);
+            ps2::blk::Lock<std::mutex> l(g_ring_m, "g_ring_m");
             SteerRec &r = g_ring[g_frame & 7u];
             if (r.frame == g_frame) r.fwd = g_used_fwd, r.seatfwd = g_used_seatfwd, r.up = g_used_up, r.seatup = g_used_seatup;
         }
@@ -825,7 +836,7 @@ void rig_finalize_prev(std::uint64_t frame, std::uint8_t *ram) {
         }
     }
     {
-        std::lock_guard<std::mutex> l(g_ring_m);
+        ps2::blk::Lock<std::mutex> l(g_ring_m, "g_ring_m");
         SteerRec &r = g_ring[(frame - 1) & 7u];
         if (r.frame == frame - 1 && r.valid == 1) {
             r.a = ua, r.b = ub;
@@ -836,8 +847,8 @@ void rig_finalize_prev(std::uint64_t frame, std::uint8_t *ram) {
     if (g_steer_log && (built || restored || g_frozen == 1)) {
         char line[120];
         const int n = std::snprintf(line, sizeof line, "u %llu built %d frozen %d restored %d a %.6f b %.6f\n", static_cast<unsigned long long>(frame - 1), built ? 1 : 0, g_frozen, restored, ua, ub);
-        std::lock_guard<std::mutex> l(g_steer_log_m);
-        if (n > 0) std::fwrite(line, 1, static_cast<std::size_t>(n), g_steer_log);
+        ps2::blk::Lock<std::mutex> l(g_steer_log_m, "g_steer_log_m");
+        if (n > 0) g_steer_out.write(line, static_cast<std::size_t>(n));
     }
 }
 
@@ -879,7 +890,7 @@ void flight_note(std::uint64_t frame) {   // at vblank `frame`: classifies field
     if (built) g_fl_last_build = frame;
     const bool flight = g_fl_last_build != ~0ull && frame - g_fl_last_build <= 2;
     {
-        std::lock_guard<std::mutex> l(g_fl_m);
+        ps2::blk::Lock<std::mutex> l(g_fl_m, "g_fl_m");
         g_fl_ring[(frame - 1) & 7u] = {frame - 1, static_cast<std::uint8_t>(flight ? 1 : 0)};
     }
     (flight ? g_fl_flight_fields : g_fl_menu_fields)++;
@@ -2090,7 +2101,7 @@ void far_anim_vblank(std::uint64_t frame, std::uint8_t *ram, const std::int32_t 
             } else if (cur != want && ++g_trig_mismatch <= 6) std::fprintf(stderr, "[skyo-trigger] vblank %llu actor %u type %u chunk (%u,%u) rec %u: actor+0x1AC = %.3f differs from the record's %.3f and is not our value: NOT written\n", static_cast<unsigned long long>(frame), a, fi.typ, cx, cz, idx, static_cast<double>(cur), static_cast<double>(fi.r8));
         }
     }
-    std::lock_guard<std::mutex> l(g_anim_m);
+    ps2::blk::Lock<std::mutex> l(g_anim_m, "g_anim_m");
     g_live.swap(live), g_live_frame = frame;
 }
 struct FarRec { std::uint64_t frame = ~0ull; double eye[3] = {}; bool own_ok = false; double apos[3] = {}; float att[9] = {}; std::int32_t wanted[9] = {}, resident[9] = {}; float light[28] = {}; std::uint8_t obj[9 * 0x400] = {}; };
@@ -2129,7 +2140,7 @@ void far_land_vblank(std::uint64_t frame, std::uint8_t *ram) {
         }
     }
     far_anim_vblank(frame, ram, r.wanted, r.obj);
-    std::lock_guard<std::mutex> l(g_far_m);
+    ps2::blk::Lock<std::mutex> l(g_far_m, "g_far_m");
     g_far_ring[frame & 7u] = r;
 }
 // SKYO_VR_FAROBJ_DIAG=1 (step 1 of O6): the hand-over lag. For the ring slot holding chunk SKYO_VR_FAROBJ_DIAG_CHUNK (default 36,32) log, whenever it changes: the spawn flag bytes of
@@ -2204,13 +2215,13 @@ void dash_vblank(std::uint64_t frame, const std::uint8_t *ram) {
     fin(d.throttle, 0.0f, 100.5f), fin(d.speed_kmh, -50.0f, 5000.0f), fin(d.alt_m, -500.0f, 100000.0f), fin(d.fuel, 0.0f, 100.5f);
     if (!(d.heading_deg > -400.0f && d.heading_deg < 400.0f)) d.heading_deg = 0.0f;
     if (!(d.pitch_deg > -400.0f && d.pitch_deg < 400.0f)) d.pitch_deg = 0.0f;
-    std::lock_guard<std::mutex> l(g_dash_m);
+    ps2::blk::Lock<std::mutex> l(g_dash_m, "g_dash_m");
     g_dash = d;
 }
 }   // namespace
 extern "C" void skyo_vr_get_dash(SkyoVrDash *out) {
     if (!out) return;
-    std::lock_guard<std::mutex> l(g_dash_m);
+    ps2::blk::Lock<std::mutex> l(g_dash_m, "g_dash_m");
     *out = g_dash;
 }
 
@@ -2250,7 +2261,7 @@ extern "C" void skyo_vr_vblank(uint64_t frame, uint8_t *ram) {
         std::int32_t m0 = 0;
         std::memcpy(&m0, ram + kMode, 4);
         {
-            std::lock_guard<std::mutex> l(g_ring_m);
+            ps2::blk::Lock<std::mutex> l(g_ring_m, "g_ring_m");
             SteerRec &r = g_ring[frame & 7u];
             r.frame = frame, r.a = r.b = r.w = r.h = 0, r.fwd = 0, r.mode = static_cast<std::uint32_t>(m0), r.valid = 2, r.t_ns = static_cast<std::uint64_t>(host_ns());   // 2 = mode only
         }
@@ -2313,7 +2324,7 @@ extern "C" void skyo_vr_vblank(uint64_t frame, uint8_t *ram) {
         else if (g.steer_ready.load()) {
             HeadSample s;
             {
-                std::lock_guard<std::mutex> l(g.steer_m);
+                ps2::blk::Lock<std::mutex> l(g.steer_m, "g.steer_m");
                 s = g.head;
             }
             age_ms = s.valid ? static_cast<float>(static_cast<double>(now - s.host_ns) / 1e6) : 1e9f;
@@ -2363,13 +2374,13 @@ extern "C" void skyo_vr_vblank(uint64_t frame, uint8_t *ram) {
     std::memcpy(ram + kClipW, &W, 4);
     std::memcpy(ram + kClipH, &H, 4);
     {
-        std::lock_guard<std::mutex> l(g_ring_m);
+        ps2::blk::Lock<std::mutex> l(g_ring_m, "g_ring_m");
         SteerRec &r = g_ring[frame & 7u];
         r.frame = frame, r.a = a, r.b = b, r.w = W, r.h = H, r.fwd = 0, r.mode = static_cast<std::uint32_t>(mode), r.valid = 1, r.t_ns = static_cast<std::uint64_t>(now);
     }
     if (gated) rig_finalize_prev(frame, ram);
     {
-        std::lock_guard<std::mutex> l(g.steer_m);
+        ps2::blk::Lock<std::mutex> l(g.steer_m, "g.steer_m");
         auto &st = g.steer_st;
         ++st.fields;
         if (on) ++st.on;
@@ -2391,14 +2402,14 @@ extern "C" void skyo_vr_fill_steer(SkyoVrCamera *cam) {
     cam->own_valid = 0;
     { static const float id[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1}; std::memcpy(cam->lock_R, id, sizeof id); }
     if (hud_enabled() || cockpit_enabled()) {   // slice step 3 (and the cockpit, step 4): flight or not (a field whose class is not in the ring yet keeps the previous field's class)
-        std::lock_guard<std::mutex> l(g_fl_m);
+        ps2::blk::Lock<std::mutex> l(g_fl_m, "g_fl_m");
         const FlightRec &f = g_fl_ring[cam->field & 7u];
         if (f.frame == cam->field) cam->flight_valid = 1, cam->flight = f.flight, g_fl_hold = f.flight;
         else if (g_fl_state >= 0) cam->flight_valid = 1, cam->flight = static_cast<std::uint32_t>(g_fl_hold), ++g_fl_missed;
     }
     if (farland_requested()) {   // the eye / ring words read at the vblank whose camera words the field's prims were drawn with
         const std::uint64_t cf = cam->cam_frame ? cam->cam_frame : cam->field + 1;
-        std::lock_guard<std::mutex> l(g_far_m);
+        ps2::blk::Lock<std::mutex> l(g_far_m, "g_far_m");
         const FarRec *fp = &g_far_ring[cf & 7u];
         if (fp->frame != cf && farobj_requested())   // SKYO_VR_FAROBJ: no record for this field: reuse the newest earlier one instead of dropping the far land and every far object for a field
             for (std::uint64_t k = 1; k < 7; ++k) if (g_far_ring[(cf - k) & 7u].frame == cf - k) { fp = &g_far_ring[(cf - k) & 7u]; ++g_far_reuse, cam->far_reused = 1; break; }
@@ -2411,7 +2422,7 @@ extern "C" void skyo_vr_fill_steer(SkyoVrCamera *cam) {
     }
     SteerRec r;
     {
-        std::lock_guard<std::mutex> l(g_ring_m);
+        ps2::blk::Lock<std::mutex> l(g_ring_m, "g_ring_m");
         r = g_ring[cam->field & 7u];
     }
     if (!r.valid || r.frame != cam->field) return;   // the field's words are not in the ring (the EE ran more than 8 fields ahead)
@@ -2441,8 +2452,8 @@ extern "C" void skyo_vr_fill_steer(SkyoVrCamera *cam) {
         for (float x : cam->view) std::snprintf(tmp, sizeof tmp, " %.7g", x), line += tmp;
         std::snprintf(tmp, sizeof tmp, " proj %.4f %.4f %.4f %.4f k %.4f %.4f %.4f\n", cam->proj[0], cam->proj[5], cam->proj[8], cam->proj[9], cam->k[0], cam->k[1], cam->k[2]);
         line += tmp;
-        std::lock_guard<std::mutex> l(g_steer_log_m);
-        std::fwrite(line.data(), 1, line.size(), g_steer_log);
+        ps2::blk::Lock<std::mutex> l(g_steer_log_m, "g_steer_log_m");
+        g_steer_out.write(line.data(), line.size());
     }
 }
 
@@ -2509,7 +2520,7 @@ void skyo_vr_shutdown(void) {
     if (g_renderer.joinable()) g_renderer.join();
     g_started = false;
     std::fprintf(stderr, "[skyo-vr] shutdown: threads joined\n");
-    if (g_steer_log) std::fclose(g_steer_log), g_steer_log = nullptr;
+    if (g_steer_log) g_steer_out.close(), g_steer_log = nullptr;
 }
 
 void skyo_vr_texture(uint64_t hash, uint32_t w, uint32_t h, const uint32_t *rgba) {
@@ -2520,7 +2531,7 @@ void skyo_vr_texture(uint64_t hash, uint32_t w, uint32_t h, const uint32_t *rgba
     PendingTexture t;
     t.hash = hash, t.w = w, t.h = h;
     t.px.assign(rgba, rgba + static_cast<std::size_t>(w) * h);
-    std::lock_guard<std::mutex> l(g.m);
+    ps2::blk::Lock<std::mutex> l(g.m, "g.m");
     g.textures.push_back(std::move(t));
     ++g.textures_received;
     g.texture_bytes_received += static_cast<std::uint64_t>(w) * h * 4;
@@ -2535,14 +2546,14 @@ void skyo_vr_submit_field(const uint8_t *records, uint32_t count, const SkyoVrCa
     if (cam) g.newest_field = cam->field;
     if (!g_test_fields.empty()) {   // SKYO_VR_SMOOTH_TEST: do not let the builder skip a field
         for (int i = 0; i < 3000; ++i) {
-            { std::lock_guard<std::mutex> l(g_raw_m); if (!g_raw.full) break; }
+            { ps2::blk::Lock<std::mutex> l(g_raw_m, "g_raw_m"); if (!g_raw.full) break; }
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
     }
     if (cam && smooth::available()) smooth_push(cam);   // SKYO_VR_SMOOTH: the camera pose of this field (every field, also those the builder skips)
     g.records_received += count;
     {
-        std::lock_guard<std::mutex> l(g_raw_m);
+        ps2::blk::Lock<std::mutex> l(g_raw_m, "g_raw_m");
         if (g_raw.full) ++g.fields_dropped_unbuilt;   // the builder has not taken the previous field yet: it is replaced
         g_raw.bytes.assign(records, records + static_cast<std::size_t>(count) * SKYO_VR_REC_BYTES);
         g_raw.count = count;
@@ -2569,7 +2580,7 @@ void skyo_vr_far_anim_register(const SkyoFoInfo *recs, uint32_t n, int want_anim
 uint32_t skyo_vr_far_anim_get(uint64_t *frame, SkyoFoLive *out, uint32_t max) {
     using namespace skyovr;
     if (!g_fo_ready.load()) return 0;
-    std::lock_guard<std::mutex> l(g_anim_m);
+    ps2::blk::Lock<std::mutex> l(g_anim_m, "g_anim_m");
     *frame = g_live_frame;
     const uint32_t k = std::min<uint32_t>(max, static_cast<uint32_t>(g_live.size()));
     for (uint32_t i = 0; i < k; ++i) out[i] = g_live[i];

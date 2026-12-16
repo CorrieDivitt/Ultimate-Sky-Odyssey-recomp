@@ -15,6 +15,12 @@
 #define SKYO_HUD2_BUILD 0
 #endif
 #define SKYO_HUD2_BUILD_ON (SKYO_HUD2_BUILD != 0)
+// SKYO_HITCH_BUILD (docs\HITCH.md): 1 only for the game name skyo_next3 (a SKYO_NEXT_BUILD and SKYO_HUD2_BUILD too): the block timer, the log writer thread and the disc image in memory are ON by default there
+// (SKYO_BLOCK_LOG, SKYO_ASYNC_LOG, SKYO_DISC_RAM = 0 each switches one off), OFF in every other build.
+#ifndef SKYO_HITCH_BUILD
+#define SKYO_HITCH_BUILD 0
+#endif
+#define SKYO_HITCH_BUILD_ON (SKYO_HITCH_BUILD != 0)
 // SKYO_FLAT2_BUILD (docs\FLAT_MODE.md): 1 only for the game name skyo_flat2 (tools\build_skyo_flat.sh writes it). With SKYO_FLAT=1 the HUD2 work (clip, mission tiles, 2x HUD pictures) and the new picture work (birds, rain, new sea, blending in gamma space) are ON by default there, OFF in every other build.
 #ifndef SKYO_FLAT2_BUILD
 #define SKYO_FLAT2_BUILD 0
