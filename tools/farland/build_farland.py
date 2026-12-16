@@ -27,6 +27,7 @@ File (little endian):
 import argparse, os, struct, sys, time
 import numpy as np
 from multiprocessing import Pool
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))   # the project folder
 
 GRID = (0, 20, 8)            # cells per side at L1 / L2 (4000 / GRID metres)
 SKIRT = (12.0, 60.0, 220.0)  # skirt depth in metres per level
@@ -445,8 +446,8 @@ def build_chunk(a):
 # ---------------------------------------------------------------------------------------------- main
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--mpd', default=r'F:\Sky Odyssey\extracted\disc\SO.MPD')
-    ap.add_argument('--out', default=r'F:\Sky Odyssey\build\farland\farland.bin')
+    ap.add_argument('--mpd', default=os.path.join(ROOT, 'extracted', 'disc', 'SO.MPD'))
+    ap.add_argument('--out', default=os.path.join(ROOT, 'build', 'farland', 'farland.bin'))
     ap.add_argument('--only', nargs='*')
     ap.add_argument('--jobs', type=int, default=12)
     ap.add_argument('--dump-albedo', default='')

@@ -5,10 +5,6 @@ Tool used: `tools\elfsyms.py` (`python -I tools\elfsyms.py <elf>`). It only read
 
 ## 1. Sep 24, 2000 prototype ("Preview Build 9-25", NTSC-U)
 - Page: https://hiddenpalace.org/Sky_Odyssey_(Sep_24,_2000_prototype)
-- The Hidden Palace file link returned **HTTP 404**. The MediaWiki API still lists it at 364,265,390 bytes, SHA-1 `d4a3182e5e210eb2e86d776a6f4c66099cb7dad2`.
-- Downloaded instead from the page's external mirror. That copy is 364,265,390 bytes and its **SHA-1 matches** the Hidden Palace one.
-- Local files: `extracted\proto\sep2000\sep2000.7z`, plus `PS2 - Sky Odyssey Preview Build 9-25.bin` (1,225,293,824 bytes, MODE1/2048 ISO) and `.cue`.
-  The ELF and the IRX modules are in `extracted\proto\sep2000\disc\`.
 - SYSTEM.CNF: `BOOT2 = cdrom0:\SLUS_201.34;1`, `VER = 0.5`, `VMODE = NTSC`.
 - Executables on the disc: `SLUS_201.34` (1,712,764 bytes, dated 2000-09-24 06:34), `IOPRP202.IMG`, and the IRXs LIBSD, MCMAN, MCSERV, PADMAN, SIO2MAN, SNDN2DRV.
 

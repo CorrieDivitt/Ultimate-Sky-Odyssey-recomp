@@ -1,0 +1,138 @@
+# Building from your own disc
+
+**These steps have not been tried from start to finish on a clean PC.** They are written down from a PC where everything was set up over time. What was checked is marked. If a step is wrong, please report or fix it.
+
+You need Windows 10 or 11, a graphics card with Vulkan, and your own USA disc of the game. Keep everything on one drive, because the build scripts link to the disc image instead of copying it.
+
+## 1. Tools
+
+- llvm-mingw (UCRT), CMake, Ninja, Python 3 and Git for Windows. The recompiler's `scripts\bootstrap.ps1` (step 3) installs them.
+- The [Vulkan SDK](https://vulkan.lunarg.com/). We use 1.4.363.1; for another version, set the `VULKAN_SDK` variable.
+- numpy for Python: `python -m pip install numpy`
+- SteamVR, for the VR version.
+
+## 2. This repository and your disc
+
+```powershell
+git clone https://github.com/CorrieDivitt/Ultimate-Sky-Odyssey-recomp.git
+cd Ultimate-Sky-Odyssey-recomp
+git config core.hooksPath tools/git_hooks
+New-Item -ItemType Directory -Force gamefiles, extracted\disc, external, saves, build\farland
+```
+
+Put your disc image in `gamefiles` as `Sky Odyssey (USA).iso` and check it. The MD5 should be `c2c0bc4a5bd51cef46d7aafb1386530f`.
+
+```powershell
+Get-FileHash -Algorithm MD5 "gamefiles\Sky Odyssey (USA).iso"
+python tools\iso_extract.py "gamefiles\Sky Odyssey (USA).iso" extracted\disc extracted\disc_listing.tsv
+```
+
+## 3. The recompiler, with our patches
+
+We use [ps2-native-recomp](https://github.com/exoteric33/ps2-native-recomp) at one fixed commit. The flat version has its own copy, because it needs two more patches. From here on, use Git Bash, starting in the project folder.
+
+Checked on 2026-12-16: on a fresh copy, both lists below apply without errors, in this order.
+
+```bash
+BASE=b33a00b495a58476b037090f9ff30070fd18a61c
+P="$PWD/tools/pnr_patches"
+
+# VR
+git clone https://github.com/exoteric33/ps2-native-recomp.git external/ps2-native-recomp
+( cd external/ps2-native-recomp && git checkout $BASE &&
+  for p in skyo_trial_and_tap skyo_hitch skyo_f9; do git apply "$P/$p.patch"; done )
+
+# flat screen
+git clone https://github.com/exoteric33/ps2-native-recomp.git build/wt_flat_pnr
+( cd build/wt_flat_pnr && git checkout $BASE &&
+  for p in skyo_trial_and_tap skyo_flat skyo_hitch skyo_f9 skyo_flat6; do git apply "$P/$p.patch"; done )
+```
+
+Then run `scripts/setup.sh --native-only` with `bash` inside each copy you use.
+
+## 4. OpenXR
+
+Both versions need the OpenXR headers and a static loader built with the same compiler (we use 1.1.54, from the [Khronos OpenXR SDK](https://github.com/KhronosGroup/OpenXR-SDK)):
+
+- `external/openxr/include/openxr/` holds the headers
+- `external/openxr/lib/libopenxr_loader.a` is the loader
+
+Ours was copied from another project, so there is no tested recipe for building it yet.
+
+## 5. Record the game's vector programs
+
+The PS2's vector units run small programs that the build needs as files. They come from the game, so you record them from your own disc. Make a first, plain build and let it explore:
+
+```bash
+cd external/ps2-native-recomp
+bash scripts/port.sh skyo_aot "../../gamefiles/Sky Odyssey (USA).iso" --native-only
+```
+
+You should end up with `games/skyo_aot/vu0`, `games/skyo_aot/vu1` and `games/skyo_aot/disc.iso`. If `disc.iso` is missing, link it: `ln "../../gamefiles/Sky Odyssey (USA).iso" games/skyo_aot/disc.iso`
+
+Programs that were not recorded still run, only slower. To record more, play this build in a window (`port.sh` prints the command) and run the same line again with `--no-explore`. Background: [AOT_COVERAGE.md](AOT_COVERAGE.md).
+
+## 6. Far land and scenery
+
+In the project folder:
+
+```powershell
+python tools\farland\build_farland.py
+python tools\farland\build_farobj.py
+```
+
+They write `build\farland\farland.bin` and `farobj.bin` from your extracted disc files.
+
+## 7. Build
+
+In Git Bash, in the project folder:
+
+```bash
+# VR
+bash tools/build_skyo_vr.sh
+
+# flat screen
+SKYO_FLAT_PNR="$PWD/build/wt_flat_pnr" SKYO_FLAT_GAME=skyo_flat6 \
+  SKYO_FLAT_SEED="$PWD/external/ps2-native-recomp/games/skyo_aot" bash tools/build_skyo_flat.sh
+```
+
+Other build names turn newer features on. `SKYO_VR_GAME=skyo_next4` is the VR build with sharper textures. The scripts list them.
+
+## 8. Play
+
+The launchers ask for a save card. An empty file should do for the first start; the game then sees a blank card:
+
+```powershell
+New-Item -ItemType File saves\skyo_owner.ps2
+```
+
+VR: double-click `Play Sky Odyssey VR.cmd`. With another build name:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\play_skyo_vr.ps1 -Build skyo_next4
+```
+
+Flat screen:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\play_skyo_flat.ps1 -Build skyo_flat6
+```
+
+Each start writes its logs to a folder under `build`.
+
+## 9. Sharper textures (optional)
+
+The packs are made from your own disc with an AI upscaler. This needs a graphics card with CUDA and a few downloads: [TEXPACK.md](TEXPACK.md).
+
+## Keys
+
+| Key | What it does |
+| --- | --- |
+| F9 | Recentre the headset |
+| F3, F4 | Horizon lock, pitch lock (VR, first person) |
+| F6 | Smooth motion on or off |
+| F7 | Hide the windshield and frame (VR, first person) |
+| F10 | Sharper textures on or off |
+| F11 | Full screen (flat) |
+| Home, End | New sea, birds and rain together; new sea alone |
+| Page Up, Page Down, Insert, Delete | The day and night clock ([GAME_CLOCK.md](GAME_CLOCK.md)) |

@@ -23,6 +23,7 @@ File (little endian):
 """
 import argparse, os, struct, sys, zlib
 import numpy as np
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))   # the project folder
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import build_farland as bf
 
@@ -154,10 +155,10 @@ def spin_nodes(amd, mid):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--mpd', default=r'F:\Sky Odyssey\extracted\disc\SO.MPD')
-    ap.add_argument('--amd', default=r'F:\Sky Odyssey\extracted\disc\EDAT\OBJ.AMD')
-    ap.add_argument('--aim', default=r'F:\Sky Odyssey\extracted\disc\EDAT\IMAGE.AIM')
-    ap.add_argument('--out', default=r'F:\Sky Odyssey\build\farland\farobj.bin')
+    ap.add_argument('--mpd', default=os.path.join(ROOT, 'extracted', 'disc', 'SO.MPD'))
+    ap.add_argument('--amd', default=os.path.join(ROOT, 'extracted', 'disc', 'EDAT', 'OBJ.AMD'))
+    ap.add_argument('--aim', default=os.path.join(ROOT, 'extracted', 'disc', 'EDAT', 'IMAGE.AIM'))
+    ap.add_argument('--out', default=os.path.join(ROOT, 'build', 'farland', 'farobj.bin'))
     a = ap.parse_args()
     # ---- records
     f = open(a.mpd, 'rb'); tab = struct.unpack('<%dI' % (0x5800 // 4), f.read(0x5800))

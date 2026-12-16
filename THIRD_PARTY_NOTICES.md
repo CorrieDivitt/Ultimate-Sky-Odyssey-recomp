@@ -3,7 +3,7 @@
 Parts of this repository come from, or follow, the projects below. Their licences apply to those parts.
 
 ## ps2-native-recomp
-Used in: `tools/pnr_patches/skyo_trial_and_tap.patch` (changes to its source files) and `tools/farland/build_farland.py` (graphics-memory tables).
+Used in: the patch files in `tools/pnr_patches` (changes to its source files) and `tools/farland/build_farland.py` (graphics-memory tables).
 
     MIT License
 
