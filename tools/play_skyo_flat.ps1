@@ -7,7 +7,7 @@
 #       -Save <file>          another save card (default saves\skyo_owner.ps2: the same card as the VR build)
 #       -Pnr <folder>         the runtime folder (default external\ps2-native-recomp); -Data <folder> the project folder that holds saves\ and build\farland\ (default: this project)
 #       -Pause                wait for Enter before closing the window on an error
-#       -Build <name>         the game build (default skyo_flat; skyo_flat2 = flat plus the new HUD and the new picture work; skyo_flat3 = flat2 plus smooth motion in all views, docs\FLAT_MODE.md, SMOOTH_OUTSIDE.md; skyo_tex = flat3 plus the 4x texture packs from build\texpack, F10 = packs on / off, docs\TEXPACK.md section 8)
+#       -Build <name>         the game build (default skyo_flat; skyo_flat2 = flat plus the new HUD and the new picture work; skyo_flat3 = flat2 plus smooth motion in all views, docs\FLAT_MODE.md, SMOOTH_OUTSIDE.md; skyo_tex = flat3 plus the 4x texture packs from build\texpack, F10 = packs on / off, docs\TEXPACK.md section 8; skyo_flat5 = skyo_flat4b (stick camera, wide clip margin, clock keys) plus the sun fix, the texture packs (F10) and the hitch work: block timer, log writer thread, disc image in memory; docs\FLAT_MODE.md)
 # Other settings are SKYO_FLAT_* variables (FOV, resolution scale, MSAA, vsync, limiter, HUD safe width): see docs\FLAT_MODE.md. This script clears every SKYO_*/PS2_* variable first.
 param([string]$Run = ("flat_" + (Get-Date -Format "yyyy-MM-dd_HH-mm")), [switch]$CheckOnly, [int]$Width = 0, [int]$Height = 0, [switch]$Windowed, [switch]$Fullscreen,
       [string]$Save = "", [string]$Pnr = "", [string]$Data = "", [switch]$Pause, [string]$Build = "skyo_flat")

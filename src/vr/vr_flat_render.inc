@@ -45,6 +45,24 @@
     VkDeviceMemory thumb_buf_mem_ = VK_NULL_HANDLE, flat_rb_mem_ = VK_NULL_HANDLE;
     std::uint8_t *thumb_ptr_ = nullptr, *flat_rb_ptr_ = nullptr;
     std::FILE *flat_trace_ = nullptr;
+    bool flat_trace_prims_ = std::getenv("SKYO_FLAT_TRACE_PRIMS") != nullptr;
+    // SKYO_FLAT_HOLD_EMPTY (default 1; 0 = off): a flight field whose draw list has no 3D at all (no world, no sky prims; the game itself drew only a few HUD records, e.g. 57 and 23 records
+    // against about 5000: seen at fields 6065 / 6067 of the 15:09 recording with the stick camera low over the sea, a black picture with only the compass) is not shown: the previous
+    // complete mesh stays up (at most 3 such fields in a row, then the empty one is shown: a real fade or cut). The game's mission time and flight are not touched.
+    bool flat_hold_empty_ = !std::getenv("SKYO_FLAT_HOLD_EMPTY") || std::getenv("SKYO_FLAT_HOLD_EMPTY")[0] != '0';
+    std::uint64_t flat_empty_last_ = 0, flat_empty_held_ = 0;
+    int flat_empty_run_ = 0;
+    bool flat_skip_empty_mesh(const Mesh &m) {
+        if (!flat_ || !flat_hold_empty_ || !mesh_) return false;
+        if (m.st.prims != 0 || m.st.sky_prims != 0) { flat_empty_run_ = 0; return false; }
+        if (mesh_->st.prims < 500 || m.field > mesh_->field + 8) return false;
+        if (m.field != flat_empty_last_) { flat_empty_last_ = m.field; ++flat_empty_run_; }
+        if (flat_empty_run_ > 3) return false;
+        if (++flat_empty_held_ <= 12 || flat_empty_held_ % 100 == 0)
+            std::fprintf(stderr, "[skyo-flat] hold-empty: flight field %llu has no 3D (%u HUD records): keeping the picture of field %llu (%llu held so far; SKYO_FLAT_HOLD_EMPTY=0 = show it)\n", static_cast<unsigned long long>(m.field), m.st.recs,
+                         static_cast<unsigned long long>(mesh_->field), static_cast<unsigned long long>(flat_empty_held_));
+        return true;
+    }
     bool flat_dump_pending_ = false, flat_thumb_pending_ = false;
     FlatMeta flat_meta_{};
     std::vector<std::uint8_t> flat_ring_[3];   // the last 3 presented pictures (BGRA), for the "before" side of a hand-over
@@ -468,6 +486,7 @@
             if (flat_trace_) {
                 std::fprintf(flat_trace_, "%llu %.3f %d %llu %u %d %llu %.1f %.1f %.1f\n", static_cast<unsigned long long>(m.present), ms_between(start_time_, Clock::now()), m.src, static_cast<unsigned long long>(m.field), m.tag,
                              g_flat.skip_want.load() ? 1 : 0, static_cast<unsigned long long>(g_flat.asked_field.load()), r, g2, b);
+                if (flat_trace_prims_ && mesh_ && mesh_->field == m.field) std::fprintf(flat_trace_, "#mesh field %llu records %u drawn %u sky %u\n", static_cast<unsigned long long>(mesh_->field), mesh_->st.recs, mesh_->st.prims, mesh_->st.sky_prims);   // SKYO_FLAT_TRACE_PRIMS=1 (test only)
             }
             flat_thumb_pending_ = false;
         }

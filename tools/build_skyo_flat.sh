@@ -27,7 +27,8 @@ FLAGS_H="$ROOT/src/vr/vr_build_flags.h"; WANT="#define SKYO_NEXT_BUILD 0
 #define SKYO_FLAT3_BUILD $([ "$GAME" = skyo_flat3 ] || [ "$GAME" = skyo_tex ] || [ "$GAME" = skyo_flat4 ] || [ "$GAME" = skyo_flat4b ] || [ "$GAME" = skyo_flat5 ] || [ "$GAME" = skyo_sun ] && echo 1 || echo 0)
 #define SKYO_FLAT4_BUILD $([ "$GAME" = skyo_flat4 ] || [ "$GAME" = skyo_flat4b ] || [ "$GAME" = skyo_flat5 ] || [ "$GAME" = skyo_sun ] && echo 1 || echo 0)
 #define SKYO_SUN_BUILD $([ "$GAME" = skyo_flat5 ] || [ "$GAME" = skyo_sun ] && echo 1 || echo 0)
-#define SKYO_TEX_BUILD $([ "$GAME" = skyo_flat5 ] || [ "$GAME" = skyo_tex ] && echo 1 || echo 0)"
+#define SKYO_TEX_BUILD $([ "$GAME" = skyo_flat5 ] || [ "$GAME" = skyo_tex ] && echo 1 || echo 0)
+#define SKYO_HITCH_BUILD $([ "$GAME" = skyo_flat5 ] && echo 1 || echo 0)"
 [ "$(cat "$FLAGS_H" 2>/dev/null)" = "$WANT" ] || printf '%s\n' "$WANT" > "$FLAGS_H"
 cd "$PNR"
 if [ ! -d games/$GAME/vu1 ]; then
