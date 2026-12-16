@@ -2,6 +2,32 @@
 
 One camera, our Vulkan renderer in the window, no headset, no OpenXR. Built from `FLAT_WINDOW.md` (why our swapchain is the only thing that presents) and `FLAT_RENDERER.md` (the widescreen picture to compare with). The VR build is unchanged when `SKYO_FLAT` is unset.
 
+## skyo_flat2: the flat build merged with main (f1b9cb5), 2026-12-16
+
+One source for VR and flat: `flat` now contains `main` (HUD2, new sea, birds, see-through blending, rain, smooth motion code). Game name `skyo_flat2` (exe `build\native-skyo_flat2\ps2run.exe` in the runtime copy `build\wt_flat_pnr`, game folder `games\skyo_flat2`); `skyo_flat` (run flat01) was not touched. The launcher takes `-Build skyo_flat2` (default stays `skyo_flat`). Test files and pictures: `build\flat2\` (not in git; the pictures show game art).
+Compile flag `SKYO_FLAT2_BUILD` (1 only for the game name `skyo_flat2`; `tools\build_skyo_flat.sh` writes `src\vr\vr_build_flags.h`, which is not in git) decides the defaults. With `SKYO_FLAT` unset the VR path is the main build's.
+
+| Switch | Default in skyo_flat2 | Other builds | Meaning |
+|---|---|---|---|
+| `SKYO_FLAT_HUD2` | 1 | not applied | 0 = none of the three HUD defaults below |
+| `SKYO_VR_HUD_CLIP` | 1 | 0 | each flight HUD prim is cut at its own GS scissor (no stray orange pieces) |
+| `SKYO_VR_HUD_MISSION` | 1 | 0 | tiles `mission` (TIME LIMIT, AUTO PILOT!, REFUELING!, weights), `checkpoint`, `other` (the old "remainder": what no tile owns), the trick-letter group |
+| `SKYO_VR_HUD_PANEL_SCALE` | 2 | 1 | HUD pictures at 2560x1792 with mips |
+| `SKYO_FLAT_PIC` | 1 | not applied | 0 = none of the four picture defaults below |
+| `SKYO_VR_SEA` | 1 | 0 | new sea (needs the far land) |
+| `SKYO_VR_FLAT_KEEP_3D` | 1 | 0 | birds |
+| `SKYO_VR_RAIN` | 1 | 0 | rain ribbons |
+| `SKYO_VR_GAMMA_BLEND` | 1 | 0 | see-through blending in gamma space (fixed at start) |
+| `SKYO_FLAT_HOLD_FIX` | 1 | 1 (flat code only) | pause / results flicker fix (below); 0 = the old roll-back |
+A variable that is set (even to 0) wins. Live: Home = birds + rain + new sea together, End = new sea alone (keys work in flat; gamepad L3 + D-pad down too). The log shows each: `[skyo-flat] effective settings ... (default flat2)`, `[skyo-hud] HUD2: ...`, `[skyo-vr] GAMMA_BLEND path: FLAT ...`, `[skyo-pic] ...`, `[skyo-sea] NEW SEA ON`, `[skyo-vr] RAIN ON`, `[skyo-vr] FLAT_KEEP_3D ON`.
+Smooth motion is not part of flat (out of scope); `SKYO_VR_SMOOTH` stays 0.
+
+**HUD in flat.** The tile code of VR is used as it is; flat draws each tile picture on the 4:3 box (left / right third pinned to the safe width, as before). Taken over: the GS scissor per prim, the one-owner routing (`other` is the remainder; a prim is in ONE picture, so nothing is drawn twice), the checkpoint strips and `Checkpoint! n/ m`, the trick-letter group (in flat it is NOT pinned to an edge: the letters fly over the whole picture, so the group stays where the game drew it on the box), the `mission` / `checkpoint` / `other` tiles only in fields that have prims for them (`[skyo-flat] HUD2 tile 'x' shown for the first time at field N`). Pictures: `build\flat2\sheets\readout_*.png` (forced TIME LIMIT, AUTO PILOT!, the three weight icons; stray orange bar in the old flat picture, none in the new), `checkpoint.png`, `tricks_7322.png`.
+
+**New picture in flat.** Sea, rain and birds are drawn by the same code as VR (mesh builder and `record_eyes`), so only blending needed flat code: the render target is an sRGB image with the mutable-format flag, drawn through a UNORM view (the VR "VIEWS" path), then blitted to the sRGB swapchain (the blit reads it as sRGB, so the bytes arrive unchanged). Pictures: `sheets\rain_A.png`, `checkpoint.png` (sea), `birds_7800.png`.
+
+**The pause / results flicker (cause and fix).** Proved with every present of the replay (`build\flat2\flicker_report.txt`, `hold0_ev*.png` before, `hold1_ev*.png` after, `hold1_pause.png`). The flight flag is known about 2 fields late, so the last 2 flight meshes already carry the first fields of the game's overlay (CONTINUE / RETRY / EXIT, Game Over, NEXT / REPLAY): they are shown, so the overlay appears. When the gate decides to leave (4 non-flight fields later) the old code swapped the held picture for an older mesh without the overlay (the "roll-back", added so that a ghost of the pause map would not show), for 4 to 9 pictures: the overlay disappears. Then PNR's own picture arrives with the overlay: it returns. The roll-back is the cause. Fix: keep the newest flight mesh until PNR's picture is complete (`SKYO_FLAT_HOLD_FIX=1`, log `flight ended: holding the newest flight mesh`); the faint first fields of the overlay are the game's own fade-in. `SKYO_FLAT_HOLD_FIX=0` = the old roll-back (and `SKYO_FLAT_ROLLBACK` is only looked at then). Result in all 3 hand-overs of the replay (Game Over, pause, Mission Clear results): before, the menu showed, went for 4 to 5 pictures, returned; after, it shows and stays (0 off-after-on).
+
 ## What is on the screen
 
 - Flight (flight flag known and true for 6 fields in a row, textures loaded): OUR picture. One camera with the game's own view (no head, no seat, no pull-back, no near-plane change), vertical angle as the original (55.8 deg), horizontal angle from the window's aspect (16:9 86 deg, 21:9 103 deg, 32:9 124 deg). The mesh is the same one VR uses (far land, far objects, sea and sky as in VR; same fog choices).
@@ -26,9 +52,10 @@ One camera, our Vulkan renderer in the window, no headset, no OpenXR. Built from
 | `SKYO_FLAT_VALIDATE` | 0 | Vulkan validation layer, errors counted |
 | `SKYO_FLAT_ENTER`, `_LEAVE`, `_WARM`, `_MARGIN` | 6, 4, 3, 3 | gate debounce |
 | `SKYO_FLAT_GATE_LOG` | 1 | one log line per hand-over |
-| `SKYO_FLAT_REMAINDER`, `_ROLLBACK` | 1 | the remainder layer, the clean-picture roll-back |
+| `SKYO_FLAT_REMAINDER`, `_ROLLBACK` | 1 | the remainder layer, the clean-picture roll-back (the roll-back only with `SKYO_FLAT_HOLD_FIX=0`) |
+| `SKYO_FLAT_HOLD_FIX`, `_HUD2`, `_PIC` | 1 | see the skyo_flat2 section (the last two only in the skyo_flat2 build) |
 
-Test-only: `PS2_TEST_WINDOW="<ms>:size:<w>x<h>,<ms>:full,..."` (SDL window actions on the window thread, logged as `[test-window]`), `SKYO_FLAT_TEST_SURFACELOSS=<present>,...` (drops and rebuilds the surface and swapchain on purpose), `SKYO_FLAT_DUMP_RING=0`, `SKYO_FLAT_TRACE=<file>` (a 64x36 thumbnail brightness per presented frame), `SKYO_FLAT_DUMP=<dir>` with `_DUMP_FIELDS=a,b` / `_DUMP_EVERY=n` (full pictures, and 3 either side of each hand-over; slows the run).
+Test-only: `PS2_TEST_WINDOW="<ms>:size:<w>x<h>,<ms>:full,..."` (SDL window actions on the window thread, logged as `[test-window]`), `SKYO_FLAT_TEST_SURFACELOSS=<present>,...` (drops and rebuilds the surface and swapchain on purpose), `SKYO_FLAT_DUMP_RING=0`, `SKYO_FLAT_TRACE=<file>` (a 64x36 thumbnail brightness per presented frame), `SKYO_FLAT_DUMP=<dir>` with `_DUMP_FIELDS=a,b` / `_DUMP_EVERY=n` / `_DUMP_GS=a-b[,c-d]` (every present while the GS field is in the range: the consecutive pictures around a hand-over) (full pictures, and 3 either side of each hand-over; slows the run).
 
 In flat mode these VR defaults are replaced (each can still be set by its variable): SHOW_PLANE, HIDE_PILOT, SEAT_TABLE, SEAT_Z, SEAT_Y, GAME_NEAR, PULLBACK, STICK_CAM, SCALE_LIVE = 0, SCALE = 1, VIEW_LOCK, DASH, VSTICK, HIDE_PARTS, COCKPIT = 0. `XR_RUNTIME_JSON` is not set. Far land, far objects, fog, sky band, unlock-planes, HOTAS defaults stay as in VR. The `[skyo-flat] effective settings` line prints what applies.
 
@@ -46,11 +73,21 @@ The 640x448 picture's gauges are the existing per-gauge tiles. The HUD box is 4:
 - Mission markers, rings, arrows, mission text and new warnings that lie in no gauge tile: drawn as the "remainder" (HUD_LAYOUT.md): one extra tile picture holding the HUD prims that no gauge owns (owner 255), drawn as a whole panel in the 4:3 box, so each item sits at its original place relative to the 3D picture and no gauge is drawn twice. Checked: with the points tile switched off (`SKYO_VR_ACRO_TILE=0`) the points counter appears at its box position; with the default tiles the picture is pixel-identical with the remainder on and off. `SKYO_FLAT_REMAINDER=0` turns it off. The VR build has the same gap (its sphere HUD draws tiles only and has no remainder element).
 - Far-land textures may still be streaming when flight starts.
 - The game's near plane is set as in VR (`SKYO_VR_GAME_NEAR=0.1`). With the stock near plane the game's fog byte of the cloud layer was not corrected and the sky showed bright white clouds and a white horizon; with 0.1 the sky is soft like PNR's and VR's. Views other than the default chase view were not run.
-- When flight ends (pause, game over, results) the picture held until PNR's own is complete is the flight mesh from 4 fields before the first non-flight one, so the overlay's first ghost never shows (`SKYO_FLAT_ROLLBACK=0` = the newest). The jump to PNR's 4:3 picture, and with it the game's fade, remains.
-- Known faults not touched: missing birds, light plane shadow, sea look, motion above 60 fields/s (a 144 Hz window repeats each field).
+- When flight ends (pause, game over, results) the picture held until PNR's own is complete is the newest flight mesh (skyo_flat2, `SKYO_FLAT_HOLD_FIX=1`): the overlay shows once and stays. skyo_flat (and `SKYO_FLAT_HOLD_FIX=0`) hold a mesh from 4 fields before the first non-flight one, which made the overlay flicker (see above). The jump to PNR's 4:3 picture, and with it the game's fade, remains; the overlay's buttons move from the pinned HUD places to the 4:3 box at that moment.
+- Known faults not touched: light plane shadow, motion above 60 fields/s (a 144 Hz window repeats each field), smooth motion in outside views. In skyo_flat2 birds, sea and rain come from the new picture work; in skyo_flat they are as before.
 - If the flat renderer fails to start, PNR's own picture (with its own 3D) is shown through SDL, and the log says so.
 
 ## Build and run
+
+skyo_flat2 (the runtime copy is `build\wt_flat_pnr`; it already has both patches, checked: `git apply` of `skyo_trial_and_tap.patch` then `skyo_flat.patch` on a clean clone of b33a00b gives the same files, line endings aside):
+
+```powershell
+$env:SKYO_FLAT_PNR = "F:\Sky Odyssey\build\wt_flat_pnr"; $env:SKYO_FLAT_GAME = "skyo_flat2"; $env:SKYO_FLAT_SEED = "games/skyo_flat"
+& "C:\Program Files\Git\usr\bin\bash.exe" "F:\Sky Odyssey\build\wt_flat\tools\build_skyo_flat.sh"
+powershell -ExecutionPolicy Bypass -File "F:\Sky Odyssey\build\wt_flat\tools\play_skyo_flat.ps1" flat02 -Build skyo_flat2
+```
+
+The general build, as before:
 
 The runtime needs `tools/pnr_patches/skyo_trial_and_tap.patch` and then `tools/pnr_patches/skyo_flat.patch` applied (the second one on top of the first; it adds the asynchronous-picture tag, the per-field skip answer, the window handle hand-over and "no PNR surface" in flat mode; without `SKYO_FLAT` it changes nothing). The build script takes the runtime tree from `SKYO_FLAT_PNR` (default `external\ps2-native-recomp`). The game folder is `skyo_flat`, so `native-skyo_vr` and the others are never touched.
 
@@ -68,3 +105,14 @@ Logs go to `build\flat_owner\<run>`. Lines to look for in `stderr.txt`: `[skyo-f
 ## Checks done (build\flat\, test only, not committed)
 
 `tools\flat_test.cpp` (camera angles, letterbox, HUD placement, gate with a 3-field flicker, skip history, mailbox threads) passes. Replays of an owner recording, hidden window, muted: flight pictures at 16:9, 21:9, 32:9 against PNR's own picture of the same field (same terrain, plane and trees at the same places); menu to flight to pause to flight to game over with three pictures either side of every hand-over (no flash, black or stale frame); Vulkan validation layer: 0 messages over 12000 fields; limiter 60 Hz: 60.0 presents/s, p99 interval 18.6 ms; with `SKYO_FLAT` unset the VR path's field 8400 pictures are byte-identical to the main build's.
+
+## Checks for skyo_flat2 (2026-12-16; hidden-window replays of copies of recordings, `build\flat2\`, scripts there; not in git)
+- Merge: `git merge f1b9cb5`, 2 conflicts (`vr_bridge.cpp` defaults table and constructor, `vr_render.cpp` tile pictures) resolved by keeping both sides. Runtime patches: on a clean clone of b33a00b, `skyo_trial_and_tap.patch` then `skyo_flat.patch` apply with `git apply --check`, and the files equal those of `build\wt_flat_pnr` (line endings aside). The patches were not changed.
+- VR path (SKYO_FLAT unset, smooth, birds, blending, rain, sea, HUD clip, mission tiles, panel scale all 0 / 1), field 8400 of the 13 Dec recording: `panel` and `panelA` byte-identical to `build\main_build\out\main_none\dump` and to `build\hud2\out\t_none2`; `eyes` byte-identical to main_none, and within 4/255 (53,678 px, the known run-to-run variation) of t_none2.
+- Flat, every new switch off (`SKYO_FLAT_HUD2=0 SKYO_FLAT_PIC=0 SKYO_FLAT_HOLD_FIX=0`) against the old skyo_flat exe: 36 flight pictures (16:9 and 21:9; fields 5000, 5318, 5380, 13092 of the 15:09 recording, 7324 / 7440 / 7800 of the 13 Dec one, 4800 / 4820 / 5000 with three forced readouts, 7322 / 7330 tricks) byte-identical (max difference 0).
+- Contact sheets, original / flat before / flat after, 16:9 and 21:9: `build\flat2\sheets\*.png` (flight, checkpoint, forced readouts, tricks, rain, sea, birds, pause, Game Over, results). The "original" frame is the game run with SKYO_VR=0, which does not follow exactly the same timeline as the replay (other altitude, points): it is a reference for the look and the places of the HUD only.
+- Flicker: `flicker_report.txt` (one letter per present, before / after) and `hold0_ev1..3.png`, `hold1_ev1..3.png`, `hold1_pause.png`.
+- Validation layers, whole 15:09 mission (18,900 frames, aircraft select to results menus, 6 hand-overs, checkpoints, tricks, pause, Game Over, Mission Clear), 1280x720, defaults of skyo_flat2: exit 3 (end of the recording), 0 validation messages, layer loaded (loader log).
+- Frame time, 2560x1440, MSAA 8x, vsync off (the cost, not the cap), recording 15:09 to field 13300, 34 five-second windows of pure flight each, two pairs in one session: old skyo_flat 2.25 ms mean (p99 3.50 ms, 447 presents/s); skyo_flat2 2.40 ms (p99 3.78 ms, 417 presents/s) both times: +0.15 ms (+7 %) for the 2x HUD pictures, the new sea, the rain and the gamma blending together (`timing_result.txt`).
+- Not checked: a visible window, a real display at 144 Hz, the live keys in the flat window (only the code path of the VR build's scripted test, which is the same function), Alt-Tab, controllers, sound, other aircraft and missions, a free flight's pause screen, the dusk sea and night (recording 15:09 and 13 Dec are daylight), L3 chord on a pad, the checkpoint / readouts in natural play (the readouts are forced).
+
