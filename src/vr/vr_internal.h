@@ -2,6 +2,7 @@
 #ifndef SKYO_VR_INTERNAL_H
 #define SKYO_VR_INTERNAL_H
 
+#include "vr_flat.h"
 #include "vr_mesh.h"
 #include "vr_steer.h"
 
@@ -60,6 +61,18 @@ struct Shared {
 };
 
 extern Shared g;
+
+// SKYO_FLAT (docs\FLAT_MODE.md): what the runtime's window thread, the GS thread and our render thread share. Unused in the VR build.
+struct FlatShared {
+    std::atomic<void *> hwnd{nullptr}, hinst{nullptr};   // the SDL window's Win32 handle
+    std::atomic<int> win_w{0}, win_h{0};
+    flat::Mailbox pic;                                    // PNR's finished picture (window thread -> render thread)
+    flat::SkipHist hist;                                  // per GS field: was the world skipped
+    std::atomic<bool> skip_want{false};                   // the render thread's wish: the GS emulation may skip the world now
+    std::atomic<std::uint64_t> asked_field{0};            // the newest field the GS thread asked about
+    std::atomic<std::uint64_t> skip_fields{0}, draw_fields{0};
+};
+extern FlatShared g_flat;
 float skyo_far_m();                  // SKYO_FAR game metres (0 = stock 2000 m); docs\FAR_BUILD.md
 float world_scale();                 // metres per game unit (SKYO_VR_SCALE, default 1)
 bool steer_enabled();                // SKYO_VR_STEER (default on when SKYO_VR is on; 0 = step-1 behaviour)

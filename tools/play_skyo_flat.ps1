@@ -1,0 +1,93 @@
+# Starts Sky Odyssey FLAT (the flat-screen build, docs\FLAT_MODE.md): one camera, our renderer in the window, no headset, no OpenXR.
+# Use:  powershell -ExecutionPolicy Bypass -File "F:\Sky Odyssey\tools\play_skyo_flat.ps1" flat01
+#       -CheckOnly            print what would be started, start nothing
+#       -Width 2560 -Height 1080   the window's size at start (default 1600 x 900; any size after that: drag the edge, F11 = borderless full screen)
+#       -Windowed             start in a window (this is the default; the switch is only here to say it)
+#       -Fullscreen           start in borderless full screen
+#       -Save <file>          another save card (default saves\skyo_owner.ps2: the same card as the VR build)
+#       -Pnr <folder>         the runtime folder (default external\ps2-native-recomp); -Data <folder> the project folder that holds saves\ and build\farland\ (default: this project)
+#       -Pause                wait for Enter before closing the window on an error
+# Other settings are SKYO_FLAT_* variables (FOV, resolution scale, MSAA, vsync, limiter, HUD safe width): see docs\FLAT_MODE.md. This script clears every SKYO_*/PS2_* variable first.
+param([string]$Run = ("flat_" + (Get-Date -Format "yyyy-MM-dd_HH-mm")), [switch]$CheckOnly, [int]$Width = 1600, [int]$Height = 900, [switch]$Windowed, [switch]$Fullscreen,
+      [string]$Save = "", [string]$Pnr = "", [string]$Data = "", [switch]$Pause)
+
+$root = Split-Path -Parent $PSScriptRoot
+$game = if ($Pnr) { $Pnr } else { Join-Path $root "external\ps2-native-recomp" }
+if ($Data) { $data = $Data }
+elseif (Test-Path -LiteralPath (Join-Path $root "build\farland\farland.bin")) { $data = $root }
+else { $data = (Resolve-Path (Join-Path $root "..\..") -ErrorAction SilentlyContinue).Path; if (-not $data) { $data = $root } }   # a git worktree under <project>\build\: the data lives in the project
+$out  = Join-Path $data "build\flat_owner\$Run"
+$Build = "skyo_flat"
+
+function Stop-WithMessage([string]$text) {
+    Write-Host ""
+    Write-Host $text -ForegroundColor Yellow
+    if ($Pause) { Write-Host ""; Read-Host "Press Enter to close this window" | Out-Null }
+    exit 1
+}
+
+# Start from a clean set, so nothing left over in the terminal can change the run.
+Get-ChildItem Env: | Where-Object { $_.Name -like "SKYO_*" -or $_.Name -like "PS2_*" -or $_.Name -eq "XR_RUNTIME_JSON" } | ForEach-Object { Remove-Item ("Env:" + $_.Name) }
+
+if ($Width -lt 320 -or $Height -lt 240) { Stop-WithMessage "-Width / -Height too small (at least 320 x 240)." }
+# every real setting is built into the exe (a "flat" set of the VR defaults, vr_bridge.cpp); here only: flat on, the window size, the logs
+$settings = [ordered]@{
+    SKYO_FLAT            = "1"
+    SKYO_FLAT_W          = "$Width"
+    SKYO_FLAT_H          = "$Height"
+    SKYO_VR_FARLAND_FILE = (Join-Path $data "build\farland\farland.bin")
+    PS2_FRAME_LOG        = (Join-Path $out "frames.txt")
+    SKYO_VR_STEER_LOG    = (Join-Path $out "steer.log")
+}
+foreach ($k in $settings.Keys) { Set-Item ("Env:" + $k) $settings[$k] }
+
+$savePath = if ($Save) { $Save } else { Join-Path $data "saves\skyo_owner.ps2" }
+$exeRel = "build\native-$Build\ps2run.exe"
+$files = @(
+    @{ Path = (Join-Path $game $exeRel);                          What = "the game program ($exeRel)";                               Fix = "Build it first: bash tools/build_skyo_flat.sh (docs\FLAT_MODE.md)." },
+    @{ Path = (Join-Path $game "games\$Build\patched\SLUS_201.34"); What = "the patched game file (games\$Build\patched\SLUS_201.34)"; Fix = "Build it first: bash tools/build_skyo_flat.sh." },
+    @{ Path = (Join-Path $game "games\$Build\disc.iso");           What = "the disc image (games\$Build\disc.iso)";                  Fix = "It is a link to your Sky Odyssey disc image; the build step makes it." },
+    @{ Path = (Join-Path $game "games\$Build\patches.txt");        What = "the patch list (games\$Build\patches.txt)";               Fix = "Build it first: bash tools/build_skyo_flat.sh." },
+    @{ Path = (Join-Path $data "build\farland\farland.bin");       What = "the far-land data (build\farland\farland.bin)";           Fix = "Make it with: python tools\farland\build_farland.py" },
+    @{ Path = (Join-Path $data "build\farland\farobj.bin");        What = "the far-object data (build\farland\farobj.bin)";          Fix = "Make it with: python tools\farland\build_farobj.py" },
+    @{ Path = $savePath;                                           What = "the save card ($savePath)";                                Fix = "Copy your save card to that place." }
+)
+
+if ($CheckOnly) {
+    "build = $Build (flat screen; built-in flat defaults, only SKYO_FLAT*, the far-land file and two log files are set here)"
+    Get-ChildItem Env: | Where-Object { $_.Name -like "SKYO_*" -or $_.Name -like "PS2_*" -or $_.Name -eq "XR_RUNTIME_JSON" } | ForEach-Object { "{0} = {1}" -f $_.Name, $_.Value }
+    "start: $(if ($Fullscreen) { 'borderless full screen' } else { 'window' }) ${Width} x ${Height}"
+    foreach ($f in $files) { "{0}: {1}" -f $f.What, (Test-Path -LiteralPath $f.Path) }
+    "logs: $out"
+    return
+}
+
+$missing = @($files | Where-Object { -not (Test-Path -LiteralPath $_.Path) })
+if ($missing.Count -gt 0) {
+    $t = "Sky Odyssey flat cannot start: something it needs is missing.`n"
+    foreach ($m in $missing) { $t += "`n  - Missing: $($m.What)`n    $($m.Fix)`n" }
+    Stop-WithMessage $t
+}
+
+# Tell background helpers to step aside (tools\helper_run.py stops its own runs when it sees this file), and give them a moment.
+$lock = Join-Path $data "build\owner_playing.lock"
+Set-Content -LiteralPath $lock -Value "$PID" -Encoding ascii
+for ($i = 0; $i -lt 20 -and (Get-Process ps2run -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Milliseconds 500 }
+
+if (Get-Process ps2run -ErrorAction SilentlyContinue) {
+    Remove-Item -LiteralPath $lock -ErrorAction SilentlyContinue
+    Stop-WithMessage "The game is already running. Close it first, then start it again."
+}
+
+New-Item -ItemType Directory -Force $out | Out-Null
+Set-Location $game
+$card = '"' + $savePath + '"'
+$mode = if ($Fullscreen) { "--fullscreen" } else { "--window" }
+Write-Host "Starting Sky Odyssey FLAT ($Build), ${Width} x ${Height}. Logs: $out   (F11 = full screen on / off)"
+$p = Start-Process -PassThru -FilePath ".\$exeRel" `
+    -ArgumentList "games/$Build/patched/SLUS_201.34 --disc games/$Build/disc.iso $mode --game-dir games/$Build --memcard $card --patches games/$Build/patches.txt" `
+    -RedirectStandardError (Join-Path $out "stderr.txt") -RedirectStandardOutput (Join-Path $out "stdout.txt")
+Set-Content -LiteralPath $lock -Value "$PID $($p.Id)" -Encoding ascii
+$p.WaitForExit()
+Remove-Item -LiteralPath $lock -ErrorAction SilentlyContinue
+Write-Host "Game closed."

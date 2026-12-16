@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# Builds the flat-screen build (SKYO_FLAT=1 runs it; docs/FLAT_MODE.md): game name skyo_flat in a runtime source tree that has
+# tools/pnr_patches/skyo_trial_and_tap.patch AND tools/pnr_patches/skyo_flat.patch applied, with our renderer from src/vr.
+# Run from Git Bash:   bash tools/build_skyo_flat.sh
+# Variables (all optional):
+#   SKYO_FLAT_PNR      the runtime source tree (default <repo>/external/ps2-native-recomp; a worktree build uses its own copy)
+#   SKYO_FLAT_SEED     a game folder to copy the recorded vector programs (vu0, vu1), hotas.ini and the disc link from
+#                      (default $SKYO_FLAT_PNR/games/skyo_vr, else games/skyo_aot)
+#   SKYO_OPENXR_DIR    OpenXR headers + static loader (default <repo>/external/openxr; in a worktree: the main repo's)
+#   VULKAN_SDK         the Vulkan SDK
+set -euo pipefail
+GAME="${SKYO_FLAT_GAME:-skyo_flat}"
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+PNR="${SKYO_FLAT_PNR:-$ROOT/external/ps2-native-recomp}"
+export PATH="$HOME/.local/share/retcomm/toolchains/cmake-clang-v1/latest/bin:$PATH"
+export CXX=x86_64-w64-mingw32-clang++.exe
+export PS2_SHARED_RUNTIME=0
+export SKYO_VR_DIR="$ROOT/src/vr"
+if [ -z "${SKYO_OPENXR_DIR:-}" ]; then
+  if [ -d "$ROOT/external/openxr/lib" ]; then export SKYO_OPENXR_DIR="$ROOT/external/openxr"; else export SKYO_OPENXR_DIR="$(cd "$ROOT/../../external/openxr" && pwd)"; fi
+fi
+export VULKAN_SDK="${VULKAN_SDK:-C:\\VulkanSDK\\1.4.363.1}"
+cd "$PNR"
+if [ ! -d games/$GAME/vu1 ]; then
+  SEED="${SKYO_FLAT_SEED:-}"
+  if [ -z "$SEED" ]; then if [ -d games/skyo_vr/vu1 ]; then SEED=games/skyo_vr; else SEED=games/skyo_aot; fi; fi
+  mkdir -p games/$GAME
+  cp -r "$SEED/vu0" "$SEED/vu1" games/$GAME/
+  : > games/$GAME/entries.txt
+  ln "$SEED/disc.iso" games/$GAME/disc.iso
+fi
+[ -f games/$GAME/hotas.ini ] || cp "$ROOT/config/hotas.ini" games/$GAME/hotas.ini
+# the same code caves as the VR build: head-steering cave (it also carries the widened clip words) and the far cave (docs/FAR_BUILD.md)
+bash scripts/port.sh "$GAME" games/$GAME/disc.iso --native-only --no-explore \
+  --pnach "$ROOT/tools/pnr_patches/steer_cave/SLUS-20134_CD213E68.pnach" --pnach "$ROOT/tools/pnr_patches/far_cave/SLUS-20134_CD213E68.pnach"

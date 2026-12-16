@@ -5,6 +5,7 @@
 // contributors) and our spike spikes\xr_coexist\main.cpp. Docs: docs\SLICE_STEP1.md, docs\SLICE_STEP2.md (head steering).
 #include <windows.h>
 #include <unknwn.h>
+#define VK_USE_PLATFORM_WIN32_KHR   // SKYO_FLAT: the window surface
 #include <vulkan/vulkan.h>
 #define XR_USE_PLATFORM_WIN32
 #define XR_USE_GRAPHICS_API_VULKAN
@@ -147,9 +148,17 @@ public:
     bool run() {
         const bool force_off = env("SKYO_VR_OFFSCREEN") != nullptr;
         dump_dir_ = env("SKYO_VR_DUMP") ? env("SKYO_VR_DUMP") : "";
+        fset_ = flat::Settings::get();
+        flat_ = fset_.on;   // SKYO_FLAT=1: no OpenXR at all; our swapchain in the host's window (vr_flat_render.inc)
         bool have_xr = false;
-        if (!force_off) have_xr = init_xr();
-        if (!have_xr) {
+        if (flat_) {
+            offscreen_ = true, eye_n_ = 1;
+            // the one settings object feeds the older variables the shared code reads (create_common): MSAA and anisotropy
+            { char b[16]; std::snprintf(b, sizeof b, "%d", fset_.msaa); _putenv_s("SKYO_VR_MSAA", b); std::snprintf(b, sizeof b, "%.0f", fset_.aniso); _putenv_s("SKYO_VR_ANISO", b); }
+            std::fprintf(stderr, "[skyo-flat] flat mode on (SKYO_FLAT=1): no OpenXR; window %dx%d at start\n", fset_.win_w, fset_.win_h);
+            init_vk_flat();
+        } else if (!force_off) have_xr = init_xr();
+        if (!flat_ && !have_xr) {
             if (force_off || !dump_dir_.empty()) {
                 std::fprintf(stderr, "[skyo-vr] offscreen mode (no headset): two fixed eyes drawn into images%s\n", dump_dir_.empty() ? "" : ", PPM files into SKYO_VR_DUMP");
                 offscreen_ = true;
@@ -160,10 +169,17 @@ public:
             }
         }
         create_common();
-        if (offscreen_) create_offscreen_targets();
-        else create_xr_targets();
-        create_msaa_depth();
-        create_framebuffers();
+        if (flat_) {
+            format_ = VK_FORMAT_R8G8B8A8_SRGB, srgb_ = true;
+            create_render_pass();
+            if (!create_swapchain()) sc_ext_ = {static_cast<std::uint32_t>(std::max(64, g_flat.win_w.load())), static_cast<std::uint32_t>(std::max(64, g_flat.win_h.load()))};   // minimised at start: the loop makes the real one
+            create_flat_targets(sc_ext_.width, sc_ext_.height);
+        } else {
+            if (offscreen_) create_offscreen_targets();
+            else create_xr_targets();
+            create_msaa_depth();
+            create_framebuffers();
+        }
         create_hud();
         create_dash();
         create_cockpit();
@@ -184,7 +200,8 @@ public:
         g.state = kRunning;
         std::fprintf(stderr, "[skyo-vr] renderer ready: %s, eye image %ux%u, format %d (%s), MSAA %ux, Vulkan device %s\n", offscreen_ ? "offscreen" : "headset", eyes_[0].w, eyes_[0].h,
                      int(format_), srgb_ ? "sRGB, shader converts to linear" : "not sRGB, colours written as they are", unsigned(samples_), gpu_name_.c_str());
-        if (offscreen_) loop_offscreen();
+        if (flat_) loop_flat();
+        else if (offscreen_) loop_offscreen();
         else loop_xr();
         return true;
     }
@@ -1128,7 +1145,7 @@ private:
             std::lock_guard<std::mutex> l(g.m);
             for (PendingTexture &t : g.textures) todo_.push_back(std::move(t));
             g.textures.clear();
-            if (g.latest && g.latest.get() != mesh_.get()) {
+            if (g.latest && g.latest.get() != mesh_.get() && !(flat_ && !(g.latest->flight_known && g.latest->flight))) {   // flat: only flight meshes are ever drawn (the hand-over to PNR's picture is decided by the gate)
                 note_mesh_retired();
                 mesh_ = g.latest;
                 mesh_time_ = g.latest_time;
@@ -1233,7 +1250,7 @@ private:
         dash_frame();
         if (far_qp_) { vkCmdResetQueryPool(cmd_, far_qp_, 0, 6); vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, far_qp_, 4); far_ts_pending_ = true; }
         const float clear_rgb = static_cast<float>(env_num("SKYO_VR_CLEAR", 0.03));
-        for (int e = 0; e < 2; ++e) {
+        for (int e = 0; e < eye_n_; ++e) {   // eye_n_ = 1 in the flat build
             VkClearValue cv[2] = {};
             float rgb[3] = {clear_rgb, clear_rgb, clear_rgb * 1.4f};
             if (mesh_ && mesh_->has_bg && !stale_ && !env("SKYO_VR_BG_DARK") && !(mesh_->hud && !mesh_->flight))   // the game's own clear colour (the sky) behind the world
@@ -1280,9 +1297,10 @@ private:
                 }
                 if (mesh_->hud) record_fade_eye();
             }
-            if (sphere_now()) record_sphere_eye(e);
+            if (flat_) record_flat_hud();   // SKYO_FLAT: gauge tiles in screen space, anchored to the left / right edges (vr_flat_render.inc)
+            else if (sphere_now()) record_sphere_eye(e);
             else if (mesh_ && mesh_->hud && panel_active() && !hud_.quad) record_present_eye(panel_vp_[e], cockpit_now_);
-            record_dash_eye(e);   // B10: the dash tiles and the virtual stick (nothing unless SKYO_VR_DASH / SKYO_VR_VSTICK and first person)
+            if (!flat_) record_dash_eye(e);   // B10: the dash tiles and the virtual stick (nothing unless SKYO_VR_DASH / SKYO_VR_VSTICK and first person)
             vkCmdEndRenderPass(cmd_);
         }
         if (far_qp_) vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, far_qp_, 5);
@@ -4182,6 +4200,8 @@ private:
         }
     }
 
+#include "vr_flat_render.inc"   // SKYO_FLAT members: window swapchain, flat camera, HUD placement, hand-over, test output
+
     // ------------------------------------------------------------------------------------------------ teardown
     void destroy() {
         const auto t_exit = Clock::now();
@@ -4222,6 +4242,7 @@ private:
             session_ = XR_NULL_HANDLE;
             std::fprintf(stderr, "[skyo-vr] shutdown: session ended and destroyed after %.0f ms (running_=%d)\n", ms_between(t_exit, Clock::now()), int(running_));
         }
+        if (flat_) flat_teardown();   // SKYO_FLAT: the swapchain and the window surface go before SDL destroys the window
         // Vulkan objects are left to process exit (the driver frees them); only the OpenXR instance is torn down cleanly.
         if (xi_) {
             xrDestroyInstance(xi_);

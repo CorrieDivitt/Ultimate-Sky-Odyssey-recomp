@@ -116,6 +116,13 @@ void skyo_vr_fill_steer(SkyoVrCamera *cam);
 // the VR camera / world size, so the game gets neutral right-stick bytes, no R3, and no L3 while it sets the world size. Returns 1 when the bytes the game gets
 // changed since the last call (the runtime then hands the port over). Does nothing (returns 0) unless SKYO_VR is on and one of SKYO_VR_STICK_CAM / SKYO_VR_SCALE_LIVE is not 0.
 int skyo_vr_pad_filter(uint16_t *buttons, uint8_t *axes, uint64_t frame);
+// ---- SKYO_FLAT (the flat-screen build, docs\FLAT_MODE.md): our renderer owns the window's swapchain and draws flight with one camera; PNR gets no surface and hands its picture over.
+// skyo_flat_enabled: SKYO_FLAT is set and not 0 (needs SKYO_VR, which is on by default). The rest are called by the runtime's host code, never in the VR build.
+int skyo_flat_enabled(void);
+void skyo_flat_window_size(int *w, int *h);                                             // the window's size at start (SKYO_FLAT_W / SKYO_FLAT_H, default 1600 x 900)
+void skyo_flat_window_handle(void *hwnd, void *hinstance, int w, int h);                // the SDL window's Win32 handle (after the window exists, before anything is drawn)
+int skyo_flat_picture_in(const uint32_t *rgba, uint32_t w, uint32_t h, uint32_t tag);   // PNR's finished picture (copy_frame), `tag` = the emulation frame of its present; copied, never blocks. Returns 0 when the flat renderer failed: the host then draws the picture itself
+int skyo_flat_skip3d(uint64_t field);                                                    // GS thread, once per field: 1 = the GS emulation may skip this field's world prims (always 1 outside the flat build)
 // SKYO_HOTAS: 1 = the last classified field was a flight field, 0 = menu / hangar / pause, -1 = not known (HUD path off or nothing classified yet)
 int skyo_vr_in_flight();
 // B24 SKYO_VR_HIDE_PARTS: the first-person hide-parts view (docs\COCKPIT_PARTS.md). The renderer reads `hide = frame glass ...` of each [plane N] section of the dash ini and hands the bit mask per aircraft over;

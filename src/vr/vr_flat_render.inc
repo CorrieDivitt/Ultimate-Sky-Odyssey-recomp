@@ -1,0 +1,705 @@
+// Sky Odyssey flat-screen mode, the renderer's part (docs\FLAT_MODE.md). This file is #included INSIDE class Renderer (vr_render.cpp), so it adds members to it.
+// SKYO_FLAT=1: no OpenXR. A Vulkan swapchain on the SDL window's HWND is the only thing that presents. Flight is drawn with ONE camera into an image of the window's
+// size (times SKYO_FLAT_SCALE, MSAA) and blitted to the swapchain; every other screen is PNR's own picture (the asynchronous copy, vr_bridge.cpp skyo_flat_picture_in),
+// letterboxed at 4:3. Which of the two is shown is decided by flat::Gate (vr_flat.h) by field number; the GS emulation skips its own 3D only while ours is shown.
+// Spike this follows: spikes\flat_window (docs\FLAT_WINDOW.md).
+
+    // ------------------------------------------------------------------------------------------------ flat: state
+    bool flat_ = false;
+    int eye_n_ = 2;                       // eyes drawn by record_eyes: 2 in VR / offscreen, 1 in flat
+    flat::Settings fset_;
+    VkSurfaceKHR surf_ = VK_NULL_HANDLE;
+    VkSwapchainKHR sc_ = VK_NULL_HANDLE;
+    std::vector<VkImage> sc_img_;
+    std::vector<VkSemaphore> sc_done_;
+    VkSemaphore acq_sem_ = VK_NULL_HANDLE;
+    VkExtent2D sc_ext_{};
+    VkFormat sc_fmt_ = VK_FORMAT_UNDEFINED;
+    VkPresentModeKHR sc_mode_ = VK_PRESENT_MODE_FIFO_KHR;
+    bool sc_dirty_ = false, blit_linear_ok_ = true;
+    VkDeviceMemory eye_mem_ = VK_NULL_HANDLE;        // the one flat render target (eyes_[0].images[0])
+    VkImage pnr_img_ = VK_NULL_HANDLE;               // PNR's picture (R8G8B8A8_SRGB: the bytes are gamma coded, read back as sRGB and written to the sRGB swapchain unchanged)
+    VkDeviceMemory pnr_mem_ = VK_NULL_HANDLE;
+    std::uint32_t pnr_w_ = 0, pnr_h_ = 0;
+    VkBuffer pnr_buf_ = VK_NULL_HANDLE;
+    VkDeviceMemory pnr_buf_mem_ = VK_NULL_HANDLE;
+    std::uint8_t *pnr_ptr_ = nullptr;
+    VkDeviceSize pnr_buf_cap_ = 0;
+    std::uint64_t pnr_seq_ = 0;                      // the Mailbox picture last taken
+    std::uint32_t pnr_tag_ = 0;                      // its emulation frame (present number)
+    bool pnr_have_ = false, pnr_layout_ready_ = false;
+    std::shared_ptr<flat::Gate> gate_;
+    std::uint64_t flat_last_gate_field_ = ~0ull, flat_panel_field_ = ~0ull;
+    // pacing and log
+    Clock::time_point flat_next_{}, flat_last_present_{}, flat_stat_t_{};
+    Percentiles flat_dt_, flat_cpu_ms_, flat_fence_ms_, flat_acq_ms_, flat_pres_ms_;
+    std::uint64_t flat_presents_ = 0, flat_ours_ = 0, flat_pnr_ = 0, flat_new_mesh_ = 0, flat_new_pnr_ = 0, flat_resizes_ = 0, flat_last_mesh_field_ = ~0ull;
+    std::uint64_t flat_dbg_errors_ = 0;
+    int flat_src_prev_ = -1;
+    void *flat_timer_ = nullptr;
+    // test output (SKYO_FLAT_DUMP, SKYO_FLAT_TRACE): a small thumbnail of every presented picture, and full pictures around each hand-over
+    struct FlatMeta { std::uint64_t present = 0, field = 0; int src = 0; std::uint32_t tag = 0; };
+    VkImage thumb_img_ = VK_NULL_HANDLE;
+    VkDeviceMemory thumb_mem_ = VK_NULL_HANDLE;
+    VkBuffer thumb_buf_ = VK_NULL_HANDLE, flat_rb_ = VK_NULL_HANDLE;
+    VkDeviceMemory thumb_buf_mem_ = VK_NULL_HANDLE, flat_rb_mem_ = VK_NULL_HANDLE;
+    std::uint8_t *thumb_ptr_ = nullptr, *flat_rb_ptr_ = nullptr;
+    std::FILE *flat_trace_ = nullptr;
+    bool flat_dump_pending_ = false, flat_thumb_pending_ = false;
+    FlatMeta flat_meta_{};
+    std::vector<std::uint8_t> flat_ring_[3];   // the last 3 presented pictures (BGRA), for the "before" side of a hand-over
+    FlatMeta flat_ring_meta_[3];
+    std::uint32_t flat_ring_w_ = 0, flat_ring_h_ = 0;
+    int flat_ring_n_ = 0, flat_post_left_ = 0, flat_dump_seq_ = 0;
+    std::vector<std::uint64_t> flat_dump_fields_;
+    std::size_t flat_next_dump_field_ = 0;
+    bool flat_want_full_ = false;
+    bool flat_ring_on_ = !std::getenv("SKYO_FLAT_DUMP_RING") || std::getenv("SKYO_FLAT_DUMP_RING")[0] != '0';   // SKYO_FLAT_DUMP_RING=0: no copy of every frame (no pictures around the hand-overs), only the asked fields: much faster
+    VkDebugUtilsMessengerEXT flat_dbg_ = VK_NULL_HANDLE;
+
+    static VKAPI_ATTR VkBool32 VKAPI_CALL flat_debug_cb(VkDebugUtilsMessageSeverityFlagBitsEXT sev, VkDebugUtilsMessageTypeFlagsEXT, const VkDebugUtilsMessengerCallbackDataEXT *d, void *user) {
+        Renderer *r = static_cast<Renderer *>(user);
+        if (sev & (VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT)) {
+            ++r->flat_dbg_errors_;
+            if (r->flat_dbg_errors_ <= 20) std::fprintf(stderr, "[skyo-flat] VALIDATION %s: %s\n", (sev & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) ? "ERROR" : "warning", d && d->pMessage ? d->pMessage : "?");
+        }
+        return VK_FALSE;
+    }
+
+    // ------------------------------------------------------------------------------------------------ flat: start
+    // Called instead of init_xr: instance with the surface extensions (and the validation layer on request), the window's surface, a device that can present to it.
+    void init_vk_flat() {
+        void *hwnd = nullptr;
+        for (int i = 0; i < 400 && !g.stop.load(); ++i) {   // the host sends the window handle right after it creates the window: normally already there
+            hwnd = g_flat.hwnd.load();
+            if (hwnd) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        if (!hwnd) fail("the flat renderer got no window handle from the host in 20 s");
+        std::vector<const char *> exts = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_WIN32_SURFACE_EXTENSION_NAME}, layers;
+        bool dbg = false;
+        {
+            std::uint32_t n = 0;
+            vkEnumerateInstanceLayerProperties(&n, nullptr);
+            std::vector<VkLayerProperties> lp(n);
+            if (n) vkEnumerateInstanceLayerProperties(&n, lp.data());
+            if (fset_.validate) {
+                for (const auto &l : lp) if (!std::strcmp(l.layerName, "VK_LAYER_KHRONOS_validation")) layers.push_back("VK_LAYER_KHRONOS_validation");
+                std::uint32_t ne = 0;
+                vkEnumerateInstanceExtensionProperties(nullptr, &ne, nullptr);
+                std::vector<VkExtensionProperties> ep(ne);
+                if (ne) vkEnumerateInstanceExtensionProperties(nullptr, &ne, ep.data());
+                for (const auto &e : ep) if (!std::strcmp(e.extensionName, VK_EXT_DEBUG_UTILS_EXTENSION_NAME)) dbg = true;
+                if (dbg) exts.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+                std::fprintf(stderr, "[skyo-flat] validation requested (SKYO_FLAT_VALIDATE=1): layer %s, debug messenger %s\n", layers.empty() ? "NOT AVAILABLE" : "on", dbg ? "on" : "NOT AVAILABLE");
+            }
+        }
+        VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+        app.apiVersion = VK_API_VERSION_1_1;
+        VkInstanceCreateInfo ci{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+        ci.pApplicationInfo = &app;
+        ci.enabledExtensionCount = static_cast<std::uint32_t>(exts.size()), ci.ppEnabledExtensionNames = exts.data();
+        ci.enabledLayerCount = static_cast<std::uint32_t>(layers.size()), ci.ppEnabledLayerNames = layers.data();
+        vk_check(vkCreateInstance(&ci, nullptr, &inst_), "vkCreateInstance(flat)");
+        if (dbg && !layers.empty()) {
+            auto mk = reinterpret_cast<PFN_vkCreateDebugUtilsMessengerEXT>(vkGetInstanceProcAddr(inst_, "vkCreateDebugUtilsMessengerEXT"));
+            VkDebugUtilsMessengerCreateInfoEXT mi{VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT};
+            mi.messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT;
+            mi.messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT;
+            mi.pfnUserCallback = flat_debug_cb, mi.pUserData = this;
+            if (mk) mk(inst_, &mi, nullptr, &flat_dbg_);
+        }
+        create_surface(hwnd);
+        std::uint32_t n = 0;
+        vkEnumeratePhysicalDevices(inst_, &n, nullptr);
+        std::vector<VkPhysicalDevice> devs(n);
+        vkEnumeratePhysicalDevices(inst_, &n, devs.data());
+        VkPhysicalDevice best = VK_NULL_HANDLE;
+        std::uint32_t best_family = 0;
+        for (int pass = 0; pass < 2 && !best; ++pass)
+            for (auto p : devs) {
+                VkPhysicalDeviceProperties pr;
+                vkGetPhysicalDeviceProperties(p, &pr);
+                if (pass == 0 && pr.deviceType != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) continue;
+                std::uint32_t nf = 0;
+                vkGetPhysicalDeviceQueueFamilyProperties(p, &nf, nullptr);
+                std::vector<VkQueueFamilyProperties> qf(nf);
+                vkGetPhysicalDeviceQueueFamilyProperties(p, &nf, qf.data());
+                for (std::uint32_t i = 0; i < nf; ++i) {
+                    VkBool32 pres = VK_FALSE;
+                    vkGetPhysicalDeviceSurfaceSupportKHR(p, i, surf_, &pres);
+                    if ((qf[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) && pres) { best = p, best_family = i; break; }
+                }
+                if (best) break;
+            }
+        if (!best) fail("no Vulkan device that can draw and present to the window");
+        gpu_ = best, family_ = best_family;
+        VkPhysicalDeviceFeatures supported{};
+        vkGetPhysicalDeviceFeatures(gpu_, &supported);
+        VkPhysicalDeviceFeatures enabled{};
+        enabled.samplerAnisotropy = supported.samplerAnisotropy;
+        aniso_ = supported.samplerAnisotropy != 0;
+        const float pri = 1.0f;
+        VkDeviceQueueCreateInfo qi{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
+        qi.queueFamilyIndex = family_, qi.queueCount = 1, qi.pQueuePriorities = &pri;
+        const char *dext[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+        VkDeviceCreateInfo di{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+        di.queueCreateInfoCount = 1, di.pQueueCreateInfos = &qi, di.pEnabledFeatures = &enabled, di.enabledExtensionCount = 1, di.ppEnabledExtensionNames = dext;
+        vk_check(vkCreateDevice(gpu_, &di, nullptr, &dev_), "vkCreateDevice(flat)");
+        vkGetDeviceQueue(dev_, family_, 0, &queue_);
+        VkPhysicalDeviceProperties pr;
+        vkGetPhysicalDeviceProperties(gpu_, &pr);
+        std::fprintf(stderr, "[skyo-flat] Vulkan device %s, queue family %u (draws and presents), no OpenXR\n", pr.deviceName, family_);
+    }
+
+    void create_surface(void *hwnd) {
+        VkWin32SurfaceCreateInfoKHR si{VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR};
+        si.hinstance = static_cast<HINSTANCE>(g_flat.hinst.load()), si.hwnd = static_cast<HWND>(hwnd);
+        vk_check(vkCreateWin32SurfaceKHR(inst_, &si, nullptr, &surf_), "vkCreateWin32SurfaceKHR");
+    }
+
+    // ------------------------------------------------------------------------------------------------ flat: swapchain and targets
+    void flat_make_sync() {
+        VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+        if (!acq_sem_) vk_check(vkCreateSemaphore(dev_, &sci, nullptr, &acq_sem_), "vkCreateSemaphore");
+        for (VkSemaphore s : sc_done_) vkDestroySemaphore(dev_, s, nullptr);
+        sc_done_.assign(sc_img_.size(), VK_NULL_HANDLE);
+        for (auto &s : sc_done_) vk_check(vkCreateSemaphore(dev_, &sci, nullptr, &s), "vkCreateSemaphore");
+    }
+
+    // false = the window has no area (minimised): nothing to present to
+    bool create_swapchain() {
+        VkSurfaceCapabilitiesKHR caps{};
+        vk_check(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(gpu_, surf_, &caps), "vkGetPhysicalDeviceSurfaceCapabilitiesKHR");
+        VkExtent2D ext = caps.currentExtent;
+        if (ext.width == 0xFFFFFFFFu) ext = {static_cast<std::uint32_t>(std::max(1, g_flat.win_w.load())), static_cast<std::uint32_t>(std::max(1, g_flat.win_h.load()))};
+        if (ext.width == 0 || ext.height == 0) return false;
+        ext.width = std::clamp(ext.width, caps.minImageExtent.width, caps.maxImageExtent.width), ext.height = std::clamp(ext.height, caps.minImageExtent.height, caps.maxImageExtent.height);
+        std::uint32_t nf = 0;
+        vkGetPhysicalDeviceSurfaceFormatsKHR(gpu_, surf_, &nf, nullptr);
+        std::vector<VkSurfaceFormatKHR> fm(nf);
+        vkGetPhysicalDeviceSurfaceFormatsKHR(gpu_, surf_, &nf, fm.data());
+        VkSurfaceFormatKHR pick{VK_FORMAT_UNDEFINED, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR};
+        for (VkFormat want : {VK_FORMAT_B8G8R8A8_SRGB, VK_FORMAT_R8G8B8A8_SRGB})
+            for (const auto &f : fm) if (f.format == want && f.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR && pick.format == VK_FORMAT_UNDEFINED) pick = f;
+        if (pick.format == VK_FORMAT_UNDEFINED) fail("the window surface offers no sRGB format");
+        std::uint32_t nm = 0;
+        vkGetPhysicalDeviceSurfacePresentModesKHR(gpu_, surf_, &nm, nullptr);
+        std::vector<VkPresentModeKHR> pm(nm);
+        vkGetPhysicalDeviceSurfacePresentModesKHR(gpu_, surf_, &nm, pm.data());
+        auto has = [&](VkPresentModeKHR m) { return std::find(pm.begin(), pm.end(), m) != pm.end(); };
+        VkPresentModeKHR mode = VK_PRESENT_MODE_FIFO_KHR;
+        if (!fset_.vsync) mode = has(VK_PRESENT_MODE_MAILBOX_KHR) ? VK_PRESENT_MODE_MAILBOX_KHR : has(VK_PRESENT_MODE_IMMEDIATE_KHR) ? VK_PRESENT_MODE_IMMEDIATE_KHR : VK_PRESENT_MODE_FIFO_KHR;
+        VkSwapchainCreateInfoKHR ci{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
+        ci.surface = surf_;
+        ci.minImageCount = std::max(caps.minImageCount + 1, 3u);
+        if (caps.maxImageCount) ci.minImageCount = std::min(ci.minImageCount, caps.maxImageCount);
+        ci.imageFormat = pick.format, ci.imageColorSpace = pick.colorSpace, ci.imageExtent = ext, ci.imageArrayLayers = 1;
+        ci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        ci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        ci.preTransform = caps.currentTransform, ci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, ci.presentMode = mode, ci.clipped = VK_TRUE, ci.oldSwapchain = sc_;
+        VkSwapchainKHR nsc = VK_NULL_HANDLE;
+        const VkResult r = vkCreateSwapchainKHR(dev_, &ci, nullptr, &nsc);
+        if (r != VK_SUCCESS) fail("vkCreateSwapchainKHR failed: VkResult " + std::to_string(int(r)));
+        if (sc_) vkDestroySwapchainKHR(dev_, sc_, nullptr);
+        sc_ = nsc, sc_ext_ = ext, sc_fmt_ = pick.format, sc_mode_ = mode;
+        std::uint32_t ni = 0;
+        vkGetSwapchainImagesKHR(dev_, sc_, &ni, nullptr);
+        sc_img_.resize(ni);
+        vkGetSwapchainImagesKHR(dev_, sc_, &ni, sc_img_.data());
+        flat_make_sync();
+        VkFormatProperties fp{};
+        vkGetPhysicalDeviceFormatProperties(gpu_, pick.format, &fp);
+        blit_linear_ok_ = (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT) != 0;
+        if (!blit_linear_ok_) fail("the swapchain format cannot be blitted to");
+        ++flat_resizes_;
+        const char *mn = mode == VK_PRESENT_MODE_FIFO_KHR ? "FIFO (vsync)" : mode == VK_PRESENT_MODE_MAILBOX_KHR ? "MAILBOX" : mode == VK_PRESENT_MODE_IMMEDIATE_KHR ? "IMMEDIATE" : "other";
+        std::fprintf(stderr, "[skyo-flat] swapchain %ux%u, %u images, format %d, present mode %s%s, limiter %.0f Hz (#%llu)\n", ext.width, ext.height, ni, int(pick.format), mn,
+                     (fset_.vsync && mode != VK_PRESENT_MODE_FIFO_KHR) ? " (vsync asked, not offered)" : "", fset_.limit_hz, static_cast<unsigned long long>(flat_resizes_));
+        sc_dirty_ = false;
+        if (fset_.dump_dir || flat_trace_) flat_make_readback(static_cast<VkDeviceSize>(ext.width) * ext.height * 4);
+        return true;
+    }
+
+    void flat_destroy_targets() {
+        vkDeviceWaitIdle(dev_);
+        Eye &e = eyes_[0];
+        for (VkFramebuffer f : e.fbs) vkDestroyFramebuffer(dev_, f, nullptr);
+        for (VkImageView v : e.views) vkDestroyImageView(dev_, v, nullptr);
+        for (VkImage i : e.images) vkDestroyImage(dev_, i, nullptr);
+        e.fbs.clear(), e.views.clear(), e.images.clear();
+        if (eye_mem_) vkFreeMemory(dev_, eye_mem_, nullptr), eye_mem_ = VK_NULL_HANDLE;
+        if (msaa_view_) vkDestroyImageView(dev_, msaa_view_, nullptr), msaa_view_ = VK_NULL_HANDLE;
+        if (msaa_img_) vkDestroyImage(dev_, msaa_img_, nullptr), msaa_img_ = VK_NULL_HANDLE;
+        if (msaa_mem_) vkFreeMemory(dev_, msaa_mem_, nullptr), msaa_mem_ = VK_NULL_HANDLE;
+        if (depth_view_) vkDestroyImageView(dev_, depth_view_, nullptr), depth_view_ = VK_NULL_HANDLE;
+        if (depth_img_) vkDestroyImage(dev_, depth_img_, nullptr), depth_img_ = VK_NULL_HANDLE;
+        if (depth_mem_) vkFreeMemory(dev_, depth_mem_, nullptr), depth_mem_ = VK_NULL_HANDLE;
+    }
+
+    // the render target: window size x SKYO_FLAT_SCALE (even), one resolved sRGB image + the shared MSAA colour and depth images
+    void create_flat_targets(std::uint32_t win_w, std::uint32_t win_h) {
+        flat_destroy_targets();
+        std::uint32_t w = static_cast<std::uint32_t>(std::lround(win_w * fset_.scale)), h = static_cast<std::uint32_t>(std::lround(win_h * fset_.scale));
+        w = std::clamp((w + 1) & ~1u, 64u, 16384u), h = std::clamp((h + 1) & ~1u, 64u, 16384u);
+        eyes_[0].w = eyes_[1].w = w, eyes_[0].h = eyes_[1].h = h;
+        VkImage img;
+        VkImageView view;
+        make_image(w, h, format_, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT, img, eye_mem_, view);
+        eyes_[0].images.push_back(img), eyes_[0].views.push_back(view);
+        create_msaa_depth();
+        std::vector<VkImageView> at;
+        if (samples_ != VK_SAMPLE_COUNT_1_BIT) at = {msaa_view_, depth_view_, view};
+        else at = {view, depth_view_};
+        VkFramebufferCreateInfo fi{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+        fi.renderPass = rp_, fi.attachmentCount = static_cast<std::uint32_t>(at.size()), fi.pAttachments = at.data(), fi.width = w, fi.height = h, fi.layers = 1;
+        VkFramebuffer fb;
+        vk_check(vkCreateFramebuffer(dev_, &fi, nullptr, &fb), "vkCreateFramebuffer(flat)");
+        eyes_[0].fbs.push_back(fb);
+        std::fprintf(stderr, "[skyo-flat] render target %ux%u for a %ux%u window (SKYO_FLAT_SCALE %.2f), MSAA %ux\n", w, h, win_w, win_h, fset_.scale, unsigned(samples_));
+    }
+
+    // PNR's picture: a host-visible buffer and a device image of its size (recreated when the size changes; the GPU is idle then because the frame fence has been waited)
+    void flat_pnr_upload(const flat::Mailbox::View &v) {
+        const VkDeviceSize bytes = static_cast<VkDeviceSize>(v.w) * v.h * 4;
+        if (bytes > pnr_buf_cap_) {
+            vkDeviceWaitIdle(dev_);
+            if (pnr_buf_) vkDestroyBuffer(dev_, pnr_buf_, nullptr), vkFreeMemory(dev_, pnr_buf_mem_, nullptr);
+            pnr_buf_cap_ = std::max<VkDeviceSize>(bytes, 4ull << 20);
+            make_buffer(pnr_buf_cap_, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, pnr_buf_, pnr_buf_mem_, reinterpret_cast<void **>(&pnr_ptr_));
+        }
+        if (v.w != pnr_w_ || v.h != pnr_h_ || !pnr_img_) {
+            vkDeviceWaitIdle(dev_);
+            if (pnr_img_) vkDestroyImage(dev_, pnr_img_, nullptr), vkFreeMemory(dev_, pnr_mem_, nullptr);
+            VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+            ii.imageType = VK_IMAGE_TYPE_2D, ii.format = VK_FORMAT_R8G8B8A8_SRGB, ii.extent = {v.w, v.h, 1}, ii.mipLevels = 1, ii.arrayLayers = 1, ii.samples = VK_SAMPLE_COUNT_1_BIT;
+            ii.tiling = VK_IMAGE_TILING_OPTIMAL, ii.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+            vk_check(vkCreateImage(dev_, &ii, nullptr, &pnr_img_), "vkCreateImage(pnr)");
+            VkMemoryRequirements rq;
+            vkGetImageMemoryRequirements(dev_, pnr_img_, &rq);
+            VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+            ai.allocationSize = rq.size, ai.memoryTypeIndex = mem_type(rq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            vk_check(vkAllocateMemory(dev_, &ai, nullptr, &pnr_mem_), "vkAllocateMemory(pnr)");
+            vkBindImageMemory(dev_, pnr_img_, pnr_mem_, 0);
+            pnr_w_ = v.w, pnr_h_ = v.h, pnr_layout_ready_ = false;
+            std::fprintf(stderr, "[skyo-flat] PNR picture size %ux%u\n", v.w, v.h);
+        }
+        std::memcpy(pnr_ptr_, v.px, bytes);
+        VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        b.oldLayout = pnr_layout_ready_ ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED, b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        b.srcAccessMask = pnr_layout_ready_ ? VK_ACCESS_TRANSFER_READ_BIT : 0, b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.image = pnr_img_, b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+        VkBufferImageCopy rg{};
+        rg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, rg.imageExtent = {v.w, v.h, 1};
+        vkCmdCopyBufferToImage(cmd_, pnr_buf_, pnr_img_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &rg);
+        b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, b.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+        pnr_layout_ready_ = true;
+    }
+
+    void flat_barrier(VkImage image, VkImageLayout from, VkImageLayout to, VkAccessFlags sa, VkAccessFlags da, VkPipelineStageFlags ss, VkPipelineStageFlags ds) {
+        VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        b.oldLayout = from, b.newLayout = to, b.srcAccessMask = sa, b.dstAccessMask = da;
+        b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.image = image, b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdPipelineBarrier(cmd_, ss, ds, 0, 0, nullptr, 0, nullptr, 1, &b);
+    }
+    void flat_blit(VkImage src, VkImageLayout sl, std::uint32_t sw, std::uint32_t sh, VkImage dst, VkImageLayout dl, const flat::Rect &r) {
+        VkImageBlit b{};
+        b.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, b.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        b.srcOffsets[1] = {static_cast<std::int32_t>(sw), static_cast<std::int32_t>(sh), 1};
+        b.dstOffsets[0] = {r.x, r.y, 0}, b.dstOffsets[1] = {r.x + r.w, r.y + r.h, 1};
+        vkCmdBlitImage(cmd_, src, sl, dst, dl, 1, &b, VK_FILTER_LINEAR);
+    }
+
+    // ------------------------------------------------------------------------------------------------ flat: the HUD
+    // Gauge tiles as screen-space rectangles (flat::place_tile): left group to the left edge of the safe width, right group to the right, centre items stay on the 4:3 box.
+    // A full-screen 2D layer in flight (mission results) is the whole panel in one 4:3 box. Inside the render pass, after the world.
+    void flat_quad_vp(float cx, float cy, float w, float h, float *m) const {   // unit quad (+-0.5, y up) -> a rectangle of the render target, centre and size in pixels, y down
+        const float W = static_cast<float>(eyes_[0].w), H = static_cast<float>(eyes_[0].h);
+        std::memset(m, 0, 16 * sizeof(float));
+        m[0] = 2.0f * w / W, m[12] = 2.0f * cx / W - 1.0f;
+        m[5] = -2.0f * h / H, m[13] = 2.0f * cy / H - 1.0f;
+        m[14] = 0.5f, m[15] = 1.0f;
+    }
+    void record_flat_hud() {
+        if (!panel_active()) return;
+        const float W = static_cast<float>(eyes_[0].w), H = static_cast<float>(eyes_[0].h);
+        const VkDeviceSize zero = 0;
+        vkCmdBindVertexBuffers(cmd_, 0, 1, &ov_vb_, &zero);
+        vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_for(1u << 5 | 1u << 10));
+        vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, 1, &panel_set_, 0, nullptr);
+        vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 1, 1, &smp_sets_[7], 0, nullptr);   // linear, clamp
+        PushConstants pc{};
+        pc.q[0] = srgb_ ? 1.0f : 0.0f, pc.q[3] = 1.0f;
+        if (!sphere_layout_ || fullscreen_now() || !tiles_valid_) {   // one panel in the 4:3 box (also the panel layout without tiles)
+            if (sphere_layout_ && !fullscreen_now()) return;           // tiles not drawn yet: nothing rather than the wrong picture
+            const flat::Rect r = flat::fit_rect(static_cast<int>(W), static_cast<int>(H), 4.0 / 3.0);
+            const double sc = fset_.hud_scale;
+            const float w = static_cast<float>(r.w * sc), h = static_cast<float>(r.h * sc);
+            flat_quad_vp(W * 0.5f, H * 0.5f, w, h, pc.vp);
+            vkCmdPushConstants(cmd_, layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
+            vkCmdDraw(cmd_, 6, 1, 3, 0);
+            return;
+        }
+        for (std::size_t i = 0; i < gauges_.size() && i < static_cast<std::size_t>(kMaxGauges); ++i) {
+            if (!gauges_[i].on) continue;
+            if (i < tile_set_.size()) vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, 1, &tile_set_[i], 0, nullptr);
+            Gauge gm = gauges_[i];
+            if (!std::strcmp(gm.name, "popup")) {   // shown only while the field has pop-up prims; the tile is their bounding box
+                if (!popup_now()) continue;
+                gm.x0 = std::max(0.0f, mesh_->popup_rect[0] - 2.0f), gm.y0 = std::max(0.0f, mesh_->popup_rect[1] - 2.0f), gm.x1 = std::min(960.0f, mesh_->popup_rect[2] + 2.0f), gm.y1 = std::min(672.0f, mesh_->popup_rect[3] + 2.0f);
+                Vertex *ov = reinterpret_cast<Vertex *>(ov_ptr_);
+                const float u0 = gm.x0 / 960.0f, u1 = gm.x1 / 960.0f, v0 = gm.y0 / 672.0f, v1 = gm.y1 / 672.0f;
+                const float uv[6][2] = {{u0, v0}, {u1, v0}, {u0, v1}, {u1, v0}, {u1, v1}, {u0, v1}};
+                for (int k = 0; k < 6; ++k) ov[9 + 6 * i + k].u = uv[k][0], ov[9 + 6 * i + k].v = uv[k][1];
+            }
+            const flat::TilePlace t = flat::place_tile(gm.x0, gm.y0, gm.x1, gm.y1, gm.ml, gm.mt, gm.mr, gm.mb, static_cast<int>(W), static_cast<int>(H), fset_.hud_scale, fset_.hud_safe);
+            flat_quad_vp(static_cast<float>(t.cx), static_cast<float>(t.cy), static_cast<float>(t.w), static_cast<float>(t.h), pc.vp);
+            vkCmdPushConstants(cmd_, layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
+            vkCmdDraw(cmd_, 6, 1, 9 + 6 * static_cast<std::uint32_t>(i), 0);
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------------ flat: test output
+    void flat_make_readback(VkDeviceSize bytes) {   // test output only: a host-visible copy target for the whole presented picture, and the 64 x 36 thumbnail
+        if (bytes > flat_rb_cap_) {
+            if (flat_rb_) vkDestroyBuffer(dev_, flat_rb_, nullptr), vkFreeMemory(dev_, flat_rb_mem_, nullptr);
+            flat_rb_cap_ = bytes;
+            make_buffer(bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, flat_rb_, flat_rb_mem_, reinterpret_cast<void **>(&flat_rb_ptr_));
+        }
+        if (!thumb_buf_) {
+            make_buffer(64 * 36 * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, thumb_buf_, thumb_buf_mem_, reinterpret_cast<void **>(&thumb_ptr_));
+            make_image(64, 36, VK_FORMAT_R8G8B8A8_SRGB, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT, thumb_img_, thumb_mem_, thumb_view_);
+        }
+    }
+    VkDeviceSize flat_rb_cap_ = 0;
+    VkImageView thumb_view_ = VK_NULL_HANDLE;
+
+    void flat_write_ppm(const std::vector<std::uint8_t> &bgra, std::uint32_t w, std::uint32_t h, const char *what, const FlatMeta &m) {
+        char name[600];
+        std::snprintf(name, sizeof name, "%s/%s_p%06llu_%s_f%llu_t%u.ppm", fset_.dump_dir, what, static_cast<unsigned long long>(m.present), m.src ? "ours" : "pnr", static_cast<unsigned long long>(m.field), m.tag);
+        if (std::FILE *f = std::fopen(name, "wb")) {
+            std::fprintf(f, "P6\n%u %u\n255\n", w, h);
+            std::vector<std::uint8_t> row(static_cast<std::size_t>(w) * 3);
+            const bool bgr = sc_fmt_ == VK_FORMAT_B8G8R8A8_SRGB;
+            for (std::uint32_t y = 0; y < h; ++y) {
+                const std::uint8_t *s = bgra.data() + static_cast<std::size_t>(y) * w * 4;
+                for (std::uint32_t x = 0; x < w; ++x) row[x * 3] = s[x * 4 + (bgr ? 2 : 0)], row[x * 3 + 1] = s[x * 4 + 1], row[x * 3 + 2] = s[x * 4 + (bgr ? 0 : 2)];
+                std::fwrite(row.data(), 1, row.size(), f);
+            }
+            std::fclose(f);
+        }
+    }
+
+    // after the frame fence: read what the last present copied out (thumbnail every frame; the full picture when asked), log it, and handle the hand-over pictures
+    void flat_collect() {
+        if (!flat_thumb_pending_ && !flat_dump_pending_) return;
+        const FlatMeta m = flat_meta_;
+        double r = 0, g2 = 0, b = 0;
+        if (flat_thumb_pending_) {
+            const bool bgr = false;   // the thumbnail is R8G8B8A8
+            (void)bgr;
+            for (int i = 0; i < 64 * 36; ++i) r += thumb_ptr_[i * 4], g2 += thumb_ptr_[i * 4 + 1], b += thumb_ptr_[i * 4 + 2];
+            r /= 64 * 36, g2 /= 64 * 36, b /= 64 * 36;
+            if (flat_trace_) {
+                std::fprintf(flat_trace_, "%llu %.3f %d %llu %u %d %llu %.1f %.1f %.1f\n", static_cast<unsigned long long>(m.present), ms_between(start_time_, Clock::now()), m.src, static_cast<unsigned long long>(m.field), m.tag,
+                             g_flat.skip_want.load() ? 1 : 0, static_cast<unsigned long long>(g_flat.asked_field.load()), r, g2, b);
+            }
+            flat_thumb_pending_ = false;
+        }
+        if (flat_dump_pending_ && fset_.dump_dir) {
+            const std::size_t bytes = static_cast<std::size_t>(flat_ring_w_) * flat_ring_h_ * 4;
+            std::vector<std::uint8_t> cur(flat_rb_ptr_, flat_rb_ptr_ + bytes);
+            const bool change = flat_ring_on_ && flat_src_prev_ >= 0 && flat_src_prev_ != m.src;
+            if (change) {   // the three pictures before the hand-over, then the next three after it
+                const int seq = ++flat_dump_seq_;
+                for (int k = 0; k < flat_ring_n_ && k < 3; ++k) {
+                    const int idx = (flat_ring_n_ - 1 - k + 3 * 1000) % 3;
+                    char what[32];
+                    std::snprintf(what, sizeof what, "hand%02d_before%d", seq, k + 1);
+                    flat_write_ppm(flat_ring_[idx], flat_ring_w_, flat_ring_h_, what, flat_ring_meta_[idx]);
+                }
+                flat_post_left_ = 3;
+                flat_dump_seq_ = seq;
+            }
+            if (flat_post_left_ > 0) {
+                char what[32];
+                std::snprintf(what, sizeof what, "hand%02d_after%d", flat_dump_seq_, 4 - flat_post_left_);
+                flat_write_ppm(cur, flat_ring_w_, flat_ring_h_, what, m);
+                --flat_post_left_;
+            }
+            if (flat_want_full_) {
+                flat_write_ppm(cur, flat_ring_w_, flat_ring_h_, "pic", m);
+                flat_want_full_ = false;
+            }
+            const int slot = flat_ring_n_ % 3;
+            flat_ring_[slot].swap(cur);
+            flat_ring_meta_[slot] = m;
+            ++flat_ring_n_;
+            flat_dump_pending_ = false;
+        }
+        flat_src_prev_ = m.src;
+    }
+
+    // ------------------------------------------------------------------------------------------------ flat: pacing
+    void flat_sleep_until(Clock::time_point t) {
+        for (;;) {
+            const double left = ms_between(Clock::now(), t);
+            if (left <= 0.0 || g.stop.load()) return;
+            if (left > 2.0) {
+                if (!flat_timer_) flat_timer_ = CreateWaitableTimerExW(nullptr, nullptr, 0x2 /*CREATE_WAITABLE_TIMER_HIGH_RESOLUTION*/, TIMER_ALL_ACCESS);
+                if (flat_timer_) {
+                    LARGE_INTEGER due;
+                    due.QuadPart = -static_cast<LONGLONG>((left - 1.5) * 10000.0);
+                    SetWaitableTimer(flat_timer_, &due, 0, nullptr, nullptr, FALSE);
+                    WaitForSingleObject(flat_timer_, 50);
+                } else {
+                    Sleep(1);
+                }
+            } else {
+                std::this_thread::yield();
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------------ flat: the loop
+    void flat_pump_mesh_for_gate() {   // newest builder mesh -> the gate (also the ones feed() will not take)
+        std::shared_ptr<const Mesh> m;
+        {
+            std::lock_guard<std::mutex> l(g.m);
+            m = g.latest;
+        }
+        if (m && m->field != flat_last_gate_field_) {
+            flat_last_gate_field_ = m->field;
+            gate_->mesh(m->field, m->flight_known, m->flight);
+        }
+    }
+
+    void loop_flat() {
+        gate_ = std::make_shared<flat::Gate>(fset_.enter_n, fset_.leave_n, fset_.warm, fset_.margin);
+        if (const char *t = env("SKYO_FLAT_TRACE")) {
+            flat_trace_ = std::fopen(t, "w");
+            if (flat_trace_) std::fprintf(flat_trace_, "# present ms src(0=pnr,1=ours) mesh_field pnr_tag skip_want gs_field mean_r mean_g mean_b (64x36 thumbnail of the presented picture)\n");
+        }
+        if ((fset_.dump_dir || flat_trace_) && sc_ext_.width) flat_make_readback(static_cast<VkDeviceSize>(sc_ext_.width) * sc_ext_.height * 4);
+        if (fset_.dump_fields) {
+            const char *q = fset_.dump_fields;
+            while (*q) {
+                char *end = nullptr;
+                const unsigned long long v = std::strtoull(q, &end, 10);
+                if (end == q) break;
+                flat_dump_fields_.push_back(v);
+                q = end;
+                while (*q == ',' || *q == ' ') ++q;
+            }
+        }
+        // the original camera everywhere: the game's own culling is widened to the window's aspect (published each frame from the window size and the newest mesh's focal length)
+        if (!std::getenv("SKYO_VR_GAMEFOV_MARGIN_DEG")) { char b[32]; std::snprintf(b, sizeof b, "%.3f", fset_.cull_margin_deg); _putenv_s("SKYO_VR_GAMEFOV_MARGIN_DEG", b); }
+        g.steer_ready = 1;
+        std::fprintf(stderr, "[skyo-flat] loop start: FOV x%.2f, scale %.2f, MSAA %ux, HUD scale %.2f safe %.3f (x window height), gate enter %d leave %d warm %d margin %d, vsync %d limit %.0f\n", fset_.fov, fset_.scale, unsigned(samples_), fset_.hud_scale, fset_.hud_safe,
+                     fset_.enter_n, fset_.leave_n, fset_.warm, fset_.margin, fset_.vsync ? 1 : 0, fset_.limit_hz);
+        flat_stat_t_ = Clock::now();
+        flat_next_ = Clock::now();
+        std::uint64_t last_fovlog = 0;
+        while (!g.stop.load()) {
+            const auto t_loop = Clock::now();
+            if (!fset_.vsync && fset_.limit_hz > 1.0) {
+                flat_next_ += std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(1.0 / fset_.limit_hz));
+                if (flat_next_ < t_loop - std::chrono::milliseconds(100)) flat_next_ = t_loop;   // we fell far behind: do not burst
+                flat_sleep_until(flat_next_);
+            }
+            // the swapchain follows the window (minimised = nothing to do; a resize makes a new one; the picture of the last frame stays on the screen meanwhile)
+            if (!sc_ || sc_dirty_) {
+                if (!create_swapchain()) { std::this_thread::sleep_for(std::chrono::milliseconds(20)); continue; }
+            } else {
+                VkSurfaceCapabilitiesKHR caps{};
+                if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(gpu_, surf_, &caps) == VK_SUCCESS) {
+                    if (caps.currentExtent.width == 0 || caps.currentExtent.height == 0) { std::this_thread::sleep_for(std::chrono::milliseconds(20)); continue; }
+                    if (caps.currentExtent.width != 0xFFFFFFFFu && (caps.currentExtent.width != sc_ext_.width || caps.currentExtent.height != sc_ext_.height)) sc_dirty_ = true;
+                }
+                if (sc_dirty_) { vkDeviceWaitIdle(dev_); if (!create_swapchain()) { std::this_thread::sleep_for(std::chrono::milliseconds(20)); continue; } }
+            }
+            const std::uint32_t tw = static_cast<std::uint32_t>(std::lround(sc_ext_.width * fset_.scale)), th = static_cast<std::uint32_t>(std::lround(sc_ext_.height * fset_.scale));
+            if (eyes_[0].images.empty() || ((tw + 1) & ~1u) != eyes_[0].w || ((th + 1) & ~1u) != eyes_[0].h) create_flat_targets(sc_ext_.width, sc_ext_.height);
+
+            // the previous frame must be finished (one frame in flight) before its semaphore and buffers are used again
+            const auto t_f0 = Clock::now();
+            vk_check(vkWaitForFences(dev_, 1, &fence_, VK_TRUE, UINT64_MAX), "vkWaitForFences");
+            flat_fence_ms_.add(ms_between(t_f0, Clock::now()));
+            flat_collect();
+            std::uint32_t idx = 0;
+            const auto t_a0 = Clock::now();
+            {
+                const VkResult ar = vkAcquireNextImageKHR(dev_, sc_, 250ull * 1000 * 1000, acq_sem_, VK_NULL_HANDLE, &idx);
+                if (ar == VK_ERROR_OUT_OF_DATE_KHR) { sc_dirty_ = true; continue; }
+                if (ar == VK_TIMEOUT || ar == VK_NOT_READY) continue;
+                if (ar == VK_ERROR_SURFACE_LOST_KHR) {
+                    vkDeviceWaitIdle(dev_);
+                    for (VkSemaphore s : sc_done_) vkDestroySemaphore(dev_, s, nullptr);
+                    sc_done_.clear();
+                    if (acq_sem_) vkDestroySemaphore(dev_, acq_sem_, nullptr), acq_sem_ = VK_NULL_HANDLE;
+                    if (sc_) vkDestroySwapchainKHR(dev_, sc_, nullptr), sc_ = VK_NULL_HANDLE;
+                    vkDestroySurfaceKHR(inst_, surf_, nullptr), surf_ = VK_NULL_HANDLE;
+                    std::fprintf(stderr, "[skyo-flat] the window surface was lost: making a new one\n");
+                    create_surface(g_flat.hwnd.load());
+                    sc_dirty_ = true;
+                    continue;
+                }
+                if (ar != VK_SUCCESS && ar != VK_SUBOPTIMAL_KHR) fail("vkAcquireNextImageKHR failed: VkResult " + std::to_string(int(ar)));
+                if (ar == VK_SUBOPTIMAL_KHR) sc_dirty_ = true;   // drawn this frame, the next one makes a new swapchain
+            }
+            flat_acq_ms_.add(ms_between(t_a0, Clock::now()));
+            begin_cmd();   // (waits the fence again: signalled already) resets it and starts the command buffer
+            bool changed = false;
+            flat_pump_mesh_for_gate();
+            feed(changed);
+            stale_ = !mesh_;
+            if (mesh_ && changed && mesh_->field != flat_last_mesh_field_) ++flat_new_mesh_, flat_last_mesh_field_ = mesh_->field;
+            // PNR's newest picture
+            {
+                flat::Mailbox::View v;
+                if (g_flat.pic.take(pnr_seq_, v)) {
+                    pnr_seq_ = v.seq, pnr_tag_ = v.tag, pnr_have_ = true;
+                    flat_pnr_upload(v);
+                    g_flat.pic.release();
+                    ++flat_new_pnr_;
+                }
+            }
+            const bool ours_ready = mesh_ && mesh_->hud && mesh_->flight && mesh_->flight_known && !mesh_->verts.empty() && todo_.empty();
+            const flat::Gate::Out go = gate_->step(ours_ready, g_flat.asked_field.load(), pnr_have_, pnr_tag_, g_flat.hist);
+            g_flat.skip_want.store(go.skip_want, std::memory_order_release);
+            if (fset_.gate_log && (go.entered || go.left_start || go.left_done)) {
+                std::fprintf(stderr, "[skyo-flat] hand-over %s: present %llu, mesh field %llu, GS field %llu, PNR picture tag %u, skip3d %d, missing-texture draws so far %llu\n",
+                             go.entered ? "PNR -> OURS (flight)" : go.left_start ? "leaving flight: skip released, our last picture held" : "OURS -> PNR (a complete PNR picture arrived)", static_cast<unsigned long long>(flat_presents_),
+                             static_cast<unsigned long long>(mesh_ ? mesh_->field : 0), static_cast<unsigned long long>(g_flat.asked_field.load()), pnr_tag_, go.skip_want ? 1 : 0, static_cast<unsigned long long>(missing_tex_draws_));
+            }
+            const bool ours = go.show == flat::Gate::kOurs && mesh_;
+
+            // ---- the picture
+            const flat::Rect full{0, 0, static_cast<int>(sc_ext_.width), static_cast<int>(sc_ext_.height)};
+            if (ours) {
+                if (hud_.on && mesh_->hud && (flat_panel_field_ != mesh_->field || !panel_ready_)) {
+                    record_panel(false);
+                    flat_panel_field_ = mesh_->field;
+                }
+                cockpit_frame_begin();
+                const double aspect = static_cast<double>(sc_ext_.width) / static_cast<double>(sc_ext_.height);
+                const double tv = flat::view_half_tan_v(mesh_->fy, fset_.fov), thh = tv * aspect;
+                XrFovf fov{-static_cast<float>(std::atan(thh)), static_cast<float>(std::atan(thh)), static_cast<float>(std::atan(tv)), -static_cast<float>(std::atan(tv))};
+                std::array<Mat4, 2> proj, view, sky;
+                proj[0] = projection(fov, 0.05f, host_far_plane());
+                view[0] = anchor4(), sky[0] = view[0];
+                proj[1] = proj[0], view[1] = view[0], sky[1] = sky[0];
+                if (std::fabs(static_cast<float>(std::atan(thh) * 57.29578)) > 0.0f) publish_game_fov(static_cast<float>(std::atan(thh) * 57.29578), static_cast<float>(std::atan(tv) * 57.29578));
+                if (last_fovlog == 0) {
+                    last_fovlog = 1;
+                    std::fprintf(stderr, "[skyo-flat] camera: vertical half angle %.2f deg (focal fy %.1f, FOV x%.2f), horizontal half angle %.2f deg for the %ux%u window\n", std::atan(tv) * 57.29578, static_cast<double>(mesh_->fy), fset_.fov,
+                                 std::atan(thh) * 57.29578, sc_ext_.width, sc_ext_.height);
+                }
+                if (mesh_) age_fields_.add(static_cast<double>(g.newest_field.load() - mesh_->field));
+                record_eyes({0, 0}, proj, view, sky, false);
+                flat_barrier(eyes_[0].images[0], VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+                flat_barrier(sc_img_[idx], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+                flat_blit(eyes_[0].images[0], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, eyes_[0].w, eyes_[0].h, sc_img_[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, full);
+                ++flat_ours_;
+            } else {
+                flat_barrier(sc_img_[idx], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+                VkClearColorValue black{};
+                const VkImageSubresourceRange rng{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                vkCmdClearColorImage(cmd_, sc_img_[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &rng);
+                if (pnr_have_ && pnr_layout_ready_) {
+                    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+                    mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, mb.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                    vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+                    flat_blit(pnr_img_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, pnr_w_, pnr_h_, sc_img_[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, flat::fit_rect(full.w, full.h, 4.0 / 3.0));
+                }
+                ++flat_pnr_;
+            }
+            // ---- test output: a thumbnail of what is presented, a full copy when a dump is wanted
+            const std::uint64_t present_no = flat_presents_;
+            flat_meta_ = FlatMeta{present_no, mesh_ ? mesh_->field : 0, ours ? 1 : 0, pnr_tag_};
+            if (flat_rb_ptr_) {
+                const bool ring_on = flat_ring_on_;
+                bool full_copy = false;
+                if (fset_.dump_dir && mesh_ && ours) {
+                    while (flat_next_dump_field_ < flat_dump_fields_.size() && mesh_->field >= flat_dump_fields_[flat_next_dump_field_]) ++flat_next_dump_field_, flat_want_full_ = true;
+                }
+                if (fset_.dump_dir && fset_.dump_every > 0 && present_no % static_cast<std::uint64_t>(fset_.dump_every) == 0) flat_want_full_ = true;
+                full_copy = fset_.dump_dir && (ring_on || flat_want_full_);
+                flat_barrier(sc_img_[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+                if (full_copy) {
+                    VkBufferImageCopy rg{};
+                    rg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, rg.imageExtent = {sc_ext_.width, sc_ext_.height, 1};
+                    vkCmdCopyImageToBuffer(cmd_, sc_img_[idx], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, flat_rb_, 1, &rg);
+                    flat_ring_w_ = sc_ext_.width, flat_ring_h_ = sc_ext_.height;
+                    flat_dump_pending_ = true;
+                }
+                {   // 64 x 36 thumbnail: blit (filtered) into a small image, then copy it out
+                    flat_barrier(thumb_img_, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+                    VkImageBlit b{};
+                    b.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, b.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                    b.srcOffsets[1] = {static_cast<std::int32_t>(sc_ext_.width), static_cast<std::int32_t>(sc_ext_.height), 1}, b.dstOffsets[1] = {64, 36, 1};
+                    vkCmdBlitImage(cmd_, sc_img_[idx], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, thumb_img_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b, VK_FILTER_LINEAR);
+                    flat_barrier(thumb_img_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+                    VkBufferImageCopy rg{};
+                    rg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, rg.imageExtent = {64, 36, 1};
+                    vkCmdCopyImageToBuffer(cmd_, thumb_img_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, thumb_buf_, 1, &rg);
+                    flat_thumb_pending_ = true;
+                }
+                flat_barrier(sc_img_[idx], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_ACCESS_TRANSFER_READ_BIT, 0, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+            } else {
+                flat_barrier(sc_img_[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_ACCESS_TRANSFER_WRITE_BIT, 0, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+            }
+            // ---- submit and present
+            vk_check(vkEndCommandBuffer(cmd_), "vkEndCommandBuffer");
+            const VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+            VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+            si.waitSemaphoreCount = 1, si.pWaitSemaphores = &acq_sem_, si.pWaitDstStageMask = &wait_stage, si.commandBufferCount = 1, si.pCommandBuffers = &cmd_, si.signalSemaphoreCount = 1, si.pSignalSemaphores = &sc_done_[idx];
+            vk_check(vkQueueSubmit(queue_, 1, &si, fence_), "vkQueueSubmit");
+            VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+            pi.waitSemaphoreCount = 1, pi.pWaitSemaphores = &sc_done_[idx], pi.swapchainCount = 1, pi.pSwapchains = &sc_, pi.pImageIndices = &idx;
+            const auto t_p0 = Clock::now();
+            const VkResult pr = vkQueuePresentKHR(queue_, &pi);
+            flat_pres_ms_.add(ms_between(t_p0, Clock::now()));
+            if (pr == VK_ERROR_OUT_OF_DATE_KHR || pr == VK_SUBOPTIMAL_KHR) sc_dirty_ = true;
+            else if (pr == VK_ERROR_DEVICE_LOST) fail("the Vulkan device was lost");
+            else if (pr != VK_SUCCESS && pr != VK_ERROR_SURFACE_LOST_KHR) fail("vkQueuePresentKHR failed: VkResult " + std::to_string(int(pr)));
+            const auto t_after = Clock::now();
+            if (flat_last_present_ != Clock::time_point{}) flat_dt_.add(ms_between(flat_last_present_, t_after));
+            flat_last_present_ = t_after;
+            flat_cpu_ms_.add(ms_between(t_loop, t_after));
+            ++flat_presents_, ++frames_, ++frames_total_;
+            note_mesh_used(0.0);
+            flat_stats();
+        }
+        vkDeviceWaitIdle(dev_);
+        if (flat_trace_) std::fclose(flat_trace_), flat_trace_ = nullptr;
+    }
+
+    void flat_stats() {
+        const auto now = Clock::now();
+        if (ms_between(flat_stat_t_, now) < 5000.0) return;
+        const double s = ms_between(flat_stat_t_, now) / 1000.0;
+        flat_stat_t_ = now;
+        std::fprintf(stderr, "[skyo-flat] pacing: %.1f presents/s, interval ms mean %.2f p50 %.2f p99 %.2f max %.2f, loop cpu ms mean %.2f max %.2f (fence wait mean %.2f, acquire mean %.2f, present mean %.2f) | shown: ours %llu pnr %llu | new meshes %.1f/s, new PNR pictures %.1f/s | skip3d fields %llu, drawn fields %llu | window %ux%u, target %ux%u%s\n",
+                     static_cast<double>(flat_dt_.v.size()) / s, flat_dt_.mean(), flat_dt_.pct(0.5), flat_dt_.pct(0.99), flat_dt_.max(), flat_cpu_ms_.mean(), flat_cpu_ms_.max(), flat_fence_ms_.mean(), flat_acq_ms_.mean(), flat_pres_ms_.mean(), static_cast<unsigned long long>(flat_ours_), static_cast<unsigned long long>(flat_pnr_),
+                     static_cast<double>(flat_new_mesh_) / s, static_cast<double>(flat_new_pnr_) / s, static_cast<unsigned long long>(g_flat.skip_fields.load()), static_cast<unsigned long long>(g_flat.draw_fields.load()), sc_ext_.width, sc_ext_.height,
+                     eyes_[0].w, eyes_[0].h, fset_.validate ? (flat_dbg_errors_ ? " | VALIDATION MESSAGES SEEN" : " | validation clean") : "");
+        flat_dt_.clear(), flat_cpu_ms_.clear(), flat_fence_ms_.clear(), flat_acq_ms_.clear(), flat_pres_ms_.clear();
+        flat_ours_ = flat_pnr_ = flat_new_mesh_ = flat_new_pnr_ = 0;
+    }
+
+    void flat_teardown() {
+        if (!dev_) return;
+        vkDeviceWaitIdle(dev_);
+        for (VkSemaphore s : sc_done_) vkDestroySemaphore(dev_, s, nullptr);
+        sc_done_.clear();
+        if (acq_sem_) vkDestroySemaphore(dev_, acq_sem_, nullptr), acq_sem_ = VK_NULL_HANDLE;
+        if (sc_) vkDestroySwapchainKHR(dev_, sc_, nullptr), sc_ = VK_NULL_HANDLE;
+        if (surf_) vkDestroySurfaceKHR(inst_, surf_, nullptr), surf_ = VK_NULL_HANDLE;
+        std::fprintf(stderr, "[skyo-flat] shutdown: swapchain and surface destroyed, %llu presents, validation messages %llu\n", static_cast<unsigned long long>(flat_presents_), static_cast<unsigned long long>(flat_dbg_errors_));
+    }

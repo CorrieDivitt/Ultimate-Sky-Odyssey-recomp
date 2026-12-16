@@ -36,6 +36,24 @@ const DefEnv kDefaults[] = {
     // 2026-12-15: HOTAS input (Thrustmaster T.Flight Hotas X, hotas.ini in the game dir) on by default; SKYO_HOTAS=0 = off (read by the PNR host code at window start, after this constructor)
     {"SKYO_HOTAS", "1"},
 };
+// SKYO_FLAT=1 (docs\FLAT_MODE.md): the flat-screen build starts from the same table, then these entries replace the VR-only ones, so the game is seen through the ORIGINAL camera:
+// no seat offsets, no pull-back, no hidden pilot or shown plane, no right-stick camera move, no live world size, no view lock, world scale 1 (metres per game unit), the game's own near plane.
+// Far land, far objects, far distance, fog and the rest stay as in VR. A variable that is set in the environment still wins.
+const DefEnv kFlatDefaults[] = {
+    {"SKYO_VR_SHOW_PLANE", "0"}, {"SKYO_VR_HIDE_PILOT", "0"}, {"SKYO_VR_SEAT_TABLE", "0"}, {"SKYO_VR_SEAT_Z", "0"}, {"SKYO_VR_SEAT_Y", "0"}, {"SKYO_VR_GAME_NEAR", "0"}, {"SKYO_VR_PULLBACK", "0"},
+    {"SKYO_VR_STICK_CAM", "0"}, {"SKYO_VR_SCALE_LIVE", "0"}, {"SKYO_VR_SCALE", "1"},
+};
+const DefEnv kFlatExtra[] = {   // settings that are not in kDefaults and are switched off in the flat build
+    {"SKYO_VR_VIEW_LOCK", "0"}, {"SKYO_VR_DASH", "0"}, {"SKYO_VR_VSTICK", "0"}, {"SKYO_VR_HIDE_PARTS", "0"}, {"SKYO_VR_COCKPIT", "0"},
+};
+bool flat_env_on() {
+    const char *v = std::getenv("SKYO_FLAT");
+    return v && *v && !(v[0] == '0' && !v[1]);
+}
+const char *flat_value(const char *name) {
+    for (const DefEnv &d : kFlatDefaults) if (!std::strcmp(d.name, name)) return d.value;
+    return nullptr;
+}
 void put_env(const char *n, const char *v) {
 #ifdef _WIN32
     _putenv_s(n, v);
@@ -60,7 +78,11 @@ __attribute__((constructor(101))) void apply_default_env() {
     const char *vr = std::getenv("SKYO_VR");
     if (vr && vr[0] == '0' && vr[1] == 0) return;   // the flat game: untouched
     std::string line = "[skyo-vr] effective settings (built-in main-build defaults = run 40; an env var overrides, SKYO_VR_DEFAULTS=0 = no defaults; (default) or (env) per setting):";
-    for (const DefEnv &d : kDefaults) {
+    const bool flat = flat_env_on();
+    if (flat) line = "[skyo-flat] effective settings (built-in main-build defaults with the flat-build replacements; an env var overrides; (default) or (env) per setting):";
+    for (const DefEnv &d0 : kDefaults) {
+        DefEnv d = d0;
+        if (flat) if (const char *fv = flat_value(d.name)) d.value = fv;
         const char *cur = std::getenv(d.name);
         bool set = cur && *cur;
         // SKYO_VR_SEAT_Z / _Y are trims on top of the per-aircraft seat table: default 0 while the table is on; the old single seat (1.4 / -0.35) only with SKYO_VR_SEAT_TABLE=0
@@ -69,6 +91,16 @@ __attribute__((constructor(101))) void apply_default_env() {
         if (!set && table_on && (!std::strcmp(d.name, "SKYO_VR_SEAT_Z") || !std::strcmp(d.name, "SKYO_VR_SEAT_Y"))) { line += std::string(" ") + d.name + "=0(trim, table on)"; continue; }
         if (!set) put_env(d.name, d.value);
         line += std::string(" ") + d.name + "=" + (set ? cur : d.value) + (set ? "(env)" : "(default)");
+    }
+    if (flat) {
+        for (const DefEnv &d : kFlatExtra) {
+            const char *cur = std::getenv(d.name);
+            const bool set = cur && *cur;
+            if (!set) put_env(d.name, d.value);
+            line += std::string(" ") + d.name + "=" + (set ? cur : d.value) + (set ? "(env)" : "(default)");
+        }
+        std::fprintf(stderr, "%s\n", line.c_str());   // no OpenXR in the flat build: XR_RUNTIME_JSON is left alone
+        return;
     }
     std::string xr;
     if (steamvr_runtime_default(xr)) { put_env("XR_RUNTIME_JSON", xr.c_str()); line += " XR_RUNTIME_JSON=" + xr + "(default: SteamVR, this process only; SKYO_VR_STEAMVR=0 = system runtime)"; }
@@ -83,6 +115,7 @@ __attribute__((constructor(101))) void apply_default_env() {
 
 namespace skyovr {
 Shared g;
+FlatShared g_flat;
 
 // The world size (metres per game unit): SKYO_VR_SCALE at the start (default 1.25 since the all-views build, 1.0 = the game's metres, docs\WORLD_SCALE.md);
 // SKYO_VR_SCALE_LIVE (default on) lets the owner change it while L3 is held and the right stick is pushed up / down (skyo_vr_pad_filter, below).
@@ -1267,6 +1300,35 @@ extern "C" int64_t skyo_vr_eye_hook(int phase, uint8_t *ram, uint32_t record, Sk
 
 extern "C" int skyo_vr_in_flight() { return skyovr::g_fl_state; }   // SKYO_HOTAS
 
+// ---- SKYO_FLAT (docs\FLAT_MODE.md): the runtime's host code and GS thread talk to the flat renderer through these
+extern "C" int skyo_flat_enabled(void) { return skyovr::flat::Settings::get().on ? 1 : 0; }
+extern "C" void skyo_flat_window_size(int *w, int *h) {
+    const skyovr::flat::Settings &s = skyovr::flat::Settings::get();
+    if (w) *w = s.win_w;
+    if (h) *h = s.win_h;
+}
+extern "C" void skyo_flat_window_handle(void *hwnd, void *hinstance, int w, int h) {
+    skyovr::g_flat.win_w = w, skyovr::g_flat.win_h = h;
+    skyovr::g_flat.hinst = hinstance;
+    skyovr::g_flat.hwnd = hwnd;
+    std::fprintf(stderr, "[skyo-flat] window handle received: %p, %d x %d\n", hwnd, w, h);
+}
+extern "C" int skyo_flat_picture_in(const uint32_t *rgba, uint32_t w, uint32_t h, uint32_t tag) {
+    if (skyovr::g_started.load() && skyovr::g.state.load() == skyovr::kFailed) return 0;   // the flat renderer could not start (or died): the host shows PNR's picture itself
+    if (!rgba || !w || !h || w > 4096 || h > 4096) return 1;
+    skyovr::g_flat.pic.put(rgba, w, h, tag);
+    return 1;
+}
+extern "C" int skyo_flat_skip3d(uint64_t field) {
+    using namespace skyovr;
+    if (!flat::Settings::get().on) return 1;   // the VR build: as before (SKYO_VR_SKIP_GS3D alone decides)
+    const bool want = g_flat.skip_want.load(std::memory_order_acquire);
+    g_flat.hist.note(field, want);
+    g_flat.asked_field.store(field, std::memory_order_relaxed);
+    if (want) ++g_flat.skip_fields; else ++g_flat.draw_fields;
+    return want ? 1 : 0;
+}
+
 static int pad_filter_inner(uint16_t *buttons, uint8_t *axes, uint64_t frame) {   // the right stick / L3 / R3 part (before B24 this was skyo_vr_pad_filter)
     using namespace skyovr;
     if (!skyo_vr_enabled() || !buttons || !axes) return 0;
@@ -1800,6 +1862,7 @@ extern "C" void skyo_vr_vblank(uint64_t frame, uint8_t *ram) {
     if (fp) {
         if (test.kind == kTestFixed) a = test.a, b = test.b, on = true;
         else if (test.kind == kTestCalib) { if (frame & 1u) a = test.a, b = test.b; on = true; }
+        else if (flat::Settings::get().on) a = b = 0, on = true;   // SKYO_FLAT: one camera, no head: the steering angles stay 0 and only the widened clip words are written
         else if (g.steer_ready.load()) {
             HeadSample s;
             {

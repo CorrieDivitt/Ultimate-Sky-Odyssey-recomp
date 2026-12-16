@@ -1,0 +1,266 @@
+diff --git a/host/window.cpp b/host/window.cpp
+index a7678a6..fd35b71 100644
+--- a/host/window.cpp
++++ b/host/window.cpp
+@@ -1773,13 +1773,29 @@ void show_pixels(const std::uint32_t *rgba, std::uint32_t w, std::uint32_t h) {
+     SDL_RenderPresent(g_renderer);
+ }
+ 
++// SKYO_FLAT: PNR's finished picture (the asynchronous copy, a picture or two late) goes to the flat renderer, named by the emulation frame of its present
++void flat_picture(const std::uint32_t *rgba, std::uint32_t w, std::uint32_t h) {
++    if (ps2::skyo_flat_picture(rgba, w, h)) return;
++    // the flat renderer could not start (no Vulkan, a failed swapchain): show PNR's own picture through SDL, as the PS2_SDL_RENDERER run does
++    static bool tried = false;
++    if (!g_renderer && !tried) {
++        tried = true;
++        std::fprintf(stderr, "[skyo-flat] the flat renderer is not running: PNR's own picture (with its own 3D world) is shown through SDL instead\n");
++        create_renderer();
++    }
++    if (g_renderer) show_pixels(rgba, w, h);
++}
++
+ void present() {
+     if (g_gpu_present) {
+         ps2::present_frame();
+         return;
+     }
+     std::uint32_t w = 0, h = 0;
+-    if (ps2::display_frame(g_pixels, w, h)) show_pixels(g_pixels.data(), w, h);
++    if (ps2::display_frame(g_pixels, w, h)) {
++        if (ps2::skyo_flat_on()) flat_picture(g_pixels.data(), w, h);
++        else show_pixels(g_pixels.data(), w, h);
++    }
+ }
+ 
+ double audio_seconds() { return static_cast<double>(SDL_GetPerformanceCounter()) / static_cast<double>(SDL_GetPerformanceFrequency()); }
+@@ -2296,12 +2312,27 @@ bool open_window(bool fullscreen) {
+     // PS2_WINDOW_HIDDEN=1: the window is created hidden and is never shown or raised (helper test runs must not take the owner's focus)
+     const bool hidden = ps2::os::env("PS2_WINDOW_HIDDEN") == "1";
+     if (hidden) flags |= SDL_WINDOW_HIDDEN;
+-    g_window = SDL_CreateWindow(initial_title.c_str(), SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, ps2::g_options.widescreen ? 1280 : 960, 720, flags);
++    int start_w = ps2::g_options.widescreen ? 1280 : 960, start_h = 720;
++    if (ps2::skyo_flat_on()) ps2::skyo_flat_start_size(start_w, start_h);   // SKYO_FLAT: the flat build's window size (SKYO_FLAT_W / SKYO_FLAT_H, default 1600 x 900)
++    g_window = SDL_CreateWindow(initial_title.c_str(), SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, start_w, start_h, flags);
+     if (!g_window) {
+         std::fprintf(stderr, "SDL: %s\n", SDL_GetError());
+         return false;
+     }
+     if (hidden) std::fprintf(stderr, "[ps2] PS2_WINDOW_HIDDEN=1: window created hidden, never shown or focused\n");
++#ifdef _WIN32
++    if (ps2::skyo_flat_on()) {   // SKYO_FLAT: our own renderer presents to this window (a Vulkan swapchain on its HWND); the handle goes over before anything is drawn
++        SDL_SysWMinfo flat_info;
++        SDL_VERSION(&flat_info.version);
++        if (SDL_GetWindowWMInfo(g_window, &flat_info) && flat_info.subsystem == SDL_SYSWM_WINDOWS) {
++            int fw = 0, fh = 0;
++            SDL_GetWindowSizeInPixels(g_window, &fw, &fh);
++            ps2::skyo_flat_window(flat_info.info.win.window, flat_info.info.win.hinstance, fw, fh);
++        } else {
++            std::fprintf(stderr, "[skyo-flat] no Windows window handle from SDL: the flat renderer cannot present\n");
++        }
++    }
++#endif
+     if (!hidden) {
+     SDL_ShowWindow(g_window);
+     SDL_RaiseWindow(g_window);
+@@ -2483,9 +2514,10 @@ int run_window(const std::function<int()> &emulate) {
+ #else
+     ps2::init_graphics();
+ #endif
+-    g_gpu_present = attach_gpu();
+-    std::fprintf(stderr, "[window] %s\n", g_gpu_present ? "presenting through WebGPU" : "presenting through SDL");
+-    if (!g_gpu_present && !create_renderer()) return 1;
++    const bool flat = ps2::skyo_flat_on();   // SKYO_FLAT: our own renderer owns the window's swapchain; PNR gets no surface and no SDL renderer, only hands its finished picture over (docs\FLAT_MODE.md)
++    g_gpu_present = flat ? false : attach_gpu();
++    std::fprintf(stderr, "[window] %s\n", flat ? "SKYO_FLAT: PNR has no surface; its picture goes to the flat renderer by the asynchronous copy" : g_gpu_present ? "presenting through WebGPU" : "presenting through SDL");
++    if (!flat && !g_gpu_present && !create_renderer()) return 1;
+     const bool threads = !std::getenv("PS2_ONE_THREAD") && !std::getenv("PS2_TIME") && ps2::g_options.frames_dir.empty();
+     if (!threads) {
+         ps2::g_options.on_vblank = on_vblank;
+@@ -2539,7 +2571,7 @@ int run_window(const std::function<int()> &emulate) {
+         done.store(true);
+         ps2::wake_render_thread();
+     });
+-    const std::function<void(const std::uint32_t *, std::uint32_t, std::uint32_t)> copy = show_pixels, none;
++    const std::function<void(const std::uint32_t *, std::uint32_t, std::uint32_t)> copy = flat ? std::function<void(const std::uint32_t *, std::uint32_t, std::uint32_t)>(flat_picture) : std::function<void(const std::uint32_t *, std::uint32_t, std::uint32_t)>(show_pixels), none;
+     while (!done.load()) {
+         if (ps2::hitch::on()) {  // PS2_HITCH_LOG=<ms>: the window's own event handling
+             const auto p0 = WaitLog::Clock::now();
+diff --git a/runtime/include/ps2/system.hpp b/runtime/include/ps2/system.hpp
+index c76eb02..ff0cf0f 100644
+--- a/runtime/include/ps2/system.hpp
++++ b/runtime/include/ps2/system.hpp
+@@ -183,6 +183,12 @@ std::uint64_t frames_run();
+ // SKYO_HOTAS: read-only peek at guest RAM (aligned 32-bit word; a benign race with the emulation thread) and the VR bridge's flight state (1 flight, 0 not, -1 unknown)
+ std::uint32_t read_guest_u32(std::uint32_t addr);
+ int skyo_flight_state();
++// SKYO_FLAT (the flat-screen build, docs\FLAT_MODE.md): our own Vulkan renderer owns the window's swapchain and PNR hands over its finished picture. All of this does nothing in the VR build.
++bool skyo_flat_on();
++void skyo_flat_start_size(int &width, int &height);                                              // the window's size at start (SKYO_FLAT_W / SKYO_FLAT_H)
++void skyo_flat_window(void *hwnd, void *hinstance, int width, int height);                       // the SDL window's Win32 handle, once the window exists
++bool skyo_flat_picture(const std::uint32_t *rgba, std::uint32_t width, std::uint32_t height);   // the picture copy_frame delivered, named by picture_copy_tag(); false = the flat renderer failed, show it yourself
++std::uint32_t picture_copy_tag();                                                                 // the emulation frame (present number) of the picture copy_frame delivered last
+ std::uint64_t primitives_drawn();
+ // pad 0 is the first controller port, pad 1 the second, which starts unplugged
+ void set_pad_buttons(std::uint16_t pressed, int pad = 0);
+diff --git a/runtime/src/gs/gpu/gpu.cpp b/runtime/src/gs/gpu/gpu.cpp
+index c30798c..9ccec4b 100644
+--- a/runtime/src/gs/gpu/gpu.cpp
++++ b/runtime/src/gs/gpu/gpu.cpp
+@@ -6892,10 +6892,14 @@ struct Copy {
+     WGPUBuffer buffer = nullptr;
+     std::uint64_t size = 0, order = 0;
+     std::uint32_t width = 0, height = 0;
++    std::uint32_t tag = 0;   // SKYO_FLAT: the name set_copy_tag gave the picture
+     bool busy = false, ready = false;
+ };
+ Copy g_copies[3];
+ std::uint64_t g_copy_order = 0;
++std::uint32_t g_copy_tag_in = 0, g_copy_tag_out = 0;
++void set_copy_tag(std::uint32_t tag) { g_copy_tag_in = tag; }
++std::uint32_t copy_tag() { return g_copy_tag_out; }
+ 
+ bool display_async(const DisplaySource &src, std::vector<std::uint32_t> &rgba, std::uint32_t &width, std::uint32_t &height) {
+     post::drain();
+@@ -6917,6 +6921,7 @@ bool display_async(const DisplaySource &src, std::vector<std::uint32_t> &rgba, s
+             std::memcpy(rgba.data(), mapped, bytes);
+             width = newest->width;
+             height = newest->height;
++            g_copy_tag_out = newest->tag;
+         }
+         for (Copy &c : g_copies)
+             if (c.ready && c.order <= newest->order) {
+@@ -6946,6 +6951,7 @@ bool display_async(const DisplaySource &src, std::vector<std::uint32_t> &rgba, s
+         wgpuCommandBufferRelease(cmd);
+         wgpuCommandEncoderRelease(enc);
+         slot->busy = true;
++        slot->tag = g_copy_tag_in;
+         slot->order = ++g_copy_order;
+         slot->width = src.width * g_scale;
+         slot->height = src.height * g_scale;
+diff --git a/runtime/src/gs/gpu/gpu.hpp b/runtime/src/gs/gpu/gpu.hpp
+index 2830a05..17a39cb 100644
+--- a/runtime/src/gs/gpu/gpu.hpp
++++ b/runtime/src/gs/gpu/gpu.hpp
+@@ -50,7 +50,10 @@ void trip_read(std::uint32_t slot, std::uint32_t bytes, std::uint8_t *out);
+ void read_state(std::vector<std::uint32_t> &vram, std::uint32_t &scale, std::vector<std::uint32_t> &clut);
+ void write_state(const std::vector<std::uint32_t> &vram, std::uint32_t scale, const std::vector<std::uint32_t> &clut);
+ bool display(const DisplaySource &src, std::vector<std::uint32_t> &rgba, std::uint32_t &width, std::uint32_t &height);
+-bool display_async(const DisplaySource &src, std::vector<std::uint32_t> &rgba, std::uint32_t &width, std::uint32_t &height);
++bool display_async(const DisplaySource &src, std::vector<std::uint32_t> &rgba, std::uint32_t &width, std::uint32_t &height);
++// SKYO_FLAT (docs\FLAT_MODE.md): the caller names the picture (the emulation frame of the present) before display_async; copy_tag() is the name of the picture display_async handed over last
++void set_copy_tag(std::uint32_t tag);
++std::uint32_t copy_tag();
+ bool attach_surface(const SurfaceTarget &target);
+ void resize_surface(std::uint32_t width, std::uint32_t height);
+ bool has_surface();
+diff --git a/runtime/src/gs/gs.cpp b/runtime/src/gs/gs.cpp
+index 34a6f48..7833295 100644
+--- a/runtime/src/gs/gs.cpp
++++ b/runtime/src/gs/gs.cpp
+@@ -1300,6 +1300,7 @@ bool g_fast = false;        // SKYO_TAP_FAST (default 1 in skyo_vf via vr_bridge
+ bool g_prof = false;        // SKYO_TAP_PROF=1: exact per-prim clocks and a split line every SKYO_TAP_STATS fields
+ bool g_skip3d = false;      // SKYO_VR_SKIP_GS3D=1 (VR only): world 3D prims are recorded but not drawn by the GS emulation
+ bool g_skip_draw = false;   // set by prim() for the prim being kicked, read by kick()
++bool g_gate_skip = true;    // SKYO_FLAT: the flat build lets the renderer say, per field, whether the GS emulation may skip the world prims (src\vr, skyo_flat_skip3d); always true in the VR build
+ std::uint64_t g_hash_field = ~0ull;   // SKYO_TAP_HASH=<field>: log the record count + hash of 3 fields from here
+ struct Prof { double fb = 0, snap = 0, rec = 0, fld = 0, all = 0; std::uint64_t prims = 0, fields = 0, skipped = 0, p1tris = 0; } g_p;
+ std::uint32_t g_main_fbp[2] = {0x200, 0x200};   // SKYO_VR_SKIP_GS3D: the FRAME base most world prims were drawn to, the last two fields
+@@ -1712,6 +1713,9 @@ void vr_field_end(std::uint64_t field) {
+         g_cur = FieldStat{frame, 0, 0, 0, 0};
+         g_mem_prims.clear();
+         g_file_frame = frame;
++#ifdef SKYO_VR_BUILD
++        if (g_vr) g_gate_skip = skyo_flat_skip3d(frame) != 0;   // SKYO_FLAT: asked once per field, so the whole field is drawn or skipped
++#endif
+         g_seq = 0;
+         g_cache.clear();
+     }
+@@ -1758,7 +1762,7 @@ void vr_field_end(std::uint64_t field) {
+                 if (!sat && !flat) {
+                     const std::uint32_t fbp = static_cast<std::uint32_t>(c.frame) & 0x1FFu;
+                     ++g_fbp_cnt[fbp], ++g_p.p1tris;
+-                    if (fbp == g_main_fbp[0] || fbp == g_main_fbp[1]) g_skip_draw = true, ++g_p.skipped;
++                    if ((fbp == g_main_fbp[0] || fbp == g_main_fbp[1]) && g_gate_skip) g_skip_draw = true, ++g_p.skipped;
+                 }
+             }
+         }
+@@ -3019,6 +3023,10 @@ bool display(const DisplayRegs &r, std::vector<std::uint32_t> &rgba, std::uint32
+ 
+ bool copy_frame(std::vector<std::uint32_t> &rgba, std::uint32_t &width, std::uint32_t &height) { return copy_frame(display_regs(), rgba, width, height); }
+ 
++extern std::uint32_t g_present_frame;
++std::uint32_t g_copy_tag_out = 0;
++std::uint32_t copy_tag() { return g_copy_tag_out; }
++
+ bool copy_frame(const DisplayRegs &r, std::vector<std::uint32_t> &rgba, std::uint32_t &width, std::uint32_t &height) {
+     static std::vector<std::uint32_t> previous;
+     bool got = false;
+@@ -3032,10 +3040,15 @@ bool copy_frame(const DisplayRegs &r, std::vector<std::uint32_t> &rgba, std::uin
+         if (!w || !h || w > 2048 || h > 2048) return false;
+         const gpu::DisplaySource src{(static_cast<std::uint32_t>(fb) & 0x1FFu) * 32, static_cast<std::uint32_t>(fb >> 9) & 0x3Fu, static_cast<std::uint32_t>(fb >> 15) & 0x1Fu,
+                                      static_cast<std::uint32_t>(fb >> 32) & 0x7FFu, static_cast<std::uint32_t>(fb >> 43) & 0x7FFu, w, h, (r.smode2 & 3u) == 3u, display_overlay(r.pmode, r.smode2, r.dispfb[0], r.display[0], r.display[1])};
++        gpu::set_copy_tag(g_present_frame);
+         got = gpu::display_async(src, rgba, width, height);
++        if (got) g_copy_tag_out = gpu::copy_tag();
+     } else
+ #endif
++    {
+         got = display(r, rgba, width, height);
++        if (got) g_copy_tag_out = g_present_frame;
++    }
+     if (!got) return false;
+     if (previous.size() != rgba.size()) {
+         previous = rgba;
+diff --git a/runtime/src/gs/gs.hpp b/runtime/src/gs/gs.hpp
+index 13bc894..911e65f 100644
+--- a/runtime/src/gs/gs.hpp
++++ b/runtime/src/gs/gs.hpp
+@@ -132,6 +132,7 @@ bool present(const DisplayRegs &regs);
+ void start_thread();
+ void flush_and_wait();
+ void post_present();
++std::uint32_t copy_tag();  // SKYO_FLAT: the emulation frame of the picture copy_frame handed over last (it comes a picture or two after its present)
+ std::uint32_t present_frame();  // the emulation frame the picture that is being presented belongs to (drawing thread)
+ Rendered render_pending(const std::function<void(const DisplayRegs &)> &on_present, double budget_ms);
+ double gpu_busy_ms();
+diff --git a/runtime/src/system.cpp b/runtime/src/system.cpp
+index b505534..8826faa 100644
+--- a/runtime/src/system.cpp
++++ b/runtime/src/system.cpp
+@@ -1578,6 +1578,36 @@ int skyo_flight_state() {
+     return -1;
+ #endif
+ }
++bool skyo_flat_on() {
++#ifdef SKYO_VR_BUILD
++    return skyo_flat_enabled() != 0;
++#else
++    return false;
++#endif
++}
++void skyo_flat_start_size(int &width, int &height) {
++#ifdef SKYO_VR_BUILD
++    skyo_flat_window_size(&width, &height);
++#else
++    (void)width; (void)height;
++#endif
++}
++void skyo_flat_window(void *hwnd, void *hinstance, int width, int height) {
++#ifdef SKYO_VR_BUILD
++    skyo_flat_window_handle(hwnd, hinstance, width, height);
++#else
++    (void)hwnd; (void)hinstance; (void)width; (void)height;
++#endif
++}
++std::uint32_t picture_copy_tag() { return gs::copy_tag(); }
++bool skyo_flat_picture(const std::uint32_t *rgba, std::uint32_t width, std::uint32_t height) {
++#ifdef SKYO_VR_BUILD
++    return skyo_flat_picture_in(rgba, width, height, gs::copy_tag()) != 0;
++#else
++    (void)rgba; (void)width; (void)height;
++    return false;
++#endif
++}
+ bool skyo_skip_fast() { return g_skip_fast.load(std::memory_order_relaxed); }   // SKYO_SKIP_INTRO=2
+ std::uint64_t primitives_drawn() { return gs::primitives_drawn(); }
+ // The host's pad state waits in g_pad_in until the next frame (latch_pads); only the values that change mark a port as changed.
