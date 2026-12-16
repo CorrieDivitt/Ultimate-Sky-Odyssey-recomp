@@ -669,10 +669,16 @@
                 const double aspect = static_cast<double>(sc_ext_.width) / static_cast<double>(sc_ext_.height);
                 const double tv = flat::view_half_tan_v(mesh_->fy, fset_.fov), thh = tv * aspect;
                 XrFovf fov{-static_cast<float>(std::atan(thh)), static_cast<float>(std::atan(thh)), static_cast<float>(std::atan(tv)), -static_cast<float>(std::atan(tv))};
-                std::array<Mat4, 2> proj, view, sky;
+                std::array<Mat4, 2> proj, view, sky, view_own, view_sh, view_tr;
                 proj[0] = projection(fov, 0.05f, host_far_plane());
-                view[0] = anchor4(), sky[0] = view[0];
-                proj[1] = proj[0], view[1] = view[0], sky[1] = sky[0];
+                const Mat4 a4 = anchor4();
+                smooth_frame(static_cast<double>(now_ns()) + sm_dpred_ms_ * 1e6);   // SKYO_VR_SMOOTH (flat3): the world at the present's time; sm_active_ / sm_D_ / the own aircraft's and the shadow's matrices
+                view[0] = a4, sky[0] = view[0], view_own[0] = view_sh[0] = view_tr[0] = a4;
+                if (sm_active_) {
+                    view[0] = mul(sm_D_, a4), sky[0] = mul(sm_Drot_, a4);
+                    if (sm_own_pose_) view_own[0] = mul(sm_Down_, a4), view_sh[0] = mul(sm_Dsh_, a4), view_tr[0] = mul(sm_Dtr_, a4);
+                }
+                proj[1] = proj[0], view[1] = view[0], sky[1] = sky[0], view_own[1] = view_own[0], view_sh[1] = view_sh[0], view_tr[1] = view_tr[0];
                 {   // the game's own culling is widened by SKYO_FLAT_CULL_MARGIN beyond the view, but kept under the GS coordinate range (half angle <= ~77 deg): objects at the edge never pop
                     const float half_h = static_cast<float>(std::atan(thh) * 57.29578);
                     const float m = std::max(0.0f, std::min(static_cast<float>(fset_.cull_margin_deg), 76.0f - half_h));
@@ -685,8 +691,12 @@
                                  std::atan(thh) * 57.29578, sc_ext_.width, sc_ext_.height);
                 }
                 if (mesh_) age_fields_.add(static_cast<double>(g.newest_field.load() - mesh_->field));
+                if (std::FILE *tf = smooth::trace_file()) {   // SKYO_VR_SMOOTH_TRACE (test): this present's mesh and sample
+                    std::lock_guard<std::mutex> tl(smooth::trace_mutex());
+                    std::fprintf(tf, "F %llu %.3f %llu %.5f %d %d %u %.0f\n", static_cast<unsigned long long>(flat_presents_), static_cast<double>(now_ns()) / 1e6, static_cast<unsigned long long>(mesh_->field), sm_phi_, sm_active_ ? 1 : 0, sm_own_pose_ ? 1 : 0, mesh_->mode, sm_newest_);
+                }
                 const auto t_rec0 = Clock::now();
-                record_eyes({0, 0}, proj, view, sky, false);
+                record_eyes({0, 0}, proj, view, sky, false, sm_active_ ? &view_own : nullptr, sm_active_ ? &view_sh : nullptr, sm_active_ ? &view_tr : nullptr);
                 flat_rec_ms_.add(ms_between(t_rec0, Clock::now()));
                 flat_barrier(eyes_[0].images[0], VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
                              VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
@@ -785,6 +795,7 @@
                      static_cast<double>(flat_dt_.v.size()) / s, flat_dt_.mean(), flat_dt_.pct(0.5), flat_dt_.pct(0.99), flat_dt_.max(), flat_cpu_ms_.mean(), flat_cpu_ms_.max(), flat_fence_ms_.mean(), flat_acq_ms_.mean(), flat_pres_ms_.mean(), flat_feed_ms_.mean(), flat_feed_ms_.max(), flat_rec_ms_.mean(), flat_rec_ms_.max(), flat_sub_ms_.mean(), flat_coll_ms_.mean(), static_cast<unsigned long long>(flat_ours_), static_cast<unsigned long long>(flat_pnr_),
                      static_cast<double>(flat_new_mesh_) / s, static_cast<double>(flat_new_pnr_) / s, static_cast<unsigned long long>(g_flat.skip_fields.load()), static_cast<unsigned long long>(g_flat.draw_fields.load()), sc_ext_.width, sc_ext_.height,
                      eyes_[0].w, eyes_[0].h, fset_.validate ? (flat_dbg_errors_ ? " | VALIDATION MESSAGES SEEN" : " | validation clean") : "");
+        print_smooth_stats();   // SKYO_VR_SMOOTH: per-interval line (frames, corrected, snaps and why)
         flat_dt_.clear(), flat_cpu_ms_.clear(), flat_fence_ms_.clear(), flat_acq_ms_.clear(), flat_pres_ms_.clear(), flat_feed_ms_.clear(), flat_rec_ms_.clear(), flat_sub_ms_.clear(), flat_coll_ms_.clear();
         flat_ours_ = flat_pnr_ = flat_new_mesh_ = flat_new_pnr_ = 0;
     }

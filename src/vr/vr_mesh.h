@@ -89,7 +89,7 @@ static_assert(sizeof(DrawKey) == 32, "DrawKey must have no hidden padding");
 struct Draw {
     DrawKey key;
     std::uint32_t first = 0, count = 0;   // vertices
-    std::uint8_t own = 0;                 // SKYO_VR_SMOOTH (docs\SMOOTH_MOTION.md): 1 = the prims of this draw were classified as the own aircraft / cockpit: they get no smoothing correction D (0 when the classifier is off)
+    std::uint8_t own = 0;                 // SKYO_VR_SMOOTH (docs\SMOOTH_MOTION.md): 1 = the prims of this draw were classified as the own aircraft / cockpit: they get no smoothing correction D (0 when the classifier is off); SKYO_VR_SMOOTH_OUTSIDE: 2 = attached to the aircraft (glass, disc, flame, lights), 3 = its shadow, 4 = a wing-tip trail
     std::uint16_t sc[4] = {0, 0, 640, 224};   // HUD2 (SKYO_VR_HUD_CLIP): the GS SCISSOR of the panel prims of this draw, field px x0 y0 x1 y1 (x1 / y1 exclusive); the whole field when the switch is off
     std::uint8_t owner = 255;             // B22: HUD panel draws in a flight field: the gauge tile (index in the sphere gauge list) whose element this prim belongs to; 255 = none / not assigned
 };
@@ -112,6 +112,7 @@ struct MeshStats {
     std::uint32_t mission_prims = 0, checkpoint_prims = 0, other_prims = 0, trick_prims = 0;   // HUD2: prims given to the mission / checkpoint / other tiles, and gathered as one trick-letter group
     std::uint32_t banner_prims = 0;  // B16: level-start banner prims kept apart from the gauges
     std::uint32_t own_prims = 0;     // SKYO_VR_SMOOTH: prims classified as the own aircraft (kept out of the correction D)
+    std::uint32_t attached_prims = 0, shadow_prims = 0, trail_prims = 0;   // SKYO_VR_SMOOTH_OUTSIDE: see-through prims within 12 m of the aircraft: follow its pose (class 2) / its horizontal move (shadow, class 3)
     std::uint32_t flare_prims = 0;   // B15: lens-flare prims drawn in the eyes (not on the panel)
 };
 

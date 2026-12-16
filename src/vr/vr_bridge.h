@@ -63,6 +63,10 @@ typedef struct SkyoVrCamera {
     float lock_R[9];
     // SKYO_VR_SMOOTH (docs\SMOOTH_MOTION.md): 1 = far_eye is an OLDER record's eye (this field's record was missing; SKYO_VR_FAROBJ reuse): the smoothing must not interpolate across it. Filled by skyo_vr_fill_steer.
     uint32_t far_reused;
+    // SKYO_VR_SMOOTH_OUTSIDE (docs\SMOOTH_OUTSIDE.md): the own aircraft's pose at the same vblank as the camera words (cam_frame): position 0x457240 / 248 / 250 (s64 / 32768 = game metres, Y down) and attitude 0x4572C0 (rows side, down, nose, 4 floats each, world axes). Filled by skyo_vr_fill_steer.
+    uint32_t own_valid;
+    double own_pos[3];
+    float own_att[9];
 } SkyoVrCamera;
 
 // B10 Dash v1 (docs\COCKPIT_DESIGN.md): the live flight values read from the guest RAM at the newest vblank (read only; never written). valid = 0 until the first read.

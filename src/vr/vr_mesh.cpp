@@ -864,6 +864,10 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
         }
     }
     const bool own_on = smooth_own_wanted() && smooth::own_enabled();
+    // SKYO_VR_SMOOTH_OUTSIDE: in an outside view with the aircraft's pose known, see-through prims close to the aircraft get class 2 (follow its pose) or 3 (shadow: its horizontal move)
+    const bool outside_cls = own_on && smooth::outside_on() && cam && cam->own_valid && cam->far_valid && cam->valid && cam->mode_valid && cam->mode != 2 && cam->mode <= 3;
+    double ow_rel[3] = {0, 0, 0};
+    if (outside_cls) for (int i = 0; i < 3; ++i) ow_rel[i] = cam->own_pos[i] - cam->far_eye[i];
     std::uint64_t own_h = 1469598103934665603ull;   // SKYO_VR_OWN_LOG: a hash of which prims (by their number among the drawn ones) were tagged own
     const bool sea2_drop = sea2_requested() && g_sea2_active.load() && out.far_valid;   // docs\NEW_SEA.md: the game's sea prims are dropped (our own sea is drawn instead)
     out.sea2_dropped_on = sea2_drop;
@@ -1136,8 +1140,37 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
             if (c == 1 || c % 20000 == 0) std::fprintf(stderr, "[skyo-rain] SKYO_VR_RAIN: %llu line prims drawn as ribbons so far; field %llu, last: w %.1f / %.1f m, length %.2f m, width %.4f m\n", static_cast<unsigned long long>(c), static_cast<unsigned long long>(out.field), pw[0], pw[1], std::sqrt(dx * dx + dy * dy + dz * dz) / scale, 2.0f * hw / scale);
         }
 
-        const std::uint8_t own = (!sky && own_on && smooth::own_prim(rec)) ? 1 : 0;   // SKYO_VR_SMOOTH: the own aircraft's prims (tagged by the runtime) are kept out of the correction D
+        std::uint8_t own = (!sky && own_on && smooth::own_prim(rec)) ? 1 : 0;   // SKYO_VR_SMOOTH: the own aircraft's prims (tagged by the runtime) are kept out of the correction D
         out.st.own_prims += own;
+        if (!own && !sky && outside_cls && k.blend != 0) {   // SKYO_VR_SMOOTH_OUTSIDE (docs\SMOOTH_OUTSIDE.md): the sorted effect list carries no own tag, so a see-through prim is told apart by where it is and what it is
+            double off[3][3], yl = 1e30, yh = -1e30, dmax = 0;
+            for (int i = 0; i < 3; ++i) {
+                const double c3[3] = {px[i], py[i], pw[i]};
+                for (int j = 0; j < 3; ++j) off[i][j] = out.far_m[j * 3 + 0] * c3[0] + out.far_m[j * 3 + 1] * c3[1] + out.far_m[j * 3 + 2] * c3[2];
+                const double dx = off[i][0] - ow_rel[0], dy = off[i][1] - ow_rel[1], dz = off[i][2] - ow_rel[2];
+                dmax = std::max(dmax, std::sqrt(dx * dx + dy * dy + dz * dz));
+                yl = std::min(yl, off[i][1] - ow_rel[1]), yh = std::max(yh, off[i][1] - ow_rel[1]);
+            }
+            const bool trail = (tex0 & 0x3FFF) == 0x2EEF && (alpha & 0xFF) == 0x48;   // the wing-tip trail ribbons: TBP 0x2EEF with ALPHA 0x48 (fingerprint of docs\CHASE_SMOOTH.md, run-36 windows)
+            if (trail ? dmax < 40.0 : dmax < 12.0) {
+                bool flat_below = false;
+                if (!trail) {   // lying on the ground under the aircraft (its shadow): the triangle's normal is vertical and the whole triangle is below the aircraft; small camera-facing sprites and the propeller disc are not
+                    const double e1[3] = {off[1][0] - off[0][0], off[1][1] - off[0][1], off[1][2] - off[0][2]}, e2[3] = {off[2][0] - off[0][0], off[2][1] - off[0][1], off[2][2] - off[0][2]};
+                    const double nx = e1[1] * e2[2] - e1[2] * e2[1], ny = e1[2] * e2[0] - e1[0] * e2[2], nz = e1[0] * e2[1] - e1[1] * e2[0], nl = std::sqrt(nx * nx + ny * ny + nz * nz);
+                    flat_below = nl > 1e-9 && std::fabs(ny) / nl > 0.9 && yl > 0.3 && (alpha & 0xFF) == 0x44;   // ALPHA 0x44 = the shadow's plain alpha blend (additive effects, 0x48, are not shadows)
+                }
+                own = trail ? 4 : flat_below ? 3 : 2;
+                ++(trail ? out.st.trail_prims : flat_below ? out.st.shadow_prims : out.st.attached_prims);
+                static const std::uint64_t cd = [] { const char *e = std::getenv("SKYO_VR_SMOOTH_CLASSDUMP"); return e && *e ? std::strtoull(e, nullptr, 10) : 0ull; }();   // test: one line per class 2 / 3 prim of the first mesh at or after this field
+                static std::uint64_t cd_field = 0;
+                if (cd && out.field >= cd && (cd_field == 0 || cd_field == out.field)) {
+                    cd_field = out.field;
+                    std::fprintf(stderr, "[skyo-classdump] field %llu rec %u class %d tbp %x tex %016llx prim %llx alpha %llx abe %d tme %d dist %.1f %.1f %.1f m, dy %.2f..%.2f\n", static_cast<unsigned long long>(out.field), r, own, static_cast<unsigned>(tex0 & 0x3FFF), static_cast<unsigned long long>(tex),
+                                 static_cast<unsigned long long>(attr), static_cast<unsigned long long>(alpha), int((attr >> 6) & 1), int(tme), std::sqrt((off[0][0] - ow_rel[0]) * (off[0][0] - ow_rel[0]) + (off[0][1] - ow_rel[1]) * (off[0][1] - ow_rel[1]) + (off[0][2] - ow_rel[2]) * (off[0][2] - ow_rel[2])),
+                                 std::sqrt((off[1][0] - ow_rel[0]) * (off[1][0] - ow_rel[0]) + (off[1][1] - ow_rel[1]) * (off[1][1] - ow_rel[1]) + (off[1][2] - ow_rel[2]) * (off[1][2] - ow_rel[2])), std::sqrt((off[2][0] - ow_rel[0]) * (off[2][0] - ow_rel[0]) + (off[2][1] - ow_rel[1]) * (off[2][1] - ow_rel[1]) + (off[2][2] - ow_rel[2]) * (off[2][2] - ow_rel[2])), yl, yh);
+                }
+            }
+        }
         own_h = (own_h ^ (own ? static_cast<std::uint64_t>(out.st.prims + 1) : 0ull)) * 1099511628211ull;
         std::vector<Draw> &list = sky ? out.sky : (is_wash && wash_full()) ? out.wash_game : out.world;   // B16: the game's wash lattice apart (the renderer draws it itself over the whole plane, or as the fallback)
         if (list.empty() || !(list.back().key == k) || list.back().own != own || list.back().first + list.back().count != out.verts.size()) {
