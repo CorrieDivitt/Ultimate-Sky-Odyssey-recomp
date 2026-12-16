@@ -16,6 +16,8 @@
 #include "vr_dash.h"
 #include "vr_dash_default_planes.h"
 #include "vr_internal.h"
+#include "vr_sea.h"
+#include "vr_sea_spv.h"
 #include "vr_shaders_spv.h"
 #include "vr_smooth.h"
 
@@ -174,6 +176,7 @@ public:
         create_farland();
         create_farobj();
         create_sea();
+        create_sea2();
         if (far_ready_) pipeline_for(1u | 8u | 16u | 32u | (1u << 12)), pipeline_for(8u | 16u | 32u | (1u << 12));
         for (std::uint32_t blend = 0; blend <= 4; ++blend)
             for (std::uint32_t dt = 0; dt < 2; ++dt)
@@ -1282,7 +1285,7 @@ private:
                     if (FILE *f = std::fopen(nm, "wb")) { std::fprintf(f, "P5\n%u %u\n255\n", t.w, t.h); for (std::uint32_t p2 : t.px) { const unsigned char c = static_cast<unsigned char>(p2 >> 24); std::fwrite(&c, 1, 1, f); } std::fclose(f); }
                 }
             }
-            if (farsea_requested() && !t.px.empty()) {   // mean colour (for the far sea plane)
+            if ((farsea_requested() || sea2_capable()) && !t.px.empty()) {   // mean colour (for the far sea plane / the new sea's deep colour)
                 double a[3] = {0, 0, 0};
                 for (std::uint32_t p : t.px) a[0] += p & 255, a[1] += (p >> 8) & 255, a[2] += (p >> 16) & 255;
                 const double n = static_cast<double>(t.px.size());
@@ -1356,6 +1359,7 @@ private:
         poll_layout();
         sphere_state_log();
         dash_frame();
+        sea2_frame_begin();
         if (far_qp_) { vkCmdResetQueryPool(cmd_, far_qp_, 0, 6); vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, far_qp_, 4); far_ts_pending_ = true; }
         const float clear_rgb = static_cast<float>(env_num("SKYO_VR_CLEAR", 0.03));
         for (int e = 0; e < 2; ++e) {
@@ -1380,6 +1384,7 @@ private:
                 wash_replaced_ = false, wash_late_n_ = 0;   // B16: set again by the far sea below
                 if (far_ready_ && !sm_only_own_) {   // far land under the game's own world (depth tested against it), then back to the mesh buffer
                     if (far_qp_) vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, far_qp_, 2 * e);
+                    sea2_eye_ = e;
                     record_farland(proj[e], view[e]);
                     if (far_qp_) vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, far_qp_, 2 * e + 1);
                     vkCmdBindVertexBuffers(cmd_, 0, 1, &vb_, &zero);
@@ -1457,6 +1462,7 @@ private:
             }
             far_ts_pending_ = false;
         }
+        sea2_poll();
         vkResetCommandBuffer(cmd_, 0);
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         vk_check(vkBeginCommandBuffer(cmd_, &bi), "vkBeginCommandBuffer");
@@ -1488,7 +1494,7 @@ private:
     static_assert(sizeof(FarVertex) == 28, "far vertex");
     struct FarLod { std::uint32_t nidx = 0, first = 0; std::int32_t voff = 0; };
     struct FarGroup { std::uint32_t tex, wrap, first, count; std::uint8_t tint[4]; };
-    struct FarChunk { int x = 0, z = 0; float ymin = 0, ymax = 0; std::uint64_t alb_off = 0; FarLod lod[3]; std::uint32_t grp0 = 0, ngrp = 0; };
+    struct FarChunk { int x = 0, z = 0; float ymin = 0, ymax = 0; std::uint64_t alb_off = 0; FarLod lod[3]; std::uint32_t grp0 = 0, ngrp = 0; std::uint64_t vo0 = 0, io0 = 0; std::uint32_t nv0 = 0, ni0 = 0; /* L0 file offsets / counts: the sea bed map (vr_sea.inc) */ };
     struct FarTex { std::uint16_t w = 0, h = 0; std::uint64_t off = 0; GpuTex gpu; bool queued = false; };
     static constexpr std::uint32_t kFarNoTex = 0xFFFFFFFFu;
     std::vector<FarChunk> far_chunks_;
@@ -1696,6 +1702,7 @@ private:
                 const std::uint32_t nv = rd32(e + 20 + 24 * l), ni = rd32(e + 24 + 24 * l);
                 const std::uint64_t vo = rd64(e + 28 + 24 * l), io = rd64(e + 36 + 24 * l);
                 FarLod &Lo = c.lod[l];
+                if (l == 0) c.vo0 = vo, c.io0 = io, c.nv0 = nv, c.ni0 = ni;
                 Lo.nidx = ni, Lo.first = icur, Lo.voff = vcur;
                 blob(vo, static_cast<std::uint64_t>(nv) * sizeof(FarVertex), static_cast<std::uint64_t>(vcur) * sizeof(FarVertex), true);
                 blob(io, 4ull * ni, 4ull * icur, false);
@@ -2319,6 +2326,7 @@ private:
     bool sea_tex_logged_ = false, sea_cap_logged_ = false;
     std::uint64_t sea_last_logged_ = 0, sea_last_field_ = ~0ull;
     std::uint32_t sea_fit_n_ = 0, sea_rej_ = 0;
+#include "vr_sea.inc"   // the new sea (SKYO_VR_SEA=1, docs\NEW_SEA.md)
     void create_sea() {
         sea_on_ = farsea_requested() && far_ready_;
         if (!sea_on_) { std::fprintf(stderr, "[skyo-far] FARSEA off (SKYO_VR_FARSEA=0 or no far land)\n"); return; }
@@ -2675,7 +2683,8 @@ private:
         vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 1, 1, &smp_sets_[4], 0, nullptr);
         PushConstants pc{};
         pc.q[0] = srgb_ ? 1.0f : 0.0f, pc.q[1] = 1.0f;
-        if (sea_on_ && !overlay) { record_sea(ms, proj, view, pc); vkCmdBindVertexBuffers(cmd_, 0, 1, &far_vb_, &zero); }   // record_sea binds sea_vb_: put the far vertex buffer back (FAR_INVISIBLE.md)
+        if (sea2_on_ && ms.sea2_dropped_on && !overlay) { record_sea2(ms, proj, view); vkCmdBindVertexBuffers(cmd_, 0, 1, &far_vb_, &zero); }   // docs\NEW_SEA.md: the new sea replaces the far sea and the wash layers (only for a mesh that was built without the game's sea prims: the live sea switch, docs\NEXT_BUILD.md)
+        else if (sea_on_ && !overlay) { record_sea(ms, proj, view, pc); vkCmdBindVertexBuffers(cmd_, 0, 1, &far_vb_, &zero); }   // record_sea binds sea_vb_: put the far vertex buffer back (FAR_INVISIBLE.md)
         // the far land's own pipeline layout (sets 0 / 1 as the world's, set 2 = the lights)
         const std::uint32_t pk_alpha = 1u | 8u | 16u | 32u | (1u << 12), pk_opaque = 8u | 16u | 32u | (1u << 12);
         const std::uint32_t dmask = ~0u;
@@ -4370,6 +4379,7 @@ private:
         const smooth::Config cfg = sm_cfg_;
         std::shared_ptr<const Mesh> keep = mesh_;
         smooth::Result res;
+        sea2_force_t_ = static_cast<double>(A) / 59.94;   // the new sea: both passes use the wave time of field A, so that the test shows only the geometry
         for (int pass = 0; pass < 2; ++pass) {
             mesh_ = pass == 0 ? ma : mb;
             stale_ = false;
@@ -4405,6 +4415,7 @@ private:
             sm_pic_[pass].assign(readback_ptr_, readback_ptr_ + n);
             write_ppm(A, pass == 0 ? "smooth_A" : "smooth_B_toA");
         }
+        sea2_force_t_ = -1.0;
         {   // the own aircraft alone: A as drawn; B with the classifier (no D: as it is drawn when smoothing); B as if it were NOT separated (D applied)
             std::vector<std::uint8_t> own_pic[3];
             sm_only_own_ = true;

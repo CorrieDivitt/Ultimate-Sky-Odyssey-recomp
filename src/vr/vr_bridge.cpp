@@ -6,6 +6,8 @@
 #include "vr_cockpit.h"
 #include "vr_viewlock.h"
 #include "vr_smooth.h"
+#include "vr_next.h"
+#include "vr_mesh.h"
 
 #include <algorithm>
 #include <cmath>
@@ -41,6 +43,8 @@ const DefEnv kDefaults[] = {
     // 2026-12-15: HOTAS input (Thrustmaster T.Flight Hotas X, hotas.ini in the game dir) on by default; SKYO_HOTAS=0 = off (read by the PNR host code at window start, after this constructor)
     {"SKYO_HOTAS", "1"},
 };
+// The skyo_next test build only (docs\NEXT_BUILD.md; compile-time flag SKYO_NEXT_BUILD from tools\build_skyo_vr.sh): the new picture work and the smooth motion are ON by default. Every other build: none of these is set (all 0).
+const DefEnv kNextDefaults[] = {{"SKYO_VR_SMOOTH", "1"}, {"SKYO_VR_FLAT_KEEP_3D", "1"}, {"SKYO_VR_GAMMA_BLEND", "1"}, {"SKYO_VR_RAIN", "1"}, {"SKYO_VR_SEA", "1"}};
 void put_env(const char *n, const char *v) {
 #ifdef _WIN32
     _putenv_s(n, v);
@@ -74,6 +78,12 @@ __attribute__((constructor(101))) void apply_default_env() {
         if (!set && table_on && (!std::strcmp(d.name, "SKYO_VR_SEAT_Z") || !std::strcmp(d.name, "SKYO_VR_SEAT_Y"))) { line += std::string(" ") + d.name + "=0(trim, table on)"; continue; }
         if (!set) put_env(d.name, d.value);
         line += std::string(" ") + d.name + "=" + (set ? cur : d.value) + (set ? "(env)" : "(default)");
+    }
+    if (SKYO_NEXT_BUILD_ON) for (const DefEnv &d : kNextDefaults) {
+        const char *cur = std::getenv(d.name);
+        const bool set = cur && *cur;
+        if (!set) put_env(d.name, d.value);
+        line += std::string(" ") + d.name + "=" + (set ? cur : d.value) + (set ? "(env)" : "(default next)");
     }
     std::string xr;
     if (steamvr_runtime_default(xr)) { put_env("XR_RUNTIME_JSON", xr.c_str()); line += " XR_RUNTIME_JSON=" + xr + "(default: SteamVR, this process only; SKYO_VR_STEAMVR=0 = system runtime)"; }
@@ -1460,6 +1470,62 @@ int smooth_pad(std::uint16_t *buttons, std::uint64_t frame) {
     if (vk) { const bool k = (GetAsyncKeyState(vk) & 0x8000) != 0; if (k && !k_last) smooth_cycle("the key F6", frame); k_last = k; }
     return swallowed;
 }
+// The new picture work, live (docs\NEXT_BUILD.md): key Home or the gamepad chord L3 + D-pad DOWN (in flight) = birds + rain + new sea all on / all off; key End = the new sea alone.
+// The blending space (SKYO_VR_GAMMA_BLEND) is chosen with the swapchain at start and cannot be switched live: it stays as it was started (every log line says so). The keys exist only when
+// some of the switches is on, in the skyo_next build, or with SKYO_VR_PIC_KEYS=1; SKYO_VR_PIC_KEYS=0 removes them. SKYO_VR_PIC_KEY / SKYO_VR_SEA_KEY = virtual-key code (0 = none).
+void pic_log(const std::string &how, std::uint64_t field) {
+    PicState &p = pic();
+    std::fprintf(stderr, "[skyo-pic] %s at field %llu: birds %s, rain %s, new sea %s | blending in gamma space: %s, fixed at start (it cannot be switched live)\n", how.c_str(), static_cast<unsigned long long>(field),
+                 p.keep.load() ? "ON" : "off", p.rain.load() ? "ON" : "off", p.sea.load() ? "ON" : "off", p.gamma ? "ON" : "off");
+}
+void pic_all(const char *how, std::uint64_t field) {
+    PicState &p = pic();
+    const bool sea_ok = g_sea2_active.load();
+    const bool on = !(p.keep.load() || p.rain.load() || (sea_ok && p.sea.load()));
+    p.keep = on, p.rain = on;
+    if (sea_ok) p.sea = on;
+    else if (on) std::fprintf(stderr, "[skyo-pic] the new sea has no resources in this run (no far land?): only birds and rain switch\n");
+    pic_log(std::string(how) + (on ? ": NEW PICTURE ON" : ": NEW PICTURE OFF (the old look)"), field);
+}
+void pic_sea(const char *how, std::uint64_t field) {
+    PicState &p = pic();
+    if (!g_sea2_active.load()) { std::fprintf(stderr, "[skyo-pic] %s at field %llu: the new sea has no resources in this run: ignored\n", how, static_cast<unsigned long long>(field)); return; }
+    p.sea = !p.sea.load();
+    pic_log(std::string(how) + (p.sea.load() ? ": NEW SEA ON" : ": NEW SEA OFF (the game's own sea)"), field);
+}
+int pic_pad(std::uint16_t *buttons, std::uint64_t frame) {
+    if (!pic().avail) return 0;
+    static bool init = false, c_last = false, k_last = false, s_last = false;
+    static std::vector<std::pair<unsigned long long, char>> tests;   // SKYO_VR_PIC_TEST="frame:a,frame:s,...": scripted presses for replays (a = new picture as a whole, s = sea alone)
+    static int vk_all = 0x24, vk_sea = 0x23;   // Home, End
+    if (!init) {
+        init = true;
+        if (const char *k = std::getenv("SKYO_VR_PIC_KEY")) vk_all = std::atoi(k);
+        if (const char *k = std::getenv("SKYO_VR_SEA_KEY")) vk_sea = std::atoi(k);
+        std::fprintf(stderr, "[skyo-pic] live toggles: new picture (birds + rain + new sea) = key %s or gamepad L3 + D-pad DOWN in flight | new sea alone = key %s | SKYO_VR_PIC_KEYS=0 removes them\n",
+                     vk_all ? "Home (virtual-key code 36; SKYO_VR_PIC_KEY changes it)" : "none", vk_sea ? "End (virtual-key code 35; SKYO_VR_SEA_KEY changes it)" : "none");
+        pic_log("start state", frame);
+        if (const char *t = std::getenv("SKYO_VR_PIC_TEST"))
+            for (const char *q = t; *q;) {
+                char *end = nullptr;
+                const unsigned long long v = std::strtoull(q, &end, 10);
+                if (end == q || *end != ':') break;
+                if (end[1] == 'a' || end[1] == 's') tests.push_back({v, end[1]});
+                q = end + 2;
+                while (*q == ',' || *q == ' ') ++q;
+            }
+        if (!tests.empty()) std::fprintf(stderr, "[skyo-pic] SKYO_VR_PIC_TEST: %zu scripted presses\n", tests.size());
+    }
+    int swallowed = 0;
+    const bool chord = (*buttons & 2u) != 0 && (*buttons & 0x40u) != 0 && g_fl_state == 1;
+    if (chord && !c_last) pic_all("gamepad L3 + D-pad down", frame);
+    c_last = chord;
+    if (chord) { g_vl_combo = true; *buttons = static_cast<std::uint16_t>(*buttons & ~0x40u), swallowed = 1; }
+    if (vk_all) { const bool k = (GetAsyncKeyState(vk_all) & 0x8000) != 0; if (k && !k_last) pic_all("the key Home", frame); k_last = k; }
+    if (vk_sea) { const bool k = (GetAsyncKeyState(vk_sea) & 0x8000) != 0; if (k && !s_last) pic_sea("the key End", frame); s_last = k; }
+    for (const auto &t : tests) if (frame == t.first) { if (t.second == 'a') pic_all("the scripted test press", frame); else pic_sea("the scripted test press", frame); }
+    return swallowed;
+}
 }  // namespace
 }  // namespace skyovr
 
@@ -1468,6 +1534,7 @@ extern "C" int skyo_vr_pad_filter(uint16_t *buttons, uint8_t *axes, uint64_t fra
     if (!skyo_vr_enabled() || !buttons || !axes) return 0;
     int vl_sw = vl_pad(buttons, frame);   // B25: view lock presses (L3 + D-pad), first person only
     vl_sw |= smooth_pad(buttons, frame);   // SKYO_VR_SMOOTH: F6 / L3 + D-pad up
+    vl_sw |= pic_pad(buttons, frame);   // docs\NEXT_BUILD.md: Home / End / L3 + D-pad down
     if (!hp_on()) { const int r0 = pad_filter_inner(buttons, axes, frame); return r0 | vl_sw; }
     static bool l3_last = false, moved = false, key_last = false, init = false;
     static std::uint64_t l3_from = 0;

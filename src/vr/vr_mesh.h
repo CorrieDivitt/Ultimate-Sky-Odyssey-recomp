@@ -36,6 +36,19 @@ bool tile_owner();                                      // B22: SKYO_VR_TILE_OWN
 bool banner_tile();                                     // B16: SKYO_VR_BANNER_TILE (default 1; 0 = the banner stays among the gauge prims and bleeds into every tile it overlaps)
 bool farsea_wash();                                      // B14: SKYO_VR_FARSEA_WASH (default 1; 0 = the B13 state: the game's glitter wash only inside its own rectangle)
 bool farsea_tex();                                        // B13: SKYO_VR_FARSEA_TEX (default 1; 0 = the far sea stays one flat colour)
+// New sea (docs\NEW_SEA.md): SKYO_VR_SEA=1 draws our own world-fixed sea and drops the game's sea prims (its translucent layers TBP 0x3480, the black sheet under them, the glitter wash TBP 0x1A40). g_sea2_active is set by the renderer once the new sea can be drawn.
+bool sea2_requested();   // the LIVE switch (SKYO_VR_SEA at start, then the sea key / chord): the builder drops the game's sea prims while it is on
+bool sea2_capable();     // the new sea's resources are made at start: it was asked for, or live toggles are available (docs\NEXT_BUILD.md)
+extern std::atomic<bool> g_sea2_active;
+// The new picture work as live switches (docs\NEXT_BUILD.md). keep = SKYO_VR_FLAT_KEEP_3D (birds), rain = SKYO_VR_RAIN, sea = SKYO_VR_SEA; gamma = SKYO_VR_GAMMA_BLEND (0 / 1 / 2, fixed at start, cannot be switched live).
+struct PicState {
+    std::atomic<bool> keep{false}, rain{false}, sea{false};
+    bool keep0 = false, rain0 = false, sea0 = false, avail = false;   // start values; avail = the live keys exist (a switch is on, SKYO_VR_PIC_KEYS=1, or the skyo_next build)
+    int gamma = 0;
+    PicState() = default;
+    PicState(const PicState &o) : keep0(o.keep0), rain0(o.rain0), sea0(o.sea0), avail(o.avail), gamma(o.gamma) { keep = o.keep.load(), rain = o.rain.load(), sea = o.sea.load(); }
+};
+PicState &pic();
 extern std::atomic<std::uint32_t> g_sea_vc;                // their vertex colour r | g<<8 | b<<16 (PS2 scale, 0x80 = 1.0)
 bool fog_radial();                                  // SKYO_VR_FOG_RADIAL (default 1; 0 = fade by view depth w): edge fog uses sqrt(X^2+Y^2+w^2) from the head centre, per vertex
 float fog_far_m();                                   // SKYO_FAR if > 0 else 2000
@@ -134,6 +147,7 @@ struct Mesh {
     float pullback = 0;                  // SKYO_VR_PULLBACK: game metres the game camera of this field was moved back along its view axis (taken off the depth; 0 = off)
     // far land: this field's game eye (game metres), view 3x3 (row vectors, as cam->view) and ring words; far_scale = the world scale the vertices were built with
     bool far_valid = false;
+    bool sea2_dropped_on = false;   // docs\NEXT_BUILD.md: this mesh was built with the game's sea prims dropped, so the renderer draws the new sea for it (and not otherwise)
     double far_eye[3] = {};
     float far_m[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1}, far_scale = 1.0f;
     std::int32_t far_wanted[9] = {}, far_resident[9] = {};

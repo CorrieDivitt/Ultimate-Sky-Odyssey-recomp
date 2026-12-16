@@ -2,6 +2,7 @@
 //   x_gs = cx + fx*X/w, y_gs = cy + fy*Y/w (GS pixels, vertex words are 12.4), Q = 1/w for textured prims, Zgs = A/w + B (untextured prims:
 //   Q is stale, w comes from Z). View space is x right, y down, z forward; the mesh is turned into x right, y up, -z forward (OpenXR).
 #include "vr_mesh.h"
+#include "vr_next.h"
 #include "vr_smooth.h"
 #include "vr_steer.h"
 
@@ -34,6 +35,32 @@ bool farobj_diag() {
 }
 std::atomic<std::uint64_t> g_sea_hash{0};
 std::atomic<std::uint32_t> g_sea_vc{0x808080u};
+std::atomic<bool> g_sea2_active{false};
+// ---- The new picture work (docs\NEXT_BUILD.md): birds (SKYO_VR_FLAT_KEEP_3D), rain (SKYO_VR_RAIN), the new sea (SKYO_VR_SEA) and the blending space (SKYO_VR_GAMMA_BLEND, fixed at start).
+// The first three are atomics that a key / gamepad chord can flip in flight (vr_bridge.cpp); the builder reads them for every field. Everything is read once, here, at the first use.
+PicState &pic() {
+    static PicState st = [] {
+        PicState p;
+        auto one = [](const char *n) { const char *v = std::getenv(n); return v && v[0] == '1' && v[1] == 0; };
+        auto first1 = [](const char *n) { const char *v = std::getenv(n); return v && v[0] == '1'; };
+        p.keep0 = first1("SKYO_VR_FLAT_KEEP_3D");
+        p.rain0 = first1("SKYO_VR_RAIN");
+        p.sea0 = one("SKYO_VR_SEA");
+        { const char *g = std::getenv("SKYO_VR_GAMMA_BLEND"); p.gamma = g && (g[0] == '1' || g[0] == '2') ? g[0] - '0' : 0; }
+        const char *k = std::getenv("SKYO_VR_PIC_KEYS");
+        const bool keys_off = k && k[0] == '0' && !k[1];
+        p.avail = !keys_off && (SKYO_NEXT_BUILD_ON || p.keep0 || p.rain0 || p.sea0 || p.gamma || (k && k[0] == '1'));
+        p.keep.store(p.keep0), p.rain.store(p.rain0), p.sea.store(p.sea0);
+        std::fprintf(stderr, "[skyo-vr] FLAT_KEEP_3D %s\n", p.keep0 ? "ON" : "off");
+        std::fprintf(stderr, "[skyo-vr] RAIN %s\n", p.rain0 ? "ON (PATH1 line prims drawn as world ribbons; SKYO_VR_RAIN_WIDTH = width in PS2 pixels, default 1)" : "off");
+        std::fprintf(stderr, "[skyo-pic] new picture work at start: birds %s, rain %s, new sea %s, blending in gamma space %s (fixed at start: SKYO_VR_GAMMA_BLEND) | live toggles %s (SKYO_VR_PIC_KEYS=0 removes them)\n",
+                     p.keep0 ? "ON" : "off", p.rain0 ? "ON" : "off", p.sea0 ? "ON" : "off", p.gamma ? "ON" : "off", p.avail ? "AVAILABLE" : "not available (all switches off)");
+        return p;
+    }();
+    return st;
+}
+bool sea2_requested() { return pic().sea.load(std::memory_order_relaxed); }   // SKYO_VR_SEA = 0: the game's own sea, output unchanged; 1: the new sea (live: the sea key)
+bool sea2_capable() { return pic().sea0 || pic().avail; }                       // the new sea's resources are made at start (waves, bed map) when it is on or can be switched on
 std::atomic<std::uint64_t> g_sea_tex0{0};
 bool farsea_fix() {
     static const bool on = [] { const char *v = std::getenv("SKYO_VR_FARSEA_FIX"); return !(v && v[0] == '0' && v[1] == 0); }();
@@ -44,15 +71,9 @@ bool flatdiag() {   // B19 diagnostic: SKYO_VR_FLATDIAG=1 logs the distinct flat
     return on;
 }
 std::uint64_t rain_diag_field() { static const std::uint64_t f = [] { const char *e = std::getenv("SKYO_VR_RAIN_DIAG"); return e ? std::strtoull(e, nullptr, 10) : 0ull; }(); return f; }
-bool rain_on() {   // PF3 (SKYO_VR_RAIN, default 0): the game's rain is GS line prims (PATH1, untextured, alpha-blended, with real Z); drawn as thin camera-facing ribbons in the world
-    static const bool on = [] { const char *e = std::getenv("SKYO_VR_RAIN"); const bool b = e && e[0] == '1'; std::fprintf(stderr, "[skyo-vr] RAIN %s\n", b ? "ON (PATH1 line prims drawn as world ribbons; SKYO_VR_RAIN_WIDTH = width in PS2 pixels, default 1)" : "off"); return b; }();
-    return on;
-}
+bool rain_on() { return pic().rain.load(std::memory_order_relaxed); }   // PF3 (SKYO_VR_RAIN, default 0): the game's rain is GS line prims (PATH1, untextured, alpha-blended, with real Z); drawn as thin camera-facing ribbons in the world
 float rain_width() { static const float w = [] { const char *e = std::getenv("SKYO_VR_RAIN_WIDTH"); return e ? std::strtof(e, nullptr) : 1.0f; }(); return w; }
-bool flat_keep_3d() {   // PF1 (SKYO_VR_FLAT_KEEP_3D, default 0): also keep equal-Z/Q textured triangles whose Z fits their Q (birds, glows), and do not send near-equal-Q ones to the sky
-    static const bool on = [] { const char *e = std::getenv("SKYO_VR_FLAT_KEEP_3D"); const bool b = e && e[0] == '1'; std::fprintf(stderr, "[skyo-vr] FLAT_KEEP_3D %s\n", b ? "ON" : "off"); return b; }();
-    return on;
-}
+bool flat_keep_3d() { return pic().keep.load(std::memory_order_relaxed); }   // PF1 (SKYO_VR_FLAT_KEEP_3D, default 0): also keep equal-Z/Q textured triangles whose Z fits their Q (birds, glows), and do not send near-equal-Q ones to the sky
 bool flat_keep() {   // B19 (SKYO_VR_FLAT_KEEP, default 1; 0 = the old rule): a textured triangle with equal Z and Q (a marker facing the eye) is kept when it is a real 3D depth
     static const bool on = [] { const char *v = std::getenv("SKYO_VR_FLAT_KEEP"); return !(v && v[0] == '0' && v[1] == 0); }();
     return on;
@@ -735,6 +756,10 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
     }
     const bool own_on = smooth_own_wanted() && smooth::own_enabled();
     std::uint64_t own_h = 1469598103934665603ull;   // SKYO_VR_OWN_LOG: a hash of which prims (by their number among the drawn ones) were tagged own
+    const bool sea2_drop = sea2_requested() && g_sea2_active.load() && out.far_valid;   // docs\NEW_SEA.md: the game's sea prims are dropped (our own sea is drawn instead)
+    out.sea2_dropped_on = sea2_drop;
+    std::uint32_t sea2_dropped = 0;
+    std::uint32_t rain_n_field = 0;   // SKYO_VR_RAIN_LOG: rain ribbons of this field
     std::uint32_t obj1a40 = 0;   // SKYO_VR_FAROBJ_DIAG: textured triangles of the shared object texture slot (TBP 0x1A40)
     for (std::uint32_t r = 0; r < count; ++r) {
         const std::uint8_t *rec = records + static_cast<std::size_t>(r) * SKYO_VR_REC_BYTES;
@@ -943,7 +968,7 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
             if ((tex0 & 0x3FFF) == 0x1A40) {   // TBP 0x1A40 is also terrain / objects: only triangles lying in the sea plane count (the streak layer)
                 bool planar = true;
                 for (std::size_t i = sea_first; i < sea_pts.size(); ++i) planar &= std::fabs(sea_pts[i].y) < 3.0;
-                if (planar && wash_full()) {   // B16: only the big glitter lattice is the wash (UV density 1 / (4469 x 2419 m)); a planar 0x1A40 triangle of the small repeat (80 x 80 m, other ground details) is not: it stays in the world draws and out of the wash fit
+                if (planar && (wash_full() || sea2_drop)) {   // B16: only the big glitter lattice is the wash (UV density 1 / (4469 x 2419 m)); a planar 0x1A40 triangle of the small repeat (80 x 80 m, other ground details) is not: it stays in the world draws and out of the wash fit
                     const SeaPt &a = sea_pts[sea_first], &b = sea_pts[sea_first + 1], &c = sea_pts[sea_first + 2];
                     const double dxz = (b.x - a.x) * (c.z - a.z) - (b.z - a.z) * (c.x - a.x), duv = (b.u - a.u) * (c.v - a.v) - (b.v - a.v) * (c.u - a.u);
                     if (!(std::fabs(dxz) > 1.0 && std::fabs(duv) / std::fabs(dxz) < 4.0e-6)) { planar = false; ++out.st.wash_decoy; }
@@ -955,6 +980,24 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
                     if (wash_debug()) for (int i = 0; i < 3; ++i) out_v[i].rgba &= 0xFF0000FFu;   // debug (SKYO_VR_WASH_DEBUG=1): the game's own wash lattice drawn red only
                 }
             }
+        }
+        if (sea2_drop) {   // docs\NEW_SEA.md: recognise the game's sea prims by what they are, in WORLD coordinates (cam = off * M, off = M * cam)
+            double wy[3], wx[3], wz[3];
+            for (int i = 0; i < 3; ++i) {
+                const double cam3[3] = {px[i], py[i], pw[i]};
+                double off[3];
+                for (int j = 0; j < 3; ++j) off[j] = out.far_m[j * 3 + 0] * cam3[0] + out.far_m[j * 3 + 1] * cam3[1] + out.far_m[j * 3 + 2] * cam3[2];
+                wx[i] = off[0], wy[i] = out.far_eye[1] + off[1], wz[i] = off[2];
+            }
+            bool drop = false;
+            if (tme && (tex0 & 0x3FFF) == 0x3480) drop = std::fabs(wy[0]) < 3.0 && std::fabs(wy[1]) < 3.0 && std::fabs(wy[2]) < 3.0;   // the two translucent sea layers: textured TBP 0x3480 triangles lying in the sea plane (a lake or river above the sea keeps its own height)
+            else if (is_wash) drop = true;                                                                                            // the glitter wash (planar TBP 0x1A40, the big lattice, UV density test above)
+            else if (!tme && v[0].rgba == 0x80000000u && v[1].rgba == 0x80000000u && v[2].rgba == 0x80000000u) {                      // the untextured black sheet 70..120 m under the sea (colour 0x80000000, edges 40..900 m)
+                const double e = std::max({std::hypot(wx[0] - wx[1], wz[0] - wz[1]), std::hypot(wx[1] - wx[2], wz[1] - wz[2]), std::hypot(wx[0] - wx[2], wz[0] - wz[2])});
+                drop = e >= 30.0;
+                for (int i = 0; i < 3; ++i) drop = drop && wy[i] > 40.0 && wy[i] < 260.0;
+            }
+            if (drop) { ++sea2_dropped; continue; }
         }
         if (!sky) {   // far statistics: max w per drawn prim; "big" (longest edge >= 40 m in view space) is a guess for terrain, the rest for objects
             const float wm = std::max(pw[0], std::max(pw[1], pw[2]));
@@ -978,6 +1021,7 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
             q[2].x += sx, q[2].y += sy, q[2].z += sz, q[3].x -= sx, q[3].y -= sy, q[3].z -= sz;
             out_v[0] = q[0], out_v[1] = q[1], out_v[2] = q[2], out_v[3] = q[0], out_v[4] = q[2], out_v[5] = q[3];
             nv = 6;
+            ++rain_n_field;
             static std::atomic<std::uint64_t> n{0};
             const std::uint64_t c = ++n;
             if (c == 1 || c % 20000 == 0) std::fprintf(stderr, "[skyo-rain] SKYO_VR_RAIN: %llu line prims drawn as ribbons so far; field %llu, last: w %.1f / %.1f m, length %.2f m, width %.4f m\n", static_cast<unsigned long long>(c), static_cast<unsigned long long>(out.field), pw[0], pw[1], std::sqrt(dx * dx + dy * dy + dz * dz) / scale, 2.0f * hw / scale);
@@ -1000,9 +1044,15 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
         if (nsat) ++out.st.near_kept;
         if (sky) ++out.st.sky_prims;
     }
+    if (rain_n_field) { static const bool lg = std::getenv("SKYO_VR_RAIN_LOG") != nullptr; static std::uint64_t last = 0; if (lg && out.field >= last + 100) { last = out.field; std::fprintf(stderr, "[skyo-rain] field %llu: %u ribbons, camera mode %d%s\n", static_cast<unsigned long long>(out.field), rain_n_field, out.mode_valid ? out.mode : -1, out.mode_valid && out.mode == 2 ? " (first person)" : ""); } }
     if (pd) std::fclose(pd);
     if (fd) std::fclose(fd);
     if (own_on) { static const bool lg = std::getenv("SKYO_VR_OWN_LOG") != nullptr; if (lg && out.mode_valid && out.mode == 2) std::fprintf(stderr, "[skyo-own] field %llu drawn %u own %u hash %016llx\n", static_cast<unsigned long long>(out.field), out.st.prims, out.st.own_prims, static_cast<unsigned long long>(own_h)); }
+    if (sea2_drop) {   // docs\NEW_SEA.md: how many of the game's sea prims were left out (first mesh with some, then every 1200 meshes)
+        static std::uint64_t meshes = 0, total = 0, with = 0;
+        ++meshes, total += sea2_dropped, with += sea2_dropped ? 1 : 0;
+        if ((sea2_dropped && with == 1) || meshes % 1200 == 0) std::fprintf(stderr, "[skyo-sea] field %llu: %u of the game's sea prims dropped (TBP 0x3480 layers in the sea plane, the black sheet, the planar glitter wash); %llu meshes so far, %llu with a sea, %llu prims dropped in all\n", static_cast<unsigned long long>(out.field), sea2_dropped, static_cast<unsigned long long>(meshes), static_cast<unsigned long long>(with), static_cast<unsigned long long>(total));
+    }
     if (hud && flight && !flare_world()) {
         static bool first = true;
         if (first) { first = false; std::fprintf(stderr, "[skyo-vr] FLARE_WORLD OFF (SKYO_VR_FLARE_WORLD=0): the lens-flare prims go to the HUD panel with the gauges, as before B15\n"); }
