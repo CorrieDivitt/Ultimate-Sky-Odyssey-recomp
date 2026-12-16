@@ -1,0 +1,83 @@
+#version 450
+// PS2 GS colour / alpha / fog / alpha test, as far as the 3D world of Sky Odyssey needs (docs\SLICE_STEP1.md).
+// flags (p.x): bit0 TME, bits1-2 TFX, bit3 TCC, bit4 FGE, bit5 ATE, bits6-8 ATST, bits9-16 AREF, bit17 fixed alpha (alpha = q.y), bit18 write alpha 1 (HUD panel: opaque draw), bit19 alpha-to-coverage (B9), bit20 (B16) glitter wash: the GS's 8-bit alpha makes a < 1 nothing, so 1 is taken off the alpha (a < 1 -> 0)
+// q.w: 0 = GS colour path; 1 / 2 = show the HUD panel texture (premultiplied gamma-space colour + coverage) as premultiplied (1) / straight (2) linear colour (slice step 3)
+layout(set = 0, binding = 0) uniform texture2D tex;
+layout(set = 1, binding = 0) uniform sampler smp;
+layout(push_constant) uniform PC {
+    mat4 vp;
+    uvec4 p;
+    vec4 q;   // x: 1 = output linear (sRGB swapchain), y: fixed alpha 0..1, z: vertex mode, w: fragment mode
+} pc;
+layout(location = 0) in vec2 uv;
+layout(location = 1) in vec4 col;
+layout(location = 2) in float fog;
+layout(location = 0) out vec4 outc;
+
+vec3 to_linear(vec3 c) {
+    return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), greaterThan(c, vec3(0.04045)));
+}
+
+void main() {
+    if (pc.q.w > 0.5) {   // the panel as an image: the GS blended in gamma space into a premultiplied target; the compositor wants linear premultiplied (or straight) colour
+        const vec4 t = texture(sampler2D(tex, smp), uv);
+        const float a = t.a;
+        vec3 u = a > 0.002 ? min(t.rgb / a, vec3(1.0)) : t.rgb;   // straight colour (additive-only pixels: a = 0, the colour is what is added)
+        if (pc.q.x > 0.5) u = to_linear(u);
+        outc = vec4(pc.q.w > 1.5 || a <= 0.002 ? u : u * a, a);
+        return;
+    }
+    const uint f = pc.p.x;
+    vec3 c = col.rgb * 255.0;
+    float a = col.a * 255.0;
+    if ((f & 1u) != 0u) {
+        vec4 t = texture(sampler2D(tex, smp), uv) * 255.0;
+        const uint tfx = (f >> 1) & 3u;
+        const bool tcc = ((f >> 3) & 1u) != 0u;
+        if (tfx == 0u) {            // MODULATE
+            c = c * t.rgb / 128.0;
+            a = tcc ? a * t.a / 128.0 : a;
+        } else if (tfx == 1u) {     // DECAL
+            c = t.rgb;
+            a = tcc ? t.a : a;
+        } else if (tfx == 2u) {     // HIGHLIGHT
+            c = c * t.rgb / 128.0 + a;
+            a = tcc ? t.a + a : a;
+        } else {                    // HIGHLIGHT2
+            c = c * t.rgb / 128.0 + a;
+            a = tcc ? t.a : a;
+        }
+    }
+    c = min(c, vec3(255.0));
+    a = min(a, 255.0);
+    if (((f >> 20) & 1u) != 0u) a = max(a - 1.0, 0.0);   // B16: the wash's clamped edge texels (alpha 1 of 255 x the vertex alpha 52/128 = 0.4 -> 0 on the GS) must not add a faint tint in the linear-light blend
+    if (((f >> 4) & 1u) != 0u) {    // FGE: fog 0..1 (1 = clear) towards the fog colour
+        const vec3 fc = vec3(float(pc.p.y & 255u), float((pc.p.y >> 8) & 255u), float((pc.p.y >> 16) & 255u));
+        c = c * fog + fc * (1.0 - fog);
+    }
+    if (((f >> 5) & 1u) != 0u) {    // ATE
+        const uint atst = (f >> 6) & 7u;
+        const float aref = float((f >> 9) & 255u);
+        const float ia = floor(a);
+        bool ok = true;
+        if (atst == 0u) ok = false;
+        else if (atst == 2u) ok = ia < aref;
+        else if (atst == 3u) ok = ia <= aref;
+        else if (atst == 4u) ok = ia == aref;
+        else if (atst == 5u) ok = ia >= aref;
+        else if (atst == 6u) ok = ia > aref;
+        else if (atst == 7u) ok = ia != aref;
+        if (!ok) {
+            if (((f >> 19) & 1u) == 0u) discard;   // bit 19 (B9): alpha-to-coverage pipeline (ATST >= / > only): no discard, the sharpened coverage below decides
+        }
+    }
+    float oa = ((f >> 17) & 1u) != 0u ? pc.q.y : clamp(a / 128.0, 0.0, 1.0);
+    if (((f >> 19) & 1u) != 0u) {   // coverage = 1 where a passes the test (a >= AREF for ATST 5; a >= AREF + 1 for ATST 6), an edge about one pixel wide
+        const float thr = float((f >> 9) & 255u) + (((f >> 6) & 7u) == 6u ? 1.0 : 0.0);
+        oa = clamp((a - thr) / max(fwidth(a), 2.0) + 0.5, 0.0, 1.0);
+    }
+    vec3 o = clamp(c / 255.0, 0.0, 1.0);
+    if (pc.q.x > 0.5) o = to_linear(o);
+    if (((f >> 18) & 1u) != 0u) oa = 1.0;
+    outc = vec4(o, oa);
+}

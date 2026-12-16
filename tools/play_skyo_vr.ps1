@@ -1,0 +1,94 @@
+# Starts Sky Odyssey VR. The MAIN build (native-skyo_vr) carries its run-40 settings built in (docs\MAIN_BUILD.md), so no SKYO_*/PS2_* variables are set here.
+# Use:  powershell -ExecutionPolicy Bypass -File "F:\Sky Odyssey\tools\play_skyo_vr.ps1" run41
+#       -CheckOnly            print what would be started, start nothing
+#       -Build skyo_vf        the old test build, exactly as before (explicit settings kept below)
+#       -Build skyo_rg        any other build folder: started like the main build (built-in defaults)
+#       -Save <file>          another save card (default saves\skyo_owner.ps2)
+#       -Pause                wait for Enter before closing the window on an error (used by "Play Sky Odyssey VR.cmd")
+param([string]$Run = ("run_" + (Get-Date -Format "yyyy-MM-dd_HH-mm")), [switch]$CheckOnly, [string]$Build = "skyo_vr", [string]$Save = "", [switch]$Pause)
+
+$root = Split-Path -Parent $PSScriptRoot
+$game = Join-Path $root "external\ps2-native-recomp"
+$out  = Join-Path $root "build\vr_owner\$Run"
+
+function Stop-WithMessage([string]$text) {
+    Write-Host ""
+    Write-Host $text -ForegroundColor Yellow
+    if ($Pause) { Write-Host ""; Read-Host "Press Enter to close this window" | Out-Null }
+    exit 1
+}
+
+# Start from a clean set, so nothing left over in the terminal can change the run.
+# (XR_RUNTIME_JSON is cleared for the old test build only; the main build picks SteamVR itself when it is unset, and keeps a value you set on purpose.)
+Get-ChildItem Env: | Where-Object { $_.Name -like "SKYO_*" -or $_.Name -like "PS2_*" -or ($Build -eq "skyo_vf" -and $_.Name -eq "XR_RUNTIME_JSON") } |
+    ForEach-Object { Remove-Item ("Env:" + $_.Name) }
+
+$old = ($Build -eq "skyo_vf")
+if ($old) {
+    $settings = [ordered]@{
+        XR_RUNTIME_JSON        = "C:\Program Files (x86)\Steam\steamapps\common\SteamVR\steamxr_win64.json"
+        SKYO_FAR               = "12000"
+        SKYO_FAR_VU0           = "0"
+        SKYO_VR_NO_FOG         = "1"
+        SKYO_VR_SKY_BAND       = "1"
+        SKYO_VR_SKIP_GS3D      = "1"
+        SKYO_UNLOCK_PLANES     = "all"
+        SKYO_VR_FARLAND_FILE   = (Join-Path $root "build\farland\farland.bin")
+        SKYO_VR_HUD_LAYOUT     = "sphere"
+        SKYO_VR_FAROBJ         = "1"
+        SKYO_RING_DIST         = "8000"
+        SKYO_MARKER_DIST       = "8000"
+        SKYO_ANIM_TRIGGER      = "2200"
+        PS2_FRAME_LOG          = (Join-Path $out "frames.txt")
+        SKYO_VR_STEER_LOG      = (Join-Path $out "steer.log")
+    }
+} else {
+    # only the two log files; every real setting is built into the exe (an environment variable you set yourself would override it, but we cleared them above)
+    $settings = [ordered]@{
+        PS2_FRAME_LOG          = (Join-Path $out "frames.txt")
+        SKYO_VR_STEER_LOG      = (Join-Path $out "steer.log")
+    }
+}
+foreach ($k in $settings.Keys) { Set-Item ("Env:" + $k) $settings[$k] }
+
+$saveDefault = (Join-Path $root "saves\skyo_owner.ps2")
+$savePath = if ($Save) { $Save } else { $saveDefault }
+$exeRel = "build\native-$Build\ps2run.exe"
+$files = @(
+    @{ Path = (Join-Path $game $exeRel);                          What = "the game program ($exeRel)";                               Fix = "Build it first: see docs\MAIN_BUILD.md." },
+    @{ Path = (Join-Path $game "games\$Build\patched\SLUS_201.34"); What = "the patched game file (games\$Build\patched\SLUS_201.34)"; Fix = "Build it first: see docs\MAIN_BUILD.md." },
+    @{ Path = (Join-Path $game "games\$Build\disc.iso");           What = "the disc image (games\$Build\disc.iso)";                  Fix = "It is a link to your Sky Odyssey disc image; the build step makes it." },
+    @{ Path = (Join-Path $game "games\$Build\patches.txt");        What = "the patch list (games\$Build\patches.txt)";               Fix = "Build it first: see docs\MAIN_BUILD.md." },
+    @{ Path = (Join-Path $root "build\farland\farland.bin");       What = "the far-land data (build\farland\farland.bin)";           Fix = "Make it with: python tools\farland\build_farland.py" },
+    @{ Path = (Join-Path $root "build\farland\farobj.bin");        What = "the far-object data (build\farland\farobj.bin)";          Fix = "Make it with: python tools\farland\build_farobj.py" },
+    @{ Path = $savePath;                                           What = "the save card ($savePath)";                                Fix = "Copy your save card to that place." }
+)
+
+if ($CheckOnly) {
+    "build = $Build ($(if ($old) { 'old test build, explicit settings' } else { 'built-in defaults, no SKYO_*/PS2_* variables set here' }))"
+    Get-ChildItem Env: | Where-Object { $_.Name -like "SKYO_*" -or $_.Name -like "PS2_*" -or $_.Name -eq "XR_RUNTIME_JSON" } |
+        ForEach-Object { "{0} = {1}" -f $_.Name, $_.Value }
+    foreach ($f in $files) { "{0}: {1}" -f $f.What, (Test-Path -LiteralPath $f.Path) }
+    "logs: $out"
+    return
+}
+
+$missing = @($files | Where-Object { -not (Test-Path -LiteralPath $_.Path) })
+if ($missing.Count -gt 0) {
+    $t = "Sky Odyssey VR cannot start: something it needs is missing.`n"
+    foreach ($m in $missing) { $t += "`n  - Missing: $($m.What)`n    $($m.Fix)`n" }
+    Stop-WithMessage $t
+}
+
+if (Get-Process ps2run -ErrorAction SilentlyContinue) {
+    Stop-WithMessage "The game is already running. Close it first, then start it again."
+}
+
+New-Item -ItemType Directory -Force $out | Out-Null
+Set-Location $game
+$card = if ($Save) { '"' + $savePath + '"' } else { "../../saves/skyo_owner.ps2" }
+Write-Host "Starting Sky Odyssey VR ($Build). Logs: $out"
+Start-Process -Wait -FilePath ".\$exeRel" `
+    -ArgumentList "games/$Build/patched/SLUS_201.34 --disc games/$Build/disc.iso --window --game-dir games/$Build --memcard $card --patches games/$Build/patches.txt" `
+    -RedirectStandardError (Join-Path $out "stderr.txt") -RedirectStandardOutput (Join-Path $out "stdout.txt")
+Write-Host "Game closed."

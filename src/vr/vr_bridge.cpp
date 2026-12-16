@@ -1,0 +1,2044 @@
+// Sky Odyssey VR: the runtime-facing side of the VR renderer (see vr_bridge.h). Cheap copies on the calling thread; a builder thread turns
+// a field's records into a mesh; the renderer thread (vr_render.cpp) draws the newest mesh at the headset's rate.
+#include "vr_bridge.h"
+
+#include "vr_internal.h"
+#include "vr_cockpit.h"
+#include "vr_viewlock.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+#include <atomic>
+#include "vr_dash.h"
+#include <mutex>
+
+// ---- Built-in defaults = the owner's "run 11" settings (2026-12-12), so this VR build runs correctly with no SKYO_* env vars set.
+// Every variable that is NOT set in the environment gets the value below, before any other code reads it (priority-101 constructor, so it runs
+// before the runtime's own static initialisers); a variable that IS set (even to 0) is left alone. SKYO_VR=0 = the flat game, and then nothing here is applied.
+// SKYO_VR_DEFAULTS=0 = no built-in defaults at all (the old behaviour: every setting from the environment).
+namespace {
+struct DefEnv { const char *name, *value; };
+const DefEnv kDefaults[] = {
+    {"SKYO_VR", "1"}, {"SKYO_SKIP_INTRO", "2"}, {"SKYO_VR_HUD", "1"}, {"SKYO_VR_HUD_LAYOUT", "sphere"}, {"SKYO_VR_HUD_TARGET", "quad"}, {"SKYO_VR_COCKPIT", "0"},
+    {"SKYO_VR_SHOW_PLANE", "1"}, {"SKYO_VR_HIDE_PILOT", "1"}, {"SKYO_VR_SEAT_TABLE", "1"}, {"SKYO_VR_SEAT_Z", "1.4"}, {"SKYO_VR_SEAT_Y", "-0.35"}, {"SKYO_VR_GAME_NEAR", "0.1"}, {"SKYO_VR_PULLBACK", "1.0"}, {"SKYO_VR_FOG_FIX", "1"}, {"SKYO_VR_NO_FOG", "1"}, {"SKYO_VR_FOG_EDGE", "1"}, {"SKYO_VR_FOG_RADIAL", "1"}, {"SKYO_VR_FARLAND", "1"}, {"SKYO_VR_FARSEA", "1"}, {"SKYO_VR_FARLAND_TEX", "1"}, {"SKYO_VR_FARLAND_MAP", "1"}, {"SKYO_VR_FARLAND_LIGHT", "1"},
+    {"SKYO_VR_STEER_ALLMODES", "1"}, {"SKYO_VR_STICK_CAM", "1"}, {"SKYO_VR_SCALE_LIVE", "1"}, {"SKYO_VR_SCALE", "1.25"}, {"SKYO_PAD_ANALOG", "1"},
+    {"SKYO_TAP_FAST", "1"}, {"PS2_SCALE", "2"}, {"PS2_LOOK", "sharp"}, {"SKYO_FIELD_FIX", "1"}, {"PS2_VU_LIVE", "0"}, {"PS2_EE_LIVE", "0"},
+    // main build (docs\MAIN_BUILD.md): the rest of what the owner-confirmed run 40 (tools\play_skyo_vr.ps1 -Build skyo_vf) set by hand
+    {"SKYO_FAR", "12000"}, {"SKYO_FAR_VU0", "0"}, {"SKYO_VR_SKY_BAND", "1"}, {"SKYO_VR_SKIP_GS3D", "1"}, {"SKYO_UNLOCK_PLANES", "all"}, {"SKYO_VR_FAROBJ", "1"},
+    {"SKYO_RING_DIST", "8000"}, {"SKYO_MARKER_DIST", "8000"}, {"SKYO_ANIM_TRIGGER", "2200"},
+};
+void put_env(const char *n, const char *v) {
+#ifdef _WIN32
+    _putenv_s(n, v);
+#else
+    setenv(n, v, 0);
+#endif
+}
+// SteamVR for this process only (the system's OpenXR runtime setting and the registry are never touched): if XR_RUNTIME_JSON is unset and the SteamVR
+// runtime file exists, set it before the OpenXR loader starts. SKYO_VR_STEAMVR=0 = leave the runtime choice to the system.
+bool steamvr_runtime_default(std::string &path) {
+    const char *on = std::getenv("SKYO_VR_STEAMVR");
+    if (on && on[0] == '0' && !on[1]) return false;
+    const char *cur = std::getenv("XR_RUNTIME_JSON");
+    if (cur && *cur) return false;
+    const char *cand[] = {"C:\\Program Files (x86)\\Steam\\steamapps\\common\\SteamVR\\steamxr_win64.json"};
+    for (const char *c : cand) if (std::FILE *f = std::fopen(c, "rb")) { std::fclose(f); path = c; return true; }
+    return false;
+}
+__attribute__((constructor(101))) void apply_default_env() {
+    const char *off = std::getenv("SKYO_VR_DEFAULTS");
+    if (off && off[0] == '0' && off[1] == 0) return;
+    const char *vr = std::getenv("SKYO_VR");
+    if (vr && vr[0] == '0' && vr[1] == 0) return;   // the flat game: untouched
+    std::string line = "[skyo-vr] effective settings (built-in main-build defaults = run 40; an env var overrides, SKYO_VR_DEFAULTS=0 = no defaults; (default) or (env) per setting):";
+    for (const DefEnv &d : kDefaults) {
+        const char *cur = std::getenv(d.name);
+        bool set = cur && *cur;
+        // SKYO_VR_SEAT_Z / _Y are trims on top of the per-aircraft seat table: default 0 while the table is on; the old single seat (1.4 / -0.35) only with SKYO_VR_SEAT_TABLE=0
+        const char *tb = std::getenv("SKYO_VR_SEAT_TABLE");
+        const bool table_on = !(tb && tb[0] == '0' && !tb[1]);
+        if (!set && table_on && (!std::strcmp(d.name, "SKYO_VR_SEAT_Z") || !std::strcmp(d.name, "SKYO_VR_SEAT_Y"))) { line += std::string(" ") + d.name + "=0(trim, table on)"; continue; }
+        if (!set) put_env(d.name, d.value);
+        line += std::string(" ") + d.name + "=" + (set ? cur : d.value) + (set ? "(env)" : "(default)");
+    }
+    std::string xr;
+    if (steamvr_runtime_default(xr)) { put_env("XR_RUNTIME_JSON", xr.c_str()); line += " XR_RUNTIME_JSON=" + xr + "(default: SteamVR, this process only; SKYO_VR_STEAMVR=0 = system runtime)"; }
+    else { const char *c = std::getenv("XR_RUNTIME_JSON"); line += std::string(" XR_RUNTIME_JSON=") + (c && *c ? c : "(unset: system runtime)") + (c && *c ? "(env)" : ""); }
+    {   // not defaults, only shown: the farland file (searched next to the exe / project when unset) and the optional log files
+        const char *ff = std::getenv("SKYO_VR_FARLAND_FILE");
+        line += std::string(" SKYO_VR_FARLAND_FILE=") + (ff && *ff ? ff : "(search: <project>\\build\\farland\\farland.bin)") + (ff && *ff ? "(env)" : "(default)");
+    }
+    std::fprintf(stderr, "%s\n", line.c_str());
+}
+}   // namespace
+
+namespace skyovr {
+Shared g;
+
+// The world size (metres per game unit): SKYO_VR_SCALE at the start (default 1.25 since the all-views build, 1.0 = the game's metres, docs\WORLD_SCALE.md);
+// SKYO_VR_SCALE_LIVE (default on) lets the owner change it while L3 is held and the right stick is pushed up / down (skyo_vr_pad_filter, below).
+std::atomic<float> g_world_scale{0.0f};
+float world_scale() {
+    float s = g_world_scale.load(std::memory_order_relaxed);
+    if (s > 0.0f) return s;
+    const char *v = std::getenv("SKYO_VR_SCALE");
+    float f = v && *v ? static_cast<float>(std::atof(v)) : 1.25f;
+    if (!(f > 0.0f)) f = 1.25f;
+    float zero = 0.0f;
+    g_world_scale.compare_exchange_strong(zero, f);
+    return g_world_scale.load(std::memory_order_relaxed);
+}
+
+bool steer_enabled() {
+    static const bool on = [] {
+        const char *v = std::getenv("SKYO_VR_STEER");
+        return !(v && v[0] == '0' && v[1] == 0);   // default ON when SKYO_VR is on
+    }();
+    return on;
+}
+
+float lead_total_ms() {
+    static const float ms = [] {
+        const char *v = std::getenv("SKYO_VR_LEAD_FIELDS");
+        const float f = v && *v ? static_cast<float>(std::atof(v)) : 2.5f;
+        return std::fmax(0.0f, f) * (1000.0f / 60.0f);
+    }();
+    return ms;
+}
+
+namespace {
+struct Raw {
+    std::vector<std::uint8_t> bytes;
+    std::uint32_t count = 0;
+    SkyoVrCamera cam{};
+    bool has_cam = false;
+    bool full = false;
+};
+std::mutex g_raw_m;
+std::condition_variable g_raw_cv;
+Raw g_raw;
+std::thread g_builder, g_renderer;
+std::atomic<bool> g_started{false};
+
+void builder_main() {
+    std::vector<std::uint8_t> work;
+    for (;;) {
+        Raw r;
+        {
+            std::unique_lock<std::mutex> l(g_raw_m);
+            g_raw_cv.wait(l, [] { return g_raw.full || g.stop.load(); });
+            if (g.stop.load()) return;
+            r.bytes.swap(g_raw.bytes);   // take the buffer; the producer re-allocates (or gets it back below)
+            r.count = g_raw.count;
+            r.cam = g_raw.cam;
+            r.has_cam = g_raw.has_cam;
+            g_raw.full = false;
+        }
+        auto mesh = std::make_shared<Mesh>();
+        build_mesh(r.bytes.data(), r.count, r.has_cam ? &r.cam : nullptr, world_scale(), *mesh);
+        if (!r.has_cam) mesh->field = g.newest_field.load();
+        g.feedback_dropped += mesh->st.feedback;
+        g.build_ns_sum += mesh->built_ns;
+        g.flat_sat_sum += mesh->st.flat_sat, g.flat_other_sum += mesh->st.flat_other, g.near_kept_sum += mesh->st.near_kept;
+        ++g.meshes_built;
+        {
+            std::lock_guard<std::mutex> l(g.m);
+            g.latest = std::move(mesh);
+            g.latest_time = Clock::now();
+        }
+        {   // give the allocation back so the producer's next copy needs no allocation
+            std::lock_guard<std::mutex> l(g_raw_m);
+            if (g_raw.bytes.capacity() < r.bytes.capacity()) g_raw.bytes.swap(r.bytes);
+        }
+    }
+}
+
+void renderer_thread() {
+    g.state = kStarting;
+    renderer_main();
+    if (g.state.load() != kFailed) g.state = kFailed;   // returned = not running any more
+}
+}  // namespace
+}  // namespace skyovr
+
+
+// ================================================================================================ slice step 2: steering (EE thread)
+namespace skyovr {
+namespace {
+// EE RAM addresses (docs\SLICE_STEP2.md): the cave's two angle words live in padding between two library functions (no code or data uses them),
+// the clip half width / height are the game's own .data floats, the rest are read only.
+constexpr std::uint32_t kYawWord = 0x1F9CC8, kPitchWord = 0x1F9CCC, kClipW = 0x26C300, kClipH = 0x26C304;
+constexpr std::uint32_t kMode = 0x283FC0, kFocal = 0x283484, kHs = 0x283488, kVs = 0x28348C, kZoom = 0x283490, kAircraft = 0x457210, kHudP = 0x375FA0;
+constexpr float kDeg = 3.14159265358979f / 180.0f;
+
+struct SteerRec {
+    std::uint64_t frame = ~0ull;
+    float a = 0, b = 0, w = 0, h = 0;
+    std::uint32_t mode = 0, valid = 0;
+    std::uint64_t t_ns = 0;
+    float seatfwd = 0;   // B11: the part of the eye move along the view direction that is the per-aircraft SEAT (game metres); the dash / controls frame is the seated eye, so only fwd - seatfwd is taken out
+    float up = 0, seatup = 0;   // B12 SKYO_VR_CTL_FIXED: the eye move along the camera up axis (game metres; + = up) in total / the seat part of it; the controls take out only up - seatup (the stick-right / hat trim o.h)
+    float fwd = 0;   // slice step 4: the eye's move along the view direction made by the right stick in first person (game metres), written by the flight-loop camera build
+    float lockR[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};   // B25: the view lock's rotation (plane camera frame -> locked base frame, OpenXR axes, row-major); identity when lock_on is 0
+    std::uint32_t lock_on = 0;
+};
+SteerRec g_ring[8];
+std::mutex g_ring_m;
+std::FILE *g_steer_log = nullptr;
+std::mutex g_steer_log_m;   // the EE thread (v lines) and the render thread (c lines) share the file: one fwrite per line
+bool g_steer_log_tried = false;
+float g_stock_w = 0, g_stock_h = 0;
+bool g_steer_init = false;
+// the last values written from a fresh head sample: kept (not reset to "no steering") when the head samples stop for a while, so that a stall of the
+// XR thread leaves the camera where it was instead of snapping it back to the narrow stock view
+struct Held { bool have = false; float a = 0, b = 0, w = 0, h = 0; } g_held;
+
+std::int64_t host_ns() { return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count(); }
+
+enum TestKind { kTestNone, kTestCalib, kTestFixed };
+struct SteerTest { TestKind kind = kTestNone; float a = 0, b = 0; };
+SteerTest steer_test() {
+    static const SteerTest t = [] {
+        SteerTest r;
+        const char *v = std::getenv("SKYO_VR_STEER_TEST");   // calib:<a>,<b> (alternate fields steered / not) or fixed:<a>,<b>   (radians)
+        if (v && !std::strncmp(v, "calib:", 6)) r.kind = kTestCalib, std::sscanf(v + 6, "%f,%f", &r.a, &r.b);
+        else if (v && !std::strncmp(v, "fixed:", 6)) r.kind = kTestFixed, std::sscanf(v + 6, "%f,%f", &r.a, &r.b);
+        return r;
+    }();
+    return t;
+}
+// SKYO_VR_STEER_ALLMODES (all-views build: default 1): head steering in the camera modes 0-3, only for the camera the flight loop builds (call at 0x100914; the
+// cave around it hands the angles over, docs\ALL_VIEWS_BUILD.md). 0 = the old rule: the words are written at every vblank in camera mode 2 only, whoever builds the camera.
+bool allmodes() {
+    static const bool on = [] { const char *v = std::getenv("SKYO_VR_STEER_ALLMODES"); return !(v && v[0] == '0' && v[1] == 0); }();
+    return on;
+}
+// ---- B25 SKYO_VR_VIEW_LOCK (default 1; 0 = no feature, no controls, exactly as before B25; docs\VIEW_LOCK.md): first-person horizon lock and pitch lock.
+// The state is the two wishes (g_vl_h, g_vl_p); the math is in vr_viewlock.h. At every flight-loop camera build (skyo_vr_eye_hook phase 1) the plane camera's un-steered view matrix gives the rotation R
+// (plane camera frame -> locked base frame); the head direction (given in the locked frame by the vblank) is turned back into the plane camera frame to steer the game's camera, and R goes to the renderer in the ring record.
+bool vl_enabled() {
+    static const bool on = [] { const char *v = std::getenv("SKYO_VR_VIEW_LOCK"); return !(v && v[0] == '0' && v[1] == 0); }();
+    return on;
+}
+std::atomic<bool> g_vl_h{false}, g_vl_p{false};
+std::atomic<int> g_vl_mode{-1};   // the camera mode word at the last vblank (2 = first person)
+bool g_vl_init = false;
+std::string g_vl_file;
+vl::State g_vl_state;
+float g_req_fa[3] = {0, 0, -1};   // the head's forward direction in the (locked) anchor frame, OpenXR axes, from the last fresh head sample (vblank)
+bool g_req_fa_valid = false;
+float g_used_lockR[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};   // the last flight-loop build's lock rotation (OpenXR axes)
+std::uint32_t g_used_lock_on = 0;
+double g_vl_amt = 0;               // the larger eased lock amount (0..1) of the last build
+std::uint64_t g_vl_last_build_frame = 0, g_vl_builds = 0;
+std::FILE *g_vl_log = nullptr;
+bool g_vl_log_tried = false;
+void vl_save() {
+    if (g_vl_file.empty()) return;
+    if (std::FILE *f = std::fopen(g_vl_file.c_str(), "w")) {
+        std::fprintf(f, "# Sky Odyssey VR view lock (first person), written when you change it. 1 = on.\nhorizon_lock = %d\npitch_lock = %d\n", g_vl_h.load() ? 1 : 0, g_vl_p.load() ? 1 : 0);
+        std::fclose(f);
+    }
+}
+void vl_init() {
+    if (g_vl_init) return;
+    g_vl_init = true;
+    if (!vl_enabled()) { std::fprintf(stderr, "[skyo-vr] SKYO_VR_VIEW_LOCK=0: no horizon / pitch lock, no controls for it\n"); return; }
+    const char *fp = std::getenv("SKYO_VR_VIEW_LOCK_FILE");
+    g_vl_file = fp && *fp ? fp : "skyo_vr_viewlock.ini";
+    bool h = false, p = false;
+    const char *src = "default";
+    if (std::FILE *f = std::fopen(g_vl_file.c_str(), "r")) {
+        char line[256];
+        while (std::fgets(line, sizeof line, f)) {
+            int v = 0;
+            if (line[0] == '#') continue;
+            if (std::sscanf(line, " horizon_lock = %d", &v) == 1) h = v != 0, src = "file";
+            else if (std::sscanf(line, " pitch_lock = %d", &v) == 1) p = v != 0, src = "file";
+        }
+        std::fclose(f);
+    }
+    if (const char *e = std::getenv("SKYO_VR_HORIZON_LOCK")) if (*e) h = e[0] != '0', src = "env";
+    if (const char *e = std::getenv("SKYO_VR_PITCH_LOCK")) if (*e) p = e[0] != '0', src = "env";
+    g_vl_h = h, g_vl_p = p;
+    std::fprintf(stderr, "[skyo-vr] view lock (first person only): horizon lock %s, pitch lock %s (from %s; settings file %s; SKYO_VR_VIEW_LOCK=0 turns the feature off). Gamepad: hold L3 + D-pad LEFT = horizon lock, L3 + D-pad RIGHT = pitch lock; HOTAS buttons mapped to horizon_lock / pitch_lock; keys F3 = horizon lock, F4 = pitch lock\n",
+                 h ? "ON" : "off", p ? "ON" : "off", src, g_vl_file.c_str());
+}
+}  // namespace
+}  // namespace skyovr
+
+namespace skyovr {
+namespace {
+void open_steer_log() {
+    if (g_steer_log_tried) return;
+    g_steer_log_tried = true;
+    if (const char *p = std::getenv("SKYO_VR_STEER_LOG")) {
+        g_steer_log = std::fopen(p, "w");
+        std::fprintf(stderr, "[skyo-vr] SKYO_VR_STEER_LOG %s: %s\n", p, g_steer_log ? "writing" : "CANNOT OPEN");
+        if (g_steer_log) std::fprintf(stderr, "[skyo-vr]   (log columns: v <frame> mode a b W H focal hs vs | heading pitch posx posz | alt (m, -(A+0x38)/32768) kmh (HUD struct P+0x610) of the player aircraft; c <field> = the camera record)\n");
+    }
+}
+// one line per vblank: the words written and the player aircraft's state (heading A+0xa4, pitch A+0xa0, position A+0x30 / A+0x40)
+void steer_log_v(std::uint64_t frame, std::int32_t mode, float a, float b, float W, float H, float d, float hs, float vs, const std::uint8_t *ram) {
+    if (!g_steer_log) return;
+    float hdg = 0, pit = 0;
+    std::int64_t px = 0, pz = 0, py = 0;
+    float kmh = 0;
+    std::memcpy(&hdg, ram + kAircraft + 0xA4, 4);
+    std::memcpy(&pit, ram + kAircraft + 0xA0, 4);
+    std::memcpy(&px, ram + kAircraft + 0x30, 8);
+    std::memcpy(&pz, ram + kAircraft + 0x40, 8);
+    std::memcpy(&py, ram + kAircraft + 0x38, 8);
+    std::memcpy(&kmh, ram + kHudP + 0x610, 4);
+    char line[320];
+    const int n = std::snprintf(line, sizeof line, "v %llu %d %.6f %.6f %.2f %.2f %.2f %.4f %.4f | %.4f %.4f %lld %lld | alt %.2f kmh %.1f\n", static_cast<unsigned long long>(frame), mode, a, b, W, H, d, hs, vs, hdg, pit,
+                                static_cast<long long>(px), static_cast<long long>(pz), -static_cast<double>(py) / 32768.0, kmh);
+    std::lock_guard<std::mutex> l(g_steer_log_m);
+    if (n > 0) std::fwrite(line, 1, static_cast<std::size_t>(n), g_steer_log);
+}
+}  // namespace
+}  // namespace skyovr
+
+// ================================================================================================ all views (docs\ALL_VIEWS_BUILD.md)
+// 1. head steering only in the camera the flight loop builds (the cave at 0x1F9CD0, tools\pnr_patches\steer_cave, calls system calls 0xE0 / 0xE1 around the
+//    jal 0x1B5718 of the flight loop, return address 0x100914): phase 0 copies the head angles into the steering cave's words, phase 1 zeroes them again;
+//    every other caller of the camera build (title, hangar, briefing: 0x10DC24) therefore draws unsteered. A frozen screen (no build for a while, the
+//    CONTINUE / RETRY / EXIT menu) still holds the last steered view matrix: it is replaced by the unsteered one (rig_finalize_prev).
+// 2. right stick = camera offset (orbit / distance in modes 0, 1, 3; forward / back in mode 2), added to the eye of the camera record before 0x1B5718 copies it
+//    to the culling record 0x57A820, with a ground clamp through the game's own terrain query.
+// 3. L3 + right stick up / down = world size.
+namespace skyovr {
+namespace {
+bool env_on(const char *name, bool def) {
+    const char *v = std::getenv(name);
+    if (!v || !*v) return def;
+    return !(v[0] == '0' && v[1] == 0);
+}
+float env_f(const char *name, float def) {
+    const char *v = std::getenv(name);
+    return v && *v ? static_cast<float>(std::atof(v)) : def;
+}
+struct StickSeg { std::uint64_t from, to; float rx, ry; bool l3; };
+struct RigCfg {
+    bool fp_height = true, stick_cam = true, scale_live = true, l3_always = true, probe = false, inv_x = false, inv_y = false, orbit = false;   // orbit: SKYO_VR_STICK_ORBIT=1 = the old left / right = orbit
+    float seat_y = 0.0f, seat_z = 0.0f;   // SKYO_VR_SEAT_Y / _Z (test, default 0): first-person eye (and target) moved up / forward along the aircraft's axes, game metres (docs\SHOW_PLANE.md)
+    float height_rate = 1.5f, height_max = 15.0f, orbit_deg_s = 90.0f, dist_rate = 0.7f, dist_min = 0.1f, dist_max = 15.0f, fwd_rate = 0.5f, fwd_max = 2.5f, margin_m = 1.5f, hard_m = 0.3f, scale_rate = 0.18232f, dz = 0.2f, test_dy_m = 0.0f;
+    std::vector<StickSeg> script;
+};
+const RigCfg &rig_cfg() {
+    static const RigCfg c = [] {
+        RigCfg r;
+        r.stick_cam = env_on("SKYO_VR_STICK_CAM", true);
+        r.fp_height = env_on("SKYO_VR_STICK_FP_HEIGHT", true);   // first person: stick left / right = eye up / down (owner 2026-12-12)
+        std::fprintf(stderr, "[skyo-vr] right stick in first person: up / down = forward / back, left / right = %s (same limit as SKYO_VR_STICK_FWD_MAX)\n", r.fp_height ? "eye UP / DOWN along the aircraft (SKYO_VR_STICK_FP_HEIGHT=0 off)" : "nothing");
+        r.scale_live = env_on("SKYO_VR_SCALE_LIVE", true);
+        { const char *v = std::getenv("SKYO_VR_L3_SWALLOW"); r.l3_always = !(v && !std::strcmp(v, "stick")); }   // "stick": L3 is hidden from the game only while the stick sets the size
+        r.probe = env_on("SKYO_VR_EYE_PROBE", false);
+        r.inv_x = env_on("SKYO_VR_STICK_INVERT_X", false), r.inv_y = env_on("SKYO_VR_STICK_INVERT_Y", false);
+        r.orbit = env_on("SKYO_VR_STICK_ORBIT", false);
+        r.height_rate = env_f("SKYO_VR_STICK_HEIGHT_RATE", r.height_rate), r.height_max = env_f("SKYO_VR_STICK_HEIGHT_MAX", r.height_max);   // game metres per second / limit (x world size in the eyes)
+        std::fprintf(stderr, "[skyo-vr] right stick (chase views 0, 1, 3): %s | up / down = distance | R3 click = view reset (not while L3 is held)%s\n",
+                     r.orbit ? "left / right = ORBIT (SKYO_VR_STICK_ORBIT=1, the old behaviour)" : "left / right = camera HEIGHT: stick RIGHT = camera UP, left = down (SKYO_VR_STICK_INVERT_X=1 flips)", "");
+        std::fprintf(stderr, "[skyo-vr]   height rate %.2f game m / s, limit +-%.2f game m (SKYO_VR_STICK_HEIGHT_RATE / _MAX; x the world size in the headset), ground clamp as before\n", r.height_rate, r.height_max);
+        r.orbit_deg_s = env_f("SKYO_VR_STICK_ORBIT_DEG_S", r.orbit_deg_s);
+        r.dist_rate = env_f("SKYO_VR_STICK_DIST_RATE", r.dist_rate);
+        r.dist_min = env_f("SKYO_VR_STICK_DIST_MIN", r.dist_min), r.dist_max = env_f("SKYO_VR_STICK_DIST_MAX", r.dist_max);
+        r.fwd_rate = env_f("SKYO_VR_STICK_FWD_RATE", r.fwd_rate), r.fwd_max = env_f("SKYO_VR_STICK_FWD_MAX", r.fwd_max);
+        r.margin_m = env_f("SKYO_VR_EYE_MARGIN", r.margin_m), r.hard_m = env_f("SKYO_VR_EYE_HARD_MARGIN", r.hard_m);
+        r.scale_rate = std::log(1.0f + env_f("SKYO_VR_SCALE_RATE", 0.2f));   // fraction per second
+        r.dz = env_f("SKYO_VR_STICK_DEADZONE", r.dz);
+        r.test_dy_m = env_f("SKYO_VR_EYE_TEST_DY", 0.0f);   // test only: moves the eye this many metres down (+) before the ground clamp
+        r.seat_y = env_f("SKYO_VR_SEAT_Y", 0.0f), r.seat_z = env_f("SKYO_VR_SEAT_Z", 0.0f);
+        if (r.seat_y != 0.0f || r.seat_z != 0.0f) std::fprintf(stderr, "[skyo-vr] first-person seat offset: %.2f m up, %.2f m forward along the aircraft (SKYO_VR_SEAT_Y / SKYO_VR_SEAT_Z)\n", r.seat_y, r.seat_z);
+        // SKYO_VR_STICK_TEST="3400-3600:rx,ry[,l3];..." scripts the stick (-1..1, ry < 0 = up) and L3 for the fields in range (offline tests: the recorded pads have none)
+        if (const char *t = std::getenv("SKYO_VR_STICK_TEST")) {
+            const char *q = t;
+            while (*q) {
+                unsigned long long f = 0, e = 0;
+                float x = 0, y = 0;
+                int l3 = 0, used = 0;
+                if (std::sscanf(q, "%llu-%llu:%f,%f,%d%n", &f, &e, &x, &y, &l3, &used) < 5) {
+                    used = 0;
+                    l3 = 0;
+                    if (std::sscanf(q, "%llu-%llu:%f,%f%n", &f, &e, &x, &y, &used) < 4) break;
+                }
+                r.script.push_back({f, e, x, y, l3 != 0});
+                q += used;
+                while (*q == ';' || *q == ' ') ++q;
+            }
+            std::fprintf(stderr, "[skyo-vr] SKYO_VR_STICK_TEST: %zu scripted stick segments\n", r.script.size());
+        }
+        return r;
+    }();
+    return c;
+}
+
+// ---- state (all touched on the EE thread only, except the stick atomics: the pad filter also runs on the EE thread, so these are for the logs of other threads)
+std::uint64_t g_frame = 0;                        // vblank counter at the last skyo_vr_vblank
+float g_req_a = 0, g_req_b = 0;                   // the head angles the camera built after the last vblank gets (written by skyo_vr_vblank)
+float g_used_a = 0, g_used_b = 0;                 // the angles the last flight-loop camera build used
+float g_used_seatfwd = 0;                         // B11: seat part of g_used_fwd
+float g_used_up = 0, g_used_seatup = 0;           // B12
+float g_used_fwd = 0;                             // slice step 4: the forward move of the eye (first person) of the last flight-loop camera build, game metres
+std::uint64_t g_build_cnt = 0, g_seen_cnt = 0;    // flight-loop camera builds (phase 1 calls), and the count at the previous vblank
+bool g_have_steered = false;                      // the matrices below are what the last build left in RAM
+float g_steered[16];                             // 0x57A600 after the last flight-loop build (as we left it, steered)
+float g_unst[16], g_unst_t[16];                   // the same as the game's LookAt left them (unsteered: the cave words stay 0 in the all-views mode), for frozen screens
+int g_frozen = 0;                                 // vblanks in a row without a flight-loop build while the steered view is still in RAM
+int g_t_state = 0;                                // 0x579FC0 = transpose(0x57A600)?  0 unknown, 1 yes, -1 no
+std::uint64_t g_restores = 0;
+bool g_pb_last = false;                           // SKYO_VR_PULLBACK: the last flight-loop build's view matrix was moved back (a frozen screen gets the unmoved one back)
+float g_stick_x = 0, g_stick_y = 0;               // dead-zoned right stick for the camera (y: + = down), 0 while L3 holds it for the world size
+struct ModeOff { double yaw = 0, logk = 0, fwd = 0, h = 0; };   // h: metres the eye is raised (+ = up; chase views, not in orbit mode)   // per camera mode 0-3; yaw: + = the eye moves to the aircraft's right (rear camera), logk = ln(distance factor), fwd: metres (mode 2)
+ModeOff g_off[4];
+std::uint64_t g_last_build_frame = ~0ull;
+// statistics for the per-second line
+std::uint64_t g_offs_builds = 0, g_offs_clamped = 0, g_builds_total = 0, g_under = 0;
+double g_min_clear_m = 1e9;
+std::uint32_t g_last_mode = 0;
+
+template <class T> T rd(const std::uint8_t *ram, std::uint32_t a) { T v; std::memcpy(&v, ram + a, sizeof v); return v; }
+template <class T> void wr(std::uint8_t *ram, std::uint32_t a, T v) { std::memcpy(ram + a, &v, sizeof v); }
+constexpr std::uint32_t kView = 0x57A600, kViewT = 0x579FC0, kRecord = 0x57A680, kAircraftPtr = 0x283E58;   // gp - 0x5718 (gp = 0x289570)
+constexpr double kUnit = 32768.0;   // record units per metre
+// ---- SKYO_VR_SEAT_TABLE (default 1; 0 = the single seat of SKYO_VR_SEAT_Z / _Y as before; docs\PILOT_SEAT.md): first-person seat and pilot node per aircraft, keyed by the aircraft index at
+// 0x283F24 (= OBJJ slot). seat_z / seat_y in the aircraft frame as the old SEAT_Z / SEAT_Y (eye = (0, -1 - seat_y, seat_z), y down, z nose; model frame = aircraft frame, K = 0). Slots 8-10
+// (autogyro, UFOs) are not in the table: the old single seat and the signature search for the pilot. Pilot node = pool entry = node index of the figure (64 prims, Shinden-Kai 37).
+constexpr std::uint32_t kAircraftIdx = 0x283F24;
+struct SeatRow { const char *name; float z, y; int node, node2; int prims = 0; };   // prims > 0: the pilot is found by its total primitive count instead of the 64-prim figure rule (B21: Autogyro, 149)   // node2: a second pilot node (Shinden-Kai: node 20 = head with goggles, 23 prims = 13 + 10; the face fills the view from the seat), else -1
+// B21 seat table v2 (SKYO_VR_SEAT_V2, default 1; docs\COCKPIT_LAYOUT.md): Shinden-Kai from the head node 20 (3.42 / -0.16), F4U moved back to -1.63 / -0.03 (the panel wall 0.65 m ahead, not 0.29), Autogyro row 8 (-1.30 / 0.56, pilot node 10 = 149 prims).
+// kSeatsOld (SKYO_VR_SEAT_V2=0) = the table as before B21: rows 0-7 only, aircraft 8 on the old single seat 1.4 / -0.35.
+const SeatRow kSeats[9] = {{"Bf-109", -0.37f, -0.46f, 124, -1}, {"Swordfish", 0.05f, -0.48f, 89, -1}, {"Pulse jet", 1.41f, -0.37f, 133, -1}, {"Shinden", 3.19f, -0.14f, 18, -1},
+                           {"Shinden-Kai", 3.42f, -0.16f, 19, 20}, {"Stealth", 5.69f, 0.68f, 15, -1}, {"Me-262", -0.96f, -0.15f, 0, -1}, {"F4U", -1.63f, -0.03f, 31, -1}, {"Autogyro", 0.55f, -0.42f, 1, -1}};   // B23: seat inside the grey bubble (node 1), see kHideParts
+const SeatRow kSeatsOld[8] = {{"Bf-109", -0.37f, -0.46f, 124, -1}, {"Swordfish", 0.05f, -0.48f, 89, -1}, {"Pulse jet", 1.41f, -0.37f, 133, -1}, {"Shinden", 3.19f, -0.14f, 18, -1},
+                              {"Shinden-Kai", 3.44f, -0.36f, 19, 20}, {"Stealth", 5.69f, 0.68f, 15, -1}, {"Me-262", -0.96f, -0.15f, 0, -1}, {"F4U", -1.33f, -0.03f, 31, -1}};
+bool seat_v2_on() {
+    static const bool on = [] {
+        const bool o = env_on("SKYO_VR_SEAT_V2", true);
+        std::fprintf(stderr, "[skyo-vr] SKYO_VR_SEAT_V2=%d: %s\n", o ? 1 : 0, o ? "seat table v2: Shinden-Kai 3.42 / -0.16, F4U -1.63, Autogyro row 8 (0.55 / -0.42 inside the bubble, bubble hidden)" : "the old three seats (Shinden-Kai 3.44 / -0.36, F4U -1.33, Autogyro on the old single seat)");
+        return o;
+    }();
+    return on;
+}
+bool seat_table_on() {
+    static const bool on = [] {
+        const bool o = env_on("SKYO_VR_SEAT_TABLE", true);
+        std::fprintf(stderr, "[skyo-vr] SKYO_VR_SEAT_TABLE=%d: %s\n", o ? 1 : 0, o ? "first-person seat and pilot node per aircraft (0x283F24), SKYO_VR_SEAT_Z / _Y are trims on top" : "one seat for all aircraft (SKYO_VR_SEAT_Z / _Y), pilot found by signature");
+        return o;
+    }();
+    return on;
+}
+// the table row of the current aircraft, or null (table off, index outside 0-7); logs one line when the aircraft changes
+const SeatRow *seat_row(const std::uint8_t *ram) {
+    if (!seat_table_on()) return nullptr;
+    static std::int32_t last = -12345;
+    const std::int32_t i = rd<std::int32_t>(ram, kAircraftIdx);
+    const bool v2 = seat_v2_on();
+    const SeatRow *r = i >= 0 && i < (v2 ? 9 : 8) ? &(v2 ? kSeats : kSeatsOld)[i] : nullptr;
+    if (i != last) {
+        last = i;
+        if (r) std::fprintf(stderr, "[skyo-vr] seat table: aircraft %d %s: pilot node %d%s, seat z %.2f y %.2f (aircraft frame, m; field %llu)\n", i, r->name, r->node, r->node2 >= 0 ? " + head node 20" : "", r->z, r->y, static_cast<unsigned long long>(g_frame));
+        else std::fprintf(stderr, "[skyo-vr] seat table: aircraft %d is not in the table: the old single seat (SEAT_Z / SEAT_Y env) and the pilot signature search (field %llu)\n", i, static_cast<unsigned long long>(g_frame));
+    }
+    return r;
+}
+
+// B11 SKYO_VR_CTL_SEAT (default 1; 0 = the old frame: the dash panel and the virtual controls hang on the STOCK eye, i.e. 3.2 m behind the seat in the Shinden): they hang on the seated eye
+bool ctl_seat_anchor() {
+    static const bool on = [] {
+        const bool o = env_on("SKYO_VR_CTL_SEAT", true);
+        std::fprintf(stderr, "[skyo-vr] SKYO_VR_CTL_SEAT=%d: dash panel and virtual controls %s\n", o ? 1 : 0, o ? "hang on the per-aircraft SEATED eye (the seat move is not taken out of their frame)" : "hang on the stock eye (old behaviour)");
+        return o;
+    }();
+    return on;
+}
+
+// B12 SKYO_VR_CTL_FIXED (default 1; 0 = old): the dash panel and the virtual controls stay fixed in the cockpit (the seated eye) when the right stick / hat trim moves the eye UP or down (o.h); before only the forward trim was taken out
+bool ctl_fixed_on() {
+    static const bool on = [] {
+        const bool o = env_on("SKYO_VR_CTL_FIXED", true);
+        std::fprintf(stderr, "[skyo-vr] SKYO_VR_CTL_FIXED=%d: dash panel and virtual controls %s\n", o ? 1 : 0, o ? "stay fixed in the cockpit (the camera trim up/down is taken out of their frame, as the forward trim)" : "move with the camera height trim (old behaviour)");
+        return o;
+    }();
+    return on;
+}
+
+float dead(float v, float dz) {
+    const float a = std::fabs(v);
+    if (a <= dz) return 0.0f;
+    const float o = std::fmin(1.0f, (a - dz) / (1.0f - dz));
+    return v < 0 ? -o : o;
+}
+
+void log_o_line(std::uint64_t frame, int mode, double yaw_deg, double k, double fwd, double moved_m, int clamped, int ground, double clear_m, int under, double side_m, double h) {
+    open_steer_log();
+    if (!g_steer_log) return;
+    char line[260];
+    const int n = std::snprintf(line, sizeof line, "o %llu %d yaw %.2f k %.3f fwd %.3f moved %.3f clamped %d ground %d clear %.3f under %d side %.3f h %.3f\n", static_cast<unsigned long long>(frame), mode, yaw_deg, k, fwd, moved_m,
+                                clamped, ground, clear_m, under, side_m, h);
+    std::lock_guard<std::mutex> l(g_steer_log_m);
+    if (n > 0) std::fwrite(line, 1, static_cast<std::size_t>(n), g_steer_log);
+}
+
+// phase 0: add the stick offset of the current camera mode to the eye of the camera record (before 0x1B5718 copies it to 0x57A820, which culling and drawing read)
+void rig_offset_eye(std::uint8_t *ram, std::uint32_t record, SkyoTerrainFn terrain, void *ctx) {
+    const RigCfg &c = rig_cfg();
+    ++g_builds_total;
+    if (record != kRecord) return;   // a scripted camera record: untouched
+    const std::int32_t mode = rd<std::int32_t>(ram, kMode);
+    if (mode < 0 || mode > 3) return;
+    g_last_mode = static_cast<std::uint32_t>(mode);
+    double dt = g_last_build_frame == ~0ull ? 0.0 : std::fmin(0.1, static_cast<double>(g_frame - g_last_build_frame) / 60.0);
+    g_last_build_frame = g_frame;
+    ModeOff &o = g_off[mode];
+    if (c.stick_cam) {
+        const double sx = (c.inv_x ? -1.0 : 1.0) * g_stick_x, sy = (c.inv_y ? -1.0 : 1.0) * g_stick_y;   // sy > 0 = stick down
+        if (mode == 2) {   // first person: up = forward; right = up (along the aircraft's up axis), both within +-fwd_max; SKYO_VR_STICK_FP_HEIGHT=0: left / right does nothing
+            o.fwd = std::fmax(-c.fwd_max, std::fmin(c.fwd_max, o.fwd - sy * c.fwd_rate * dt));
+            if (c.fp_height) o.h = std::fmax(-c.fwd_max, std::fmin(c.fwd_max, o.h + sx * c.fwd_rate * dt));
+        } else {
+            if (c.orbit) {
+                o.yaw += sx * c.orbit_deg_s * 3.14159265358979 / 180.0 * dt;
+                if (o.yaw > 3.14159265358979) o.yaw -= 6.28318530717959;
+                if (o.yaw < -3.14159265358979) o.yaw += 6.28318530717959;
+            } else {   // right = up
+                o.h = std::fmax(-c.height_max, std::fmin(c.height_max, o.h + sx * c.height_rate * dt));
+            }
+            o.logk = std::fmax(std::log(c.dist_min), std::fmin(std::log(c.dist_max), o.logk + sy * c.dist_rate * dt));   // down = further, up = closer
+        }
+    }
+    if (mode == 2) {   // B12 test only: SKYO_VR_TEST_TRIM_H / SKYO_VR_TEST_TRIM_FWD (metres) set the first-person up / forward trim as the stick would
+        static const float th = env_f("SKYO_VR_TEST_TRIM_H", 0.0f), tf = env_f("SKYO_VR_TEST_TRIM_FWD", 0.0f);
+        if (th != 0.0f) o.h = th;
+        if (tf != 0.0f) o.fwd = tf;
+    }
+    const bool probe = c.probe;
+    const SeatRow *row = mode == 2 ? seat_row(ram) : nullptr;
+    const bool old_seat = !row && mode == 2 && seat_table_on();   // aircraft outside the table (autogyro, UFOs): today's seat 1.4 / -0.35
+    const float seat_y = c.seat_y + (row ? row->y : old_seat ? -0.35f : 0.0f), seat_z = c.seat_z + (row ? row->z : old_seat ? 1.4f : 0.0f);   // table seat + env trim (the stick offsets o.fwd / o.h are separate: they limit only the trim)
+    const bool seat = mode == 2 && (seat_y != 0.0f || seat_z != 0.0f || o.h != 0);
+    if (o.yaw == 0 && o.logk == 0 && o.fwd == 0 && o.h == 0 && c.test_dy_m == 0.0f && !probe && !seat) return;
+    std::int64_t e[3], t[3], p[3];
+    for (int i = 0; i < 3; ++i) e[i] = rd<std::int64_t>(ram, record + 0x10 + 8 * i), t[i] = rd<std::int64_t>(ram, record + 0x30 + 8 * i);
+    std::uint32_t ap = rd<std::uint32_t>(ram, kAircraftPtr);
+    if (ap < 0x100000 || ap > 0x1FF0000) ap = kAircraft;
+    p[0] = rd<std::int64_t>(ram, ap + 0x30), p[1] = rd<std::int64_t>(ram, ap + 0x38), p[2] = rd<std::int64_t>(ram, ap + 0x40);
+    double n[3] = {static_cast<double>(e[0]), static_cast<double>(e[1]), static_cast<double>(e[2])};
+    double seat_dv[3] = {0, 0, 0};   // B11: the seat part of the eye move (record units)
+    double seat_dy = 0.0;   // y change (record units) of the seat itself (table + trim, not the stick): the ground clamp does not lift the eye above this
+    if (mode == 2) {
+        double f[3] = {static_cast<double>(t[0] - e[0]), static_cast<double>(t[1] - e[1]), static_cast<double>(t[2] - e[2])};
+        const double len = std::sqrt(f[0] * f[0] + f[1] * f[1] + f[2] * f[2]);
+        if (len > 1.0)
+            for (int i = 0; i < 3; ++i) n[i] += f[i] / len * o.fwd * kUnit;
+        if (seat) {   // seat offset: eye AND target move by the same vector (view direction unchanged); rows of the attitude matrix A+0xB0: row1 = down, row2 = nose
+            std::int64_t tn[3];
+            for (int i = 0; i < 3; ++i) {
+                const double dv = (-(static_cast<double>(seat_y) + o.h) * rd<float>(ram, ap + 0xC0 + 4 * i) + static_cast<double>(seat_z) * rd<float>(ram, ap + 0xD0 + 4 * i)) * kUnit;
+                if (i == 1) seat_dy = -static_cast<double>(seat_y) * rd<float>(ram, ap + 0xC0 + 4 * i) * kUnit + static_cast<double>(seat_z) * rd<float>(ram, ap + 0xD0 + 4 * i) * kUnit;
+                n[i] += dv;
+                seat_dv[i] = dv - (-static_cast<double>(o.h) * rd<float>(ram, ap + 0xC0 + 4 * i)) * kUnit;   // B12: the SEAT part only: the stick / hat height trim o.h is a trim, it is not part of the seated frame
+                tn[i] = t[i] + static_cast<std::int64_t>(std::llround(dv));
+            }
+            for (int i = 0; i < 3; ++i) wr<std::int64_t>(ram, record + 0x30 + 8 * i, tn[i]);
+        }
+    } else if (o.yaw != 0 || o.logk != 0) {
+        const double k = std::exp(o.logk), phi = -o.yaw;   // phi: rotation about the vertical axis (y points down; + = clockwise seen from above)
+        const double d[3] = {static_cast<double>(e[0] - p[0]), static_cast<double>(e[1] - p[1]), static_cast<double>(e[2] - p[2])};
+        const double cs = std::cos(phi), sn = std::sin(phi);
+        const double r[3] = {d[0] * cs + d[2] * sn, d[1], -d[0] * sn + d[2] * cs};
+        for (int i = 0; i < 3; ++i) n[i] = static_cast<double>(p[i]) + k * r[i];
+    }
+    if (mode != 2 && o.h != 0) n[1] -= o.h * kUnit;   // y points down: up = smaller y
+    if (c.test_dy_m != 0.0f) n[1] += static_cast<double>(c.test_dy_m) * kUnit;
+    int clamped = 0, ground = 0, under = -1;
+    double clear_m = -999.0;
+    if (terrain && (o.yaw != 0 || o.logk != 0 || o.fwd != 0 || o.h != 0 || c.test_dy_m != 0.0f || probe || seat)) {
+        // as mode 0's own clamp (0x1E26D8): ask whether the point `margin` below the eye is under the terrain; if so the surface height gives the highest allowed y.
+        std::int64_t g = 0, dummy = 0;
+        const std::int64_t nx = static_cast<std::int64_t>(std::llround(n[0])), ny = static_cast<std::int64_t>(std::llround(n[1])), nz = static_cast<std::int64_t>(std::llround(n[2]));
+        if (terrain(ctx, 0, nx, ny + static_cast<std::int64_t>(c.margin_m * kUnit), nz, &dummy) && terrain(ctx, 1, nx, ny, nz, &g)) {
+            ground = 1;
+            // y points down: the eye must not be lower (larger y) than the ground minus the margin; where the game's own eye already sat lower than that margin it may stay
+            // that low but never lower; and never closer to the ground than the hard margin
+            double cap = std::fmax(static_cast<double>(g) - c.margin_m * kUnit, static_cast<double>(e[1]));
+            if (row) cap = std::fmax(cap, static_cast<double>(e[1]) + seat_dy);   // table seat: clamp only the extra from the stick, not the seat (a low seat on the ground stays)
+            cap = std::fmin(cap, static_cast<double>(g) - c.hard_m * kUnit);
+            if (n[1] > cap) n[1] = cap, clamped = 1;
+            clear_m = (static_cast<double>(g) - n[1]) / kUnit;
+            g_min_clear_m = std::fmin(g_min_clear_m, clear_m);
+        }
+        if (probe) {   // test only: is the final eye still under the terrain? (the game's query at the eye itself)
+            under = terrain(ctx, 0, static_cast<std::int64_t>(std::llround(n[0])), static_cast<std::int64_t>(std::llround(n[1])), static_cast<std::int64_t>(std::llround(n[2])), &dummy) ? 1 : 0;
+            g_under += static_cast<std::uint64_t>(under);
+        }
+    }
+    const std::int64_t ex = static_cast<std::int64_t>(std::llround(n[0])), ey = static_cast<std::int64_t>(std::llround(n[1])), ez = static_cast<std::int64_t>(std::llround(n[2]));
+    if (ex != e[0] || ey != e[1] || ez != e[2]) {
+        wr<std::int64_t>(ram, record + 0x10, ex), wr<std::int64_t>(ram, record + 0x18, ey), wr<std::int64_t>(ram, record + 0x20, ez);
+        ++g_offs_builds;
+        g_offs_clamped += static_cast<std::uint64_t>(clamped);
+    }
+    if (mode == 2) {   // slice step 4: the move of the eye along the view direction (after the ground clamp), for the cockpit: it stays on the aircraft while the eye moves
+        const double f[3] = {static_cast<double>(t[0] - e[0]), static_cast<double>(t[1] - e[1]), static_cast<double>(t[2] - e[2])};
+        const double len = std::sqrt(f[0] * f[0] + f[1] * f[1] + f[2] * f[2]);
+        if (len > 1.0) {
+            g_used_fwd = static_cast<float>(((static_cast<double>(ex - e[0])) * f[0] + (static_cast<double>(ey - e[1])) * f[1] + (static_cast<double>(ez - e[2])) * f[2]) / len / kUnit);
+            g_used_seatfwd = static_cast<float>((seat_dv[0] * f[0] + seat_dv[1] * f[1] + seat_dv[2] * f[2]) / len / kUnit);
+            // B12: the same for the camera up axis = the aircraft's up (minus its down row 0xC0.., made orthogonal to the view direction)
+            {
+                double u[3] = {-static_cast<double>(rd<float>(ram, ap + 0xC0)), -static_cast<double>(rd<float>(ram, ap + 0xC4)), -static_cast<double>(rd<float>(ram, ap + 0xC8))};
+                const double fh[3] = {f[0] / len, f[1] / len, f[2] / len};
+                const double d = u[0] * fh[0] + u[1] * fh[1] + u[2] * fh[2];
+                for (int i = 0; i < 3; ++i) u[i] -= d * fh[i];
+                const double ul = std::sqrt(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]);
+                if (ul > 0.3) {
+                    const double mv3[3] = {static_cast<double>(ex - e[0]), static_cast<double>(ey - e[1]), static_cast<double>(ez - e[2])};
+                    g_used_up = static_cast<float>((mv3[0] * u[0] + mv3[1] * u[1] + mv3[2] * u[2]) / ul / kUnit);
+                    g_used_seatup = static_cast<float>((seat_dv[0] * u[0] + seat_dv[1] * u[1] + seat_dv[2] * u[2]) / ul / kUnit);
+                }
+            }
+            std::lock_guard<std::mutex> l(g_ring_m);
+            SteerRec &r = g_ring[g_frame & 7u];
+            if (r.frame == g_frame) r.fwd = g_used_fwd, r.seatfwd = g_used_seatfwd, r.up = g_used_up, r.seatup = g_used_seatup;
+        }
+    }
+    const double mv = std::sqrt(std::pow(static_cast<double>(ex - e[0]), 2) + std::pow(static_cast<double>(ey - e[1]), 2) + std::pow(static_cast<double>(ez - e[2]), 2)) / kUnit;
+    // the move along the aircraft's own right axis (first row of its attitude matrix A+0xB0: side), metres: + = the eye moved to the aircraft's right (log only)
+    double side_m = 0.0;
+    {
+        const float sx = rd<float>(ram, ap + 0xB0), sy = rd<float>(ram, ap + 0xB4), sz = rd<float>(ram, ap + 0xB8);
+        side_m = (static_cast<double>(ex - e[0]) * sx + static_cast<double>(ey - e[1]) * sy + static_cast<double>(ez - e[2]) * sz) / kUnit;
+    }
+    log_o_line(g_frame, mode, o.yaw * 180.0 / 3.14159265358979, std::exp(o.logk), o.fwd, mv, clamped, ground, clear_m, under, side_m, o.h);
+}
+
+void steer_view(const float *pre, float a, float b, float *out) {   // view_post = view_pre * S (every row's x, y, z part), as the steering cave does in VU0; skyo_vr_fill_steer inverts it
+    const R3 st = steer_matrix(a, b);
+    for (int i = 0; i < 4; ++i) {
+        const float *row = pre + i * 4;
+        float *o = out + i * 4;
+        for (int j = 0; j < 3; ++j) o[j] = row[0] * st.m[0 * 3 + j] + row[1] * st.m[1 * 3 + j] + row[2] * st.m[2 * 3 + j];
+        o[3] = row[3];
+    }
+}
+
+// at a vblank (all-views steering): the camera of the interval that just ended. Corrects what the renderer is told about it (the ring entry of the previous
+// field) and puts the unsteered view back when the screen froze with a steered one in RAM.
+void rig_finalize_prev(std::uint64_t frame, std::uint8_t *ram) {
+    const bool built = g_build_cnt != g_seen_cnt;
+    g_seen_cnt = g_build_cnt;
+    float ua = 0, ub = 0;
+    int restored = 0;
+    bool keep_lock = built;   // B25: the view lock's rotation of the build stays with the view that is still on screen
+    if (built) {
+        ua = g_used_a, ub = g_used_b, g_frozen = 0;
+    } else if (g_have_steered && std::memcmp(ram + kView, g_steered, 64) == 0) {   // nobody rebuilt the view: the steered one is still in RAM
+        keep_lock = true;
+        ++g_frozen;
+        if (g_frozen >= 2) {   // not a 30 fps pass of the flight loop: a frozen screen
+            if (std::fabs(g_used_a) + std::fabs(g_used_b) > 1e-6f || g_pb_last) {   // the exact matrices the game's LookAt made
+                std::memcpy(ram + kView, g_unst, 64);
+                if (g_t_state == 1) std::memcpy(ram + kViewT, g_unst_t, 64);
+                ++g_restores;
+                restored = 1;
+            }
+            g_have_steered = false;
+        } else {
+            ua = g_used_a, ub = g_used_b;
+        }
+    }
+    {
+        std::lock_guard<std::mutex> l(g_ring_m);
+        SteerRec &r = g_ring[(frame - 1) & 7u];
+        if (r.frame == frame - 1 && r.valid == 1) {
+            r.a = ua, r.b = ub;
+            if (keep_lock && g_used_lock_on) { std::memcpy(r.lockR, g_used_lockR, sizeof r.lockR); r.lock_on = 1; } else { const float id[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1}; std::memcpy(r.lockR, id, sizeof r.lockR); r.lock_on = 0; }
+            if (!built) r.fwd = g_used_fwd, r.seatfwd = g_used_seatfwd, r.up = g_used_up, r.seatup = g_used_seatup;   // no build in this interval (a 30 fps flight loop, a frozen screen): the view on screen is still the last built one
+        }
+    }
+    if (g_steer_log && (built || restored || g_frozen == 1)) {
+        char line[120];
+        const int n = std::snprintf(line, sizeof line, "u %llu built %d frozen %d restored %d a %.6f b %.6f\n", static_cast<unsigned long long>(frame - 1), built ? 1 : 0, g_frozen, restored, ua, ub);
+        std::lock_guard<std::mutex> l(g_steer_log_m);
+        if (n > 0) std::fwrite(line, 1, static_cast<std::size_t>(n), g_steer_log);
+    }
+}
+
+// once per second (60 fields): the camera offsets of the four modes, the stick, the world size
+void rig_second_log(std::uint64_t frame, const std::uint8_t *ram) {
+    if (frame % 60 != 0) return;
+    const RigCfg &c = rig_cfg();
+    bool any = g_off[0].yaw != 0 || g_off[0].logk != 0 || g_off[1].yaw != 0 || g_off[1].logk != 0 || g_off[2].fwd != 0 || g_off[3].yaw != 0 || g_off[3].logk != 0;
+    if (!any && g_stick_x == 0 && g_stick_y == 0 && g_offs_builds == 0 && g_restores == 0) return;
+    const std::int32_t mode = rd<std::int32_t>(ram, kMode);
+    std::fprintf(stderr, "[skyo-vr]   camera offsets (mode %d): m0 yaw %.1f deg x%.2f | m1 yaw %.1f x%.2f | m2 fwd %+.2f m | m3 yaw %.1f x%.2f | stick %.2f %.2f | world size %.3f | flight-loop builds %llu, eye moved %llu, clamped %llu, lowest clamped eye above ground %.2f m, eye under terrain (probe) %llu | unsteered views restored %llu%s\n",
+                 mode, g_off[0].yaw * 57.29578, std::exp(g_off[0].logk), g_off[1].yaw * 57.29578, std::exp(g_off[1].logk), g_off[2].fwd, g_off[3].yaw * 57.29578, std::exp(g_off[3].logk),
+                 g_stick_x, g_stick_y, world_scale(), static_cast<unsigned long long>(g_builds_total), static_cast<unsigned long long>(g_offs_builds),
+                 static_cast<unsigned long long>(g_offs_clamped), g_min_clear_m > 1e8 ? -1.0 : g_min_clear_m, static_cast<unsigned long long>(g_under), static_cast<unsigned long long>(g_restores), c.stick_cam ? "" : " (SKYO_VR_STICK_CAM=0)");
+    g_min_clear_m = 1e9;
+}
+
+// ---- slice step 3 (docs\HUD_PANEL_BUILD.md): is a field a flight field? The flight loop's camera build (the cave around the call at 0x100914: system calls 0xE0 / 0xE1) happened
+// in the interval that drew it, or in one of the 2 before (a flight loop that runs at 30 fps builds every second interval). Menus, hangar, briefing, pause: no build.
+struct FlightRec { std::uint64_t frame = ~0ull; std::uint8_t flight = 0; };
+FlightRec g_fl_ring[8];
+std::mutex g_fl_m;
+std::uint64_t g_fl_seen = 0, g_fl_last_build = ~0ull, g_fl_flight_fields = 0, g_fl_menu_fields = 0, g_fl_missed = 0;
+int g_fl_state = -1, g_fl_hold = 0;
+
+void flight_note(std::uint64_t frame) {   // at vblank `frame`: classifies field frame - 1 (the one that just ended)
+    if (frame == 0) return;
+    const bool built = g_build_cnt != g_fl_seen;
+    g_fl_seen = g_build_cnt;
+    if (built) g_fl_last_build = frame;
+    const bool flight = g_fl_last_build != ~0ull && frame - g_fl_last_build <= 2;
+    {
+        std::lock_guard<std::mutex> l(g_fl_m);
+        g_fl_ring[(frame - 1) & 7u] = {frame - 1, static_cast<std::uint8_t>(flight ? 1 : 0)};
+    }
+    (flight ? g_fl_flight_fields : g_fl_menu_fields)++;
+    if (static_cast<int>(flight) != g_fl_state) {
+        g_fl_state = flight ? 1 : 0;
+        std::fprintf(stderr, "[skyo-vr] game state: field %llu is %s (flight-loop camera build %s; flight fields so far %llu, other %llu)\n", static_cast<unsigned long long>(frame - 1),
+                     flight ? "FLIGHT (HUD on the panel, 3D in the eyes)" : "NOT flight (menu / hangar / briefing / pause: the game's flat picture on the panel, no 3D)", built ? "seen" : "not seen for 1-2 intervals",
+                     static_cast<unsigned long long>(g_fl_flight_fields), static_cast<unsigned long long>(g_fl_menu_fields));
+    }
+}
+// ---- SKYO_VR_SHOW_PLANE (test, default 0; docs\SHOW_PLANE.md): draw the player's own aircraft in first person (camera mode 2).
+// The game's camera dispatcher (0x1E2A30, called at 0x100904) clears the word 0x284000 every flight-loop pass and the mode-2 camera (0x1E23F0) sets it to 1
+// (0x1E24CC). The draw pass 0x1000C0 (called at 0x10091C, after our cave at 0x100914) reads it: 0x12A59C skips 0x128FB0 and 0x12A170 starts the draw-bucket loop
+// at bucket 1 instead of 0 (bucket 0 = the own aircraft, by test). Clearing it here, after the camera build and before the draw pass, draws bucket 0 in mode 2.
+// Other readers (0x1A55DC, 0x1AE074: object handlers in the table 0x266428.., run before the next camera build) then see 0 too (not checked what they skip).
+bool show_plane_on() {
+    static const bool on = [] {
+        const char *v = std::getenv("SKYO_VR_SHOW_PLANE");
+        const bool o = v && v[0] == '1';
+        if (o) std::fprintf(stderr, "[skyo-vr] SKYO_VR_SHOW_PLANE=1: own aircraft drawn in first person (word 0x284000 cleared after each mode-2 camera build)\n");
+        return o;
+    }();
+    return on;
+}
+std::uint64_t g_sp_cleared = 0;
+void show_plane_after_build(std::uint8_t *ram, std::uint32_t record) {
+    if (!show_plane_on()) return;
+    constexpr std::uint32_t kHidePlane = 0x284000;   // gp - 0x5570
+    (void)record;   // in phase 1 a0 no longer holds the record (0x1B5718 has returned): the word is global, so no record test
+    if (rd<std::int32_t>(ram, kMode) != 2) return;
+    if (rd<std::int32_t>(ram, kHidePlane) == 0) return;
+    wr<std::int32_t>(ram, kHidePlane, 0);
+    if (g_sp_cleared++ == 0 || g_sp_cleared % 3600 == 0)
+        std::fprintf(stderr, "[skyo-vr] show plane: 0x284000 cleared in mode 2 (field %llu, %llu times so far)\n", static_cast<unsigned long long>(g_frame), static_cast<unsigned long long>(g_sp_cleared));
+}
+// ---- SKYO_VR_HIDE_PILOT (default = on when SKYO_VR_SHOW_PLANE=1; =0 shows the pilot; docs\HIDE_PILOT.md): hide the pilot figure of the own aircraft in first person.
+// The draw pass's bucket loop (0x12A168) draws one 64-byte entry (pool 0x3BC380, 512 entries; +4 = bucket + 0x100, +0xC = the node's primitive list, +0x10 = its CXM model)
+// per model NODE; every draw routine (0x1B9758 / 0x1B97E0 / 0x1B99A8 / 0x1B9868) walks the list as `u16 type, u16 count, ...` and stops at the first count 0.
+// The pilot node is found from the model data, not by index: the only nodes in OBJJ.AMD / OBJ.AMD with exactly 64 primitives = 21 of type 3 + 43 of type 11
+// over 66 vertices are the pilot figures (OBJJ slots 0/1/2/3/5/6/7; docs\HIDE_PILOT.md). In mode 2 the first group's count of that list is set to 0 (the node draws
+// nothing); it is put back when the camera leaves mode 2, or when no flight-loop camera build was seen for 6 fields (menus, hangar).
+bool hide_pilot_on() {
+    static const bool on = [] {
+        const char *v = std::getenv("SKYO_VR_HIDE_PILOT");
+        const bool o = v && *v ? v[0] == '1' : show_plane_on();
+        if (show_plane_on() || (v && *v))
+            std::fprintf(stderr, "[skyo-vr] SKYO_VR_HIDE_PILOT=%d: %s\n", o ? 1 : 0,
+                         o ? (show_plane_on() ? "the pilot node of the own aircraft is not drawn in first person" : "has no effect without SKYO_VR_SHOW_PLANE=1 (the game hides the whole plane)")
+                           : "the pilot is drawn in first person");
+        return o && show_plane_on();
+    }();
+    return on;
+}
+// B12 SKYO_VR_HIDE_HEAD (default 1; 0 = leave the Shinden-Kai head marker node drawn, the old B11 state)
+bool hide_head_marker_on() {
+    static const bool on = [] {
+        const bool o = env_on("SKYO_VR_HIDE_HEAD", true);
+        std::fprintf(stderr, "[skyo-vr] SKYO_VR_HIDE_HEAD=%d: Shinden-Kai head-marker node (one group of 4 quads, 8 cm cube, beside the figure) %s in first person\n", o ? 1 : 0, o ? "is hidden" : "stays drawn (old)");
+        return o;
+    }();
+    return on;
+}
+// B23 SKYO_VR_HIDE_BUBBLE (default 1; 0 = bubble drawn): per-aircraft list of OTHER model parts hidden in first person by their primitive-list signature (exactly `groups` groups, all of `type`,
+// `count` primitives in total), the way the pilot is. Aircraft 8 (Autogyro): node 1 = the grey bubble, one group of 20 type-11 quads (docs\COCKPIT_LAYOUT.md). Add rows for other planes later.
+struct HidePart { int aircraft, groups, type, count; const char *name; };
+const HidePart kHideParts[] = {{8, 1, 11, 20, "Autogyro grey bubble (node 1)"}};
+const HidePart *g_part = nullptr;   // the part signature searched for on this pass (set by hide_pilot_after_build)
+bool hide_bubble_on() {
+    static const bool on = [] {
+        const bool o = env_on("SKYO_VR_HIDE_BUBBLE", true);
+        std::fprintf(stderr, "[skyo-vr] SKYO_VR_HIDE_BUBBLE=%d: Autogyro grey bubble (node 1, 20 quads) %s in first person\n", o ? 1 : 0, o ? "is hidden" : "stays drawn");
+        return o;
+    }();
+    return on;
+}
+struct PilotPatch { std::uint32_t list = 0, model = 0; std::uint16_t type = 0, count = 0; bool part = false; };
+PilotPatch g_pilot[600];
+int g_pilot_n = 0;
+std::uint64_t g_pilot_last_build = 0, g_pilot_hides = 0, g_pilot_restores = 0;
+constexpr std::uint32_t kRamMask = 0x01FFFFFFu, kPool = 0x3BC380;
+bool ram_ok(std::uint32_t a, std::uint32_t n) { return a >= 0x100000u && a + n <= 0x02000000u; }
+// The pilot signature on a node's primitive list (EE address `list`, CXM header at `model`); out: bbox of its vertices (model units, metres).
+bool pilot_list(const std::uint8_t *ram, std::uint32_t list, std::uint32_t model, float *bb, int kai = 0) {
+    list &= kRamMask, model &= kRamMask;
+    if (!ram_ok(list, 4) || !ram_ok(model, 0x30)) return false;
+    std::uint32_t p = list, n3 = 0, n11 = 0;
+    int ng = 0;
+    std::uint16_t idx[64 * 4];
+    int ni = 0;
+    for (int g = 0; g < 8; ++g) {
+        if (!ram_ok(p, 4)) return false;
+        const std::uint16_t t = rd<std::uint16_t>(ram, p), c = rd<std::uint16_t>(ram, p + 2);
+        p += 4;
+        if (c == 0) break;
+        if (kai == 5) {   // B23 part signature: exactly g_part->groups groups, all of g_part->type, g_part->count prims in total
+            if (!g_part || t != g_part->type || ++ng > g_part->groups) return false;
+        } else if (kai != 4 && t != 3 && t != 11) return false;
+        if (t > 15) return false;
+        const int nv = (t & 8) ? 4 : 3, w = nv + (t & 1 ? nv : 0) + (t & 2 ? nv : 1) + (t & 4 ? nv : 1);
+        (t == 3 ? n3 : n11) += c;
+        if (kai == 4) {   // B21 Autogyro pilot (node 10, 149 prims in groups of any type, e.g. 3 / 9 / 11): total count only, no vertex test (n3 / n11 then hold the type 3 / the other counts)
+            if (n3 + n11 > 149 || !ram_ok(p, 2u * w * c)) return false;
+            p += 2u * w * c;
+            continue;
+        }
+        if (kai == 5) {
+            if (n3 + n11 > static_cast<std::uint32_t>(g_part->count) || !ram_ok(p, 2u * w * c)) return false;
+            p += 2u * w * c;
+            continue;
+        }
+        if (n3 > 21 || n11 > 43 || !ram_ok(p, 2u * w * c)) return false;
+        for (int i = 0; i < c; ++i, p += 2u * w)
+            for (int k = 0; k < nv; ++k) idx[ni++] = rd<std::uint16_t>(ram, p + 2u * k);
+    }
+    if (kai == 5) { bb[0] = bb[1] = bb[2] = 0.0f; return g_part && ng == g_part->groups && static_cast<int>(n3 + n11) == g_part->count; }
+    if (kai == 4) { bb[0] = bb[1] = bb[2] = static_cast<float>(n3) + 1000.0f * static_cast<float>(n11); return n3 + n11 == 149; }   // bb carries n3 + 1000 * n11 for the log line
+    if (kai == 2) { bb[0] = bb[1] = bb[2] = 0.0f; return n3 == 13 && n11 == 10; }   // Shinden-Kai's head node (bbox not checked: small)
+    const bool sig64 = n3 == 21 && n11 == 43, sig37 = kai == 1 && n3 == 8 && n11 == 29;   // 64 prims / 66 verts, or Shinden-Kai's smaller figure: 37 prims (8 + 29) / 36 verts
+    const bool sigcube = kai == 3 && n3 == 0 && n11 == 4;   // B12: Shinden-Kai's head marker: ONE group of 4 quads (type 11), a cube of about 8 cm (the tan square that stays at the head's place when the body nodes are hidden)
+    if (!sig64 && !sig37 && !sigcube) return false;
+    std::sort(idx, idx + ni);
+    const int nu = static_cast<int>(std::unique(idx, idx + ni) - idx);
+    if (!sigcube && nu != (sig64 ? 66 : 36)) return false;
+    std::uint32_t vb = rd<std::uint32_t>(ram, model + 0x14);
+    vb = (vb & kRamMask) > model ? (vb & kRamMask) : model + vb;   // relocated pointer or model-relative offset
+    float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f};
+    for (int i = 0; i < nu; ++i) {
+        const std::uint32_t a = vb + 16u * idx[i];
+        if (!ram_ok(a, 12)) return false;
+        for (int k = 0; k < 3; ++k) { const float f = rd<float>(ram, a + 4u * k); lo[k] = std::fmin(lo[k], f), hi[k] = std::fmax(hi[k], f); }
+    }
+    for (int k = 0; k < 3; ++k) {
+        bb[k] = hi[k] - lo[k];
+        if (!(sigcube ? bb[k] > 0.05f && bb[k] < 0.12f : bb[k] > 0.35f && bb[k] < 0.75f)) return false;
+    }
+    return true;
+}
+void pilot_restore(std::uint8_t *ram, const char *why) {
+    for (int i = 0; i < g_pilot_n; ++i) {
+        const PilotPatch &q = g_pilot[i];
+        if (rd<std::uint16_t>(ram, q.list) == q.type && rd<std::uint16_t>(ram, q.list + 2) == 0) wr<std::uint16_t>(ram, q.list + 2, q.count);   // only if still ours
+    }
+    bool any_part = false;
+    for (int i = 0; i < g_pilot_n; ++i) any_part = any_part || g_pilot[i].part;
+    if (any_part) std::fprintf(stderr, "[skyo-vr] hide part: %s drawn again (%s; field %llu)\n", g_part ? g_part->name : "part", why, static_cast<unsigned long long>(g_frame));
+    if (g_pilot_n && (g_pilot_restores++ < 8 || g_pilot_restores % 100 == 0))
+        std::fprintf(stderr, "[skyo-vr] hide pilot: pilot drawn again (%s; field %llu; %llu times)\n", why, static_cast<unsigned long long>(g_frame), static_cast<unsigned long long>(g_pilot_restores));
+    g_pilot_n = 0;
+}
+void hide_pilot_after_build(std::uint8_t *ram) {
+    if (!hide_pilot_on()) return;
+    g_pilot_last_build = g_frame;
+    if (rd<std::int32_t>(ram, kMode) != 2) { if (g_pilot_n) pilot_restore(ram, "camera left first person"); return; }
+    bool ok = g_pilot_n > 0;   // still hidden (a mission load rewrites the model: then search again)
+    for (int i = 0; i < g_pilot_n; ++i) ok = ok && rd<std::uint16_t>(ram, g_pilot[i].list) == g_pilot[i].type && rd<std::uint16_t>(ram, g_pilot[i].list + 2) == 0;
+    if (ok) return;
+    g_pilot_n = 0;
+    const SeatRow *row = seat_row(ram);
+    g_part = nullptr;   // B23: this aircraft's hide-part row (kHideParts), searched on its own pass
+    if (row == &kSeats[8] && hide_bubble_on()) g_part = &kHideParts[0];
+    const bool partmode = g_part != nullptr;
+    const bool nopilot = row == &kSeats[8];   // the Autogyro has no pilot figure (node 10 is the rotor mast): only the parts
+    // table on: only the table's pool entry (= node index), guarded by the prim signature; else every bucket-0 entry
+    // B11: the pool index of a node is NOT fixed (run 29: Shinden-Kai's figure was entry 22, the table says 19: the pool holds other entries before it, which depends on the mission / what was loaded). So every
+    // bucket-0 entry is tested by the prim signature (as without the table); the table's node numbers are only the hint in the log. Shinden-Kai: the head (13 + 10 prims) only counts within 3 entries of the figure (8 + 29).
+    const bool kai = row && row->node2 >= 0;
+    int kai_body = -1;
+    float kai_t[3] = {0, 0, 0};   // the figure's node translation (aircraft frame): the head marker must sit within 0.6 m of it
+    for (int pass = 0; pass < (kai ? 3 : 1); ++pass)
+    for (std::uint32_t e = 0; e < 512 && g_pilot_n < 4; ++e) {   // every bucket-0 entry (the own aircraft) of the draw pool
+        if (pass >= 1 && kai_body < 0) continue;
+        if (pass == 1 && std::abs(static_cast<int>(e) - kai_body) > 3) continue;
+        const std::uint32_t a = kPool + 64u * e;
+        if (rd<std::uint32_t>(ram, a) == 0 || rd<std::int32_t>(ram, a + 4) != 0x100) continue;
+        const std::uint32_t list = rd<std::uint32_t>(ram, a + 0xC) & kRamMask, model = rd<std::uint32_t>(ram, a + 0x10) & kRamMask;
+        bool dup = false;
+        for (int i = 0; i < g_pilot_n; ++i) dup = dup || g_pilot[i].list == list;
+        float bb[3];
+        if (nopilot && !partmode) continue;
+        if (dup || !pilot_list(ram, list, model, bb, partmode ? 5 : !kai ? 0 : pass == 0 ? 1 : pass == 1 ? 2 : 3)) continue;
+        const std::uint32_t nrec = rd<std::uint32_t>(ram, a + 8) & kRamMask;
+        if (kai && pass == 2) {   // the head marker: near the figure's node (any pool index)
+            if (!ram_ok(nrec, 0x110) || !hide_head_marker_on()) continue;
+            float d2 = 0;
+            for (int k = 0; k < 3; ++k) { const float dd = rd<float>(ram, nrec + 0xD0 + 48 + 4 * k) - kai_t[k]; d2 += dd * dd; }
+            if (d2 > 0.36f) continue;
+        }
+        if (kai && pass == 0) {
+            kai_body = static_cast<int>(e);
+            if (ram_ok(nrec, 0x110)) for (int k = 0; k < 3; ++k) kai_t[k] = rd<float>(ram, nrec + 0xD0 + 48 + 4 * k);
+        }
+        PilotPatch &q = g_pilot[g_pilot_n++];
+        q.list = list, q.model = model, q.type = rd<std::uint16_t>(ram, list), q.count = rd<std::uint16_t>(ram, list + 2);
+        q.part = partmode;
+        wr<std::uint16_t>(ram, list + 2, 0);
+        if (partmode) std::fprintf(stderr, "[skyo-vr] hide part: %s hidden in first person (pool entry %u, prim list 0x%X; field %llu)\n", g_part->name, e, list, static_cast<unsigned long long>(g_frame));
+        else if (g_pilot_hides++ < 8 || g_pilot_hides % 100 == 0)
+            std::fprintf(stderr, "[skyo-vr] hide pilot: pilot node hidden in first person (pool entry %u%s, node record 0x%X, prim list 0x%X, model 0x%X, bbox %.2f x %.2f x %.2f m; field %llu; %llu times)\n",
+                         e, row && static_cast<int>(e) != row->node && static_cast<int>(e) != row->node2 ? " - NOT the table's node, found by signature" : "", rd<std::uint32_t>(ram, a + 8), list, model, bb[0], bb[1], bb[2], static_cast<unsigned long long>(g_frame), static_cast<unsigned long long>(g_pilot_hides));
+    }
+    if (const char *te = std::getenv("SKYO_VR_HIDE_PILOT_TEST_ENTRIES"); te && *te && g_pilot_n > 0) {   // B12 test only: also zero these pool entries (comma list), to see which node is the head
+        for (const char *q = te; *q && g_pilot_n < 590;) {
+            char *end = nullptr;
+            const std::uint32_t e0 = static_cast<std::uint32_t>(std::strtoul(q, &end, 10)); q = end;
+            std::uint32_t e1 = e0;
+            if (*q == '-') e1 = static_cast<std::uint32_t>(std::strtoul(q + 1, &end, 10)), q = end;
+            for (std::uint32_t e = e0; e <= e1 && e < 512 && g_pilot_n < 590; ++e) {
+                const std::uint32_t list = rd<std::uint32_t>(ram, kPool + 64u * e + 0xC) & kRamMask;
+                if (ram_ok(list, 4) && rd<std::uint16_t>(ram, list + 2) != 0) { PilotPatch &p = g_pilot[g_pilot_n++]; p.list = list, p.model = 0, p.type = rd<std::uint16_t>(ram, list), p.count = rd<std::uint16_t>(ram, list + 2); wr<std::uint16_t>(ram, list + 2, 0); }
+            }
+            if (*q == ',') ++q; else if (*q) break;
+        }
+    }
+    static bool diag2_done = false;
+    if (!diag2_done && row && ((g_pilot_n > 0 && row->node2 >= 0) || row->prims > 0) && env_on("SKYO_VR_HIDE_PILOT_DIAG2", false)) {   // B12 diagnosis: every bucket-0 node near the Kai figure: groups, vertex box, node record matrix (translation in the aircraft frame)
+        diag2_done = true;
+        for (std::uint32_t e = 0; e < 512; ++e) {
+            const std::uint32_t a = kPool + 64u * e;
+            if (rd<std::uint32_t>(ram, a) == 0 || rd<std::int32_t>(ram, a + 4) != 0x100) continue;
+            const std::uint32_t list = rd<std::uint32_t>(ram, a + 0xC) & kRamMask, rec = rd<std::uint32_t>(ram, a + 8) & kRamMask, model = rd<std::uint32_t>(ram, a + 0x10) & kRamMask;
+            if (!ram_ok(list, 4) || !ram_ok(rec, 0x110) || !ram_ok(model, 0x30)) continue;
+            char gs[200]; int gl = 0; gs[0] = 0;
+            std::uint32_t p = list;
+            for (int g = 0; g < 8 && ram_ok(p, 4) && gl < 150; ++g) { const std::uint16_t t = rd<std::uint16_t>(ram, p), c = rd<std::uint16_t>(ram, p + 2); gl += std::snprintf(gs + gl, 50, " [t%u x%u]", t, c); p += 4; if (!c || (t != 3 && t != 11)) break; const int nv = (t & 8) ? 4 : 3, w = nv + (t & 1 ? nv : 0) + (t & 2 ? nv : 1) + (t & 4 ? nv : 1); p += 2u * w * c; }
+            float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f};   // vertex box over the first group's indices (model units)
+            {
+                std::uint32_t q = list + 4;
+                const std::uint16_t t = rd<std::uint16_t>(ram, list), c = rd<std::uint16_t>(ram, list + 2);
+                std::uint32_t vb = rd<std::uint32_t>(ram, model + 0x14);
+                vb = (vb & kRamMask) > model ? (vb & kRamMask) : model + vb;
+                if (c && (t == 3 || t == 11 || t == 1 || t == 9)) {
+                    const int nv = (t & 8) ? 4 : 3, w = nv + (t & 1 ? nv : 0) + (t & 2 ? nv : 1) + (t & 4 ? nv : 1);
+                    for (int i = 0; i < c && ram_ok(q, 2u * w); ++i, q += 2u * w)
+                        for (int k = 0; k < nv; ++k) { const std::uint32_t va = vb + 16u * rd<std::uint16_t>(ram, q + 2u * k); if (!ram_ok(va, 12)) continue; for (int m = 0; m < 3; ++m) { const float v = rd<float>(ram, va + 4u * m); lo[m] = std::fmin(lo[m], v), hi[m] = std::fmax(hi[m], v); } }
+                }
+            }
+            std::fprintf(stderr, "[skyo-vr] hide pilot DIAG2: pool %u list 0x%X rec 0x%X groups%s | vbox lo %.2f %.2f %.2f hi %.2f %.2f %.2f | t %.2f %.2f %.2f\n", e, list, rec, gs, lo[0], lo[1], lo[2], hi[0], hi[1], hi[2], rd<float>(ram, rec + 0xD0 + 48), rd<float>(ram, rec + 0xD0 + 52), rd<float>(ram, rec + 0xD0 + 56));
+        }
+    }
+    static std::uint64_t none_logged = 0;
+    if (g_pilot_n == 0 && row && none_logged < 3 && env_on("SKYO_VR_HIDE_PILOT_DIAG", false)) {   // B11 diagnosis: what the pool holds at the table's nodes and around them
+        for (int e = row->node - 2; e <= (row->node2 > row->node ? row->node2 : row->node) + 2; ++e) {
+            if (e < 0 || e >= 512) continue;
+            const std::uint32_t a = kPool + 64u * static_cast<std::uint32_t>(e);
+            const std::uint32_t list = rd<std::uint32_t>(ram, a + 0xC) & kRamMask;
+            std::uint32_t p = list, n3 = 0, n11 = 0, other = 0;
+            for (int g = 0; g < 8 && ram_ok(p, 4); ++g) { const std::uint16_t t = rd<std::uint16_t>(ram, p), c = rd<std::uint16_t>(ram, p + 2); p += 4; if (!c) break; (t == 3 ? n3 : t == 11 ? n11 : other) += c; if (t != 3 && t != 11) break; const int nv = (t & 8) ? 4 : 3, w = nv + (t & 1 ? nv : 0) + (t & 2 ? nv : 1) + (t & 4 ? nv : 1); p += 2u * w * c; }
+            std::fprintf(stderr, "[skyo-vr] hide pilot DIAG: pool %d: w0 0x%X bucket 0x%X rec 0x%X list 0x%X model 0x%X prims t3 %u t11 %u other %u\n", e, rd<std::uint32_t>(ram, a), rd<std::uint32_t>(ram, a + 4), rd<std::uint32_t>(ram, a + 8), list, rd<std::uint32_t>(ram, a + 0x10) & kRamMask, n3, n11, other);
+        }
+    }
+    if (g_pilot_n == 0 && none_logged++ < 3)
+        std::fprintf(stderr, "[skyo-vr] hide pilot: no pilot node found in the own aircraft (field %llu; aircraft without a pilot figure, or the pool not filled yet)\n", static_cast<unsigned long long>(g_frame));
+}
+void hide_pilot_vblank(std::uint8_t *ram) {
+    if (g_pilot_n && g_frame > g_pilot_last_build + 6) pilot_restore(ram, "no flight-loop camera build for 6 fields");
+}
+// ---- B24 SKYO_VR_HIDE_PARTS (default 1; 0 = no feature, no button; 1 = on, starts with "everything shown"; unset = 1; docs\COCKPIT_PARTS.md "B24"): first-person "hide parts" view, per aircraft.
+// Two first-person views: "everything shown" (the plane as drawn today, pilot figure and Autogyro bubble hidden) and "modified" (also the parts named by `hide = ...` in the aircraft's [plane N] section of
+// skyo_vr_dash.ini: frame glass propeller struts). One control flips them: a short press of L3 (gamepad; HOTAS button mapped to l3), the key F7, or SKYO_VR_HIDE_PARTS_TEST=<field list> in tests.
+// Parts are found like the pilot: a bucket-0x100 / 0x14F pool entry whose list address minus the model base is the node's entry in the model's list table (so the pool index does not matter), and the
+// node's total primitive count must equal the table's (aircraft, node, prims): nothing else can ever be hidden. Hidden = the first group's count of the node's list is set to 0 (the draw routines stop at count 0),
+// put back when toggled, when the camera leaves first person (outside views are always complete), when the aircraft / ini list changes, after 6 fields without a flight-loop camera build, or when the game rewrote the list.
+// The node numbers and counts come from docs\COCKPIT_PARTS.md (model data; no game data in this file). Canopy rows have no fixed bucket for the unseen customised parts (0 = either); the bucket decides frame (0x100) or glass (0x14F).
+constexpr unsigned kHpFrame = 1, kHpGlass = 2, kHpProp = 4, kHpStruts = 8;
+const char *const kHpNames[4] = {"frame", "glass", "propeller", "struts"};
+struct HpRow { int aircraft, node, prims; unsigned bucket; int kind; };   // kind 0 = canopy (frame / glass by the bucket), 1 = propeller, 2 = struts and upper wing (Swordfish node 46)
+const HpRow kHpRows[] = {
+    // 0 Bf-109: fitted canopy 23 24 | 27 28 (O); the other two hangar canopies 60 61 | 64 65 and 85 86 | 89 90 are only known from the model (I)
+    {0, 23, 50, 0x100, 0}, {0, 24, 64, 0x100, 0}, {0, 27, 9, 0x14F, 0}, {0, 28, 6, 0x14F, 0},
+    {0, 60, 39, 0, 0}, {0, 61, 65, 0, 0}, {0, 64, 14, 0, 0}, {0, 65, 8, 0, 0}, {0, 85, 9, 0, 0}, {0, 86, 53, 0, 0}, {0, 89, 16, 0, 0}, {0, 90, 10, 0, 0},
+    {0, 31, 63, 0x100, 1}, {0, 32, 48, 0x14F, 1}, {0, 34, 36, 0x100, 1},
+    // 1 Swordfish
+    {1, 11, 17, 0x100, 0}, {1, 15, 8, 0x14F, 0}, {1, 26, 34, 0, 0}, {1, 27, 20, 0, 0}, {1, 31, 10, 0, 0}, {1, 32, 3, 0, 0}, {1, 53, 34, 0, 0}, {1, 56, 32, 0, 0},
+    {1, 18, 40, 0x100, 1}, {1, 19, 80, 0x14F, 1}, {1, 21, 36, 0x100, 1}, {1, 46, 181, 0x100, 2},
+    // 2 Pulse jet
+    {2, 23, 27, 0x100, 0}, {2, 24, 2, 0x100, 0}, {2, 26, 14, 0x14F, 0}, {2, 27, 4, 0x14F, 0},
+    {2, 63, 22, 0, 0}, {2, 64, 4, 0, 0}, {2, 66, 22, 0, 0}, {2, 67, 8, 0, 0}, {2, 88, 16, 0, 0}, {2, 90, 26, 0, 0}, {2, 91, 12, 0, 0},
+    // 3 Shinden, 4 Shinden-Kai, 5 Stealth, 6 Me-262, 7 F4U (canopy; the F4U also its propeller)
+    {3, 2, 40, 0x100, 0}, {3, 3, 30, 0x100, 0}, {3, 13, 10, 0x14F, 0}, {3, 14, 4, 0x14F, 0},
+    {4, 2, 40, 0x100, 0}, {4, 3, 30, 0x100, 0}, {4, 14, 10, 0x14F, 0}, {4, 15, 4, 0x14F, 0},
+    {5, 4, 30, 0x100, 0}, {5, 14, 10, 0x14F, 0},
+    {6, 1, 14, 0x100, 0}, {6, 3, 14, 0x100, 0}, {6, 2, 4, 0x14F, 0}, {6, 4, 16, 0x14F, 0},
+    {7, 4, 8, 0x100, 0}, {7, 5, 16, 0x100, 0}, {7, 2, 4, 0x14F, 0}, {7, 3, 8, 0x14F, 0},
+    {7, 0, 48, 0x14F, 1}, {7, 25, 78, 0x100, 1}, {7, 26, 72, 0x100, 1},
+};
+std::atomic<unsigned> g_hp_mask[11];       // hide list per aircraft (set by the renderer from the dash ini; defaults below)
+std::atomic<int> g_hp_set[11];             // 1 = the ini gave this aircraft a list
+std::atomic<bool> g_hp_mod{false};         // the toggle: false = everything shown, true = modified
+bool g_hp_init = false;
+int hp_env() {   // 0 = feature off, 1 = on / start with everything shown, 2 = on / start modified
+    static const int v = [] {
+        const char *e = std::getenv("SKYO_VR_HIDE_PARTS");
+        const int r = e && *e ? (e[0] == '0' ? 0 : e[0] == '1' ? 2 : 1) : 1;
+        std::fprintf(stderr, "[skyo-vr] SKYO_VR_HIDE_PARTS=%s: %s\n", e && *e ? e : "(unset)", r == 0 ? "OFF: no hide-parts view, the button and the key do nothing" : r == 2 ? "ON, first person starts with the MODIFIED view (parts of the ini's hide list hidden); toggle: short L3 press, key F7" : "ON, first person starts with EVERYTHING SHOWN; toggle: short L3 press (gamepad; HOTAS button mapped to l3), key F7 (needs SKYO_VR_SHOW_PLANE=1)");
+        return r;
+    }();
+    if (!g_hp_init) {
+        g_hp_init = true;
+        for (int i = 0; i < 11; ++i) g_hp_mask[i] = i <= 7 ? (kHpFrame | kHpGlass) : 0u, g_hp_set[i] = 0;
+        g_hp_mod = v == 2;
+    }
+    return v;
+}
+bool hp_on() { return hp_env() != 0; }
+void hp_toggle(const char *how, std::uint64_t field) {
+    if (!hp_on()) return;
+    const bool m = !g_hp_mod.load();
+    g_hp_mod = m;
+    std::fprintf(stderr, "[skyo-vr] hide parts: first-person view switched to %s by %s (field %llu); applied at the next flight-loop camera build, first person only\n", m ? "MODIFIED (hide list hidden)" : "EVERYTHING SHOWN", how, static_cast<unsigned long long>(field));
+}
+struct HpPatch { std::uint32_t list = 0, model = 0; std::uint16_t type = 0, count = 0; int node = 0, kind = 0; };
+HpPatch g_hp[48];
+int g_hp_n = 0, g_hp_air = -1;
+unsigned g_hp_want = 0;
+std::uint64_t g_hp_last_build = 0, g_hp_next_search = 0, g_hp_changes = 0;
+bool hp_model_node(const std::uint8_t *ram, std::uint32_t model, std::uint32_t list, int *node) {   // the node number of `list` in the model's own list table, -1 if it is none
+    if (!ram_ok(model, 0x30) || std::memcmp(ram + model, "CXM", 4) != 0) return false;
+    const std::uint32_t nn = rd<std::uint32_t>(ram, model + 0xC);
+    std::uint32_t po = rd<std::uint32_t>(ram, model + 0x2C) & kRamMask;
+    po = po > model ? po : model + po;
+    if (nn == 0 || nn > 1024 || !ram_ok(po, 4 * nn)) return false;
+    for (std::uint32_t i = 0; i < nn; ++i) {
+        std::uint32_t t = rd<std::uint32_t>(ram, po + 4 * i) & kRamMask;
+        t = t > model ? t : model + t;
+        if (t == list) { *node = static_cast<int>(i); return true; }
+    }
+    return false;
+}
+int hp_prims(const std::uint8_t *ram, std::uint32_t list) {   // total primitives of a list (groups until the first count 0, as the game draws), -1 if it does not parse
+    std::uint32_t p = list;
+    int tot = 0;
+    for (int g = 0; g < 16; ++g) {
+        if (!ram_ok(p, 4)) return -1;
+        const std::uint16_t t = rd<std::uint16_t>(ram, p), c = rd<std::uint16_t>(ram, p + 2);
+        p += 4;
+        if (c == 0) return tot;
+        if (t > 15) return -1;
+        const int nv = (t & 8) ? 4 : 3, w = nv + (t & 1 ? nv : 0) + (t & 2 ? nv : 1) + (t & 4 ? nv : 1);
+        if (!ram_ok(p, 2u * w * c)) return -1;
+        tot += c, p += 2u * w * c;
+    }
+    return -1;
+}
+const char *hp_aircraft_name(int a) { static const char *const n[11] = {"Bf-109", "Swordfish", "Pulse jet", "Shinden", "Shinden-Kai", "Stealth", "Me-262", "F4U", "Autogyro", "UFO silver", "UFO gold"}; return a >= 0 && a < 11 ? n[a] : "?"; }
+void hp_restore(std::uint8_t *ram, const char *why) {
+    if (!g_hp_n) return;
+    int back = 0, gone = 0;
+    for (int i = 0; i < g_hp_n; ++i) {
+        const HpPatch &q = g_hp[i];
+        int node = -1;
+        if (hp_model_node(ram, q.model, q.list, &node) && node == q.node && rd<std::uint16_t>(ram, q.list) == q.type && rd<std::uint16_t>(ram, q.list + 2) == 0) wr<std::uint16_t>(ram, q.list + 2, q.count), ++back;   // only if still ours
+        else ++gone;
+    }
+    ++g_hp_changes;
+    std::fprintf(stderr, "[skyo-vr] hide parts: aircraft %d (%s): %d part list(s) drawn again, %d already rewritten by the game (reason: %s; field %llu)\n", g_hp_air, hp_aircraft_name(g_hp_air), back, gone, why, static_cast<unsigned long long>(g_frame));
+    g_hp_n = 0, g_hp_want = 0;
+}
+void hp_search(std::uint8_t *ram, int ac, unsigned want, const char *why) {
+    struct Hit { std::uint32_t list, model; int node, kind, prims; unsigned bucket; bool wanted; };
+    Hit hits[96];
+    int nh = 0;
+    for (std::uint32_t e = 0; e < 512 && nh < 96; ++e) {
+        const std::uint32_t a = kPool + 64u * e;
+        const std::uint32_t bucket = rd<std::uint32_t>(ram, a + 4);
+        if (rd<std::uint32_t>(ram, a) == 0 || (bucket != 0x100 && bucket != 0x14F)) continue;
+        const std::uint32_t list = rd<std::uint32_t>(ram, a + 0xC) & kRamMask, model = rd<std::uint32_t>(ram, a + 0x10) & kRamMask;
+        int node = -1;
+        if (!ram_ok(list, 4) || !hp_model_node(ram, model, list, &node)) continue;
+        const int prims = hp_prims(ram, list);
+        for (const HpRow &r : kHpRows) {
+            if (r.aircraft != ac || r.node != node) continue;
+            if (r.prims != prims || (r.bucket && r.bucket != bucket)) {
+                std::fprintf(stderr, "[skyo-vr] hide parts: aircraft %d node %d NOT recognised (prims %d, bucket 0x%X; expected %d / 0x%X): left drawn\n", ac, node, prims, bucket, r.prims, r.bucket);
+                break;
+            }
+            const unsigned bit = r.kind == 0 ? (bucket == 0x100 ? kHpFrame : kHpGlass) : r.kind == 1 ? kHpProp : kHpStruts;
+            hits[nh++] = Hit{list, model, node, bit == kHpFrame ? 0 : bit == kHpGlass ? 1 : bit == kHpProp ? 2 : 3, prims, bucket, (want & bit) != 0};
+            break;
+        }
+        if (nh < 96 && ac <= 2 && bucket == 0x14F) {   // customisable aircraft: a glass-bucket node of the own model that is in no row
+            bool known = false;
+            for (const HpRow &r : kHpRows) known = known || (r.aircraft == ac && r.node == node);
+            if (!known) std::fprintf(stderr, "[skyo-vr] hide parts: aircraft %d glass-bucket node %d (%d prims) is not recognised: left drawn\n", ac, node, prims);
+        }
+    }
+    std::uint32_t own = 0;   // the own aircraft's model: the one of the bucket-0x100 hits (the glass bucket may also hold other models)
+    for (int i = 0; i < nh && !own; ++i) if (hits[i].bucket == 0x100) own = hits[i].model;
+    std::uint32_t nodes_of[4][16] = {};
+    int cnt[4] = {0, 0, 0, 0};
+    g_hp_n = 0;
+    for (int i = 0; i < nh && g_hp_n < 48; ++i) {
+        const Hit &h = hits[i];
+        if (!h.wanted) continue;
+        if (!own || h.model != own) { std::fprintf(stderr, "[skyo-vr] hide parts: aircraft %d node %d is in another model than the own bucket-0 parts: left drawn\n", ac, h.node); continue; }
+        bool dup = false;
+        for (int k = 0; k < g_hp_n; ++k) dup = dup || g_hp[k].list == h.list;
+        if (dup) continue;
+        HpPatch &q = g_hp[g_hp_n++];
+        q.list = h.list, q.model = h.model, q.type = rd<std::uint16_t>(ram, h.list), q.count = rd<std::uint16_t>(ram, h.list + 2), q.node = h.node, q.kind = h.kind;
+        wr<std::uint16_t>(ram, h.list + 2, 0);
+        if (cnt[h.kind] < 16) nodes_of[h.kind][cnt[h.kind]] = static_cast<std::uint32_t>(h.node);
+        ++cnt[h.kind];
+    }
+    g_hp_air = ac, g_hp_want = want;
+    char buf[300];
+    int n = 0;
+    buf[0] = 0;
+    for (int k = 0; k < 4; ++k) {
+        if (!(want & (1u << k))) continue;
+        n += std::snprintf(buf + n, sizeof buf - static_cast<std::size_t>(n), "%s%s: ", n ? "; " : "", kHpNames[k]);
+        if (!cnt[k]) n += std::snprintf(buf + n, sizeof buf - static_cast<std::size_t>(n), "none found");
+        else for (int j = 0; j < cnt[k] && j < 16; ++j) n += std::snprintf(buf + n, sizeof buf - static_cast<std::size_t>(n), "%snode %u", j ? ", " : "", nodes_of[k][j]);
+        if (n > 250) break;
+    }
+    ++g_hp_changes;
+    std::fprintf(stderr, "[skyo-vr] hide parts: aircraft %d (%s): %d part list(s) hidden in first person: %s (reason: %s; field %llu)\n", ac, hp_aircraft_name(ac), g_hp_n, buf, why, static_cast<unsigned long long>(g_frame));
+    if (g_hp_n == 0) g_hp_next_search = g_frame + 30;   // nothing found (pool not filled yet, or no such part): try again in half a second
+}
+void hp_after_build(std::uint8_t *ram) {
+    if (!hp_on() || !hide_pilot_on()) return;
+    g_hp_last_build = g_frame;
+    const int ac = rd<std::int32_t>(ram, kAircraftIdx);
+    const bool fp = rd<std::int32_t>(ram, kMode) == 2;
+    unsigned want = 0;
+    if (fp && g_hp_mod.load() && ac >= 0 && ac <= 7) want = g_hp_mask[ac].load();
+    if (g_hp_n) {
+        bool ok = ac == g_hp_air && want == g_hp_want;
+        for (int i = 0; i < g_hp_n && ok; ++i) ok = rd<std::uint16_t>(ram, g_hp[i].list) == g_hp[i].type && rd<std::uint16_t>(ram, g_hp[i].list + 2) == 0;
+        if (ok) return;
+        hp_restore(ram, !fp ? "camera left first person" : !g_hp_mod.load() ? "toggled to everything shown" : ac != g_hp_air ? "aircraft changed" : want != g_hp_want ? "the hide list of the ini changed" : "the game rewrote the model (mission load / restart)");
+    }
+    if (!want || g_frame < g_hp_next_search) return;
+    hp_search(ram, ac, want, g_hp_changes == 0 || g_hp_air != ac ? "modified view" : "modified view (searched again)");
+}
+void hp_vblank(std::uint8_t *ram) {
+    if (g_hp_n && g_frame > g_hp_last_build + 6) hp_restore(ram, "no flight-loop camera build for 6 fields (menu, results, hangar, pause)");
+}
+// ---- SKYO_VR_PULLBACK=<game m> (default 0 = off; docs\NEAR_PARTS.md). The game drops a whole triangle of the aircraft model when one of its vertices is nearer than its
+// near plane (or behind the camera): it does not clip it. Close parts of the own plane then vanish depending on where the head points. In first person (mode 2) the
+// flight-loop camera is moved BACK by D along its own (steered) view axis: D is added to the z of the view matrix's translation row (0x57A600 [14], 0 in the stock game)
+// after the steering. Everything in front of the real eye then has w >= D in the game's projection; vr_mesh.cpp reads D back from the field's view matrix and
+// subtracts it from the depth, so the picture is drawn from the real eye. 0x579FC0 (the game's inverse / transpose) is left as the rotation the game made.
+float pullback_m() {
+    static const float d = [] {
+        const char *v = std::getenv("SKYO_VR_PULLBACK");
+        float r = v && *v ? static_cast<float>(std::atof(v)) : 0.0f;
+        if (!(r > 0.0f && r < 20.0f)) r = 0.0f;
+        if (r > 0.0f) std::fprintf(stderr, "[skyo-vr] SKYO_VR_PULLBACK=%.2f: first-person game camera moved back %.2f game m along its view axis (view matrix z translation); the renderer takes it off the depth\n", r, r);
+        return r;
+    }();
+    return d;
+}
+std::uint64_t g_pb_count = 0;
+void pullback_after_build(std::uint8_t *ram) {
+    g_pb_last = false;
+    const float d = pullback_m();
+    if (d <= 0.0f) return;
+    if (rd<std::int32_t>(ram, kMode) != 2) return;
+    g_pb_last = true;
+    float tz = rd<float>(ram, kView + 14 * 4);
+    tz += d;
+    wr<float>(ram, kView + 14 * 4, tz);
+    if (g_pb_count++ == 0 || g_pb_count % 3600 == 0)
+        std::fprintf(stderr, "[skyo-vr] pull-back: view z translation %.3f written (field %llu, %llu builds so far)\n", tz, static_cast<unsigned long long>(g_frame), static_cast<unsigned long long>(g_pb_count));
+}
+// B25: the view lock at one flight-loop camera build (phase 1: g_unst = the plane camera's view matrix, un-steered)
+void vl_build(const std::uint8_t *ram) {
+    vl_init();
+    const std::int32_t mode = rd<std::int32_t>(ram, kMode);
+    const bool fp = mode == 2;
+    double M[9];
+    bool fin = true;
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j) M[i * 3 + j] = g_unst[i * 4 + j], fin = fin && std::isfinite(g_unst[i * 4 + j]);
+    if (!fin) return;
+    vl::Params p;
+    p.want_h = fp && g_vl_h.load(), p.want_p = fp && g_vl_p.load();
+    const std::uint64_t df = g_vl_last_build_frame && g_frame > g_vl_last_build_frame ? g_frame - g_vl_last_build_frame : 1;
+    g_vl_last_build_frame = g_frame;
+    p.dt = std::fmin(0.1, std::fmax(1.0 / 120.0, static_cast<double>(df) / 60.0));
+    if (!fp) { g_vl_state.a_h = g_vl_state.a_p = 0, g_vl_state.init = false; }   // not first person: nothing locked, the state starts again from the plane when we come back
+    const vl::Result o = vl::step(g_vl_state, M, p);
+    ++g_vl_builds;
+    g_vl_amt = fp ? std::fmax(o.a_h, o.a_p) : 0.0;
+    float a = g_used_a, b = g_used_b;
+    if (fp && o.active) {
+        static const float sg[3] = {1, -1, -1};
+        for (int i = 0; i < 3; ++i)
+            for (int j = 0; j < 3; ++j) g_used_lockR[i * 3 + j] = static_cast<float>(o.R[i * 3 + j]) * sg[i] * sg[j];   // game axes -> OpenXR axes (as anchor_from_steered)
+        g_used_lock_on = 1;
+        if (g_req_fa_valid) {   // the head's direction in the locked frame -> the plane camera's frame (R^T), then the steering words that make the game camera look that way
+            float pd[3];
+            for (int j = 0; j < 3; ++j) pd[j] = g_used_lockR[0 * 3 + j] * g_req_fa[0] + g_used_lockR[1 * 3 + j] * g_req_fa[1] + g_used_lockR[2 * 3 + j] * g_req_fa[2];
+            steer_from_forward(pd, a, b);
+            const float lim = 89.0f * kDeg;
+            b = std::fmax(-lim, std::fmin(lim, b));
+            g_used_a = a, g_used_b = b;
+        }
+    }
+    if (!g_vl_log_tried) {
+        g_vl_log_tried = true;
+        if (const char *lp = std::getenv("SKYO_VR_VIEW_LOCK_LOG")) {
+            g_vl_log = std::fopen(lp, "w");
+            std::fprintf(stderr, "[skyo-vr] SKYO_VR_VIEW_LOCK_LOG %s: %s\n", lp, g_vl_log ? "writing" : "CANNOT OPEN");
+            if (g_vl_log) std::fprintf(stderr, "[skyo-vr]   (columns: L frame mode wantH wantP amountH amountP | plane yaw pitch roll | base yaw pitch roll | heading psi | hold | steer a b, degrees)\n");
+        }
+    }
+    if (g_vl_log) {
+        const double d = 180.0 / 3.14159265358979;
+        std::fprintf(g_vl_log, "L %llu %d %d %d %.3f %.3f | %.2f %.2f %.2f | %.3f %.3f %.3f | %.2f | %d | %.3f %.3f\n", static_cast<unsigned long long>(g_frame), static_cast<int>(mode), p.want_h ? 1 : 0, p.want_p ? 1 : 0, o.a_h, o.a_p,
+                     o.pl_yaw, o.pl_pitch, o.pl_roll, o.b_yaw, o.b_pitch, o.b_roll, o.psi * d, o.hold ? 1 : 0, g_used_a * d, g_used_b * d);
+        std::fflush(g_vl_log);
+    }
+}
+}  // namespace
+}  // namespace skyovr
+
+extern "C" int64_t skyo_vr_eye_hook(int phase, uint8_t *ram, uint32_t record, SkyoTerrainFn terrain, void *ctx) {
+    using namespace skyovr;
+    if (!skyo_vr_enabled() || !ram) return 0;
+    const bool hand = allmodes() && steer_enabled();   // all-views steering: the cave words stay 0 (the game's LookAt makes the exact unsteered matrices), the head angles are applied here after the build
+    if (phase == 0) {
+        g_used_a = hand ? g_req_a : 0.0f, g_used_b = hand ? g_req_b : 0.0f;
+        g_used_fwd = 0.0f, g_used_seatfwd = 0.0f, g_used_up = 0.0f, g_used_seatup = 0.0f;
+        rig_offset_eye(ram, record, terrain, ctx);
+        return 0;
+    }
+    ++g_build_cnt;
+    std::memcpy(g_unst, ram + kView, 64);
+    std::memcpy(g_unst_t, ram + kViewT, 64);
+    if (g_t_state == 0) {   // is 0x579FC0 the transpose of 0x57A600 (steering and the unsteered view of a frozen screen need both)?
+        float m = 0;
+        for (int i = 0; i < 4; ++i)
+            for (int j = 0; j < 4; ++j) m = std::fmax(m, std::fabs(g_unst[i * 4 + j] - g_unst_t[j * 4 + i]));
+        g_t_state = m < 1e-4f ? 1 : -1;
+        std::fprintf(stderr, "[skyo-vr] 0x579FC0 vs 0x57A600 after the first flight-loop camera build: max |M - transpose(M')| = %.2g -> %s\n", m,
+                     g_t_state == 1 ? "transpose (both are steered / restored together)" : "NOT the transpose: head steering of the flight-loop camera is OFF (use SKYO_VR_STEER_ALLMODES=0)");
+    }
+    g_used_lock_on = 0;
+    if (hand && g_t_state == 1 && vl_enabled()) vl_build(ram);   // B25: may replace g_used_a / g_used_b (the head direction seen from the plane camera) and sets the lock rotation for the renderer
+    if (hand && g_t_state == 1 && (std::fabs(g_used_a) + std::fabs(g_used_b) > 0.0f)) {
+        float st[16];
+        steer_view(g_unst, g_used_a, g_used_b, st);
+        std::memcpy(ram + kView, st, 64);
+        float stt[16];
+        for (int i = 0; i < 4; ++i)
+            for (int j = 0; j < 4; ++j) stt[i * 4 + j] = st[j * 4 + i];
+        std::memcpy(ram + kViewT, stt, 64);
+    } else {
+        g_used_a = g_used_b = 0.0f;
+    }
+    if (hand && g_t_state == 1) pullback_after_build(ram); else g_pb_last = false;   // SKYO_VR_PULLBACK (default off)
+    std::memcpy(g_steered, ram + kView, 64);
+    g_have_steered = true;
+    g_frozen = 0;
+    show_plane_after_build(ram, record);   // SKYO_VR_SHOW_PLANE (test)
+    hide_pilot_after_build(ram);           // SKYO_VR_HIDE_PILOT (on with SHOW_PLANE)
+    hp_after_build(ram);                   // B24 SKYO_VR_HIDE_PARTS
+    return 0;
+}
+
+extern "C" int skyo_vr_in_flight() { return skyovr::g_fl_state; }   // SKYO_HOTAS
+
+static int pad_filter_inner(uint16_t *buttons, uint8_t *axes, uint64_t frame) {   // the right stick / L3 / R3 part (before B24 this was skyo_vr_pad_filter)
+    using namespace skyovr;
+    if (!skyo_vr_enabled() || !buttons || !axes) return 0;
+    const RigCfg &c = rig_cfg();
+    if (!c.stick_cam && !c.scale_live) return 0;
+    static std::uint64_t last_frame = ~0ull;
+    static bool have_last = false;
+    static std::uint16_t last_b = 0;
+    static std::uint8_t last_x = 0, last_y = 0;
+    float rx = (static_cast<int>(axes[0]) - 128) / 127.0f, ry = (static_cast<int>(axes[1]) - 128) / 127.0f;
+    bool l3 = (*buttons & 2u) != 0;
+    for (const StickSeg &sg : c.script)
+        if (frame >= sg.from && frame <= sg.to) rx = sg.rx, ry = sg.ry, l3 = sg.l3;
+    const float rxd = dead(rx, c.dz), ryd = dead(ry, c.dz);   // ry > 0 = down
+    const double dt = last_frame == ~0ull ? 1.0 / 60.0 : std::fmin(0.1, static_cast<double>(frame - last_frame) / 60.0);
+    last_frame = frame;
+    const bool size_mode = c.scale_live && l3;
+    if (size_mode && ryd != 0.0f) {   // world size: stick up = bigger
+        const float before = world_scale();
+        const float after = std::fmax(0.5f, std::fmin(2.0f, before * std::exp(-ryd * c.scale_rate * static_cast<float>(dt))));
+        if (after != before) {
+            g_world_scale.store(after);
+            static std::uint64_t last_log = 0;
+            if (frame - last_log >= 30) std::fprintf(stderr, "[skyo-vr] world size now %.3f m per game unit (was %.3f; L3 + right stick up/down, field %llu)\n", after, before, static_cast<unsigned long long>(frame)), last_log = frame;
+        }
+    }
+    if (size_mode && rxd != 0.0f && fog_edge()) {   // L3 + right stick left / right = fog start / end together (x0.97 / x1.03 per 1/10 s at full deflection)
+        fog_edge_init();
+        const float s0 = g_fog_start.load(), e0 = g_fog_end.load(), f = std::exp(rxd * 0.3f * static_cast<float>(dt));
+        const float far_m = fog_far_m();
+        const float e1 = std::fmin(far_m, e0 * f), s1 = std::fmax(200.0f, std::fmin(e1 - 1.0f, s0 * f));
+        if (e1 != e0 || s1 != s0) {
+            g_fog_start.store(s1), g_fog_end.store(e1);
+            static std::uint64_t last_log = 0;
+            if (frame - last_log >= 30) std::fprintf(stderr, "[skyo-vr] fog edge start %.0f end %.0f (L3 + right stick left/right, field %llu)\n", s1, e1, static_cast<unsigned long long>(frame)), last_log = frame;
+        }
+    }
+    g_stick_x = size_mode || !c.stick_cam ? 0.0f : rxd;
+    g_stick_y = size_mode || !c.stick_cam ? 0.0f : ryd;
+    {   // R3 click (bit 0x4, as L3 is 0x2) = view reset to the defaults (distance, height, orbit, first-person offset), on the press only, never while L3 holds the world size
+        static bool r3_last = false;
+        static unsigned long long r3_test = ~0ull;
+        static bool r3_init = false;
+        if (!r3_init) { r3_init = true; if (const char *t = std::getenv("SKYO_VR_STICK_TEST_R3")) r3_test = std::strtoull(t, nullptr, 10); }   // test only: a scripted press at this field
+        const bool r3 = c.stick_cam && ((*buttons & 4u) != 0 || frame == r3_test);
+        if (r3 && !r3_last && !l3) {
+            for (ModeOff &m : g_off) m = ModeOff{};
+            if (fog_edge()) { float fs, fe; fog_edge_defaults(&fs, &fe); g_fog_start.store(fs), g_fog_end.store(fe); std::fprintf(stderr, "[skyo-vr] fog edge start %.0f end %.0f (R3 reset to defaults)\n", fs, fe); }
+            std::fprintf(stderr, "[skyo-vr] view reset at field %llu (R3: distance, height, orbit and first-person offset back to the defaults)\n", static_cast<unsigned long long>(frame));
+        }
+        r3_last = r3;
+    }
+    std::uint16_t nb = *buttons;
+    std::uint8_t n0 = axes[0], n1 = axes[1];
+    if (c.stick_cam) n0 = n1 = 0x80, nb = static_cast<std::uint16_t>(nb & ~4u);   // R3 and the right stick are ours
+    if (size_mode && (c.l3_always || ryd != 0.0f)) nb = static_cast<std::uint16_t>(nb & ~2u);   // L3 does not reach the game while it holds the world size
+    *buttons = nb, axes[0] = n0, axes[1] = n1;
+    const bool changed = !have_last || nb != last_b || n0 != last_x || n1 != last_y;
+    have_last = true, last_b = nb, last_x = n0, last_y = n1;
+    return changed ? 1 : 0;
+}
+
+// B24: the hide-parts toggle. Gamepad: a SHORT press of L3 (down and up within 0.7 s, the right stick not moved meanwhile: L3 + right stick stays world size / fog edge; the game does not read L3, and it never sees it with
+// SKYO_VR_HIDE_PARTS on). HOTAS: map a free button to l3 in hotas.ini (button4 = l3). Keyboard: F7 (GetAsyncKeyState, works without window focus). Test: SKYO_VR_HIDE_PARTS_TEST=<field>[,<field>...] = a press at those fields.
+extern "C" __declspec(dllimport) short __stdcall GetAsyncKeyState(int vKey);
+
+// B25: the view lock controls. A press does something only in first person flight (camera mode 2, flight loop running); elsewhere nothing happens (and nothing is swallowed).
+//   gamepad: hold L3 + D-pad LEFT = horizon lock, L3 + D-pad RIGHT = pitch lock (the D-pad is swallowed while L3 is held in first person; the game never sees L3 with hide parts on). HOTAS: hotas.ini names
+//   horizon_lock / pitch_lock send exactly those two buttons together. Keys F3 / F4 (GetAsyncKeyState, any window focus; SKYO_VR_HORIZON_LOCK_KEY / SKYO_VR_PITCH_LOCK_KEY = virtual-key code, 0 = none).
+//   Test: SKYO_VR_VIEW_LOCK_TEST=<field>:<h|p>[,...] toggles at those fields. The state is kept in the settings file (SKYO_VR_VIEW_LOCK_FILE, default skyo_vr_viewlock.ini in the working directory).
+namespace skyovr {
+namespace {
+bool g_vl_combo = false;   // set while L3 + a lock direction is held: the hide-parts short-press must not fire
+bool vl_first_person() { return g_vl_mode.load() == 2 && g_fl_state != 0; }
+void vl_toggle(int which, const char *how, std::uint64_t field) {   // 0 = horizon, 1 = pitch
+    if (!vl_enabled()) return;
+    if (!vl_first_person()) {
+        static std::uint64_t last = 0;
+        if (field - last > 60) std::fprintf(stderr, "[skyo-vr] view lock: %s ignored at field %llu (only in first person flight; camera mode %d)\n", how, static_cast<unsigned long long>(field), g_vl_mode.load());
+        last = field;
+        return;
+    }
+    std::atomic<bool> &w = which == 0 ? g_vl_h : g_vl_p;
+    w = !w.load();
+    std::fprintf(stderr, "[skyo-vr] view lock: %s %s by %s at field %llu (now horizon lock %s, pitch lock %s; eases over 0.3 s)\n", which == 0 ? "HORIZON lock" : "PITCH lock", w.load() ? "ON" : "off", how, static_cast<unsigned long long>(field),
+                 g_vl_h.load() ? "ON" : "off", g_vl_p.load() ? "ON" : "off");
+    vl_save();
+}
+// returns 1 when it removed bits from the pad word
+int vl_pad(std::uint16_t *buttons, std::uint64_t frame) {
+    static bool init = false, h_last = false, p_last = false, kh_last = false, kp_last = false;
+    static int vk_h = 0x72, vk_p = 0x73;   // F3, F4
+    static std::vector<std::pair<unsigned long long, char>> tests;
+    g_vl_combo = false;
+    if (!vl_enabled()) return 0;
+    if (!init) {
+        init = true;
+        vl_init();
+        if (const char *k = std::getenv("SKYO_VR_HORIZON_LOCK_KEY")) vk_h = std::atoi(k);
+        if (const char *k = std::getenv("SKYO_VR_PITCH_LOCK_KEY")) vk_p = std::atoi(k);
+        if (const char *t = std::getenv("SKYO_VR_VIEW_LOCK_TEST"))
+            for (const char *q = t; *q;) {
+                char *end = nullptr;
+                const unsigned long long v = std::strtoull(q, &end, 10);
+                if (end == q || *end != ':') break;
+                const char c = end[1];
+                if (c == 'h' || c == 'p') tests.push_back({v, c});
+                q = end + 2;
+                while (*q == ',' || *q == ' ') ++q;
+            }
+        if (!tests.empty()) std::fprintf(stderr, "[skyo-vr] SKYO_VR_VIEW_LOCK_TEST: %zu scripted presses\n", tests.size());
+    }
+    const bool l3 = (*buttons & 2u) != 0, left = (*buttons & 0x80u) != 0, right = (*buttons & 0x20u) != 0;
+    const bool ch = l3 && left, cp = l3 && right;
+    int swallowed = 0;
+    if (ch && !h_last) vl_toggle(0, "gamepad L3 + D-pad left / HOTAS horizon_lock", frame);
+    if (cp && !p_last) vl_toggle(1, "gamepad L3 + D-pad right / HOTAS pitch_lock", frame);
+    h_last = ch, p_last = cp;
+    if ((ch || cp) && vl_first_person()) {
+        g_vl_combo = true;
+        *buttons = static_cast<std::uint16_t>(*buttons & ~0xA0u), swallowed = 1;   // the game does not see LEFT / RIGHT while L3 is held in first person
+    }
+    if (vk_h) { const bool k = (GetAsyncKeyState(vk_h) & 0x8000) != 0; if (k && !kh_last) vl_toggle(0, "the key F3", frame); kh_last = k; }
+    if (vk_p) { const bool k = (GetAsyncKeyState(vk_p) & 0x8000) != 0; if (k && !kp_last) vl_toggle(1, "the key F4", frame); kp_last = k; }
+    for (const auto &t : tests) if (frame == t.first) vl_toggle(t.second == 'h' ? 0 : 1, "the scripted test press", frame);
+    return swallowed;
+}
+}  // namespace
+}  // namespace skyovr
+
+extern "C" int skyo_vr_pad_filter(uint16_t *buttons, uint8_t *axes, uint64_t frame) {
+    using namespace skyovr;
+    if (!skyo_vr_enabled() || !buttons || !axes) return 0;
+    const int vl_sw = vl_pad(buttons, frame);   // B25: view lock presses (L3 + D-pad), first person only
+    if (!hp_on()) { const int r0 = pad_filter_inner(buttons, axes, frame); return r0 | vl_sw; }
+    static bool l3_last = false, moved = false, key_last = false, init = false;
+    static std::uint64_t l3_from = 0;
+    static std::vector<unsigned long long> tests;
+    static int key_vk = 0x76;   // F7
+    if (!init) {
+        init = true;
+        if (const char *t = std::getenv("SKYO_VR_HIDE_PARTS_TEST")) for (const char *q = t; *q;) { char *end = nullptr; const unsigned long long v = std::strtoull(q, &end, 10); if (end == q) break; tests.push_back(v); q = *end == ',' ? end + 1 : end; }
+        if (const char *k = std::getenv("SKYO_VR_HIDE_PARTS_KEY")) key_vk = std::atoi(k);   // virtual-key code; 0 = no key
+        std::fprintf(stderr, "[skyo-vr] hide parts toggle: short L3 press%s%s | game never sees L3 | %zu scripted test press(es)\n", key_vk ? ", key with virtual-key code " : "", key_vk ? std::to_string(key_vk).c_str() : " (key off: SKYO_VR_HIDE_PARTS_KEY=0)", tests.size());
+    }
+    const bool l3 = (*buttons & 2u) != 0;
+    if (l3 && !l3_last) l3_from = frame, moved = false;
+    if (l3 && (std::abs(static_cast<int>(axes[0]) - 128) > 24 || std::abs(static_cast<int>(axes[1]) - 128) > 24 || g_vl_combo)) moved = true;
+    if (!l3 && l3_last && !moved && frame - l3_from <= 42) hp_toggle("a short L3 press", frame);
+    l3_last = l3;
+    if (key_vk) {
+        const bool k = (GetAsyncKeyState(key_vk) & 0x8000) != 0;
+        if (k && !key_last) hp_toggle("the key", frame);
+        key_last = k;
+    }
+    for (unsigned long long t : tests) if (frame == t) hp_toggle("the scripted test press", frame);
+    const int r = pad_filter_inner(buttons, axes, frame);
+    if (*buttons & 2u) { *buttons = static_cast<std::uint16_t>(*buttons & ~2u); return 1; }   // the game never sees L3
+    return r | vl_sw;
+}
+
+// B24: the renderer (dash ini, hot-reloaded) tells the bridge each aircraft's `hide` list. Names: frame glass propeller struts (a bit each); an unknown name returns 0.
+extern "C" unsigned skyo_vr_hide_part_bit(const char *name) {
+    for (unsigned i = 0; i < 4 && name; ++i) if (!std::strcmp(name, skyovr::kHpNames[i])) return 1u << i;
+    return 0;
+}
+extern "C" void skyo_vr_set_hide_parts(int aircraft, unsigned mask, int from_ini) {
+    using namespace skyovr;
+    if (aircraft < 0 || aircraft > 10 || !hp_on()) return;
+    mask &= 15u;
+    if (g_hp_mask[aircraft].load() != mask) std::fprintf(stderr, "[skyo-vr] hide parts: aircraft %d (%s) hide list %s: mask %u (frame=1 glass=2 propeller=4 struts=8)\n", aircraft, hp_aircraft_name(aircraft), from_ini ? "from the ini" : "default", mask);
+    g_hp_mask[aircraft] = mask;
+    g_hp_set[aircraft] = from_ini;
+}
+
+extern "C" const std::uint8_t *skyo_vu0_code_ptr();   // runtime/src/memory.cpp (clone patch): the VU0 micro (code) memory, read-only
+
+namespace skyovr {
+// SKYO_FAR=<game metres> (0 / unset = the stock game; docs\FAR_BUILD.md): the far distance of the game (stock 2000 m), run-time switchable in a build made with
+// tools\pnr_patches\far_cave (the skyo_vf test build). SKYO_FAR_VU0=0 leaves the VU0 micro-program constants (2000.0 x2, reject 3000.0) alone (default 1).
+float skyo_far_m() {
+    static const float v = [] { const float f = env_f("SKYO_FAR", 0.0f); return f > 0.0f ? std::min(f, 30000.0f) : 0.0f; }();
+    return v;
+}
+namespace {
+bool far_vu0() { static const bool on = env_on("SKYO_FAR_VU0", true); return on; }
+std::uint32_t fbits(float f) { std::uint32_t u; std::memcpy(&u, &f, 4); return u; }
+int vu0_count(const std::uint8_t *code, std::uint32_t bits) {
+    int n = 0;
+    for (int i = 0; i < 4096; i += 4) { std::uint32_t w; std::memcpy(&w, code + i, 4); if (w == bits) ++n; }
+    return n;
+}
+// writes the far words at every vblank (cheap, and it keeps them if the game ever re-uploads the VU0 program from its RAM copy) and logs at start and every 600 fields
+void far_vblank(std::uint64_t frame, std::uint8_t *ram) {
+    const float far_m = skyo_far_m();
+    static bool started = false;
+    const std::uint32_t w1768 = rd<std::uint32_t>(ram, 0x1B1768), w1da16c = rd<std::uint32_t>(ram, 0x1DA16C);
+    const bool cave = w1768 == 0x3C010022u && w1da16c == 0x3C090022u;
+    if (!started) {
+        started = true;
+        std::fprintf(stderr, "[skyo-far] SKYO_FAR=%.1f m (0 = stock), SKYO_FAR_VU0=%d, cave installed: %s (ELF words 0x1B1768 = %08X, 0x1DA16C = %08X; installed = 3C010022 / 3C090022)%s\n", far_m, far_vu0() ? 1 : 0,
+                     cave ? "YES" : "NO", w1768, w1da16c, (far_m > 0.0f && !cave) ? "; SKYO_FAR has NO effect on this build (not a skyo_vf ELF)" : "");
+    }
+    if (far_m > 0.0f && cave) {
+        wr<float>(ram, 0x225744, far_m);                                              // far base, read by 0x1B1768 (far = base - 10 * visibility)
+        wr<std::uint32_t>(ram, 0x225748, static_cast<std::uint32_t>(far_m) << 16);    // terrain chunk range (stock 2000 << 16)
+        if (far_vu0()) {
+            wr<float>(ram, 0x22DA78, far_m), wr<float>(ram, 0x22DC40, far_m);         // VU0 micro-program: the "2000.0" limit (two LOI words)
+            wr<float>(ram, 0x22DCF0, far_m + 1000.0f);                                // the "rejected" marker (stock 3000.0) must stay above far
+        }
+    }
+    // SKYO_RING_DIST=<metres> (unset/0 = stock 1800 m; docs\COURSE_MARKERS.md): the course-ring (and classes 0x60/0x61/0x66, same routine 0x1B3918) draw cut. Needs the skyo_vf ELF patch (0x1B3950 = 3C010022).
+    // SKYO_MARKER_DIST=<metres> (unset/0 = stock; B19): the mission checkpoint markers (class 0x92): draw cut 0x1CDDB0 (stock 2000.0) and spawn box 0x1CDDB4 (stock 2500 m << 15); needs the far_cave pnach (B19 words).
+    {
+        static const float ring_m = [] { const float f = env_f("SKYO_RING_DIST", 0.0f); return f > 0.0f ? std::min(f, 1.0e6f) : 0.0f; }();
+        static const float mark_m = [] { const float f = env_f("SKYO_MARKER_DIST", 0.0f); return f > 0.0f ? std::min(f, 60000.0f) : 0.0f; }();   // 60000 m << 15 still fits the signed 32-bit box
+        const bool rcave = rd<std::uint32_t>(ram, 0x1B3950) == 0x3C010022u && rd<std::uint32_t>(ram, 0x1B3954) == 0xC420574Cu;
+        const bool mcave = rd<std::uint32_t>(ram, 0x1B4048) == 0x0C073794u && rd<std::uint32_t>(ram, 0x1B4054) == 0x3C01001Du && rd<std::uint32_t>(ram, 0x1B4058) == 0xC420DDB0u &&
+                           rd<std::uint32_t>(ram, 0x1416AC) == 0x3C11001Du && rd<std::uint32_t>(ram, 0x1416B4) == 0x8E31DDB4u && rd<std::uint32_t>(ram, 0x1B412C) == 0x0C073768u &&
+                           rd<std::uint32_t>(ram, 0x1CDDA0) == 0x3C0144F9u && rd<std::uint32_t>(ram, 0x1CDDAC) == 0x46006329u;
+        if (ring_m > 0.0f && rcave) wr<float>(ram, 0x22574C, ring_m);
+        if (mark_m > 0.0f && mcave) {
+            wr<float>(ram, 0x1CDDB0, mark_m);
+            wr<std::uint32_t>(ram, 0x1CDDB4, static_cast<std::uint32_t>(mark_m) << 15);
+        }
+        if ((ring_m > 3000.0f && rcave) || (mark_m > 3000.0f && mcave)) wr<float>(ram, 0x282C94, 1.0e30f);   // "behind the eye" depth (stock 3000.0), read only by 0x1CDE50
+        static std::string last_ring, last_mark;
+        char buf[900];
+        float rf = 0, rb = 0, mc = 0; std::memcpy(&rf, ram + 0x22574C, 4); std::memcpy(&rb, ram + 0x282C94, 4); std::memcpy(&mc, ram + 0x1CDDB0, 4);
+        const std::uint32_t mbox = rd<std::uint32_t>(ram, 0x1CDDB4);
+        std::snprintf(buf, sizeof buf, "SKYO_RING_DIST=%.1f m (0 = stock), ring-cut patch installed: %s (ELF 0x1B3950 = %08X, 0x1B3954 = %08X; installed = 3C010022 / C420574C), RAM ring far 0x22574C = %.1f, behind-eye depth 0x282C94 = %g; mode gp-0x55F4 (0x283F7C) = %u%s",
+                      ring_m, rcave ? "YES" : "NO", rd<std::uint32_t>(ram, 0x1B3950), rd<std::uint32_t>(ram, 0x1B3954), rf, rb, rd<std::uint32_t>(ram, 0x283F7C),
+                      (ring_m > 0.0f && !rcave) ? "; SKYO_RING_DIST has NO effect on this build" : "");
+        if (last_ring != buf) { last_ring = buf; std::fprintf(stderr, "[skyo-ring] field %llu: %s\n", static_cast<unsigned long long>(frame), buf); }   // only on change
+        std::snprintf(buf, sizeof buf, "SKYO_MARKER_DIST=%.1f m (0 = stock), marker patch installed: %s (ELF 0x1B4048 = %08X, 0x1B4054 = %08X, 0x1416AC = %08X, 0x1416B4 = %08X, 0x1B412C = %08X; installed = 0C073794 / 3C01001D / 3C11001D / 8E31DDB4 / 0C073768), RAM draw cut 0x1CDDB0 = %.1f m (stock 2000), spawn box 0x1CDDB4 = %08X = %.0f m (stock 04E20000 = 2500), behind-eye depth 0x282C94 = %g; class 0x6A rings share the sort helper (0x1B3A74 = %08X)%s",
+                      mark_m, mcave ? "YES" : "NO", rd<std::uint32_t>(ram, 0x1B4048), rd<std::uint32_t>(ram, 0x1B4054), rd<std::uint32_t>(ram, 0x1416AC), rd<std::uint32_t>(ram, 0x1416B4), rd<std::uint32_t>(ram, 0x1B412C), mc, mbox,
+                      static_cast<double>(mbox >> 15), rb, rd<std::uint32_t>(ram, 0x1B3A74), (mark_m > 0.0f && !mcave) ? "; SKYO_MARKER_DIST has NO effect on this build" : "");
+        if (last_mark != buf) { last_mark = buf; std::fprintf(stderr, "[skyo-marker] field %llu: %s\n", static_cast<unsigned long long>(frame), buf); }
+    }
+    if (frame % 600 == 0) {
+        float f2834 = 0;
+        std::memcpy(&f2834, ram + 0x2834A0, 4);
+        const std::uint8_t *vc = skyo_vu0_code_ptr();
+        const std::uint32_t ra = rd<std::uint32_t>(ram, 0x22DA78), rb = rd<std::uint32_t>(ram, 0x22DC40), rc = rd<std::uint32_t>(ram, 0x22DCF0);
+        const std::uint32_t wf = rd<std::uint32_t>(ram, 0x225744), wc = rd<std::uint32_t>(ram, 0x225748);
+        char vu[160] = "VU0 micro n/a";
+        if (vc) {
+            const float want = far_m > 0.0f && far_vu0() ? far_m : 2000.0f, rej = far_m > 0.0f && far_vu0() ? far_m + 1000.0f : 3000.0f;
+            std::snprintf(vu, sizeof vu, "VU0 micro memory words: %.0f x%d, %.0f x%d (expected far; 2 in the program), %.0f x%d (reject; 1)", want, vu0_count(vc, fbits(want)), 2000.0f, vu0_count(vc, fbits(2000.0f)), rej, vu0_count(vc, fbits(rej)));
+        }
+        std::fprintf(stderr, "[skyo-far] field %llu: 0x2834A0 = %.2f m; RAM words far base %.1f (%08X), chunk range %08X, ELF 22DA78 = %.1f, 22DC40 = %.1f, 22DCF0 = %.1f; %s\n", static_cast<unsigned long long>(frame), f2834,
+                     *reinterpret_cast<const float *>(&wf), wf, wc, *reinterpret_cast<const float *>(&ra), *reinterpret_cast<const float *>(&rb), *reinterpret_cast<const float *>(&rc), vu);
+    }
+}
+// SKYO_UNLOCK_PLANES=all | <comma list of aircraft indices 3-10> (default OFF; docs\PLANE_UNLOCK.md, 2nd section): sets bit 0x80 (writes BYTE 0x81) in the per-aircraft availability
+// bytes: 3 SHINDEN 0x384163, 4 SHINDEN-KAI 0x384164, 5 Stealth 0x3840F8, 6 Me-262 0x3840F9, 7 F4U 0x3840FA, 8 AUTOGYRO 0x3840FB, 9 UFO SILVER 0x3840FC, 10 UFO GOLD 0x3840FD.
+// 0-2 are always available (ignored). 0x383C78 is no longer written. Works flat too. Starts once 0x3825F0 holds "Bf-109" (save loaded); re-checked every 60 fields.
+void unlock_planes_vblank(std::uint64_t frame, std::uint8_t *ram) {
+    static const std::uint32_t addr[11] = {0, 0, 0, 0x384163u, 0x384164u, 0x3840F8u, 0x3840F9u, 0x3840FAu, 0x3840FBu, 0x3840FCu, 0x3840FDu};
+    static unsigned mask = 0;
+    static int state = -1;
+    if (state < 0) {
+        const char *v = std::getenv("SKYO_UNLOCK_PLANES");
+        state = 0;
+        if (v && *v) {
+            std::string t(v);
+            if (t == "all") mask = 0x7F8u;
+            else for (std::size_t p = 0; p < t.size();) {
+                std::size_t q = t.find(',', p); if (q == std::string::npos) q = t.size();
+                const int i = std::atoi(t.substr(p, q - p).c_str());
+                if (i >= 3 && i <= 10) mask |= 1u << i;
+                p = q + 1;
+            }
+            state = mask ? 1 : 0;
+        }
+        std::fprintf(stderr, "[skyo-unlock] SKYO_UNLOCK_PLANES=%s -> aircraft mask 0x%03X (%s); writes BYTE 0x81 (bit 0x80) to per-aircraft bytes 0x384163,0x384164,0x3840F8..0x3840FD for aircraft 3..10\n", v && *v ? v : "(unset)", mask, state ? "ON" : "OFF");
+    }
+    if (!state) return;
+    const bool loaded = std::memcmp(ram + 0x3825F0, "Bf-109", 6) == 0;
+    static bool said = false;
+    if (loaded && !said) { said = true; std::fprintf(stderr, "[skyo-unlock] save loaded at field %llu (0x3825F0 = \"Bf-109\")\n", static_cast<unsigned long long>(frame)); }
+    if (loaded && frame % 60 == 0) {
+        static bool logged[11] = {};
+        for (int i = 3; i < 11; ++i) {
+            if (!(mask & (1u << i))) continue;
+            const std::uint32_t a = addr[i];
+            const std::uint8_t b = rd<std::uint8_t>(ram, a);
+            if (b & 0x80) continue;
+            wr<std::uint8_t>(ram, a, 0x81);
+            if (!logged[i]) {
+                logged[i] = true;
+                char nm[33] = {};
+                std::memcpy(nm, ram + 0x3825F0 + i * 0xE4, 32);
+                for (char &c : nm) if (c && (c < 32 || c > 126)) c = '?';
+                std::fprintf(stderr, "[skyo-unlock] wrote 0x81 (was 0x%02X) to 0x%06X (aircraft %d %s) at field %llu\n", b, a, i, nm, static_cast<unsigned long long>(frame));
+            }
+        }
+    }
+    if (loaded && frame % 600 == 0) {
+        std::fprintf(stderr, "[skyo-unlock] field %llu: bytes 3..10: ", static_cast<unsigned long long>(frame));
+        for (int i = 3; i < 11; ++i) std::fprintf(stderr, "%02X ", static_cast<unsigned>(rd<std::uint8_t>(ram, addr[i])));
+        std::fprintf(stderr, "\n");
+    }
+}
+// SKYO_VR_FAROBJ_ANIM / SKYO_ANIM_TRIGGER (docs\OBJECT_POPIN.md I1 Q2, B6). The renderer registers the records of the animated and one-shot types; each vblank the actors holding them are found through
+// (ring slot -> chunk, record index), the live angles are published for the renderer, and the one-shot trigger distance actor+0x1AC (= rec+8: checked against the record, never written when it differs) is raised.
+std::mutex g_anim_m;
+std::unordered_map<std::uint32_t, SkyoFoInfo> g_fo_info;   // key (cz * 40 + cx) * 0x400 + idx
+bool g_fo_anim = false;
+float g_fo_trig = 0.0f;
+std::atomic<bool> g_fo_ready{false};
+std::vector<SkyoFoLive> g_live;
+std::uint64_t g_live_frame = ~0ull;
+std::uint32_t g_trig_writes = 0, g_trig_mismatch = 0;
+bool trigger_type(unsigned t) { return (t >= 36 && t <= 44) || t == 48 || t == 51 || t == 66 || t == 169; }
+void far_anim_vblank(std::uint64_t frame, std::uint8_t *ram, const std::int32_t *wanted, const std::uint8_t *obj) {
+    if (!g_fo_ready.load()) return;
+    std::vector<SkyoFoLive> live;
+    for (std::uint32_t a = 0; a < 400; ++a) {
+        const std::uint32_t b = 0x458040u + a * 0x700u;
+        const std::uint32_t slot = rd<std::uint16_t>(ram, b + 0x1BA), idx = rd<std::uint16_t>(ram, b + 0x1BC);
+        if (slot >= 9 || idx >= 0x400 || wanted[slot] < 0 || !(obj[slot * 0x400 + idx] & 2)) continue;
+        const std::uint32_t cx = static_cast<std::uint32_t>(wanted[slot]) & 255u, cz = (static_cast<std::uint32_t>(wanted[slot]) >> 8) & 255u;
+        const auto it = g_fo_info.find((cz * 40u + cx) * 0x400u + idx);   // read-only after registration
+        if (it == g_fo_info.end()) continue;
+        const SkyoFoInfo &fi = it->second;
+        if (g_fo_anim && (fi.typ == 168 || fi.typ == 56)) {
+            SkyoFoLive l{};
+            l.cx = static_cast<std::uint16_t>(cx), l.cz = static_cast<std::uint16_t>(cz), l.idx = static_cast<std::uint16_t>(idx), l.typ = fi.typ;
+            l.a0 = rd<float>(ram, b + 0xA0), l.a4 = rd<float>(ram, b + 0xA4), l.inst = 1e30f;
+            if (fi.typ == 168) {   // actor+0x1C4 = s16 list of the model's node instances, +0x1DA = node 11 (I1); instances 0x38FF50 + i * 0x150, angle at +0x80
+                const std::uint32_t ni = rd<std::uint16_t>(ram, b + 0x1DA);
+                if (ni < 0x400u) { const float v = rd<float>(ram, 0x38FF50u + ni * 0x150u + 0x80u); if (v > -181.0f && v < 181.0f && std::fabs(rd<float>(ram, b + 0x1AC) - fi.r8) < 1e-3f) l.inst = v; }
+            }
+            live.push_back(l);
+        }
+        if (g_fo_trig > 0.0f && trigger_type(fi.typ) && fi.r8 > 0.0f) {
+            const float cur = rd<float>(ram, b + 0x1AC), want = std::min(g_fo_trig, 2200.0f);
+            if (std::fabs(cur - fi.r8) < 1e-3f) {
+                if (want > cur) {
+                    wr<float>(ram, b + 0x1AC, want);
+                    if (++g_trig_writes <= 40) std::fprintf(stderr, "[skyo-trigger] vblank %llu actor %u type %u chunk (%u,%u) rec %u: trigger distance actor+0x1AC %.0f -> %.0f m\n", static_cast<unsigned long long>(frame), a, fi.typ, cx, cz, idx, static_cast<double>(cur), static_cast<double>(want));
+                }
+            } else if (cur != want && ++g_trig_mismatch <= 6) std::fprintf(stderr, "[skyo-trigger] vblank %llu actor %u type %u chunk (%u,%u) rec %u: actor+0x1AC = %.3f differs from the record's %.3f and is not our value: NOT written\n", static_cast<unsigned long long>(frame), a, fi.typ, cx, cz, idx, static_cast<double>(cur), static_cast<double>(fi.r8));
+        }
+    }
+    std::lock_guard<std::mutex> l(g_anim_m);
+    g_live.swap(live), g_live_frame = frame;
+}
+struct FarRec { std::uint64_t frame = ~0ull; double eye[3] = {}; std::int32_t wanted[9] = {}, resident[9] = {}; float light[28] = {}; std::uint8_t obj[9 * 0x400] = {}; };
+std::mutex g_far_m;
+FarRec g_far_ring[8];
+std::uint64_t g_far_reuse = 0;
+void far_land_vblank(std::uint64_t frame, std::uint8_t *ram) {
+    if (!farland_requested()) return;
+    FarRec r;
+    r.frame = frame;
+    for (int i = 0; i < 3; ++i) r.eye[i] = static_cast<double>(rd<std::int64_t>(ram, 0x57A830u + 8u * i)) / 32768.0;
+    for (int i = 0; i < 9; ++i) r.wanted[i] = rd<std::int32_t>(ram, 0x57AC80u + 4u * i), r.resident[i] = rd<std::int32_t>(ram, 0x585CC0u + 4u * i);
+    for (int i = 0; i < 12; ++i) r.light[i] = rd<float>(ram, 0x57A640u + 4u * i);   // SKYO_VR_FARLAND_LIGHT (docs\FAR_TEX.md): L matrix rows q0..q2 (+ the discarded 4th row words of q3 are not read)
+    for (int i = 0; i < 12; ++i) r.light[12 + i] = rd<float>(ram, 0x57A050u + 4u * i);
+    for (int i = 0; i < 4; ++i) r.light[24 + i] = rd<float>(ram, 0x57A080u + 4u * i);
+    if (farobj_requested()) {   // SKYO_VR_FAROBJ: the spawn flags and the actors holding them, in the SAME vblank as the ring words (docs\OBJECT_POPIN.md O6)
+        for (int s = 0; s < 9; ++s) {
+            if (r.wanted[s] < 0 || r.wanted[s] != r.resident[s]) continue;
+            for (int i = 0; i < 0x400; ++i) r.obj[s * 0x400 + i] = rd<std::uint8_t>(ram, 0x3B9F50u + static_cast<std::uint32_t>(s) * 0x400u + static_cast<std::uint32_t>(i)) ? 1 : 0;
+        }
+        for (std::uint32_t a = 0; a < 400; ++a) {   // actor pool 0x458040, 0x700 B each: +0x1B8 model node count, +0x1BA ring slot, +0x1BC record index (0x1D9490 -> 0x1832A0 -> 0x1829C0), +0x17C != 0 once initialised
+            const std::uint32_t b = 0x458040u + a * 0x700u;
+            const std::uint32_t slot = rd<std::uint16_t>(ram, b + 0x1BA), idx = rd<std::uint16_t>(ram, b + 0x1BC);
+            if (slot >= 9 || idx >= 0x400 || !rd<std::uint32_t>(ram, b + 0x17C)) continue;
+            if ((r.obj[slot * 0x400 + idx] & 1) && rd<std::uint16_t>(ram, b + 0x1B8) > 0) r.obj[slot * 0x400 + idx] |= 2;
+        }
+    }
+    far_anim_vblank(frame, ram, r.wanted, r.obj);
+    std::lock_guard<std::mutex> l(g_far_m);
+    g_far_ring[frame & 7u] = r;
+}
+// SKYO_VR_FAROBJ_DIAG=1 (step 1 of O6): the hand-over lag. For the ring slot holding chunk SKYO_VR_FAROBJ_DIAG_CHUNK (default 36,32) log, whenever it changes: the spawn flag bytes of
+// records 0..15, every actor that carries that slot (index, node count, +0x17C, type) and the aircraft position. With the mesh lines (TBP 0x1A40 triangles per field) this gives the lag
+// flag -> first draw and flag cleared -> last draw. Read-only.
+void farobj_diag_vblank(std::uint64_t frame, const std::uint8_t *ram) {
+    if (!farobj_diag()) return;
+    static int cx = -1, cz = -1;
+    if (cx < 0) {
+        cx = 36, cz = 32;
+        if (const char *v = std::getenv("SKYO_VR_FAROBJ_DIAG_CHUNK")) std::sscanf(v, "%d,%d", &cx, &cz);
+        std::fprintf(stderr, "[skyo-obj] DIAG ON: tracking chunk (%d,%d); lines: 'vbl' = vblank state changes, 'mesh' = TBP 0x1A40 triangle count changes (mesh field F pairs with vblank F+1)\n", cx, cz);
+    }
+    const std::int32_t word = cx | (cz << 8);
+    int slot = -1;
+    for (int s = 0; s < 9; ++s) if (rd<std::int32_t>(ram, 0x57AC80u + 4u * s) == word) slot = s;
+    char fl[40] = {};
+    std::string act;
+    int ressl = -1;
+    if (slot >= 0) {
+        ressl = rd<std::int32_t>(ram, 0x585CC0u + 4u * slot) == word ? 1 : 0;
+        for (int i = 0; i < 16; ++i) fl[i] = rd<std::uint8_t>(ram, 0x3B9F50u + static_cast<std::uint32_t>(slot) * 0x400u + i) ? '1' : '0';
+        for (std::uint32_t a = 0; a < 400; ++a) {
+            const std::uint32_t b = 0x458040u + a * 0x700u;
+            if (rd<std::uint16_t>(ram, b + 0x1BA) != static_cast<std::uint32_t>(slot) || !rd<std::uint32_t>(ram, b + 0x17C)) continue;
+            const std::uint32_t idx = rd<std::uint16_t>(ram, b + 0x1BC);
+            if (idx >= 16) continue;
+            char t[96];
+            std::snprintf(t, sizeof t, " [a%u rec%u nodes%u live%08X type%u]", a, idx, static_cast<unsigned>(rd<std::uint16_t>(ram, b + 0x1B8)), static_cast<unsigned>(rd<std::uint32_t>(ram, b + 0x17C)), static_cast<unsigned>(rd<std::uint32_t>(ram, b + 0x188)));
+            act += t;
+        }
+    }
+    std::string key = std::to_string(slot) + std::to_string(ressl) + fl + act;
+    static std::string last;
+    if (key == last) return;
+    last = key;
+    const double ax = static_cast<double>(rd<std::int64_t>(ram, 0x457210u + 0x30u)) / 32768.0, az = static_cast<double>(rd<std::int64_t>(ram, 0x457210u + 0x40u)) / 32768.0;
+    std::fprintf(stderr, "[skyo-obj] vbl %llu slot %d resident %d flags(rec0..15) %s actors%s | aircraft x %.0f z %.0f\n", static_cast<unsigned long long>(frame), slot, ressl, fl, act.empty() ? " none" : act.c_str(), ax, az);
+}
+}  // namespace
+}  // namespace skyovr
+
+// ---- B10 Dash v1: the live flight values for the dash gauges and the virtual stick (read only). Called at every vblank from skyo_vr_vblank when SKYO_VR_DASH or SKYO_VR_VSTICK is on.
+namespace {
+std::mutex g_dash_m;
+SkyoVrDash g_dash{};
+void dash_vblank(std::uint64_t frame, const std::uint8_t *ram) {
+    using namespace skyovr;
+    static bool logged = false;
+    if (!logged) {
+        logged = true;
+        std::fprintf(stderr, "[skyo-vr] dash bridge: reading (read only) stick 0x2843C0/D0, throttle 0x3765C0, rudder 0x3764D4, speed 0x3765B0, altitude 0x3766D4, attitude 0x4572C0, aircraft 0x283F24 at every vblank (SKYO_VR_DASH=%d SKYO_VR_VSTICK=%d)\n", dash_enabled() ? 1 : 0, vstick_enabled() ? 1 : 0);
+    }
+    SkyoVrDash d{};
+    d.frame = frame, d.valid = 1;
+    d.aircraft = rd<std::int32_t>(ram, kAircraftIdx);
+    {   // B21: the seat of this aircraft, for the log line of the renderer (same table as seat_row, no log here)
+        const bool tab = seat_table_on(), v2 = seat_v2_on();
+        const int i = d.aircraft;
+        if (tab && i >= 0 && i < (v2 ? 9 : 8)) { const SeatRow &r = (v2 ? kSeats : kSeatsOld)[i]; d.seat_z = r.z, d.seat_y = r.y, d.seat_kind = v2 ? 2 : 1; }
+        else if (tab) d.seat_z = 1.4f, d.seat_y = -0.35f, d.seat_kind = 0;
+        else d.seat_z = 0.0f, d.seat_y = 0.0f, d.seat_kind = 0;   // table off: no seat move (only the env trims)
+    }
+    d.stick_x = std::max(-90, std::min(90, rd<std::int32_t>(ram, 0x2843C0)));
+    d.stick_y = std::max(-90, std::min(90, rd<std::int32_t>(ram, 0x2843D0)));
+    d.throttle = rd<float>(ram, 0x3765C0);
+    d.rudder = std::max(-90, std::min(90, rd<std::int32_t>(ram, 0x3764D4)));
+    d.speed_kmh = rd<float>(ram, 0x3765B0), d.alt_m = rd<float>(ram, 0x3766D4), d.fuel = rd<float>(ram, 0x3765B8);
+    const float nx = rd<float>(ram, 0x4572C0 + 32), ny = rd<float>(ram, 0x4572C0 + 36), nz = rd<float>(ram, 0x4572C0 + 40);   // third row = nose
+    d.heading_deg = std::atan2(nx, nz) * 57.29578f, d.pitch_deg = -std::asin(std::fmax(-1.0f, std::fmin(1.0f, ny))) * 57.29578f;
+    const auto fin = [](float &x, float lo, float hi) { if (!(x >= lo && x <= hi)) x = 0.0f; };
+    fin(d.throttle, 0.0f, 100.5f), fin(d.speed_kmh, -50.0f, 5000.0f), fin(d.alt_m, -500.0f, 100000.0f), fin(d.fuel, 0.0f, 100.5f);
+    if (!(d.heading_deg > -400.0f && d.heading_deg < 400.0f)) d.heading_deg = 0.0f;
+    if (!(d.pitch_deg > -400.0f && d.pitch_deg < 400.0f)) d.pitch_deg = 0.0f;
+    std::lock_guard<std::mutex> l(g_dash_m);
+    g_dash = d;
+}
+}   // namespace
+extern "C" void skyo_vr_get_dash(SkyoVrDash *out) {
+    if (!out) return;
+    std::lock_guard<std::mutex> l(g_dash_m);
+    *out = g_dash;
+}
+
+extern "C" void skyo_vr_vblank(uint64_t frame, uint8_t *ram) {
+    using namespace skyovr;
+    if (ram) unlock_planes_vblank(frame, ram);   // SKYO_UNLOCK_PLANES: independent of SKYO_VR
+    if (!skyo_vr_enabled() || !ram) return;
+    g_frame = frame;
+    if (skyovr::dash_enabled() || skyovr::vstick_enabled()) dash_vblank(frame, ram);
+    {   // SKYO_VR_GAME_NEAR=<game m> (test, default unset = the game's 1.0; docs\SHOW_PLANE.md): the game's near-plane float 0x28349C (read by its projection setup
+        // 0x1B5BCC / 0x1B5C64; the renderer takes A / B of the game's projection matrix, so the depth mapping follows)
+        static const float near_m = [] { const float v = env_f("SKYO_VR_GAME_NEAR", 0.0f); if (v > 0.0f) std::fprintf(stderr, "[skyo-vr] SKYO_VR_GAME_NEAR: the game's near plane (0x28349C) set to %.3f at every vblank (stock 1.0)\n", v); return v; }();
+        if (near_m > 0.0f) wr<float>(ram, 0x28349C, near_m);
+        // SKYO_VR_FOG_FIX / SKYO_VR_FOG_SCALE (docs\FOG.md): hand K (0x26E21C) and the near ratio to the mesh builder; log once at startup.
+        float k = 0.03f;
+        std::memcpy(&k, ram + 0x26E21C, 4);
+        if (!(k >= 0.0005f && k <= 1.0f)) k = 0.03f;
+        g_fog_k.store(k), g_fog_near.store(near_m);
+        static bool fl = false;
+        if (!fl) {
+            fl = true;
+            const char *ff = std::getenv("SKYO_VR_FOG_FIX"), *fs = std::getenv("SKYO_VR_FOG_SCALE"), *nf = std::getenv("SKYO_VR_NO_FOG");
+            std::fprintf(stderr, "[skyo-vr] NO_FOG %s, FOG_FIX %s, SCALE %s (clamped 0.25..8, default 1), near ratio used = %.3f (1/near; near %.3f, stock 1.0), K read %.5f (0x26E21C)\n", (nf && nf[0] == '0' && !nf[1]) ? "OFF" : "ON", (ff && ff[0] == '0' && !ff[1]) ? "OFF" : "ON", fs ? fs : "1", near_m > 0.0f ? 1.0f / near_m : 1.0f, near_m, k);
+        }
+    }
+    farobj_diag_vblank(frame, ram);
+    far_land_vblank(frame, ram);   // SKYO_VR_FARLAND: the eye and the chunk ring words of this vblank (docs\FAR_LAND.md)
+    far_vblank(frame, ram);   // SKYO_FAR (docs\FAR_BUILD.md): nothing written unless SKYO_FAR > 0; logs at start and every 600 fields
+    hide_pilot_vblank(ram);   // SKYO_VR_HIDE_PILOT: put the pilot back outside flight
+    hp_vblank(ram);           // B24 SKYO_VR_HIDE_PARTS: put the parts back outside flight
+    if (hud_enabled() || cockpit_enabled()) flight_note(frame);
+    rig_second_log(frame, ram);
+    if (!steer_enabled()) {   // SKYO_VR_STEER=0: nothing is written; the log (if asked for) still records the aircraft, for the A/B comparison
+        open_steer_log();
+        std::int32_t m0 = 0;
+        std::memcpy(&m0, ram + kMode, 4);
+        {
+            std::lock_guard<std::mutex> l(g_ring_m);
+            SteerRec &r = g_ring[frame & 7u];
+            r.frame = frame, r.a = r.b = r.w = r.h = 0, r.fwd = 0, r.mode = static_cast<std::uint32_t>(m0), r.valid = 2, r.t_ns = static_cast<std::uint64_t>(host_ns());   // 2 = mode only
+        }
+        steer_log_v(frame, m0, 0, 0, 0, 0, 0, 0, 0, ram);
+        return;
+    }
+    if (!g_steer_init) {
+        g_steer_init = true;
+        std::memcpy(&g_stock_w, ram + kClipW, 4);
+        std::memcpy(&g_stock_h, ram + kClipH, 4);
+        if (!(g_stock_w > 1.0f && g_stock_w < 5000.0f)) g_stock_w = 320.0f;   // not the game's value: use the retail constants
+        if (!(g_stock_h > 1.0f && g_stock_h < 5000.0f)) g_stock_h = 240.0f;
+        std::fprintf(stderr, "[skyo-vr] steering on (SKYO_VR_STEER=0 turns it off): cave words 0x%X (yaw) 0x%X (pitch), clip words 0x%X / 0x%X stock %.1f / %.1f, first person = camera mode 2%s, lead %.1f ms%s\n",
+                     kYawWord, kPitchWord, kClipW, kClipH, g_stock_w, g_stock_h, allmodes() ? " (SKYO_VR_STEER_ALLMODES=1: every mode)" : "", lead_total_ms(),
+                     steer_test().kind == kTestCalib ? " TEST calib" : steer_test().kind == kTestFixed ? " TEST fixed" : "");
+    }
+    open_steer_log();
+    std::int32_t mode = 0;
+    float d = 0, hs = 1, vs = 1, zoom = 1;
+    std::memcpy(&mode, ram + kMode, 4);
+    vl_init();
+    g_vl_mode = mode;
+    std::memcpy(&d, ram + kFocal, 4);
+    std::memcpy(&hs, ram + kHs, 4);
+    std::memcpy(&vs, ram + kVs, 4);
+    std::memcpy(&zoom, ram + kZoom, 4);
+    const SteerTest test = steer_test();
+    const bool gated = allmodes();   // all-views build: the cave around the flight loop's camera build hands the angles over (below), the vblank does not write them
+    const bool fp = mode == 2 || gated || test.kind != kTestNone;
+    const std::int64_t now = host_ns();
+
+    float a = 0, b = 0, W = g_stock_w, H = g_stock_h, age_ms = 0;
+    bool on = false, stale = false;
+    float half_h = 0, half_v = 0, cap_h = 0, cap_v = 0;
+    bool capped_h = false, capped_v = false;
+    if (fp) {
+        if (test.kind == kTestFixed) a = test.a, b = test.b, on = true;
+        else if (test.kind == kTestCalib) { if (frame & 1u) a = test.a, b = test.b; on = true; }
+        else if (g.steer_ready.load()) {
+            HeadSample s;
+            {
+                std::lock_guard<std::mutex> l(g.steer_m);
+                s = g.head;
+            }
+            age_ms = s.valid ? static_cast<float>(static_cast<double>(now - s.host_ns) / 1e6) : 1e9f;
+            if (s.valid && age_ms < 200.0f) {
+                // the sample is a prediction for host_ns + lead_ms made at host_ns; the words are for `lead_total` after NOW: extrapolate by the age
+                Q4 q = s.q;
+                const float dt = age_ms * 1e-3f;
+                const Q4 dq = q_from_axis_angle(s.omega, dt);
+                q = q_norm(q_mul(dq, q));
+                const float fwd[3] = {0, 0, -1};
+                float fl[3];
+                q_rotate(q, fwd, fl);
+                const float c = std::cos(s.ref_yaw), sn = std::sin(s.ref_yaw);   // anchor <- local: rot_y(-ref_yaw)
+                const float fa[3] = {c * fl[0] - sn * fl[2], fl[1], sn * fl[0] + c * fl[2]};
+                steer_from_forward(fa, a, b);
+                g_req_fa[0] = fa[0], g_req_fa[1] = fa[1], g_req_fa[2] = fa[2], g_req_fa_valid = true;   // B25: the hook turns this into the plane camera's frame when a lock is on
+                const float lim = 80.0f * kDeg;
+                b = std::fmax(-lim, std::fmin(lim, b));
+                on = true;
+            } else {
+                stale = true;   // no fresh head sample: hold the last values (below)
+            }
+        }
+        if (stale && g_held.have) a = g_held.a, b = g_held.b, on = true;   // hold the last steering; the clip is held too (below)
+        // widened clip: both eyes + margin, the screen mapping untouched (the clip words only move the culling bound, docs\\SLICE_STEP2.md)
+        const float fh = g.game_fov_h.load(), fv = g.game_fov_v.load();
+        if (on && d > 1.0f && fh > 1.0f && fv > 1.0f) {
+            const float fx = d * hs * zoom, fy = d * vs * zoom;   // GS pixels per unit of x/z, y/z
+            const float cap_x = fx > 1 ? 0.95f * 2048.0f / fx : 1e9f, cap_y = fy > 1 ? 0.95f * 2048.0f / fy : 1e9f;   // the GS keeps 12 bits around the centre
+            float tw = std::tan(0.5f * fh * kDeg), th = std::tan(0.5f * fv * kDeg);
+            if (vl_enabled() && mode == 2 && (g_vl_h.load() || g_vl_p.load() || g_vl_amt > 0.0)) tw = th = std::sqrt(tw * tw + th * th);   // B25: a lock turns the plane camera's frustum against the eyes' by up to the plane's roll: a square that holds the whole eye field in any roll
+            if (tw > cap_x) tw = cap_x, capped_h = true;
+            if (th > cap_y) th = cap_y, capped_v = true;
+            W = std::fmax(g_stock_w, d * tw), H = std::fmax(g_stock_h, d * th);
+            half_h = std::atan(W / d) / kDeg, half_v = std::atan(H / d) / kDeg;
+            cap_h = std::atan(cap_x) / kDeg, cap_v = std::atan(cap_y) / kDeg;
+        }
+        if (on && !stale) g_held = {true, a, b, W, H};
+        else if (stale && g_held.have) W = g_held.w, H = g_held.h;
+    }
+    if (!gated) {   // SKYO_VR_STEER_ALLMODES=0: as before, the cave reads the words at every camera build
+        std::memcpy(ram + kYawWord, &a, 4);
+        std::memcpy(ram + kPitchWord, &b, 4);
+    } else {
+        g_req_a = a, g_req_b = b;
+    }
+    std::memcpy(ram + kClipW, &W, 4);
+    std::memcpy(ram + kClipH, &H, 4);
+    {
+        std::lock_guard<std::mutex> l(g_ring_m);
+        SteerRec &r = g_ring[frame & 7u];
+        r.frame = frame, r.a = a, r.b = b, r.w = W, r.h = H, r.fwd = 0, r.mode = static_cast<std::uint32_t>(mode), r.valid = 1, r.t_ns = static_cast<std::uint64_t>(now);
+    }
+    if (gated) rig_finalize_prev(frame, ram);
+    {
+        std::lock_guard<std::mutex> l(g.steer_m);
+        auto &st = g.steer_st;
+        ++st.fields;
+        if (on) ++st.on;
+        if (stale) ++st.stale;
+        if (!fp) ++st.not_fp;
+        st.last_a = a, st.last_b = b, st.last_w = W, st.last_h = H, st.last_age_ms = age_ms, st.mode = static_cast<std::uint32_t>(mode);
+        if (half_h > 0) st.half_h_deg = half_h, st.half_v_deg = half_v, st.cap_h_deg = cap_h, st.cap_v_deg = cap_v, st.capped_h = capped_h, st.capped_v = capped_v;
+        st.sum_abs_a += std::fabs(a), st.sum_abs_b += std::fabs(b);
+        st.max_abs_a = std::fmax(st.max_abs_a, std::fabs(a)), st.max_abs_b = std::fmax(st.max_abs_b, std::fabs(b));
+    }
+    steer_log_v(frame, mode, a, b, W, H, d, hs, vs, ram);
+}
+
+extern "C" void skyo_vr_fill_steer(SkyoVrCamera *cam) {
+    using namespace skyovr;
+    if (!cam || !skyo_vr_enabled()) return;
+    cam->lock_on = 0;
+    { static const float id[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1}; std::memcpy(cam->lock_R, id, sizeof id); }
+    if (hud_enabled() || cockpit_enabled()) {   // slice step 3 (and the cockpit, step 4): flight or not (a field whose class is not in the ring yet keeps the previous field's class)
+        std::lock_guard<std::mutex> l(g_fl_m);
+        const FlightRec &f = g_fl_ring[cam->field & 7u];
+        if (f.frame == cam->field) cam->flight_valid = 1, cam->flight = f.flight, g_fl_hold = f.flight;
+        else if (g_fl_state >= 0) cam->flight_valid = 1, cam->flight = static_cast<std::uint32_t>(g_fl_hold), ++g_fl_missed;
+    }
+    if (farland_requested()) {   // the eye / ring words read at the vblank whose camera words the field's prims were drawn with
+        const std::uint64_t cf = cam->cam_frame ? cam->cam_frame : cam->field + 1;
+        std::lock_guard<std::mutex> l(g_far_m);
+        const FarRec *fp = &g_far_ring[cf & 7u];
+        if (fp->frame != cf && farobj_requested())   // SKYO_VR_FAROBJ: no record for this field: reuse the newest earlier one instead of dropping the far land and every far object for a field
+            for (std::uint64_t k = 1; k < 7; ++k) if (g_far_ring[(cf - k) & 7u].frame == cf - k) { fp = &g_far_ring[(cf - k) & 7u]; ++g_far_reuse; break; }
+        const FarRec &f = *fp;
+        if (f.frame != ~0ull && (f.frame == cf || fp != &g_far_ring[cf & 7u])) {
+            cam->far_valid = 1;
+            std::memcpy(cam->far_eye, f.eye, sizeof f.eye), std::memcpy(cam->far_wanted, f.wanted, sizeof f.wanted), std::memcpy(cam->far_resident, f.resident, sizeof f.resident), std::memcpy(cam->far_light, f.light, sizeof f.light), std::memcpy(cam->far_obj, f.obj, sizeof f.obj);
+        }
+    }
+    SteerRec r;
+    {
+        std::lock_guard<std::mutex> l(g_ring_m);
+        r = g_ring[cam->field & 7u];
+    }
+    if (!r.valid || r.frame != cam->field) return;   // the field's words are not in the ring (the EE ran more than 8 fields ahead)
+    cam->mode = r.mode, cam->mode_valid = 1;
+    cam->eye_fwd_m = r.fwd;
+    cam->seat_fwd_m = ctl_seat_anchor() ? r.seatfwd : 0.0f;
+    cam->eye_up_m = ctl_fixed_on() ? r.up : 0.0f, cam->seat_up_m = ctl_fixed_on() ? r.seatup : 0.0f;
+    if (r.valid != 1) return;                        // steering off: only the camera mode is known
+    cam->steer_valid = 1;
+    cam->steer_a = r.a, cam->steer_b = r.b, cam->clip_w = r.w, cam->clip_h = r.h;
+    if (r.lock_on) cam->lock_on = 1, std::memcpy(cam->lock_R, r.lockR, sizeof r.lockR);
+    cam->t_write_ns = r.t_ns;
+    // view_pre = view_post * blockdiag(S^T, 1): every row's x,y,z part is multiplied by S^T on the right (the translation row too)
+    const R3 st = r3_transpose(steer_matrix(r.a, r.b));
+    for (int i = 0; i < 4; ++i) {
+        const float *row = cam->view + i * 4;
+        float *o = cam->view_pre + i * 4;
+        for (int j = 0; j < 3; ++j) o[j] = row[0] * st.m[0 * 3 + j] + row[1] * st.m[1 * 3 + j] + row[2] * st.m[2 * 3 + j];
+        o[3] = row[3];
+    }
+    if (g_steer_log && cam->valid) {
+        std::string line = "c " + std::to_string(cam->field) + " mode " + std::to_string(r.mode);
+        char tmp[192];
+        std::snprintf(tmp, sizeof tmp, " a %.6f b %.6f view", r.a, r.b);
+        line += tmp;
+        for (float x : cam->view) std::snprintf(tmp, sizeof tmp, " %.7g", x), line += tmp;
+        std::snprintf(tmp, sizeof tmp, " proj %.4f %.4f %.4f %.4f k %.4f %.4f %.4f\n", cam->proj[0], cam->proj[5], cam->proj[8], cam->proj[9], cam->k[0], cam->k[1], cam->k[2]);
+        line += tmp;
+        std::lock_guard<std::mutex> l(g_steer_log_m);
+        std::fwrite(line.data(), 1, line.size(), g_steer_log);
+    }
+}
+
+extern "C" {
+
+int skyo_vr_enabled(void) {
+    static const int on = [] {
+        const char *v = std::getenv("SKYO_VR");
+        return (v && *v && !(v[0] == '0' && v[1] == 0)) ? 1 : 0;
+    }();
+    return on;
+}
+
+int skyo_vr_wants_data(void) {
+    if (!skyo_vr_enabled()) return 0;
+    const int s = skyovr::g.state.load();
+    return s == skyovr::kStarting || s == skyovr::kRunning || !skyovr::g_started.load();
+}
+
+void skyo_vr_start(void) {
+    using namespace skyovr;
+    if (!skyo_vr_enabled()) return;
+    bool expected = false;
+    if (!g_started.compare_exchange_strong(expected, true)) return;
+    g.state = kStarting;
+    std::fprintf(stderr, "[skyo-vr] SKYO_VR on: renderer thread starting (world scale %.3f m per game unit)\n", world_scale());
+    {
+        const RigCfg &rc = rig_cfg();
+        std::fprintf(stderr, "[skyo-vr] all views: head steering in the flight loop's camera in modes 0-3 %s (SKYO_VR_STEER_ALLMODES=0: mode 2 only) | right-stick camera %s (SKYO_VR_STICK_CAM=0 off; orbit %.0f deg/s, distance x%.2f..x%.2f, first person +-%.2f m, eye margin %.1f m above the ground) | L3 + right stick = world size %s (SKYO_VR_SCALE_LIVE=0 off; %.0f%%/s) | analog pad %s (SKYO_PAD_ANALOG=0 off)\n",
+                     allmodes() ? "ON" : "off", rc.stick_cam ? "ON" : "off", rc.orbit_deg_s, rc.dist_min, rc.dist_max, rc.fwd_max, rc.margin_m, rc.scale_live ? "ON" : "off",
+                     (std::exp(rc.scale_rate) - 1.0f) * 100.0f, env_on("SKYO_PAD_ANALOG", true) ? "ON" : "off");
+    }
+    g_builder = std::thread(builder_main);
+    g_renderer = std::thread(renderer_thread);
+    std::atexit([] { skyo_vr_shutdown(); });
+}
+
+void skyo_vr_halt(const char *reason) {
+    if (!skyo_vr_enabled() || !skyovr::g_started.load()) return;
+    const char *e = std::getenv("SKYO_VR_EXIT_JOIN");
+    const bool off = e && e[0] == '0' && e[1] == 0;
+    std::fprintf(stderr, "[skyo-vr] emulation halted (%s): %s\n", reason ? reason : "?", off ? "VR threads left running (SKYO_VR_EXIT_JOIN=0)" : "stopping the VR threads");
+    if (!off) skyo_vr_shutdown();
+}
+
+void skyo_vr_shutdown(void) {
+    using namespace skyovr;
+    if (!g_started.load()) return;
+    std::fprintf(stderr, "[skyo-vr] shutdown requested (process exit): stopping the builder and renderer threads\n");
+    g.stop = true;
+    g_raw_cv.notify_all();
+    if (g_builder.joinable()) g_builder.join();
+    if (g_renderer.joinable()) g_renderer.join();
+    g_started = false;
+    std::fprintf(stderr, "[skyo-vr] shutdown: threads joined\n");
+    if (g_steer_log) std::fclose(g_steer_log), g_steer_log = nullptr;
+}
+
+void skyo_vr_texture(uint64_t hash, uint32_t w, uint32_t h, const uint32_t *rgba) {
+    using namespace skyovr;
+    if (!rgba || !w || !h) return;
+    const int s = g.state.load();
+    if (s == kFailed || s == kOff) return;
+    PendingTexture t;
+    t.hash = hash, t.w = w, t.h = h;
+    t.px.assign(rgba, rgba + static_cast<std::size_t>(w) * h);
+    std::lock_guard<std::mutex> l(g.m);
+    g.textures.push_back(std::move(t));
+    ++g.textures_received;
+    g.texture_bytes_received += static_cast<std::uint64_t>(w) * h * 4;
+}
+
+void skyo_vr_submit_field(const uint8_t *records, uint32_t count, const SkyoVrCamera *cam) {
+    using namespace skyovr;
+    const auto t0 = Clock::now();
+    const int s = g.state.load();
+    if (s == kFailed || s == kOff || !records || !count) return;
+    ++g.fields_submitted;
+    if (cam) g.newest_field = cam->field;
+    g.records_received += count;
+    {
+        std::lock_guard<std::mutex> l(g_raw_m);
+        if (g_raw.full) ++g.fields_dropped_unbuilt;   // the builder has not taken the previous field yet: it is replaced
+        g_raw.bytes.assign(records, records + static_cast<std::size_t>(count) * SKYO_VR_REC_BYTES);
+        g_raw.count = count;
+        g_raw.has_cam = cam != nullptr;
+        if (cam) g_raw.cam = *cam;
+        g_raw.full = true;
+    }
+    g_raw_cv.notify_one();
+    const std::uint64_t ns = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - t0).count());
+    g.submit_ns_sum += ns;
+    std::uint64_t prev = g.submit_ns_max.load();
+    while (ns > prev && !g.submit_ns_max.compare_exchange_weak(prev, ns)) {}
+}
+
+void skyo_vr_submit_2d(const uint32_t *, uint32_t, uint32_t) {}
+
+void skyo_vr_far_anim_register(const SkyoFoInfo *recs, uint32_t n, int want_anim, float trigger_m) {
+    using namespace skyovr;
+    if (g_fo_ready.load()) return;
+    for (uint32_t i = 0; i < n; ++i) g_fo_info[(static_cast<uint32_t>(recs[i].cz) * 40u + recs[i].cx) * 0x400u + recs[i].idx] = recs[i];
+    g_fo_anim = want_anim != 0, g_fo_trig = trigger_m;
+    g_fo_ready.store(true);
+}
+uint32_t skyo_vr_far_anim_get(uint64_t *frame, SkyoFoLive *out, uint32_t max) {
+    using namespace skyovr;
+    if (!g_fo_ready.load()) return 0;
+    std::lock_guard<std::mutex> l(g_anim_m);
+    *frame = g_live_frame;
+    const uint32_t k = std::min<uint32_t>(max, static_cast<uint32_t>(g_live.size()));
+    for (uint32_t i = 0; i < k; ++i) out[i] = g_live[i];
+    return k;
+}
+}  // extern "C"

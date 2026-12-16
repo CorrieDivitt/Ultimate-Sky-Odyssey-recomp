@@ -1,0 +1,135 @@
+// Sky Odyssey VR: the interface between a PS2 runtime (today: ps2-native-recomp, patched, see tools\pnr_patches) and our OpenXR/Vulkan
+// renderer. Nothing here knows about the runtime: the runtime hands over (1) decoded textures by content hash, (2) one record per drawn
+// 3D primitive of a field plus the game camera words of that field. All calls are cheap and never block on the headset.
+// Everything is off unless the environment variable SKYO_VR is set to something other than "" / "0" (skyo_vr_enabled()).
+// Docs: docs\SLICE_STEP1.md.
+#ifndef SKYO_VR_BRIDGE_H
+#define SKYO_VR_BRIDGE_H
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// One primitive record = 248 bytes, little endian (the SKYO_TAP record of the PNR patch; written by gs.cpp skyo_tap::prim):
+//   +0   u32  magic 0x31504B53 ("SKP1")
+//   +4   u8   GIF path (1 = VU1 / 3D world, 2, 3 = EE direct / HUD)
+//   +5   u8   vertices in the record (1..3)
+//   +6   u8   1 = feedback prim (its texture is the frame buffer of the last 2 fields): the renderer drops it and counts it
+//   +8   u64 x13: attr (PRIM word as used for drawing: bits 0-2 type, 3 IIP, 4 TME, 5 FGE, 6 ABE, 8 FST), PRIM, TEX0, CLAMP, TEX1, ALPHA,
+//        TEST, FRAME, ZBUF, XYOFFSET, SCISSOR, TEXA, FOGCOL
+//   +112 u64  texture content hash (0 = untextured), the same value as given to skyo_vr_texture()
+//   +120 u32  sequence number in the field
+//   +128 3 x 40 bytes: u32 x, y, z (GS fixed point x/y 12.4, z 24 bit), u32 pad, pad, pad, u32 u, v (12.4, FST only),
+//        u32 rgba (r | g<<8 | b<<16 | a<<24), u32 fog (0-255); floats s, t, q overwrite the pad words at +12, +16, +20.
+#define SKYO_VR_REC_BYTES 248u
+
+typedef struct SkyoVrCamera {
+    uint64_t field;       // trace field the primitives were drawn in
+    uint64_t cam_frame;   // vblank counter the words below were read at (= field + 1 for the world camera of `field`)
+    float view[16];       // game view matrix, EE RAM 0x57A600 (row vectors: v_view = v_world * M; view x right, y down, z forward)
+    float proj[16];       // view -> GS matrix, EE RAM 0x57A970: [0]=fx [5]=fy [8],[9]=centre [10]=B [14]=A (Zgs = A/w + B)
+    float k[3];           // EE RAM 0x283484..0x28348F (450, 1, 0.47)
+    uint32_t valid;       // 0 when the runtime had no camera words for this field (the renderer then uses the defaults)
+    // Slice step 2 (docs\SLICE_STEP2.md): the head steering the runtime wrote for this field (filled by skyo_vr_fill_steer)
+    uint32_t steer_valid; // 1 = the steer / clip words below are those written at the vblank before this field
+    uint32_t mode;        // game camera mode word 0x283FC0 at that vblank (2 = first person); meaningful when mode_valid
+    uint32_t mode_valid;  // 1 = `mode` was read at the vblank before this field (also set when steering is off, for the logs and the offline tests)
+    float steer_a, steer_b;   // the words written: rotY (yaw, + = camera turns left) and rotX angle, radians (view_post = view_pre * S(a, b))
+    float clip_w, clip_h;     // 0x26C300 / 0x26C304 as written (clip half width / height in pixels at the focal distance k[0])
+    float view_pre[16];   // the view matrix BEFORE the steering hook (view * S^T): the cockpit / head-origin anchor (design rule of skeptic 8)
+    uint64_t t_write_ns;  // steady_clock ns when the words were written (latency measurement)
+    // Slice step 3 (docs\HUD_PANEL_BUILD.md): was this field drawn by the flight loop (camera built through the call at 0x100914 in the last 3 vblanks)? filled by skyo_vr_fill_steer
+    uint32_t flight_valid;  // 1 = `flight` is known
+    uint32_t flight;        // 1 = flight; 0 = menu / hangar / briefing / pause (no flight-loop camera build)
+    // Slice step 4 (docs\COCKPIT_PLACEHOLDER.md): how far the right stick moved the eye along the view direction in first person (game metres, + = forward; 0 in other modes): the cockpit stays on the aircraft
+    float eye_fwd_m;
+    // B11 (SKYO_VR_CTL_SEAT=0 puts 0 here): the part of eye_fwd_m that is the per-aircraft seat (game metres); the dash panel and the virtual controls hang on the SEATED eye, so they take out only eye_fwd_m - seat_fwd_m
+    float seat_fwd_m;
+    // B12 (SKYO_VR_CTL_FIXED=0 puts 0 in both): the eye move along the camera up axis in first person (game metres, + = up) and the seat part of it; the dash / controls take out only the difference
+    float eye_up_m;
+    float seat_up_m;
+    // Far land (docs\FAR_LAND.md): the game's eye (EE RAM 0x57A830/838/840, s64 / 32768 = game metres) and the chunk ring words (wanted 0x57AC80, resident 0x585CC0, 9 words z<<8|x, -1 = none) at vblank cam_frame; filled by skyo_vr_fill_steer
+    uint32_t far_valid;
+    int32_t far_wanted[9], far_resident[9];
+    double far_eye[3];
+    // docs\FAR_TEX.md: the game's lighting words at the same vblank: 0x57A640 / 650 / 660 (light matrix rows), 0x57A050 / 060 / 070 (light colours), 0x57A080 (ambient), 7 float4
+    float far_light[28];
+    // SKYO_VR_FAROBJ (docs\OBJECT_POPIN.md O6): per ring slot s (0..8) and record index i (0..0x3FF), byte [s*0x400+i]: bit0 = the game's spawn flag (0x3B9F50 + s*0x400 + i) is set, bit1 = an actor with model nodes holds that record. Same vblank as far_wanted.
+    uint8_t far_obj[9 * 0x400];
+    // B25 (docs\VIEW_LOCK.md): the first-person view lock of the flight-loop camera build this field was drawn with: lock_R = rotation from the plane camera's frame to the locked base frame (OpenXR axes, row-major, applied after the steering anchor); 0 = no lock (identity)
+    uint32_t lock_on;
+    float lock_R[9];
+} SkyoVrCamera;
+
+// B10 Dash v1 (docs\COCKPIT_DESIGN.md): the live flight values read from the guest RAM at the newest vblank (read only; never written). valid = 0 until the first read.
+// stick_x / stick_y = the game's LX / LY words 0x2843C0 / 0x2843D0 (after its dead zone, -90..90; LY + = stick back), throttle = float 0x3765C0 (0..100), rudder = int 0x3764D4 (-90..90),
+// speed_kmh = float 0x3765B0, alt_m = float 0x3766D4, heading / pitch from the attitude matrix 0x4572C0 (game axes: north NOT verified), aircraft = 0x283F24.
+typedef struct SkyoVrDash {
+    uint64_t frame;
+    uint32_t valid;
+    int32_t aircraft;
+    float speed_kmh, alt_m, throttle, fuel, heading_deg, pitch_deg;
+    int32_t stick_x, stick_y, rudder;
+    // B21: the seat in use for this aircraft (game metres, aircraft frame, table values without the env trims): seat_kind 0 = the old single seat 1.4 / -0.35 (table off, or aircraft outside the table), 1 = the old table row (SKYO_VR_SEAT_V2=0), 2 = seat table v2
+    float seat_z, seat_y;
+    int32_t seat_kind;
+} SkyoVrDash;
+void skyo_vr_get_dash(SkyoVrDash *out);
+
+// 1 when SKYO_VR is set (decided once at the first call).
+int skyo_vr_enabled(void);
+// 1 while the renderer is starting or running (the runtime should keep capturing), 0 once it failed or was never started.
+int skyo_vr_wants_data(void);
+// Start the renderer thread (idempotent; does nothing unless enabled). Never blocks on the headset.
+void skyo_vr_start(void);
+// A texture seen for the first time: RGBA8 (r | g<<8 | b<<16 | a<<24; alpha 0x80 = opaque as the PS2 stores it), w x h, copied.
+void skyo_vr_texture(uint64_t hash, uint32_t w, uint32_t h, const uint32_t *rgba);
+// The primitives of one finished field (copied). `cam` may be NULL.
+void skyo_vr_submit_field(const uint8_t *records, uint32_t count, const SkyoVrCamera *cam);
+// The runtime's 2D picture (HUD) for a later step. A no-op in step 1.
+void skyo_vr_submit_2d(const uint32_t *rgba, uint32_t w, uint32_t h);
+// Stop the renderer thread (also run at exit).
+void skyo_vr_shutdown(void);
+// Called by the runtime when the emulation halts (window closed, frame limit): the process then ends with _Exit, which skips atexit, so the VR threads are
+// stopped here. Does nothing unless SKYO_VR is on; SKYO_VR_EXIT_JOIN=0 turns it off.
+void skyo_vr_halt(const char *reason);
+
+// SKYO_VR_FAROBJ_ANIM / SKYO_ANIM_TRIGGER (docs\OBJECT_POPIN.md I1, B6): the renderer registers the placed records of the animated / one-shot types (file build\farland\farobj.bin) so the emulation thread can find
+// their game actors by (chunk x, chunk z, record index). want_anim: publish the live angles of windmill (168) and waterwheel (56) actors; trigger_m > 0: raise actor+0x1AC of one-shot actors to min(trigger_m, 2200).
+typedef struct { uint16_t cx, cz, idx, typ, mid, pad; float r8; } SkyoFoInfo;
+typedef struct { uint16_t cx, cz, idx, typ; float inst, a0, a4; } SkyoFoLive;   // inst = windmill node-11 instance angle (+0x80), a0 / a4 = actor +0xA0 / +0xA4
+void skyo_vr_far_anim_register(const SkyoFoInfo *recs, uint32_t n, int want_anim, float trigger_m);
+// the live game actors (flag set, with model nodes) of the registered types at vblank *frame; returns the count (<= max)
+uint32_t skyo_vr_far_anim_get(uint64_t *frame, SkyoFoLive *out, uint32_t max);
+
+// ---- slice step 2: the head steers the game camera (called by the runtime on the emulated EE thread)
+// At every vblank, before the game builds that field's camera: writes the steering words (rotY / rotX angle of the code cave, clip half
+// width / height) into EE RAM `ram`. Does nothing unless SKYO_VR is on and SKYO_VR_STEER is not 0.
+void skyo_vr_vblank(uint64_t frame, uint8_t *ram);
+// Fills the steer_* / view_pre fields of `cam` (cam->field and cam->view already set) from what skyo_vr_vblank wrote for that field.
+void skyo_vr_fill_steer(SkyoVrCamera *cam);
+
+// ---- all views (docs\ALL_VIEWS_BUILD.md): head steering in the flight loop only, right-stick camera, live world size, analog pad
+// The pad of port 1 as latched at a vblank (buttons: bit 1 = L3, bit 2 = R3; axes: right x, right y, left x, left y, 0x80 = centre): the right stick and L3 belong to
+// the VR camera / world size, so the game gets neutral right-stick bytes, no R3, and no L3 while it sets the world size. Returns 1 when the bytes the game gets
+// changed since the last call (the runtime then hands the port over). Does nothing (returns 0) unless SKYO_VR is on and one of SKYO_VR_STICK_CAM / SKYO_VR_SCALE_LIVE is not 0.
+int skyo_vr_pad_filter(uint16_t *buttons, uint8_t *axes, uint64_t frame);
+// SKYO_HOTAS: 1 = the last classified field was a flight field, 0 = menu / hangar / pause, -1 = not known (HUD path off or nothing classified yet)
+int skyo_vr_in_flight();
+// B24 SKYO_VR_HIDE_PARTS: the first-person hide-parts view (docs\COCKPIT_PARTS.md). The renderer reads `hide = frame glass ...` of each [plane N] section of the dash ini and hands the bit mask per aircraft over;
+// skyo_vr_hide_part_bit returns the bit of a part name (frame 1, glass 2, propeller 4, struts 8) or 0 for an unknown name.
+unsigned skyo_vr_hide_part_bit(const char *name);
+void skyo_vr_set_hide_parts(int aircraft, unsigned mask, int from_ini);
+// The game's two terrain functions as mode 0's own ground clamp (0x1E26D8) uses them. op 0: 0x168490(x, y, z), nonzero when the point (record units, y points down)
+// lies below the terrain surface; op 1: 0x169090(y), the surface height there (call it right after an op 0 that said yes); *out = the raw return value.
+typedef int (*SkyoTerrainFn)(void *ctx, int op, int64_t x, int64_t y, int64_t z, int64_t *out);
+// System calls 0xE0 (phase 0, before) and 0xE1 (phase 1, after) of the cave around the flight loop's camera build 0x1B5718 (record = its argument).
+// Phase 0 hands the head angles to the steering cave, adds the right-stick eye offset to the record; phase 1 takes them away again. Returns the value for v0.
+int64_t skyo_vr_eye_hook(int phase, uint8_t *ram, uint32_t record, SkyoTerrainFn terrain, void *ctx);
+
+#ifdef __cplusplus
+}
+#endif
+#endif

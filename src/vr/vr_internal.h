@@ -1,0 +1,70 @@
+// Sky Odyssey VR: state shared between the runtime-facing bridge (vr_bridge.cpp) and the renderer thread (vr_render.cpp).
+#ifndef SKYO_VR_INTERNAL_H
+#define SKYO_VR_INTERNAL_H
+
+#include "vr_mesh.h"
+#include "vr_steer.h"
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <vector>
+
+namespace skyovr {
+
+using Clock = std::chrono::steady_clock;
+inline double ms_between(Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); }
+
+struct PendingTexture {
+    std::uint64_t hash = 0;
+    std::uint32_t w = 0, h = 0;
+    std::vector<std::uint32_t> px;
+};
+
+enum State : int { kOff = 0, kStarting = 1, kRunning = 2, kFailed = 3 };
+
+struct Shared {
+    std::atomic<int> state{kOff};
+    std::atomic<bool> stop{false};
+
+    std::mutex m;                                  // guards textures, latest
+    std::vector<PendingTexture> textures;          // received, not yet uploaded by the renderer
+    std::shared_ptr<const Mesh> latest;            // newest built mesh
+    Clock::time_point latest_time{};               // when it was published
+
+    // counters written by the runtime thread / builder, read (and printed) by the renderer
+    std::atomic<std::uint64_t> fields_submitted{0}, fields_dropped_unbuilt{0}, newest_field{0};
+    std::atomic<std::uint64_t> textures_received{0}, texture_bytes_received{0};
+    std::atomic<std::uint64_t> feedback_dropped{0}, records_received{0};
+    std::atomic<std::uint64_t> meshes_built{0};
+    std::atomic<std::uint64_t> build_ns_sum{0}, submit_ns_sum{0}, submit_ns_max{0};
+    std::atomic<std::uint64_t> flat_sat_sum{0}, flat_other_sum{0}, near_kept_sum{0};   // per-second log: built meshes' "flat" skips by cause
+
+    // ---- slice step 2: head steering (vr_bridge.cpp skyo_vr_vblank on the EE thread; the renderer thread publishes `head`)
+    std::mutex steer_m;                            // guards head and the stats below
+    HeadSample head;                               // newest head orientation sample (published by the XR loop or the offscreen fake head)
+    std::atomic<int> steer_ready{0};               // 1 once the renderer has a reference (recentre) for the steering angles
+    std::atomic<float> game_fov_h{0}, game_fov_v{0};   // total angles (degrees) the game clip should cover; 0 = not known yet
+    std::atomic<float> lead_ms{0};                 // the lead the steering was asked for (ms between writing the words and showing the field)
+    struct SteerStats {
+        std::uint32_t fields = 0, on = 0, stale = 0, not_fp = 0;
+        float last_a = 0, last_b = 0, last_w = 0, last_h = 0, last_age_ms = 0, half_h_deg = 0, half_v_deg = 0, cap_h_deg = 0, cap_v_deg = 0;
+        float max_abs_a = 0, max_abs_b = 0;
+        double sum_abs_a = 0, sum_abs_b = 0;
+        std::uint32_t mode = 0;
+        bool capped_h = false, capped_v = false;
+    } steer_st;
+};
+
+extern Shared g;
+float skyo_far_m();                  // SKYO_FAR game metres (0 = stock 2000 m); docs\FAR_BUILD.md
+float world_scale();                 // metres per game unit (SKYO_VR_SCALE, default 1)
+bool steer_enabled();                // SKYO_VR_STEER (default on when SKYO_VR is on; 0 = step-1 behaviour)
+float lead_total_ms();               // SKYO_VR_LEAD_FIELDS (default 2.5) x 16.667 ms: write -> display lead the steering is predicted for
+void renderer_main();                // the renderer thread: returns when stopped or failed (sets g.state)
+
+}  // namespace skyovr
+#endif

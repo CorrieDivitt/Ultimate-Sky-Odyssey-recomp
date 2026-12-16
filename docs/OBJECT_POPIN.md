@@ -1,0 +1,303 @@
+# Static scenery objects: where they are stored, and drawing them far (O1, 2026-12-13)
+
+Static reading + offline data only (no game run). O = observed (code/data), I = inferred, G = guess.
+Scratch (not kept in repo): `<scratch>\obj\` (`census.py`, `ground.py`, `vert.py`, `recs.pkl`, `sheetA_000.png`).
+Tools used: `build\inv_decode\cxl.py`, `build\inv_decode\eedis.py` (needs capstone: `C:\Python315\python.exe`, without `-I`), `tools\cxm.py`, `tools\cxm_sheet.py`, `build\models\OBJ.bin`.
+
+## Findings first
+- **Hypothesis PARTLY confirmed, with one premise wrong.** Each SO.MPD land chunk starts with a list of 0x30-byte placement records (O),
+  but the models are NOT in the chunk: they are CXM models in `EDAT\OBJ.AMD` (O, all 242 referenced ids resolve), and the objects
+  spawn at **~2.3 km per axis** from the aircraft, not at the 4-8 km chunk ring (O, code).
+- **Record list (O, data + code 0x1D9490):** at chunk +0x0, up to 0x191 (401) records, ended by u16 +0 < 0 (0xFFFFFFFF). Rest of 0..0x4000 is zero;
+  +0x4000..+0x8000 is a 128x128 byte grid (not objects; G: ground attribute/height map).
+  | off | type | meaning |
+  |---|---|---|
+  | +0x00 | u16 | type (actor class); copied to desc+0x28; 0x182718 indexes table 0x264B38 (12 B/entry) with it |
+  | +0x02 | s16 | model id = u32 index into decompressed OBJ.AMD (entries 256..927 = its 672 slots, so `slot = id - 256`); 0xFFFF = none (then table 0x264B38 entry +4 is the default, else the type code chooses) |
+  | +0x04, +0x06 | u16 | parameters -> desc+0x34/+0x36 |
+  | +0x08 | f32 | parameter -> desc+0x38 (+0x0C..+0x13 not read by 0x1D9490) |
+  | +0x14 | f32 | always 1.0 in all 2254 records; not read by 0x1D9490 (G: scale) |
+  | +0x18/1C/20 | f32 x,y,z | chunk-local metres, y negative = up (same frame as CXL); world = chunk*4000 + local |
+  | +0x24/28/2C | f32 | rotation in DEGREES (values 0, +-90, 10 ...); -> actor +0xA0/A4/A8 (0x182A64). Axis order G (2nd = yaw from the +-90 values) |
+- **Spawn rule (O, 0x1D9570-0x1D96B4):** for each resident slot whose wanted == resident: skip if spawn flag byte 0x3B9F50 + slot<<10 + index is set;
+  spawn only if |aircraft.x - (chunk.x*4000 + rec.x)| < 0x8FC (2300 m) AND the same for z (square, up to 3.25 km on the diagonal). Position source:
+  struct at 0x7210 + s1, +0x30/+0x40, 17.15 fixed (I: aircraft). Call 0x182718 -> 0x1832A0: allocate a 0x700-byte actor in the pool at 0x458040 (O);
+  model via 0x182758 (id*4 into table gp-0x54F4, I = OBJ.AMD base), which instances the CXM nodes (0x150 B each).
+  Despawn rule (distance or only when the slot changes via 0x1D9910) NOT checked.
+- **Placement proof (O):** record positions vs the decoded CXL terrain height at the same x,z (all 163 chunks with records):
+  type 0 (585 recs) median 0.5 m below the surface, type 1 (123) 1.0 m, type 144 (90) 0.0 m (range -7..+5), 168 (15) 2.5 m, 139 -2.1, 66 2.7.
+  Example chunk (36,32): 6 records, type 0, model 666 (slot 410, 4-node pole/tower), y = -80.0 on ground near (1935, 2664).
+- **Counts (O):** whole map **2254 records in 163 of 802 land chunks** (sea chunks: none). Max 116 in (31,18). 930 records carry a model
+  (88 chunks, max 107 in (31,18); worst 3x3 window 209); 1324 have model 0xFFFF.
+- **Kinds (O counts, I/G roles):** with a model and on the ground = static scenery (I): type 0 (561, trees 328/337 = slots 72/81, houses, poles, bridge 521/522),
+  1 (123, small houses 860-868), 144 (90, trees 328/337), 37-44, 48-52, 56, 66, 165-169 (one-offs, models 258..920). Contact sheet confirms trees,
+  houses, windmill (866 = slot 610), bridge (slot 265). No model id (G: AI actors or triggers, OUT of scope): 80 (257, 170-1100 m ABOVE ground: flyers),
+  84/140/141 (hundreds of m up), 45 (158) / 33 (108) / 162 (167) / 110 (143) / 139 (156) / 126 (39, at y 0 = sea level: G ships). Not separated by code.
+- **Model format (O):** OBJ.AMD CXM, already parsed by `tools\cxm.py` (verts, normals, colours, UVs, node matrices, tri/quad lists). 242 distinct
+  placed models; **all 930 placed instances = 107,725 triangles for the whole map** (largest model 1744 tris). No LOD variants seen (G: none looked for).
+  **Gap: textures.** 90% of placed-model prims have UVs, but CXM header +0x1C (texture table in CXL) is 0 in the models checked, and the prim lists
+  carry no texture index: where object textures come from (stage-wide upload? OBJV.AMD? SPACE.DAT?) is NOT known.
+- **Not every structure is an object (O):** some buildings/structures are baked into the CXL terrain (e.g. chunk (27,27) block (4,2): 1209 polys < 15 m;
+  (24,15) 1069; (36,32) block (5,3) sub-metre cluster per CHUNK_DECODE). These are already in farland L0 (full detail to 14 km), only lost in L1/L2 grids.
+
+## Feasibility and simplest design (I)
+- Cost is trivial: ~108k tris total for the whole map (5.6M terrain); 242 models ~ a few MB. RTX 4090: no budget concern even drawing all, all the time.
+- Design: `build_farland.py` (or a sibling) reads all chunk records with model != 0xFFFF and on-ground types, emits instanced CXM meshes (node chain flattened)
+  + per-instance world matrix (pos + degrees rotation) into farland.bin (new section). Far pass draws an instance only when the game would not:
+  outside the 2300 m square around the aircraft (the game's spawn rule) or in a non-resident chunk, with the same fade/hand-over as far terrain.
+  Lighting: same run-time formula with model normals (I; object lights use other copies 0x57A150/0x57A190/0x57A5B0, CHUNK_DECODE).
+- Blockers before building: (1) texture source for OBJ models; (2) rotation axis order/sign; (3) despawn rule (to know the hand-over band); (4) whether
+  objects popping at ~2.3 km matches what the owner sees (premise said 4-8 km).
+
+## Not verified
+Despawn; rotation convention; record +0x0C..+0x13; type semantics; object texture source; that gp-0x54F4 is the OBJ.AMD base (I from the matching index range).
+
+# O2 (2026-12-13): raising the game's own spawn radius, object textures, rotation, rings
+
+Static reading + offline data only. O = observed, I = inferred, G = guess. ELF `extracted\disc\SLUS_201.34`, disassembler `build\inv_decode\eedis.py`.
+Scratch: `<scratch>\obj\` (`d1d9490.txt`, `d182758.txt`, `xref.py`, `calls.py`, `pool.py`, `nodes.py`, `IMAGE.bin`).
+
+## Findings first
+- **Raising the radius is possible but the NODE pool, not the actor pool, limits it (hypothesis partly refuted).** Worst place on the map
+  already needs 409 of the 512 model nodes at stock 2300 m (placed objects only); 461 at 3000 m, 562 at 4000 m, 586 at 5000 m. A model
+  that does not fit loads with 0 nodes and the actor stays alive and INVISIBLE until it despawns (O, code below). Safe-ish: ~3000 m (G: depends on
+  how many nodes the player craft / enemies hold, not measured). Beyond that only host-drawn objects (or relocating the node pool: large).
+- **Despawn (O, 0x182CE8):** destroy (0x182E88) when |actor.x - aircraft.x| > 0x04E20000 (2500 m in 17.15 fixed) or |dz| > 2500 m; aircraft
+  struct 0x457210 (+0x30 x, +0x40 z). Hysteresis 2300 spawn / 2500 despawn. 0x182E88 clears the spawn flag, so the record re-spawns when back
+  in range: no thrash as long as despawn > spawn. 0x182CE8 is reached from 0x182D80 (common update: 0x182B50 transform, 0x182DB8 move,
+  0x182CE8 range) which ~94 call/jump sites use (nearly every actor type, incl. type 80), and directly by types 0 and 1 (0x16A150, 0x16A24C).
+  Also 0x1D9910(x,z) (chunk slot replaced) destroys every actor whose +0x1BA == slot and clears that slot's 1024 spawn flags.
+- **Only the resident 3x3 ring is searched (O, 0x1D9490):** loops slots 0..2 x 0..2, skips a slot unless wanted (0x57AC80) == resident (0x585CC0),
+  records from 0x3BC350[slot]. Ring centre = aircraft chunk (0x1D9780, no hysteresis, CHUNKS.md), so the ring edge is 4000-8000 m away per axis:
+  R <= 4000 m is complete, larger R only partly. Records are read only for the ring.
+- **Actor pool (O):** 400 actors (0x182600: sltiu 0x190; 0x700 B from 0x458040), free stack 0x44F868, count gp-0x54FC, shared with all actor kinds (O:
+  every type goes 0x182718 -> 0x1832A0 -> alloc 0x182670). Placed records worst case (all types, incl. no-model): 167 @2300, 181 @3000, 194 @4000,
+  218 @5000/6000 (100 m grid). If the pool is full, 0x1832A0 returns 0 before setting the flag, so it simply retries (O).
+- **Node pool (O):** 512 nodes (0x182540: sltiu 0x200; 64 B each at 0x3BC380, instance 0x150 B at 0x38FF50 + i*0x150), free stack 0x44F460,
+  count gp-0x5640. 0x182758 returns 0 (no nodes) if free < model node count; 0x1832A0 continues with 0 nodes (bgezl s3 at 0x183348) and sets the flag.
+  Placed-model nodes, worst 3x3 window (200 m grid): 409 @2300, 410 @2500, 461 @3000, 562 @4000, 586 @5000; whole map 4826.
+- **How to patch (I):** PNR recompiles the ELF, so immediates are baked into native code: change them with a pnach/ELF patch before the build
+  (as `tools\pnr_patches\far_cave\`). Static: `slti v0,v0,0x8FC` at 0x1D95A4 and 0x1D95CC (change the immediate), and `lui v0,0x04E2`
+  at 0x182D10, 0x182D1C, 0x182D40, 0x182D58 (change the immediate; keep despawn >= spawn + 200 m). Run-time switch would need a cave load like
+  0x1DA16C (a free register + RAM word); not designed. Raising 0x182CE8 also keeps enemies / every other actor alive longer (shared routine).
+- **Per-actor draw cut:** none in 0x182B50 (transform only) or the type 0/1 handlers (O); the draw path itself was NOT read (U). FAR_BUILD saw
+  "small" prims to w 8100 with SKYO_FAR=8000 (class is a guess), so G: only the game far plane cuts objects.
+
+## Q2 textures (O data match, I binding)
+- `EDAT\IMAGE.AIM` (ZP00+zlib, 6,467,984 B) = 344 (offset,size) entries of GS upload packets (BITBLTBUF/TRXPOS/TRXREG, 8-bit + CLUT; sizes
+  0x1510 / 0x4510 / 0x10510 / 0x20510). It is the object texture pack, as `IMAGEJ.AIM` pairs with `OBJJ.AMD` (ELF strings 0x273BA0/0x273BB0;
+  IMAGE.AIM at 0x274766 in the same file list as OBJ.AMD 0x27482E).
+- Texture index = **s16 at CXM node record +8** (node records at header +0x28, 0x150 B each). 0x182758 copies it into node-table +4 unless the
+  caller passes an override (a2 >= 0). All 66 values used by OBJ models (0, 257..337) hit NON-empty IMAGE.AIM entries (O); e.g. model 666 -> 321,
+  866 (windmill) -> 337, 860 -> 336. Type 1 (houses) swaps node +4 between 0x150 (336) and 0x135 (309, an unused-by-models non-empty entry) by
+  time of day (0x16A178..0x16A224, gp-0x524C vs two thresholds): G = lit windows at night. Type 144 overrides with 0x141 (321).
+  So: per-model-node, shared pack, overridable per type. NOT traced: how index -> TEX0/TBP (upload whole pack once? per index?) and entry 0.
+  Next test: decode IMAGE.AIM entry 321/336 to PNG and compare with a tree/house screenshot (offline, cheap).
+
+## Q3 rotation and static types
+- Record rot (deg) -> actor +0xA0/A4/A8 = struct(actor+0x20)+0x80, x DEG->RAD const 0x26E270. Matrix built per mode actor+0x17C & 3; init writes
+  0xA0000000 -> mode 0 = 0x1CD598 (VU0 micro, vcallms, order NOT decoded). Scalar mode 2 (0x1CD5F0), with 0x1EE8A8 = sin, 0x1EE8C8 = cos (G):
+  rows (cb cc, cb sc, -sb) / (sa sb cc - ca sc, sa sb sc + ca cc, sa cb) / (ca sb cc + sa sc, ca sb sc - sa cc, ca cb), a=rot x, b=rot y, c=rot z:
+  row-vector v*M = rotate X first, then Y, then Z (= column Rz*Ry*Rx). G: mode 0 is the same. Placed records use only y (and rarely x) so order barely matters.
+- Static types (O, handlers via table 0x261B80[type] -> actor +0x18C): type 0 (0x16A0D8) and 1 (0x16A158): first frame set node flag 0x8000,
+  then transform + range check only, no movement (1 = time-of-day texture swap). 144 (0x17CC48): state machine 0x17CE18 swapping models from table
+  0x261800 (G: destructible tree states). Types 37-52, 56, 66, 165-169 not read.
+
+## Q4 rings
+- No record type found that is clearly a checkpoint ring. Type 80 (257 recs, no model, 170-1100 m up) runs only when gp-0x66CC == 10, clusters in
+  chunks x 24-26 / z 44-51, and makes N children 400 m apart (0x174458, effect ids 0x27/0x28 via 0x19EA80): G = a formation/flock, not rings.
+  ELF strings `SE_SkyRing1/2`, `CHECKPOINT BONUS` exist; G: rings come from mission data/script, not chunk records. If they are actors using
+  0x182D80 they appear at <=2300-2500 m by the same rule; unknown. Next cheapest test: one run with a read-only dump of active actors
+  (pool 0x458040, +0x17C != 0: +0x188 type, +0x30/+0x40 pos, +0x1BA slot) when a ring is in view.
+
+# O3 (2026-12-13): offline decode of placed objects, proof against the game
+
+O = observed, I = inferred, G = guess. Scripts (copies): `build\inv_obj3\` (`aim.py` IMAGE.AIM decoder, `cxmx.py` full CXM parser,
+`sheet.py` software rasteriser, `build_objs.py` objects-only farland v2 file, `topdown.py`). Images: `docs\obj_images\`.
+
+## Findings first
+- **Geometry, position, scale, texture: CONFIRMED against the game (O).** Helper runs `obj3G` (SKYO_VR_FARLAND=0) and `obj3O`
+  (objects-only farland file `build\inv_obj3\objects.bin` + SKYO_VR_FARLAND_RING=1, our copy painted over the game's), run-15 pads, field 8400,
+  pose 0,-55,0,500,0: the 6 model-666 tree clusters of chunk (36,32) land on the game's trees pixel for pixel (`game_vs_ours_trees_8400.png`:
+  diff = outline only). Scale +0x14 = 1.0 is consistent. **Mismatch: colour** (game trees near black, ours lit blue-grey: we used the far-land
+  terrain lights; objects use other light copies, G 0x57A150/0x57A190/0x57A5B0). Houses there are NOT records (terrain or other actors).
+- **Rotation: NOT proven.** All 6 records in view have rotation 0. The run-15 path only passes this airfield (no rotated record within 2300 m at any
+  field; checked all owner steer logs). Mode 0 (VU0 0x1CD598) not decoded. Offline top-down of town (25,36) with yaw +/- (`town_25_36_topdown_yawsign.png`)
+  does not decide it (L-shaped houses differ, terrain gives no footprint). Map: 437 of 930 placed models have rot 0; most others are pure yaw
+  (+-90, 45, 180); type 0 model 879 (shrubs) has small x and z rotations too.
+- **IMAGE.AIM (O):** each entry = GIF packet: BITBLTBUF/TRXPOS/TRXREG + image (PSMT8 or PSMT4) + 16x16 / 8x2 CT32 CLUT, all to the same TBP
+  (0x1A40, CLUT 0x1B40) = one shared upload slot (I: uploaded per draw). Decodes with FAR_TEX's GS tables: 135 entries; 209 empty or other formats
+  (entries 1, 2, 4, 7, 8, 65 ... and 292, used by one object model: not decoded). 321 = conifer sprites, 309 = day house walls, 336 = same with lit windows
+  (night), 337 = windmill. `aim_sheet.png`, `aim_309/321/336/337.png`.
+- **CXM corrections to MODELS.md (O, all 42,435 triangles of the 242 placed models in range):** prim fields are verts, normal(s), colour(s), UVs
+  (UVs LAST; bit 1 = per-vertex normals, bit 2 = per-vertex colours); quads are a loop 0,1,2,3 (fan 0-1-2, 0-2-3), not strip order
+  (strip split folds 99 % of quads). `objects_textured_sheet.png` = 60 most used models, textured, no holes.
+
+## Which records to draw, and hand-over (O code 0x1D9490 + O2, host rule I)
+- Static: types 0 and 1 (no movement), 144 (trees, may swap models via 0x261800: G destructible), 168 (windmill), 37-56, 66, 165-169 with a model.
+- Resident ring = 3x3 int words, row stride 0xC: wanted 0x57AC80, resident 0x585CC0; slot s = row*3+col; word = chunk x | z<<8 (O).
+  Spawn flag = byte 0x3B9F50 + s*0x400 + record index (O). Set when the actor is created (also when the node pool is full and the actor is
+  invisible, O2), cleared on despawn (>2500 m) and when the slot is replaced (0x1D9910).
+- Host rule (I): draw record i of chunk c unless c is resident in some slot s (wanted == resident) AND flag[s][i] != 0. Exact, no distance
+  guess; the 2300/2500 box rule is only a fallback. G: one-frame latency between flag and the game's first drawn frame (not measured);
+  node-pool-full actors would show a gap the game also has.
+
+# O4 (2026-12-13): rotation order (mode 0), object lighting, airfield houses
+
+Static reading + offline data only. O = observed, I = inferred, G = guess. Scratch: `<scratch>\obj\`
+(`vu0dis.py` = VU0 micro disassembler reusing `tools\vu_disasm.py`; `tilt.py` slope test; `full.txt` = EE listing 0x100000-0x260000).
+
+## Q1 rotation of placed actors: mode 0 = Z, then X, then Y (hypothesis order REFUTED; same axis conventions as the scalar path)
+- O: 0x182B50 picks the routine by actor+0x17C & 3 (0 -> 0x1CD598, 1 -> 0x1CD540, 2 -> 0x1CD5F0, 3 -> 0x1CD730); placed actors init 0xA0000000 -> mode 0.
+- O: 0x1CD598: vf15 = (deg at struct+0x80) * const 0x26E270, vf16..19 = matrix at 0x57AC30 (= identity: RAM `build\inv_decode\out\D2.ram`, set by 0x1CE018
+  from 0x1000FC), `vcallms 0x9D0`, result rows -> struct+0x90 (actor+0xB0). VU0 micro (`games\skyo_vf\vu0\3CF2F49A18CB4283_09D0.bin`):
+  0x9D0 calls 0x838 with angle z, then 0x878 with x, then 0x8C0 with y. Each builds R (rows) and does M = M * R (0x908: row_i' = row_i * R).
+  sin/cos (0x6C0 + 0x5F8, Taylor + sqrt): vf14.x = sin a, vf14.y = cos a (|a| <= 180 deg).
+  - Rz rows (c, s, 0) (-s, c, 0) (0, 0, 1); Rx rows (1, 0, 0) (0, c, s) (0, -s, c); Ry rows (c, 0, -s) (0, 1, 0) (s, 0, c).
+  - **Matrix (row vectors, game frame, y down): M = Rz(z) * Rx(x) * Ry(y); world = v_model * M + (chunk*4000 + rec.pos)**, x = rec+0x24, y = +0x28, z = +0x2C.
+    Column-vector form: M^T = Ry * Rx * Rz. The scalar path 0x1CD5F0 is Rx*Ry*Rz (same per-axis matrices, other order).
+- I: only records with z != 0 AND (x or y) != 0 differ between the two orders: 16 of 930 placed-model records (10 xyz, 6 yz; e.g. (6,36) model 598,
+  (26,37) model 879, (24,16) model 379). `build_objs.py` (O3, Rx*Ry*Rz) is right for the other 914.
+- Yaw sign: use the game's matrix as is; the far-land renderer (`src\vr\vr_render.cpp` ~1699) draws chunk vertices in the game frame with the game's
+  camera rotation, so no sign change is needed. Positive y-angle turns model +x toward world -z and +z toward +x. I (det(camera)=+1 not checked):
+  with y down that is CLOCKWISE seen from above (so the "counter-clockwise" guess is likely wrong; not needed if the game matrix is used).
+- Data check: slope test (`tilt.py`, 42 tilted records vs CXL terrain normal) does not separate the orders (median error 36 deg either way: shrub tilts do not
+  follow the slope); the L-shaped houses were not re-tested (O3 showed the terrain gives no footprint). Proof of order rests on the VU0 code only.
+
+## Q2 object lighting: SAME light data and (I) same formula as terrain
+- O: every model node, before drawing (0x12A1F8 loop -> 0x1B9210 with node+8 = instance): local matrix = inst+0xD0 x ([inst+0x4C]+0x60) (0x1CDF58),
+  then 0x1CD408(a0 = **0x57A640** light matrix, a1 = that local matrix, a2 = 0x57A970, a3 = 0x57A600, t0 = **0x57A050** colours): VU0 group 3 rotates
+  the lights into the node's local frame; 0x1B8C88 sends VU0 vf1..vf13 (lights, C0..C2, ambient 0x57A080, const 0x26E210) to VU1 + MSCAL 0.
+  The two branches on inst+0xA are identical. 0x57A150/0x57A190/0x57A5B0 are NOT used on this path (guess in O1/O3 dropped).
+- O: static placed nodes (flag 0x8000, set by types 0/1) draw via 0x1B99A8: 0x1CD490 (0x57A9F0 x 0x57A600 -> 0x57A0C0, then local 0x579F80 -> 0x57A000),
+  0x1B9C30 sends 0x57A000 + 0x57AA30 matrices + MSCAL 0x70 (VU1 entry 0x70*8), prims via command table 0x26CD00.
+- I: VU1 code (vu_group01 0x3A8-0x420) shows the terrain formula: col = vcol * (C0 max(0,l.x) + C1 l.y + C2 l.z + A). Which VU1 program prims of table
+  0x26CD00 run was NOT traced. CXM vertex colour of model 666 = 178 (not 128); normals axis-aligned per card.
+- UNKNOWN why the game's trees are near black: not a different light block. Candidates (G): VU1 object program scales differently, normals not rotated
+  by the record rotation in our build, GS state (TFX/TCC/alpha) of object prims. Host can read lights live at the same words as terrain
+  (0x57A640/50/60, 0x57A050..0x57A080), but must rotate L into model space with the full instance matrix or n into world space.
+- Next cheapest test: one helper run with the existing draw DIAG on a tree prim (field 8400): RGBAQ per vertex, TEX0 TFX/TCC, ALPHA; compare with ours.
+
+## Q3 houses next to the run-15 airfield: terrain mesh (I)
+- O: chunk (36,32) CXL has one dense cluster of small polys: 100 m cells (19,25) 740 + (19,26) 52 polys < 15 m, walls up to 9.5 m, y -80 (ground) to -91,
+  i.e. world ~(145900-146000, 130500-130600) = CHUNK_DECODE's "sub-metre cluster" (145967..145993, 130575..130597). Neighbour chunks (35..37, 31..33): none.
+- O: no float or 17.15 coordinates of that area in the ELF; int triplets with y = 0 at 0x237610.. (G: mission waypoints, not houses).
+- I: the houses are baked into the terrain chunk: they appear with the chunk (3x3 ring, 4-8 km), not by the 2300/2500 m object rule, and our far land L0
+  (to 20 km) already draws them. G until one picture: owner/helper should confirm these are the houses seen.
+
+# O5 (2026-12-13): why the trees looked "near black (game) vs blue-grey (ours)"
+
+O = observed, I = inferred. Runs (muted, hidden, run-15 pads, card copy): `build\inv_perf\out\o5G` (SKYO_VR_PRIM_DUMP=8400 -> `build\inv_obj3\o5\prims_8400.txt`),
+`o5S` / `o5T` (scratch copy of run.sh + `--frames-dir shots --frame-at 8399/8400/8401`, PNR GS frames every 60 fields to 13000). No src\ edits.
+- **Vertex colour formula = ours (O).** Flat-colour TBP 0x1A40 prims at field 8400 have rgba 0x38, 0x7B, 0x6A (24/30/26 triangles) = floor(178 x lit) for the
+  model-666 normals +x, -y, -z with the CHUNK_DECODE lights (0.315, 0.694, 0.598). So: col = floor(vcol(178) x (sum C_k max(0, n.L_k) + A)), then GS modulate
+  texel x col / 128 = exactly far.vert/far.frag. Hypotheses (a) normals and (c) other VU1 formula: refuted for these trees (rotation 0; same numbers).
+- **The trees ARE dark (O):** texture 321 (PSMT8, CLUT 0x1B40) opaque texels mean (29.5, 30.8, 24.1), mostly (0..53) dark green. Interiors: tap (13.6,17.2,11.8),
+  ours similar dark; both near black at 500 m. Fits the owner's "dark green, just dark" up close.
+- **The blue-grey is an edge fringe (O):** zoom of `crop_8400.png`: our tree interiors match the tap; ours have a blue ring. The 43,776 alpha-0 texels of 321 are
+  RGB (18, 148, 214). far.frag has no alpha test; linear + mip filtering mixes those blue texels into the edge with partial alpha. The tap renderer (TEST ATE honoured) shows no ring.
+- GS ground truth NOT obtained: in run 15 the game camera never frames these trees (o5T sheet 8460-12900: ground / cockpit views). Tap renderer near-object colour: no fault found.
+- Fix (I, not re-rendered): object textures: set RGB of alpha-0 texels to black (or dilate opaque neighbours) at build time, and add an alpha test in the object pass
+  (discard when texel alpha < AREF; the game's TEST/AREF for tree prims not yet read).
+
+# O6 (2026-12-13): type 144 LOD, no-model records, time of day, one-shot events, animated objects
+
+Static only (no run). O = observed, I = inferred, G = guess. gp = 0x289570. Listing `scratchpad\obj\full.txt`; scripts `scratchpad\obj\o6\` (`m.py` ELF/RAM reader,
+`hs.py`, `ids.py`, `ai.py`). RAM values from `build\inv_decode\out\D2.ram`/`D3.ram`.
+
+## Q1 type 144 = distance LOD (not destruction, not time of day)
+- O 0x17CE18: d = |actor pos - camera eye 0x57A820+0x10| (3D, 17.15 -> m via VITOF15; I: 0x1CEF88 = vector length), idx = int(d x 0.0025) (gp-0x71EC = 0.0025),
+  i.e. **one LOD per 400 m**. 0x17CC48: on change, free model (0x183008) and, if idx < 5, load table 0x261800[variant*5 + idx] with texture override 0x141 (321).
+  **idx >= 5 (d >= 2000 m): no model at all**, although the actor lives to 2500 m. First frame drops the record model and forces rot x/z = 0 (yaw only).
+- O variant = rec+4 & 1 (data: model 328 <-> +4 = 0, 59 recs; 337 <-> +4 = 1, 31 recs). Table (O, ELF = RAM):
+  | d (m) | 0-400 | 400-800 | 800-1200 | 1200-1600 | 1600-2000 | >= 2000 |
+  |---|---|---|---|---|---|---|
+  | variant 0 | 331 (1557 tris) | 330 (1401) | 329 (918) | 328 (222) | 327 (222, same verts as 328) | none |
+  | variant 1 | 337 (260) | 335 | 334 | 333 | 332 (all 260 tris, identical verts) | none |
+  Bounds (O, CXM units = m per O3): variant 0 x -413..368, y -329..0, z -186..151; variant 1 x -127..127, y -307..0, z -101..92. G: large conifer-forest blocks, not single trees.
+- Host far shape: variant 0 -> 327 (= 328), variant 1 -> 332 (= 337). Note the LOD and the "none beyond 2000 m" follow the CAMERA eye, not the aircraft.
+- O also: per-frame 0x17CEB0 tests the player (0x375FA0+0x550..) against a yaw-rotated box (0x261828/0x261840 per variant); inside -> random adds to player +0x6EC/+0x6F0/+0x6F8
+  (I: buffeting) and 0x261820 handlers (0x17D158/0x17D4D0) test 21/18 collision points within 50/75 m (I: tree-top collision). Counter gp-0x5288 limits to 2. No model change there.
+
+## Q2 no-model records: no table default; many spawn effect/AI objects
+- O: table 0x264B38 (12 B) +4 = default model, +6 = texture override (0x1832A0 uses +4 when rec model < 0). **Every type used on the map has +4 = -1 except 144 (327 / 321)**,
+  and all 144 records carry a model. So no no-model record gets a model from the table.
+- O: many no-model handlers call 0x19EA80(class id, pos, rot, ...), a SEPARATE object pool (0x3C7440, 0x440 B each; per-class tables 0x266710 = update,
+  0x266310 = draw). Class ids: 126 -> 0x7C and 110 -> 0x5C, both drawn by sprite code (0x1ABB98 / 0x1A6CD8 -> 0x1B4260, particle list): **I: particle emitters
+  (126 at sea level = G spray/foam, not ships)**. 45/33 -> 0x0D, 46 -> 0x91, 47 -> 0x8F, 57 -> 0x8D, 80 -> 0x20, 84 -> 0x21, 133 -> 0x63/64/65, 134/135/139 -> 0x67/0x68,
+  141 -> 0x6D/0x1E, 162 -> 0x94, 172 -> 0x98, 73/74 -> 0x25, 85 -> 0x27, 108 -> 0x5F, 143 -> 0xA0, 163 -> 0x9D, 164 -> 0x9C, 171 -> 0x97, 59 -> 0x86.
+  Their draw routines are not sprite-only (U: some may draw models: not read). 140, 138, 81, 83 spawn nothing (G: triggers / zones).
+- Practical (I): none of the 1324 no-model records is static scenery the host can pre-draw from SO.MPD + OBJ.AMD; leave them to the game.
+
+## Q3 time of day
+- O: gp-0x524C (0x284324) = **clock in seconds of day**: 0x1B2DC8 adds f12 and wraps at 86400 (gp-0x6C58); 0x1B110C converts clock/86400 (gp-0x6CB4) to an angle (I: sun / lights).
+  D2/D3 dumps hold 43200.0 (noon).
+- O type 1 (0x16A178), **only on the actor's first frame**: if 21600 (gp-0x71D0, 06:00) <= clock <= 64800 (gp-0x71CC, 18:00): every node texture := 309 (0x135) if the
+  model's texture is 336, else 0 (G: entry 0 / untextured; models 859, 860 use 336). Outside that window: model texture (336, lit windows). So day = 309, night = 336.
+- O type 168 windmill (0x17DE34), same window (gp-0x71A8/0x71A4 = 21600/64800): day -> texture 298 (0x12A), night -> 337 (0x151).
+- I: far-land lighting reads the light words that 0x1B110C-area code derives from this clock, but does not read 0x284324 itself (src has no reference). Host rule: read float at
+  0x284324 once per frame; pick 309/336 and 298/337 by the same inclusive window. Caveat: the game decides at spawn, so a house spawned before 18:00 keeps 309 after.
+
+## Q4 destruction / persistent state: one-shot animated set pieces with a remembered list
+- O: types 36-44, 48, 51, 66, 169 (13 handlers; calls at 0x16B39C ... 0x17E080) share a pattern (read in full for 40 = 0x16C9A8): id = rec+4; if gp-0x55F4 != 0 or id is one
+  of 3 words at 0x550DE8 -> state 5 (no event); if id is in list 0x550C10 (30 x {used,id}; test 0x141448) -> state 250: 0x183BA0 = start animation id and jump to its last
+  frame (final pose at once). Otherwise wait until the player is within rec+8 metres (600-1500 m in data), play animation rec+4 (0x183AB8, gp-0x55E4 anim table, node matrix mode 2),
+  spawn effects (classes 0x19/0x4C/0x82/0x87/0x89, G smoke/dust), and when done add id to the list (0x141408). List cleared only by 0x1413D0 (one caller 0x140DF8, G: mission start).
+- So: **state persists across despawn/respawn** (via the list, not the record or spawn flag). Records are never written outside the chunk loader (O xref of 0x3BC350; 0x169580 is a reader).
+  0x182E88 always clears the spawn flag (actor+0x1BC), so killed actors do respawn when back in range. Whether types 0/1/144 can be shot: no damage path seen in their handlers (O 0/1/144).
+- Gated (O): type 80 only when gp-0x66CC == 10; type 45 only when gp-0x66CC is 0x10 or 0x13 and gp-0x55F4 == 0.
+- Host rule (I): for these types draw the rest pose unless rec+4 is in 0x550C10 (then the final animation frame, not decoded: simplest = do not host-draw that record).
+
+## Q5 animated objects
+- O windmill 168: each frame node instance (0x38FF50 + actor+0x1DA x 0x150) +0x80 (x angle, deg) -= rec+8 (0.5-2.0 deg/frame), wrapped to -180..180. Rest pose = CXM bind pose
+  (angle from the model). For far drawing a static bind pose is fine (I); a host spin at rec+8 deg/frame about the node's x axis would match.
+- I waterwheel 56 (0x170760): uses rec+4 and 0.5/180/360 wrap constants like 168 (G: rotates); not read in detail.
+
+## Q6 types 37-56, 66, 165-169
+- 36-44, 48, 51, 66, 169: one-shot animated set pieces (Q4), each model unique (records' rec+4 = their animation/event id). 168 windmill (animated, Q5). 56 waterwheel (G animated).
+- 49, 52, 165, 166: no effects, no list (O); 52/165/166 use the common update 0x182D80 (I: static but not read). 45/46/47/57: no model, spawn effect classes (Q2).
+
+# I1 (2026-12-14): dark far forests (type 144) and animation distance (windmill, waterwheel, one-shot set pieces)
+
+O = observed, I = inferred, G = guess. No run, no src/tools edits. Scripts and numbers: `%TEMP%\claude\s\696428665973\scratchpad\i1\` (`tap2.py` register scan, `mips.py` / `bil.py` mip simulation,
+`mdl.py` LOD models, `nodes.py` CXM nodes, `raw.py` MPD records). Listing `scratchpad\obj\full.txt`.
+
+## Q1 dark far forests
+- O (existing SKYO_TAP dumps, every `build\**\prims_*.bin`): all 33,765 textured path-1 prims with TEX0 TBP 0x1A40, PSMT8, 256x256, CBP 0x1B40 (= the object texture slot of 321) use one
+  register set: attr 0x7D (ABE on), **TEX1 0x100000000 = MXL 0, MMAG nearest, MMIN nearest (no mips)**, **TEST ATE 1, ATST 6 GREATER, AREF 0** (pass alpha > 0), ALPHA 0x44 (normal blend), CLAMP 0 (repeat).
+  Almost every other textured world prim uses MMAG/MMIN linear. (Assumption: these prims include type-144 draws; the dumps are not from the forest area.)
+- O: our near copy (world pass) honours this: vr_mesh.cpp:527 filter = TEX1 bit 5 = 0 -> sampler f=0 (nearest, maxLod 0). Our far copy (vr_render.cpp record_farobj) binds sampler 4 (linear, mip linear, aniso)
+  on a mip chain box-blitted from texels whose alpha-0 RGB is black, and far.frag discards t.a < 64. So near and far copies are filtered differently: our fault, not the game's data.
+- O: texture 321 = 256x256, alpha only 0 (43,778) or 128 (21,758); opaque mean RGB (29.6, 30.8, 24.1). Models 328 / 337: one group, texture 321, vertex colour ~99, all normals straight up; same verts as 327 / 332 (O6).
+- I (simulation, `bil.py`): luma of the drawn texels: game rule 29.7 at any distance (nearest keeps the mean); ours bilinear+mips+test 64: L0 28.9, L2 26.5, L4 23.1, L5 22.2 (-25 %), coverage 0.33 -> 0.26 (L5),
+  0.12 (L6), 0 from L7 (forest vanishes). Alpha-weighted mips keep luma ~29 at every level. At 2.5 km the texel density (328: 0.75 texel/m, 337: 1.6) puts most pixels at L0-L2 (5-10 % darker),
+  grazing views and 5+ km at L3-L6 (15-25 % darker).
+- Verdict: (a) confirmed as a real difference, but it explains only ~5-25 % darkening; (b) refuted for geometry (same LOD verts as the game's 1.6-2 km LOD; vertex colour from the same CXM data);
+  (c) not separately tested (same light formula as O5; normals all up). G: the main impression may be that the forest is intrinsically near black (texel 30 x lit 0.69 x vcol 99/128 = ~16/255) and the
+  game never showed it beyond 2 km, nor without its fog (prims have FGE=1); in our no-fog view it reads as black blobs on lit far land.
+- Fix (exact): in record_farobj bind `smp_sets_[0]` (nearest, no mips, repeat; = the game's TEX1/CLAMP) instead of `smp_sets_[4]`, and in far.frag for tint.a = 2 `discard` when `t.a < 0.5`
+  (= ATST GREATER, AREF 0) instead of `< 64`. Optional sub-switch (VR shimmer at distance): alpha-weighted mips built on the host for object textures, with test at 64.
+  If the owner still finds them too dark after that, it is the game's look; a brightness lift would be a design choice.
+
+## Q2 animation distance
+- O windmill 168 (handler 0x17DE10): state 0 (first frame only) picks texture 298/337 by the clock; every later update: 0x183DD0(actor, 0xC2) (G sound), then
+  instance[actor+0x1DA].+0x80 -= actor+0x1AC, if < -180 add 360 (0x17DF04-0x17DF48); instances at 0x38FF50 + idx*0x150; then common update 0x182D80 (despawn).
+  actor+0x1C4 = s16 list of the model's node instances, so +0x1DA = **node 11** of model 866. actor+0x1A8/0x1AA/0x1AC = rec+4/+6/+8 (I: matches every use below).
+- O model 866: node 10 = root (46 tris), **node 11 = hub (48 tris), parent 10, pivot (local T) (-10.29, -135.04, -5.28)**, bind 3x3 rows (0.896,0.158,0.415) (-0.174,0.985,0) (-0.408,-0.072,0.91);
+  blades = nodes 0, 6, 7, 8, 9 (children of 11) at local x ~ -16 spread in y-z (radius ~41). I: spin axis = node 11 local x (the hub axis); angle = -rate per update, start 0 (CXM +0x70..0x9C are 0; G the instance starts at 0).
+  Rates rec+8 (deg/update): (30,18) idx 7..15: 1.5, 2.0, 1.5, 0.5, 1.5, 0.5, 0.5; (16,19) idx 2..5: 1.1, 1.5, 1.0, 1.5; (26,27) idx 1..3: 1.5, 1.0, 1.5; (26,37) idx 69: 1.5.
+  build_farobj.py merges nodes by texture: the builder must emit node 11 + children 0,6,7,8,9 as a separate group with its pivot/bind matrix.
+- O waterwheel 56 (0x170760): state 1 every update: if actor+0x1A8 (rec+4) == 1: actor+0xA0 += 0.5, else actor+0xA4 += 0.5; wrap > 180 -> -360. Rotates the WHOLE actor about the model origin.
+  rec+4 = 1 -> model 529 (axle = model x: spokes in y-z, nodes at x = +-72.7) -> +0xA0 (I rot x); rec+4 = 2 -> model 530 (spokes in x-z) -> +0xA4 (I rot y). Records: (7,36) 21 / 28 / 35, (8,36) 5 / 23.
+  rec+6 (actor+0x1AA) picks sound 0xBA/0xBB, played when |actor y - player y| <= 0x31FFFF and 0x183C48 < gp-0x738C (G sound range).
+- Gate (I): both rotate only while the actor lives (spawn ~2.3 km, gone ~2.4 km); our far copy is static. So yes, the far copy can spin continuously: angle = -rate x N (windmill, node 11 local x about its pivot)
+  or +0.5 x N (waterwheel, rot x or y before the placement yaw; rotation order Z, X, Y per O4), N = game updates. U: updates per field (30 or 60 Hz): measure first by reading instance+0x80 of a live windmill per field.
+  Phase at hand-over: the game restarts at 0 on each spawn (G), so either write our angle into instance+0x80 (windmill) / actor+0xA0/0xA4 (waterwheel) on the actor's first frame (host RAM write,
+  behind a switch), or accept a jump at ~2.3 km; on despawn, ours continues from the last read live angle.
+- O one-shot types: trigger = `0x13F608(actor pos +0x30/38/40) < actor+0x1AC` (distance to player 0x375FA0+0x550/558/560 via 0x1CEF88), sites (lwc1 f1,0x1AC; c.olt.s f0,f1):
+  0x16BFD0, 0x16C588, 0x16CB0C, 0x16D0A8, 0x16D624, 0x16DCB0, 0x16E354, 0x17E0B0 (plus other 0x1AC readers at 0x16B410, 0x16BAB4, 0x16E934, 0x16F040: not read; types not mapped site by site).
+  rec+8 values: 100 (40 at (8,36) 22; 42 at (8,37) 0), 300, 400 (all type 48), 500-2000; rec+8 = 0 for 9 type-66 records (never by distance: event-driven, leave alone).
+- Moving triggers out (I): the actor exists only to ~2.4 km, so the useful maximum is ~2200 m. Cheapest: host writes actor+0x1AC := max(rec+8, K) (K <= 2200) for live actors of types 36-44, 48, 51, 66, 169
+  while their state is the waiting state, skipping rec+8 = 0 (behind a switch). Code patch alternative: replace each `lwc1 $f1, 0x1ac($sN)` with a load of a 2200.0 constant (all fire at 2.2 km; loses per-record radii).
+  Mission risk (G): set pieces then finish earlier (end pose remembered in 0x550C10, so no persistent difference); the 100-400 m ones may be timed to the player passing: keep them unscaled
+  or scale by a factor instead of a floor. Far-copy animation of one-shots before spawn needs the game's animation data (gp-0x55E4): not looked at.

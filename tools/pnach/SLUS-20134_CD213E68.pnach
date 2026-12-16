@@ -1,0 +1,38 @@
+gametitle=Sky Odyssey (USA) (SLUS-20134)
+
+[SkyOdysseyVR\FOV test A - very wide (0.4)]
+author=SkyOdysseyVR
+description=Culling test: horizontal FOV word at 0x283488 set to 0.4 (stock 1.0). Turn off the widescreen patch first.
+patch=1,EE,00283488,word,3ECCCCCD
+
+[SkyOdysseyVR\FOV test B - wide (0.6)]
+author=SkyOdysseyVR
+description=Culling test: horizontal FOV word at 0x283488 set to 0.6 (stock 1.0).
+patch=1,EE,00283488,word,3F19999A
+
+[SkyOdysseyVR\FOV test C - 2x wider view (0.5 + 640)]
+author=SkyOdysseyVR
+description=Culling test: 0x283488 = 0.5 and 0x26C300 = 640.0 (stock 1.0 and 320.0). Should show twice the horizontal view. Use alone.
+patch=1,EE,00283488,word,3F000000
+patch=1,EE,0026C300,word,44200000
+
+[SkyOdysseyVR\FOV test D - 2.5x wider view (0.4 + 800)]
+author=SkyOdysseyVR
+description=Culling test: 0x283488 = 0.4 and 0x26C300 = 800.0. Use alone.
+patch=1,EE,00283488,word,3ECCCCCD
+patch=1,EE,0026C300,word,44480000
+
+[SkyOdysseyVR\Camera test E - turn view 29 deg (UNTESTED)]
+author=SkyOdysseyVR
+description=Adds a 0.5 rad camera-space yaw to the view matrix 0x57A600 after LookAt (code cave at 0x225750; hooks at 0x1B55B4 and 0x1B56F8). Use alone. See docs\CAMERA_CULLING.md.
+patch=1,EE,00225750,word,03E0482D
+patch=1,EE,00225754,word,0080502D
+patch=1,EE,00225758,word,3C013F00
+patch=1,EE,0022575C,word,44816000
+patch=1,EE,00225760,word,0C073626
+patch=1,EE,00225764,word,00A0202D
+patch=1,EE,00225768,word,0140202D
+patch=1,EE,0022576C,word,080736D2
+patch=1,EE,00225770,word,0120F82D
+patch=1,EE,001B55B4,word,0C0895D4
+patch=1,EE,001B56F8,word,0C0895D4

@@ -1,0 +1,48 @@
+#version 450
+// Sky Odyssey far land fragment: the GS modulate of world.frag (colour * texture / 128, alpha * texture alpha / 128, no fog, no alpha test) for the L0 draw groups,
+// the albedo map (L1 / L2) times the lit colour, or an untextured tint. The output conversion (sRGB swapchain) is the same as world.frag's.
+layout(set = 0, binding = 0) uniform texture2D tex;
+layout(set = 1, binding = 0) uniform sampler smp;
+layout(push_constant) uniform PC {
+    mat4 vp;
+    vec4 q;
+    vec4 tint;
+} pc;
+layout(location = 0) in vec2 uv;
+layout(location = 1) in vec4 col;
+layout(location = 0) out vec4 outc;
+
+vec3 to_linear(vec3 c) {
+    return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), greaterThan(c, vec3(0.04045)));
+}
+
+void main() {
+    vec3 c = col.rgb * 255.0;
+    float a = col.a * 255.0;
+    if (pc.tint.a > 0.5) {
+        const vec4 t = texture(sampler2D(tex, smp), uv) * 255.0;
+        if (pc.q.z > 0.0) c = c * t.rgb * pc.q.z / 128.0;   // albedo map (stored albedo / scale)
+        else {
+            // SKYO_VR_FAROBJ objects (docs\OBJECT_POPIN.md O5, I1): tint.a = 2: alpha-correct mips, alpha test at half opacity (64 of 128); tint.a = 3 (SKYO_VR_FAROBJ_FILTER=game): the game's ATST GREATER AREF 0 on nearest texels
+            // tint.a = 4 (B9, alpha-to-coverage pipeline): the same half-opacity cut-out, but as a coverage mask with a sharpened edge (no discard)
+            if (pc.tint.a > 3.5) {
+                const float ta = t.a / 128.0;
+                const float s = clamp((ta - 0.5) / max(fwidth(ta), 1.0 / 64.0) + 0.5, 0.0, 1.0);
+                c = c * t.rgb / 128.0;
+                a = 128.0 * s;
+            } else {
+                if (pc.tint.a > 2.5) { if (t.a < 0.5) discard; }
+                else if (pc.tint.a > 1.5 && t.a < 64.0) discard;
+                c = c * t.rgb / 128.0;
+                a = a * t.a / 128.0;
+            }
+        }
+    } else {
+        c = c * pc.tint.rgb;
+    }
+    c = min(c, vec3(255.0));
+    a = min(a, 255.0);
+    vec3 o = clamp(c / 255.0, 0.0, 1.0);
+    if (pc.q.x > 0.5) o = to_linear(o);
+    outc = vec4(o, clamp(a / 128.0, 0.0, 1.0));
+}

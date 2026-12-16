@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Builds build/native-skyo_vr (own runtime copy of ps2-native-recomp + our VR renderer from src/vr) in the clone external/ps2-native-recomp.
+# Needs: the clone with tools/pnr_patches/skyo_trial_and_tap.patch applied, games/skyo_aot (AOT VU set), llvm-mingw clang, VULKAN_SDK, external/openxr.
+# Run from Git Bash:  bash "F:/Sky Odyssey/tools/build_skyo_vr.sh"      (docs/SLICE_STEP1.md, docs/SLICE_STEP2.md)
+# SKYO_VR_GAME=<name> builds into build/native-<name> + games/<name> instead (default skyo_vr): a test build that leaves the owner's exe alone (docs/ALL_VIEWS_BUILD.md).
+set -euo pipefail
+GAME="${SKYO_VR_GAME:-skyo_vr}"
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+export PATH="$HOME/.local/share/retcomm/toolchains/cmake-clang-v1/latest/bin:$PATH"
+export CXX=x86_64-w64-mingw32-clang++.exe
+export PS2_SHARED_RUNTIME=0          # own runtime copy: the other build dirs and the shared runtime stay untouched
+export SKYO_VR_DIR="$ROOT/src/vr"    # makes CMakeLists.txt compile the VR renderer into the runtime (SKYO_VR_BUILD)
+export VULKAN_SDK="${VULKAN_SDK:-C:\\VulkanSDK\\1.4.363.1}"
+cd "$ROOT/external/ps2-native-recomp"
+if [ ! -d games/$GAME/vu1 ]; then   # the game dir: the AOT VU set of skyo_aot, a hard link of the same disc image
+  mkdir -p games/$GAME
+  cp -r games/skyo_aot/vu0 games/skyo_aot/vu1 games/$GAME/
+  : > games/$GAME/entries.txt
+  ln games/skyo_aot/disc.iso games/$GAME/disc.iso
+fi
+# the head-steering code cave (slice step 2, docs/SLICE_STEP2.md) is applied to the ELF: run the game with games/$GAME/patched/SLUS_201.34 --patches games/$GAME/patches.txt
+# SKYO_FAR_PNACH=1 (or the game name skyo_vf, skyo_vr (main), skyo_rg) also applies the run-time switchable far-distance words/hooks (tools/pnr_patches/far_cave, docs/FAR_BUILD.md); the stock game result with SKYO_FAR unset
+# the main build (skyo_vr) and skyo_rg need the far cave too (docs/MAIN_BUILD.md); use another game name for a stock-ELF test build
+EXTRA=()
+if [ "${SKYO_FAR_PNACH:-0}" = 1 ] || [ "$GAME" = skyo_vf ] || [ "$GAME" = skyo_vr ] || [ "$GAME" = skyo_rg ]; then EXTRA=(--pnach "$ROOT/tools/pnr_patches/far_cave/SLUS-20134_CD213E68.pnach"); fi
+bash scripts/port.sh "$GAME" games/$GAME/disc.iso --native-only --no-explore --pnach "$ROOT/tools/pnr_patches/steer_cave/SLUS-20134_CD213E68.pnach" "${EXTRA[@]}"

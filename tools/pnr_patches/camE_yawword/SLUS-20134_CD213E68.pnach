@@ -1,0 +1,15 @@
+gametitle=Sky Odyssey (USA) (SLUS-20134)
+
+// Camera test E, PNR yaw-word variant (no [section]: every line applies in PNR). Camera test E (tools\pnach section E) with the yaw read from the float at 0x225774 (default 0.5 rad) instead of an immediate, so the PNR runtime can change it with SKYO_CAME_YAW (0 = off). Only words 0x225758, 0x22575C, 0x225774 differ from section E. For the PNR build skyo_camE_gpu; see docs\CAM_E_FIRSTPERSON.md.
+patch=1,EE,00225750,word,03E0482D
+patch=1,EE,00225754,word,0080502D
+patch=1,EE,00225758,word,3C010022
+patch=1,EE,0022575C,word,C42C5774
+patch=1,EE,00225760,word,0C073626
+patch=1,EE,00225764,word,00A0202D
+patch=1,EE,00225768,word,0140202D
+patch=1,EE,0022576C,word,080736D2
+patch=1,EE,00225770,word,0120F82D
+patch=1,EE,00225774,word,3F000000
+patch=1,EE,001B55B4,word,0C0895D4
+patch=1,EE,001B56F8,word,0C0895D4

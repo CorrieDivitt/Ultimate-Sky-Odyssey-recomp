@@ -1,0 +1,2179 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 6b80adf..05d8fa0 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -140,6 +140,33 @@ if(NOT WIN32 AND NOT EMSCRIPTEN)
+     target_link_libraries(ps2runtime ${PS2_API} ${CMAKE_DL_LIBS})  # vu_live.cpp loads libraries with dlopen
+ endif()
+ target_include_directories(ps2runtime ${PS2_API} "${CMAKE_CURRENT_SOURCE_DIR}/runtime/include")
++# SKYO_VR (Sky Odyssey port; tools/pnr_patches/README.md, docs/SLICE_STEP1.md): our OpenXR + Vulkan renderer lives in the Sky Odyssey repository (src/vr).
++# It is compiled into the runtime only when SKYO_VR_DIR (cmake -D, or the environment variable of the same name) names that folder; without it nothing changes.
++# OpenXR headers + static loader: SKYO_OPENXR_DIR (default <SKYO_VR_DIR>/../../external/openxr); Vulkan SDK: VULKAN_SDK.
++if(WIN32 AND NOT PS2_PREBUILT AND NOT EMSCRIPTEN)
++    if(NOT SKYO_VR_DIR AND DEFINED ENV{SKYO_VR_DIR})
++        file(TO_CMAKE_PATH "$ENV{SKYO_VR_DIR}" SKYO_VR_DIR)
++    endif()
++    if(SKYO_VR_DIR AND EXISTS "${SKYO_VR_DIR}/vr_bridge.cpp")
++        set(SKYO_OPENXR_DIR "${SKYO_VR_DIR}/../../external/openxr")
++        if(DEFINED ENV{SKYO_OPENXR_DIR})
++            file(TO_CMAKE_PATH "$ENV{SKYO_OPENXR_DIR}" SKYO_OPENXR_DIR)
++        endif()
++        file(TO_CMAKE_PATH "$ENV{VULKAN_SDK}" SKYO_VULKAN_SDK)
++        if(NOT EXISTS "${SKYO_OPENXR_DIR}/lib/libopenxr_loader.a" OR NOT EXISTS "${SKYO_VULKAN_SDK}/Lib/vulkan-1.lib")
++            message(FATAL_ERROR "SKYO_VR_DIR is set but ${SKYO_OPENXR_DIR}/lib/libopenxr_loader.a or ${SKYO_VULKAN_SDK}/Lib/vulkan-1.lib is missing (VULKAN_SDK must be set)")
++        endif()
++        message(STATUS "SKYO_VR: building the VR renderer from ${SKYO_VR_DIR}")
++        target_sources(ps2runtime PRIVATE "${SKYO_VR_DIR}/vr_bridge.cpp" "${SKYO_VR_DIR}/vr_mesh.cpp" "${SKYO_VR_DIR}/vr_render.cpp")
++        target_include_directories(ps2runtime PRIVATE "${SKYO_VR_DIR}" "${SKYO_OPENXR_DIR}/include" "${SKYO_VULKAN_SDK}/Include")
++        target_compile_definitions(ps2runtime PRIVATE SKYO_VR_BUILD)
++        target_link_libraries(ps2runtime ${PS2_API} "${SKYO_OPENXR_DIR}/lib/libopenxr_loader.a" "${SKYO_VULKAN_SDK}/Lib/vulkan-1.lib"
++                              advapi32 shlwapi pathcch ole32 oleaut32 bcrypt user32 gdi32)
++    endif()
++endif()
++if(WIN32)  # PNR_TRIAL: WaitOnAddress (queue.cpp) also without wgpu
++    target_link_libraries(ps2runtime ${PS2_API} synchronization)
++endif()
+ 
+ if(NOT EMSCRIPTEN)
+     # Rewritten EE instructions after FlushCache/iFlushCache, no game needed.
+diff --git a/host/window.cpp b/host/window.cpp
+index 73f0e03..a7678a6 100644
+--- a/host/window.cpp
++++ b/host/window.cpp
+@@ -35,6 +35,7 @@
+ #include <algorithm>
+ #include <atomic>
+ #include <chrono>
++#include <cctype>
+ #include <cmath>
+ #include <filesystem>
+ #include <functional>
+@@ -289,6 +290,15 @@ const char *pad_kind(SDL_GameController *pad) {
+ 
+ const char *or_unknown(const char *name) { return name ? name : "a controller"; }
+ 
++// SKYO_VR=1 (same rule as src/vr/vr_bridge.cpp): the controller's Guide button belongs to SteamVR / Steam Input, so it does not open the quick menu
++bool skyo_vr_on() {
++    static const bool on = [] {
++        const char *v = std::getenv("SKYO_VR");
++        return v && *v && !(v[0] == '0' && v[1] == 0);
++    }();
++    return on;
++}
++
+ // a new controller takes the first free port, the second one plugs in player 2
+ void open_pad(int device) {
+     const SDL_JoystickID id = SDL_JoystickGetDeviceInstanceID(device);
+@@ -298,9 +308,15 @@ void open_pad(int device) {
+         if (!g_pads[port]) {
+             g_pads[port] = SDL_GameControllerOpen(device);
+             if (g_pads[port]) std::fprintf(stderr, "[pad] %s (%s) in port %d\n", or_unknown(SDL_GameControllerName(g_pads[port])), pad_kind(g_pads[port]), port + 1);
++            if (g_pads[port] && skyo_vr_on()) {
++                char guid[40] = "?";
++                SDL_JoystickGetGUIDString(SDL_JoystickGetGUID(SDL_GameControllerGetJoystick(g_pads[port])), guid, sizeof guid);
++                std::fprintf(stderr, "[skyo-vr] controller: \"%s\" type %s GUID %s port %d\n", or_unknown(SDL_GameControllerName(g_pads[port])), pad_kind(g_pads[port]), guid, port + 1);
++            }
+             else std::fprintf(stderr, "[pad] cannot open controller %d: %s\n", device, SDL_GetError());
+             return;
+         }
++    if (skyo_vr_on()) std::fprintf(stderr, "[skyo-vr] controller not used (both ports taken): \"%s\"\n", or_unknown(SDL_GameControllerNameForIndex(device)));
+     std::fprintf(stderr, "[pad] %s is not used: both ports have a controller\n", or_unknown(SDL_GameControllerNameForIndex(device)));
+ }
+ 
+@@ -766,6 +782,357 @@ void read_keyboard(std::uint16_t &pressed, std::uint8_t &lx, std::uint8_t &ly, s
+     }
+ }
+ 
++// ---- SKYO_HOTAS=1: a USB joystick / throttle that SDL does not know as a game controller (T.Flight Hotas X) drives port 0 through the
++// same set_pad_* calls as a pad (dirty-tracked, recorded in .inputs). hotas.ini in the game dir (SKYO_HOTAS_INI overrides) maps it.
++// Off (variable unset or 0) = no device opened, no file read, no log line. See docs\HOTAS_INPUT.md.
++struct HAxis { int idx = -1; bool invert = false; float dz = 0.05f; };
++struct HotasCfg {
++    std::string name = "T.Flight Hotas X", guid = "03006fe34f04000008b1000000000000";
++    HAxis sx{0, false, 0.05f}, sy{1, false, 0.05f}, thr{2, true, 0.0f}, twist{3, false, 0.08f}, rocker;
++    float twist_thr = 0.40f;
++    int lag = 2;               // game frames between our press and the game's write of the throttle
++    std::uint16_t btn[32] = {};   // by SDL index (Windows number - 1): what it sends in flight (and anywhere when there is no menu variant)
++    std::uint16_t btn_menu[32] = {};   // what it sends outside flight (menus, pause, state unknown); equals btn[] unless 'flight:x menu:y'
++    std::uint16_t hat[4] = {kUp, kRight, kDown, kLeft};
++    std::uint16_t rock_neg = 0, rock_pos = 0;
++    bool hat_rs_flight = true, hat_rs_menu = false;   // hat = flight:rightstick menu:dpad: the hat moves the right stick (VR camera) instead of the D-pad
++};
++HotasCfg g_hcfg;
++bool g_hotas_on = false;
++SDL_Joystick *g_hjoy = nullptr;
++std::string g_hotas_ini;
++std::filesystem::file_time_type g_hotas_time{};
++Uint32 g_hotas_check = 0, g_hotas_logged = 0;
++std::FILE *g_hotas_log = nullptr;
++int g_test_thr = -1;   // SKYO_HOTAS_TEST_THROTTLE
++
++std::string h_lower(std::string s) { for (char &c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c))); return s; }
++std::string h_trim(const std::string &s) {
++    const auto a = s.find_first_not_of(" \t\r\n"), b = s.find_last_not_of(" \t\r\n");
++    return a == std::string::npos ? std::string() : s.substr(a, b - a + 1);
++}
++bool h_button_name(const std::string &n, std::uint16_t &m) {
++    static const struct { const char *n; std::uint16_t m; } t[] = {
++        {"none", 0}, {"select", kSelect}, {"l3", kL3}, {"r3", kR3}, {"start", kStart}, {"up", kUp}, {"right", kRight}, {"down", kDown}, {"left", kLeft},
++        {"l2", kL2}, {"r2", kR2}, {"l1", kL1}, {"r1", kR1}, {"triangle", kTriangle}, {"circle", kCircle}, {"cross", kCross}, {"square", kSquare},
++        {"airbrake", std::uint16_t(kL1 | kR1)}, {"gear", kTriangle},
++        {"horizon_lock", std::uint16_t(kL3 | kLeft)}, {"pitch_lock", std::uint16_t(kL3 | kRight)}};   // B25: the VR view lock (first person): L3 + D-pad left / right, taken by the VR bridge (src\vr\vr_bridge.cpp vl_pad)
++    for (const auto &e : t) if (n == e.n) { m = e.m; return true; }
++    return false;
++}
++// "<axis> [invert] [dz=0.05]" or "off"
++bool h_axis(const std::string &v, HAxis &a) {
++    std::string w = h_lower(v);
++    if (w.rfind("off", 0) == 0 || w.rfind("none", 0) == 0) { a.idx = -1; return true; }
++    char *end = nullptr;
++    const long i = std::strtol(w.c_str(), &end, 10);
++    if (end == w.c_str() || i < 0 || i > 63) return false;
++    a.idx = static_cast<int>(i);
++    a.invert = w.find("invert") != std::string::npos;
++    const auto d = w.find("dz=");
++    if (d != std::string::npos) a.dz = std::strtof(w.c_str() + d + 3, nullptr);
++    return true;
++}
++
++const char *kHotasDefaultIni =
++    "# hotas.ini: mapping for a USB joystick/throttle (SKYO_HOTAS=1). Hot-reloaded about once a second. Lines: key = value, '#' starts a comment.\n"
++    "# device_name = text that must be part of the device name (case-insensitive); device_guid = SDL GUID. Either one matches. Only devices\n"
++    "# that SDL does NOT know as game controllers are opened. (Read once, when the device is opened.)\n"
++    "# Axes: <axis index> [invert] [dz=<deadzone 0..1>], or 'off'. Axis indices are SDL's (0-based); the SKYO_HOTAS_LOG file shows them live.\n"
++    "#   stick_x -> pad left stick X (roll), stick_y -> left stick Y (pitch; push forward = nose down), rescaled past the game's own dead zone.\n"
++    "#   throttle -> lever; the host presses Square/Cross until the game's throttle (0..100) equals the lever (full forward = 100). Flight only.\n"
++    "#   twist -> rudder: past twist_threshold hold R1 (right) / L1 (left).  rocker -> unused unless rocker_neg / rocker_pos name a button.\n"
++    "# Buttons: 'buttonN = name' where N is the Windows number (joy.cpl, 1-based); SDL index = N-1. Names: select l3 r3 start up right down left\n"
++    "#   l2 r2 l1 r1 triangle circle cross square, airbrake (= L1+R1 together), gear (= triangle), none.\n"
++    "#   horizon_lock / pitch_lock (B25, VR first person view lock) = L3 + D-pad left / right together: use the context form 'flight:horizon_lock menu:none'.\n"
++    "#   Context form: 'buttonN = flight:<name> menu:<name>' sends the first in flight (the game's flight loop is running) and the second in menus, hangar,\n"
++    "#   briefing, PAUSE and when the state is unknown. 'circle_flight_cross_menu' = 'flight:circle menu:cross' (trigger: Circle in flight, Cross = confirm in menus).\n"
++    "# Hat: hat_up / hat_right / hat_down / hat_left = name (default: the D-pad).\n"
++    "# GUESS (to be confirmed with SKYO_HOTAS_LOG): X=0, Y=1, Z (throttle)=2 inverted, Rz (twist)=3, slider (rocker)=4.\n"
++    "device_name = T.Flight Hotas X\n"
++    "device_guid = 03006fe34f04000008b1000000000000\n"
++    "stick_x = 0 dz=0.05\n"
++    "stick_y = 1 dz=0.05\n"
++    "throttle = 2 invert\n"
++    "twist = 3 dz=0.08\n"
++    "rocker = off\n"
++    "twist_threshold = 0.40\n"
++    "throttle_lag = 2\n"
++    "# rocker_neg = none\n"
++    "# rocker_pos = none\n"
++    "button1 = circle_flight_cross_menu\n"
++    "button2 = airbrake\n"
++    "button3 = gear\n"
++    "# button4 = none\n"
++    "# button5 = none\n"
++    "# button6 = none\n"
++    "# button7 = none\n"
++    "# button8 = none\n"
++    "button9 = l2\n"
++    "button10 = r2\n"
++    "button11 = select\n"
++    "button12 = start\n"
++    "# hat = flight:rightstick menu:dpad -> in flight the hat moves the camera like the right stick; 'hat = dpad' = always the D-pad.\n"
++    "hat = flight:rightstick menu:dpad\n"
++    "hat_up = up\n"
++    "hat_right = right\n"
++    "hat_down = down\n"
++    "hat_left = left\n";
++
++void hotas_load(bool first) {
++    std::string text;
++    if (std::FILE *f = ps2::os::open(g_hotas_ini, "rb")) {
++        char buffer[4096];
++        std::size_t n;
++        while ((n = std::fread(buffer, 1, sizeof buffer, f)) > 0) text.append(buffer, n);
++        std::fclose(f);
++    } else if (std::FILE *out = ps2::os::open(g_hotas_ini, "w")) {
++        std::fputs(kHotasDefaultIni, out);
++        std::fclose(out);
++        text = kHotasDefaultIni;
++        std::fprintf(stderr, "[hotas] wrote %s with the default mapping\n", g_hotas_ini.c_str());
++    } else {
++        text = kHotasDefaultIni;
++        std::fprintf(stderr, "[hotas] cannot read or write %s: built-in default mapping\n", g_hotas_ini.c_str());
++    }
++    HotasCfg c;
++    for (auto &b : c.btn) b = 0;
++    for (auto &b : c.btn_menu) b = 0;
++    std::size_t pos = 0;
++    int bad = 0;
++    while (pos < text.size()) {
++        auto e = text.find('\n', pos);
++        if (e == std::string::npos) e = text.size();
++        std::string line = text.substr(pos, e - pos);
++        pos = e + 1;
++        const auto hash = line.find('#');
++        if (hash != std::string::npos) line.resize(hash);
++        const auto eq = line.find('=');
++        if (eq == std::string::npos) continue;
++        const std::string k = h_lower(h_trim(line.substr(0, eq))), v = h_trim(line.substr(eq + 1));
++        bool ok = true;
++        std::uint16_t m = 0;
++        if (k == "device_name") c.name = v;
++        else if (k == "device_guid") c.guid = h_lower(v);
++        else if (k == "stick_x") ok = h_axis(v, c.sx);
++        else if (k == "stick_y") ok = h_axis(v, c.sy);
++        else if (k == "throttle") ok = h_axis(v, c.thr);
++        else if (k == "twist") ok = h_axis(v, c.twist);
++        else if (k == "rocker") ok = h_axis(v, c.rocker);
++        else if (k == "twist_threshold") c.twist_thr = std::strtof(v.c_str(), nullptr);
++        else if (k == "throttle_lag") c.lag = std::max(0, std::min(6, std::atoi(v.c_str())));
++        else if (k == "rocker_neg") { ok = h_button_name(h_lower(v), m); c.rock_neg = m; }
++        else if (k == "rocker_pos") { ok = h_button_name(h_lower(v), m); c.rock_pos = m; }
++        else if (k.rfind("button", 0) == 0) {
++            const int n = std::atoi(k.c_str() + 6);
++            const std::string lv = h_lower(v);
++            std::uint16_t mm = 0;
++            ok = n >= 1 && n <= 32;
++            if (ok && lv == "circle_flight_cross_menu") m = kCircle, mm = kCross;
++            else if (ok && lv.rfind("flight:", 0) == 0) {   // flight:<name> menu:<name>
++                const auto mp = lv.find("menu:");
++                ok = mp != std::string::npos && h_button_name(h_trim(lv.substr(7, mp - 7)), m) && h_button_name(h_trim(lv.substr(mp + 5)), mm);
++            } else ok = ok && h_button_name(lv, m), mm = m;
++            if (ok) c.btn[n - 1] = m, c.btn_menu[n - 1] = mm;
++        } else if (k == "hat") {   // dpad | rightstick | flight:<dpad|rightstick> menu:<dpad|rightstick>
++            const std::string lv = h_lower(v);
++            const auto isrs = [](const std::string &t) { return t == "rightstick" || t == "right_stick" || t == "rs"; };
++            const auto isdp = [](const std::string &t) { return t == "dpad" || t == "d-pad"; };
++            if (lv.rfind("flight:", 0) == 0 && lv.find("menu:") != std::string::npos) {
++                const auto mp = lv.find("menu:");
++                const std::string a = h_trim(lv.substr(7, mp - 7)), b = h_trim(lv.substr(mp + 5));
++                ok = (isrs(a) || isdp(a)) && (isrs(b) || isdp(b));
++                if (ok) c.hat_rs_flight = isrs(a), c.hat_rs_menu = isrs(b);
++            } else {
++                ok = isrs(lv) || isdp(lv);
++                if (ok) c.hat_rs_flight = c.hat_rs_menu = isrs(lv);
++            }
++        } else if (k == "hat_up" || k == "hat_right" || k == "hat_down" || k == "hat_left") {
++            ok = h_button_name(h_lower(v), m);
++            c.hat[k == "hat_up" ? 0 : k == "hat_right" ? 1 : k == "hat_down" ? 2 : 3] = m;
++        } else ok = false;
++        if (!ok) { ++bad; std::fprintf(stderr, "[hotas] %s: line not understood: %s = %s\n", g_hotas_ini.c_str(), k.c_str(), v.c_str()); }
++    }
++    g_hcfg = c;
++    std::error_code ec;
++    g_hotas_time = std::filesystem::last_write_time(ps2::os::path(g_hotas_ini), ec);
++    int nb = 0;
++    int nctx = 0;
++    for (int i = 0; i < 32; ++i) {
++        nb += c.btn[i] != 0;
++        if (c.btn[i] != c.btn_menu[i]) {
++            ++nctx;
++            std::fprintf(stderr, "[hotas] button%d is context-dependent: flight sends mask 0x%04X, menu/pause/unknown sends mask 0x%04X (Circle=0x2000 Cross=0x4000)\n", i + 1, c.btn[i], c.btn_menu[i]);
++        }
++    }
++    std::fprintf(stderr, "[hotas] hat: flight -> %s, menu/pause -> %s\n", c.hat_rs_flight ? "RIGHT STICK (camera)" : "D-pad", c.hat_rs_menu ? "RIGHT STICK (camera)" : "D-pad");
++    std::fprintf(stderr, "[hotas] mapping %s from %s (%d bad lines): stick_x %d stick_y %d throttle %d%s twist %d%s (threshold %.2f) rocker %d, %d buttons mapped (context-dependent: %d), throttle lag %d frames\n",
++                 first ? "loaded" : "RELOADED", g_hotas_ini.c_str(), bad, c.sx.idx, c.sy.idx, c.thr.idx, c.thr.invert ? " inverted" : "", c.twist.idx, c.twist.invert ? " inverted" : "", c.twist_thr,
++                 c.rocker.idx, nb, nctx, c.lag);
++}
++
++void hotas_open(int device) {
++    if (!g_hotas_on || g_hjoy || SDL_IsGameController(device)) return;
++    char g[40] = "?";
++    SDL_JoystickGetGUIDString(SDL_JoystickGetDeviceGUID(device), g, sizeof g);
++    const std::string nm = or_unknown(SDL_JoystickNameForIndex(device));
++    const bool hit = (!g_hcfg.guid.empty() && h_lower(g) == g_hcfg.guid) || (!g_hcfg.name.empty() && h_lower(nm).find(h_lower(g_hcfg.name)) != std::string::npos);
++    if (!hit) { std::fprintf(stderr, "[hotas] joystick \"%s\" GUID %s does not match the mapping, not opened\n", nm.c_str(), g); return; }
++    g_hjoy = SDL_JoystickOpen(device);
++    if (!g_hjoy) { std::fprintf(stderr, "[hotas] cannot open \"%s\": %s\n", nm.c_str(), SDL_GetError()); return; }
++    std::fprintf(stderr, "[hotas] OPENED \"%s\" GUID %s: %d axes, %d buttons, %d hats, %d balls (port 1, merged with any pad)\n", nm.c_str(), g, SDL_JoystickNumAxes(g_hjoy),
++                 SDL_JoystickNumButtons(g_hjoy), SDL_JoystickNumHats(g_hjoy), SDL_JoystickNumBalls(g_hjoy));
++}
++void hotas_close(SDL_JoystickID id) {
++    if (g_hjoy && SDL_JoystickInstanceID(g_hjoy) == id) { SDL_JoystickClose(g_hjoy); g_hjoy = nullptr; std::fprintf(stderr, "[hotas] device removed\n"); }
++}
++void hotas_init() {
++    const std::string v = ps2::os::env("SKYO_HOTAS");
++    g_hotas_on = !v.empty() && v != "0";
++    if (!g_hotas_on) return;
++    SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
++    g_hotas_ini = ps2::os::env("SKYO_HOTAS_INI");
++    if (g_hotas_ini.empty()) g_hotas_ini = (ps2::os::path(ps2::g_options.game_dir) / "hotas.ini").string();
++    const std::string t = ps2::os::env("SKYO_HOTAS_TEST_THROTTLE");
++    if (!t.empty()) g_test_thr = std::max(0, std::min(100, std::atoi(t.c_str())));
++    const std::string lg = ps2::os::env("SKYO_HOTAS_LOG");
++    if (!lg.empty()) g_hotas_log = ps2::os::open(lg, "w");
++    std::fprintf(stderr, "[hotas] SKYO_HOTAS on (background joystick events allowed)%s%s\n", g_test_thr >= 0 ? ", TEST throttle override " : "", g_test_thr >= 0 ? std::to_string(g_test_thr).c_str() : "");
++}
++void hotas_scan() {
++    if (!g_hotas_on) return;
++    hotas_load(true);
++    for (int i = 0; i < SDL_NumJoysticks(); ++i) hotas_open(i);
++    if (!g_hjoy) std::fprintf(stderr, "[hotas] no matching device found (yet); hot-plug is watched\n");
++}
++
++float h_axis_value(const HAxis &a) {   // -1..1 after invert and dead zone
++    if (!g_hjoy || a.idx < 0 || a.idx >= SDL_JoystickNumAxes(g_hjoy)) return 0.0f;
++    float v = std::max(-1.0f, std::min(1.0f, SDL_JoystickGetAxis(g_hjoy, a.idx) / 32767.0f));
++    if (a.invert) v = -v;
++    const float m = std::fabs(v);
++    if (m <= a.dz) return 0.0f;
++    return (v < 0 ? -1.0f : 1.0f) * std::min(1.0f, (m - a.dz) / (1.0f - a.dz));
++}
++// the game ignores +-37 around 128 and caps at +-90: start at offset 39 (just past) and reach 127 at full deflection
++std::uint8_t h_stick_byte(float v) {
++    if (v == 0.0f) return 0x80;
++    const int off = 39 + static_cast<int>(std::fabs(v) * 88.0f + 0.5f);
++    return static_cast<std::uint8_t>(v < 0 ? 128 - off : std::min(255, 128 + off));
++}
++
++// Applied to port 0 after the pad / keyboard block: `pressed` holds what they pressed. Everything goes out through the normal set_pad_* calls.
++void hotas_apply(std::uint16_t &pressed, std::uint8_t &lx, std::uint8_t &ly, std::uint8_t &rx, std::uint8_t &ry) {
++    if (!g_hotas_on) return;
++    const Uint32 now = SDL_GetTicks();
++    if (now - g_hotas_check >= 1000) {
++        g_hotas_check = now;
++        std::error_code ec;
++        const auto t = std::filesystem::last_write_time(ps2::os::path(g_hotas_ini), ec);
++        if (!ec && t != g_hotas_time) hotas_load(false);
++    }
++    const HotasCfg &c = g_hcfg;
++    const std::uint16_t pad_pressed = pressed;
++    std::uint16_t add = 0;
++    float sxv = 0, syv = 0, thr_lever = -1;   // lever 0..1, -1 = none
++    int hat = 0;
++    std::uint8_t hat_rx = 0x80, hat_ry = 0x80;
++    Uint32 raw_buttons = 0;
++    const bool in_flight = ps2::skyo_flight_state() == 1;   // context buttons: flight -> btn, anything else (menu, pause, unknown) -> btn_menu
++    if (g_hjoy) {
++        SDL_JoystickUpdate();
++        sxv = h_axis_value(c.sx), syv = h_axis_value(c.sy);
++        const int nb = std::min(32, SDL_JoystickNumButtons(g_hjoy));
++        for (int i = 0; i < nb; ++i)
++            if (SDL_JoystickGetButton(g_hjoy, i)) { raw_buttons |= 1u << i; add |= in_flight ? c.btn[i] : c.btn_menu[i]; }
++        if (SDL_JoystickNumHats(g_hjoy) > 0) {
++            hat = SDL_JoystickGetHat(g_hjoy, 0);
++            if (in_flight ? c.hat_rs_flight : c.hat_rs_menu) {   // right stick, full deflection (up = low byte, like the pad); the larger deflection wins
++                const int hx = (hat & SDL_HAT_RIGHT ? 255 : 0) + (hat & SDL_HAT_LEFT ? 0 : 0);
++                if (hat & SDL_HAT_LEFT && !(hat & SDL_HAT_RIGHT)) hat_rx = 0;
++                else if (hat & SDL_HAT_RIGHT && !(hat & SDL_HAT_LEFT)) hat_rx = static_cast<std::uint8_t>(hx);
++                if (hat & SDL_HAT_UP && !(hat & SDL_HAT_DOWN)) hat_ry = 0;
++                else if (hat & SDL_HAT_DOWN && !(hat & SDL_HAT_UP)) hat_ry = 255;
++            } else {
++                if (hat & SDL_HAT_UP) add |= c.hat[0];
++                if (hat & SDL_HAT_RIGHT) add |= c.hat[1];
++                if (hat & SDL_HAT_DOWN) add |= c.hat[2];
++                if (hat & SDL_HAT_LEFT) add |= c.hat[3];
++            }
++        }
++        if (c.rocker.idx >= 0) {
++            const float r = h_axis_value(c.rocker);
++            if (r < -0.5f) add |= c.rock_neg;
++            if (r > 0.5f) add |= c.rock_pos;
++        }
++        if (c.thr.idx >= 0) {
++            HAxis a = c.thr;
++            a.dz = 0.0f;
++            thr_lever = (h_axis_value(a) + 1.0f) * 0.5f;
++        }
++    }
++    if (g_test_thr >= 0) thr_lever = g_test_thr / 100.0f;
++    // twist -> rudder, never L1 and R1 together except the airbrake button
++    float tw = g_hjoy ? h_axis_value(c.twist) : 0.0f;
++    std::uint16_t rud = 0;
++    if (c.twist.idx >= 0 && std::fabs(tw) >= c.twist_thr) rud = tw > 0 ? kR1 : kL1;
++    if (!((pad_pressed | add) & (kL1 | kR1))) add |= rud;
++    pressed |= add;
++    // sticks: the larger deflection wins
++    if (std::abs(static_cast<int>(h_stick_byte(sxv)) - 128) > std::abs(static_cast<int>(lx) - 128)) lx = h_stick_byte(sxv);
++    if (std::abs(static_cast<int>(h_stick_byte(syv)) - 128) > std::abs(static_cast<int>(ly) - 128)) ly = h_stick_byte(syv);
++    if (std::abs(static_cast<int>(hat_rx) - 128) > std::abs(static_cast<int>(rx) - 128)) rx = hat_rx;
++    if (std::abs(static_cast<int>(hat_ry) - 128) > std::abs(static_cast<int>(ry) - 128)) ry = hat_ry;
++    // throttle: closed loop on the game's throttle float 0x3765C0, decided once per game frame, flight only, the real pad's Square / Cross wins
++    static std::uint64_t last_frame = ~0ull;
++    static std::uint16_t loop_press = 0, hist[8] = {};
++    static float target = -1, game = -1, last_lever = -1;
++    static Uint32 moved_at = 0;
++    static int flight = -1;
++    const std::uint64_t fr = ps2::frames_run();
++    if (fr != last_frame) {
++        last_frame = fr;
++        std::uint32_t w = ps2::read_guest_u32(0x3765C0);
++        std::memcpy(&game, &w, 4);
++        flight = ps2::skyo_flight_state();
++        if (thr_lever >= 0) {
++            if (last_lever < 0 || std::fabs(thr_lever - last_lever) > 0.01f) moved_at = now;
++            last_lever = thr_lever;
++            target = thr_lever * 100.0f;
++            if (target > 98.0f) target = 100.0f;
++            if (target < 2.0f) target = 0.0f;
++        } else target = -1;
++        std::uint16_t want = 0;
++        const bool sane = std::isfinite(game) && game >= 0.0f && game <= 100.5f;
++        const bool allowed = flight == 1 || (flight < 0 && (g_test_thr >= 0 || now - moved_at < 5000));   // unknown state: only while the lever was moved lately
++        if (target >= 0 && sane && allowed) {
++            float pred = game;   // presses already sent but not yet in the game's value
++            for (int i = 0; i < c.lag && i < 8; ++i) pred += (hist[i] & kSquare) ? 0.5f : (hist[i] & kCross) ? -1.0f : 0.0f;
++            pred = std::max(0.0f, std::min(100.0f, pred));
++            if (target > pred + 0.75f) want = kSquare;
++            else if (target < pred - 1.0f) want = kCross;
++        }
++        for (int i = 7; i > 0; --i) hist[i] = hist[i - 1];
++        hist[0] = want;   // (the real pad's override is applied below; the history then holds what we wanted, which is close enough for the prediction)
++        loop_press = want;
++    }
++    if (!(pad_pressed & (kSquare | kCross)) && !(add & (kSquare | kCross))) pressed |= loop_press;
++    if (g_hotas_log && now - g_hotas_logged >= 250) {
++        g_hotas_logged = now;
++        std::string ax;
++        if (g_hjoy) for (int i = 0; i < SDL_JoystickNumAxes(g_hjoy); ++i) ax += " a" + std::to_string(i) + "=" + std::to_string(SDL_JoystickGetAxis(g_hjoy, i));
++        std::string bs;
++        for (int i = 0; i < 32; ++i) if (raw_buttons & (1u << i)) bs += " " + std::to_string(i + 1);
++        static const char *const kNames[16] = {"select", "l3", "r3", "start", "up", "right", "down", "left", "l2", "r2", "l1", "r1", "triangle", "circle", "cross", "square"};
++        std::string pn;
++        for (int i = 0; i < 16; ++i) if (pressed & (1u << i)) pn += std::string(" ") + kNames[i];
++        std::fprintf(g_hotas_log, "t=%u frame=%llu%s | buttons(Windows nr):%s | hat=%d | throttle target=%.1f game=%.2f flight=%d (buttons use %s map) loop=%s | sent:%s lx=%u ly=%u rx=%u ry=%u (hat %s)\n", now,
++                     static_cast<unsigned long long>(fr), ax.c_str(), bs.empty() ? " none" : bs.c_str(), hat, target, game, flight, in_flight ? "flight" : "menu",
++                     loop_press & kSquare ? "Square" : loop_press & kCross ? "Cross" : "-", pn.empty() ? " none" : pn.c_str(), lx, ly, rx, ry, (in_flight ? c.hat_rs_flight : c.hat_rs_menu) ? "->right stick" : "->d-pad");
++        std::fflush(g_hotas_log);
++    }
++}
++
+ void poll_port(int port) {
+     static bool plugged[2] = {};
+     SDL_GameController *pad = g_pads[port];
+@@ -810,6 +1177,7 @@ void poll_port(int port) {
+         stick(pad, SDL_CONTROLLER_AXIS_LEFTX, SDL_CONTROLLER_AXIS_LEFTY, lx, ly);
+         stick(pad, SDL_CONTROLLER_AXIS_RIGHTX, SDL_CONTROLLER_AXIS_RIGHTY, rx, ry);
+     }
++    if (port == 0) hotas_apply(pressed, lx, ly, rx, ry);   // SKYO_HOTAS
+     if (g_menu.is_open()) g_block_input[port] = true;
+     if (g_block_input[port]) {
+         if (!pressed) g_block_input[port] = false;  // all let go: from the next pass on the game gets this port again
+@@ -1175,6 +1543,14 @@ bool menu_event(const SDL_Event &e) {
+             const int b = e.cbutton.button;
+             const bool both = pad && ((b == SDL_CONTROLLER_BUTTON_START && SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_BACK)) ||
+                                       (b == SDL_CONTROLLER_BUTTON_BACK && SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_START)));
++            if (b == SDL_CONTROLLER_BUTTON_GUIDE && skyo_vr_on()) {
++                char guid[40] = "?";
++                if (pad) SDL_JoystickGetGUIDString(SDL_JoystickGetGUID(SDL_GameControllerGetJoystick(pad)), guid, sizeof guid);
++                std::fprintf(stderr, "[skyo-vr] Guide button ignored (frame %llu) from \"%s\" (%s, GUID %s, instance %d)\n",
++                             static_cast<unsigned long long>(ps2::frames_run()), pad ? or_unknown(SDL_GameControllerName(pad)) : "?",
++                             pad ? pad_kind(pad) : "?", guid, static_cast<int>(e.cbutton.which));
++                return false;
++            }
+             if (b == SDL_CONTROLLER_BUTTON_GUIDE || both) {
+                 open_menu(b == SDL_CONTROLLER_BUTTON_GUIDE ? "the controller's Guide button" : "Select + Start on the controller");
+                 return true;
+@@ -1366,6 +1742,8 @@ void poll() {
+         }
+         if (e.type == SDL_CONTROLLERDEVICEADDED) open_pad(e.cdevice.which);
+         if (e.type == SDL_CONTROLLERDEVICEREMOVED) close_pad(e.cdevice.which);
++        if (e.type == SDL_JOYDEVICEADDED) hotas_open(e.jdevice.which);   // SKYO_HOTAS
++        if (e.type == SDL_JOYDEVICEREMOVED) hotas_close(e.jdevice.which);
+         if (e.type == SDL_JOYDEVICEADDED && !SDL_IsGameController(e.jdevice.which))
+             std::fprintf(stderr, "[pad] %s is not used: SDL knows no button layout for it (docs/sound-pad.md: gamecontrollerdb.txt)\n",
+                          or_unknown(SDL_JoystickNameForIndex(e.jdevice.which)));
+@@ -1451,7 +1829,7 @@ void wait_until(std::uint64_t target) {
+ }
+ 
+ void pace() {
+-    if (no_limit()) return;
++    if (no_limit() || ps2::skyo_skip_fast()) return;   // SKYO_SKIP_INTRO=2: no wait during the logos
+     static bool stuck = false;  // the device took no sound for a second; the clock paces the game until it takes some again
+     if (g_audio && !audio_paced() && !stuck) {
+         g_pipe->frame(audio_seconds());
+@@ -1868,6 +2246,7 @@ bool open_window(bool fullscreen) {
+     g_beep_on = no_beep.empty() || no_beep == "0";
+     g_pad_log = !pad_log.empty() && pad_log != "0";
+     if (!script.empty()) SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
++    hotas_init();   // SKYO_HOTAS (also sets the background-events hint)
+     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMECONTROLLER) != 0) {
+         std::fprintf(stderr, "SDL: %s\n", SDL_GetError());
+         return false;
+@@ -1914,17 +2293,23 @@ bool open_window(bool fullscreen) {
+ #endif
+     g_game_title = ps2::os::env("PS2_WINDOW_TITLE");
+     const std::string initial_title = g_game_title.empty() ? g_speed_title : g_game_title + "   |   " + g_speed_title;
++    // PS2_WINDOW_HIDDEN=1: the window is created hidden and is never shown or raised (helper test runs must not take the owner's focus)
++    const bool hidden = ps2::os::env("PS2_WINDOW_HIDDEN") == "1";
++    if (hidden) flags |= SDL_WINDOW_HIDDEN;
+     g_window = SDL_CreateWindow(initial_title.c_str(), SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, ps2::g_options.widescreen ? 1280 : 960, 720, flags);
+     if (!g_window) {
+         std::fprintf(stderr, "SDL: %s\n", SDL_GetError());
+         return false;
+     }
++    if (hidden) std::fprintf(stderr, "[ps2] PS2_WINDOW_HIDDEN=1: window created hidden, never shown or focused\n");
++    if (!hidden) {
+     SDL_ShowWindow(g_window);
+     SDL_RaiseWindow(g_window);
++    }
+ #ifdef _WIN32
+     SDL_SysWMinfo wm_info;
+     SDL_VERSION(&wm_info.version);
+-    if (SDL_GetWindowWMInfo(g_window, &wm_info) && wm_info.subsystem == SDL_SYSWM_WINDOWS) {
++    if (!hidden && SDL_GetWindowWMInfo(g_window, &wm_info) && wm_info.subsystem == SDL_SYSWM_WINDOWS) {
+         ShowWindow(static_cast<HWND>(wm_info.info.win.window), SW_SHOWNORMAL);
+         SetForegroundWindow(static_cast<HWND>(wm_info.info.win.window));
+     }
+@@ -1943,8 +2328,12 @@ bool open_window(bool fullscreen) {
+     static ps2sound::SoundPipe pipe(config);
+     g_pipe = &pipe;
+     want.callback = audio_callback;
+-    g_audio = SDL_OpenAudioDevice(nullptr, 0, &want, &have, 0);
+-    if (g_audio) {
++    // PS2_MUTE=1: the host audio device is not opened; the emulated SPU2/IOP run as before (the same path as "no sound device")
++    const bool mute = ps2::os::env("PS2_MUTE") == "1";
++    if (mute) std::fprintf(stderr, "[ps2] PS2_MUTE=1: audio output not opened\n");
++    g_audio = mute ? 0 : SDL_OpenAudioDevice(nullptr, 0, &want, &have, 0);
++    if (mute) {
++    } else if (g_audio) {
+         // SDL converts the 48000 Hz stereo queue to whatever the device itself runs at
+         SDL_AudioSpec device{};
+         char *name = nullptr;
+@@ -1971,6 +2360,7 @@ bool open_window(bool fullscreen) {
+     }
+     for (int i = 0; i < SDL_NumJoysticks(); ++i)
+         if (SDL_IsGameController(i)) open_pad(i);
++    hotas_scan();   // SKYO_HOTAS
+     SDL_ShowCursor(SDL_DISABLE);  // no pointer over the game (the title bar and the window's edge still show it)
+     g_notice_text = kStartNotice;
+     std::fprintf(stderr, "[menu] the quick menu: F1%s on the keyboard, hold Select then press Start (or Guide) on a controller\n",
+diff --git a/runtime/include/ps2/system.hpp b/runtime/include/ps2/system.hpp
+index 1a178c6..4af9e11 100644
+--- a/runtime/include/ps2/system.hpp
++++ b/runtime/include/ps2/system.hpp
+@@ -180,6 +180,9 @@ bool load_patches(const std::string &path);
+ double gpu_busy_ms();
+ void browser_yield();
+ std::uint64_t frames_run();
++// SKYO_HOTAS: read-only peek at guest RAM (aligned 32-bit word; a benign race with the emulation thread) and the VR bridge's flight state (1 flight, 0 not, -1 unknown)
++std::uint32_t read_guest_u32(std::uint32_t addr);
++int skyo_flight_state();
+ std::uint64_t primitives_drawn();
+ // pad 0 is the first controller port, pad 1 the second, which starts unplugged
+ void set_pad_buttons(std::uint16_t pressed, int pad = 0);
+@@ -189,6 +192,8 @@ void set_pad_connected(int pad, bool connected);
+ std::uint16_t pad_rumble(int pad = 0);
+ // The pad state set above goes on to the controller ports at a frame boundary; a test with no frames calls this to take it over now.
+ void latch_pads_now();
++// SKYO_SKIP_INTRO=2 (docs\INTRO_SKIP.md): true while the window run's frame limiter should stay off (system.cpp); false when the switch is unset.
++bool skyo_skip_fast();
+ void set_audio_sink(std::function<void(const std::int16_t *samples, std::size_t frames)> sink);
+ // Writes the memory card file if the game changed the card since the last write; call it wherever the game can end. hurry: do not wait
+ // long for the card (Ctrl+C, a crash).
+diff --git a/runtime/src/gs/gpu/gpu.cpp b/runtime/src/gs/gpu/gpu.cpp
+index 0b07714..e112b59 100644
+--- a/runtime/src/gs/gpu/gpu.cpp
++++ b/runtime/src/gs/gpu/gpu.cpp
+@@ -3696,6 +3696,7 @@ void ensure_capacity() {
+ 
+ // The picture onto the window's texture: the blit (blit.wgsl) and the overlay panel, one render pass. With `pipeline` (PS2_BLIT_CHECK)
+ // that present pass instead of g_blit, and no overlay.
++bool g_present_black = false;  // SKYO_VR / SKYO_MENU_EARLY: no picture yet, so the pass is a black surface (and the overlay)
+ void encode_present(WGPUCommandEncoder enc, WGPUTextureView view, const WGPUPassTimestampWrites *timestamps, WGPURenderPipeline pipeline = nullptr) {
+     WGPURenderPassColorAttachment color = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+     color.view = view;
+@@ -3710,10 +3711,12 @@ void encode_present(WGPUCommandEncoder enc, WGPUTextureView view, const WGPUPass
+     const float w = static_cast<float>(g_surface_width), h = static_cast<float>(g_surface_height);
+     const float aspect = g_options.widescreen ? 16.0f / 9.0f : 4.0f / 3.0f;
+     const float vw = std::min(w, h * aspect), vh = vw / aspect;
+-    wgpuRenderPassEncoderSetViewport(rp, (w - vw) * 0.5f, (h - vh) * 0.5f, vw, vh, 0.0f, 1.0f);
+-    wgpuRenderPassEncoderSetPipeline(rp, pipeline ? pipeline : g_blit);
+-    wgpuRenderPassEncoderSetBindGroup(rp, 0, g_blit_group, 0, nullptr);
+-    wgpuRenderPassEncoderDraw(rp, 3, 1, 0, 0);
++    if (!g_present_black) {
++        wgpuRenderPassEncoderSetViewport(rp, (w - vw) * 0.5f, (h - vh) * 0.5f, vw, vh, 0.0f, 1.0f);
++        wgpuRenderPassEncoderSetPipeline(rp, pipeline ? pipeline : g_blit);
++        wgpuRenderPassEncoderSetBindGroup(rp, 0, g_blit_group, 0, nullptr);
++        wgpuRenderPassEncoderDraw(rp, 3, 1, 0, 0);
++    }
+     if (!pipeline && g_overlay.on && g_overlay.group && g_surface_width && g_surface_height) {
+         // the panel's own rectangle, cut to the window (a window made smaller than the panel shows its top left part)
+         const std::uint32_t ox = std::min(g_overlay.x, g_surface_width - 1), oy = std::min(g_overlay.y, g_surface_height - 1);
+@@ -6478,7 +6481,7 @@ void push_display(const DisplaySource &src, std::uint32_t scratch_at, std::uint3
+ 
+ std::uint32_t display_params(const DisplaySource &src, std::uint32_t scratch_at) {
+     const DisplayOverlay &o = src.overlay;
+-    return push_params({src.fbp, src.fbw, src.psm, src.dbx, src.dby, src.width, src.height, src.halved ? 1u : 0u, scratch_at,
++    return push_params({src.fbp, src.fbw, src.psm, src.dbx, src.dby, src.width, src.height, src.halved ? 1u | (src.field_shift << 8) : 0u, scratch_at,
+                         o.active ? 1u : 0u, o.fbp, o.fbw, o.psm, o.dbx, o.dby, static_cast<std::uint32_t>(o.x), static_cast<std::uint32_t>(o.y), o.width, o.height});
+ }
+ 
+@@ -6588,7 +6591,7 @@ std::uint64_t picture_work() {  // everything given to the chip that is not the
+ 
+ void picture_key(const DisplaySource &src, std::uint32_t (&key)[29]) {
+     const DisplayOverlay &o = src.overlay;
+-    const std::uint32_t words[29] = {src.fbp, src.fbw, src.psm, src.dbx, src.dby, src.width, src.height, src.halved ? 1u : 0u, o.active ? 1u : 0u, o.fbp, o.fbw, o.psm, o.dbx, o.dby,
++    const std::uint32_t words[29] = {src.fbp, src.fbw, src.psm, src.dbx, src.dby, src.width, src.height, src.halved ? 1u | (src.field_shift << 8) : 0u, o.active ? 1u : 0u, o.fbp, o.fbw, o.psm, o.dbx, o.dby,
+                                      static_cast<std::uint32_t>(o.x), static_cast<std::uint32_t>(o.y), o.width, o.height, g_surface_width, g_surface_height,
+                                      g_options.widescreen ? 1u : 0u, ps2::video_options(), g_scale, g_overlay.on ? 1u : 0u, g_overlay.x, g_overlay.y, g_overlay.width, g_overlay.height, g_picture_epoch};
+     std::memcpy(key, words, sizeof words);
+@@ -6841,7 +6844,15 @@ bool present_again() {
+     if (!g_surface) return false;
+     post::drain();
+     apply_pending_scale();
+-    if (!g_have_previous) return false;
++    // SKYO_VR=1 or SKYO_MENU_EARLY=1: nothing presented yet (the game is at frame 0 and the quick menu is open): a black surface with the overlay,
++    // so the menu can be seen. Otherwise (and in every other run) nothing is shown, as before.
++    static const bool menu_early = [] {
++        const char *a = std::getenv("SKYO_MENU_EARLY"), *b = std::getenv("SKYO_VR");
++        const auto on = [](const char *v) { return v && *v && !(v[0] == '0' && v[1] == 0); };
++        return on(a) || on(b);
++    }();
++    const bool black = !g_have_previous;
++    if (black && (!menu_early || !g_overlay.on)) return false;
+     // the same picture as the last present (its fields are still in the scratch buffer: the game draws nothing while it waits), with the
+     // window's size and the picture look of now
+     const float sw = static_cast<float>(g_surface_width), sh = static_cast<float>(g_surface_height);
+@@ -6857,12 +6868,18 @@ bool present_again() {
+         return false;
+     }
+     WGPUTextureView target = wgpuTextureCreateView(st.texture, nullptr);
++    g_present_black = black;
+     submit(target);
++    g_present_black = false;
+ #ifndef __EMSCRIPTEN__
+     wgpuSurfacePresent(g_surface);
+ #endif
+     wgpuTextureViewRelease(target);
+     wgpuTextureRelease(st.texture);
++    if (black) {
++        static bool logged = false;
++        if (!logged) { logged = true; std::fprintf(stderr, "[skyo-vr] menu shown on a black surface (nothing was presented yet)\n"); }
++    }
+     return true;
+ }
+ 
+diff --git a/runtime/src/gs/gpu/gpu.hpp b/runtime/src/gs/gpu/gpu.hpp
+index 336b5b7..87ec1ee 100644
+--- a/runtime/src/gs/gpu/gpu.hpp
++++ b/runtime/src/gs/gpu/gpu.hpp
+@@ -13,6 +13,7 @@ struct DisplaySource {
+     std::uint32_t fbp, fbw, psm, dbx, dby, width, height;
+     bool halved;
+     DisplayOverlay overlay;
++    std::uint32_t field_shift = 0;  // SKYO_FIELD_FIX: inner rows to move a halved field down (gs.cpp field_shift)
+ };
+ 
+ struct SurfaceTarget {
+diff --git a/runtime/src/gs/gpu/gs.wgsl b/runtime/src/gs/gpu/gs.wgsl
+index a1366d8..9fb5022 100644
+--- a/runtime/src/gs/gpu/gs.wgsl
++++ b/runtime/src/gs/gpu/gs.wgsl
+@@ -542,8 +542,11 @@ fn display(@builtin(global_invocation_id) gid: vec3<u32>) {
+     }
+     let psm = prm(2u);
+     var sy = gid.y;
++    // SKYO_FIELD_FIX: bits 8+ of prm 7 = inner rows to move this field down (its half-line XYOFFSET, gs.cpp field_shift)
++    let fshift = prm(7u) >> 8u;
+     if (prm(7u) != 0u) {
+         sy = gid.y / 2u;
++        sy = select(0u, sy - fshift, sy >= fshift);
+     }
+     var c = read_sample(psm, prm(0u), prm(1u), prm(3u) + gid.x / SCALE, prm(4u) + sy / SCALE, (sy % SCALE) * SCALE + gid.x % SCALE);
+     if (psm == PSMCT16 || psm == PSMCT16S) {
+@@ -558,6 +561,7 @@ fn display(@builtin(global_invocation_id) gid: vec3<u32>) {
+             var oy = u32(ly);
+             if (prm(7u) != 0u) {
+                 oy = oy / 2u;
++                oy = select(0u, oy - fshift, oy >= fshift);
+             }
+             let opsm = prm(12u);
+             var o = read_sample(opsm, prm(10u), prm(11u), prm(13u) + u32(lx) / SCALE, prm(14u) + oy / SCALE, (oy % SCALE) * SCALE + u32(lx) % SCALE);
+diff --git a/runtime/src/gs/gs.cpp b/runtime/src/gs/gs.cpp
+index 4bcfb9b..5893e24 100644
+--- a/runtime/src/gs/gs.cpp
++++ b/runtime/src/gs/gs.cpp
+@@ -26,6 +26,13 @@
+ #include <cstdlib>
+ #include <cstring>
+ #include <vector>
++#include <unordered_map>  // SKYO_TAP
++#include <unordered_set>  // SKYO_TAP
++#include <memory>  // SKYO_TAP shadow
++#include <atomic>  // SKYO_VR
++#ifdef SKYO_VR_BUILD
++#include "vr_bridge.h"  // SKYO_VR: our OpenXR renderer (Sky Odyssey repository, src\vr); only in builds made with SKYO_VR_DIR
++#endif
+ 
+ namespace ps2::vu { extern std::uint32_t g_trace_vu1_pc; void trace_dump(const char *path); }
+ 
+@@ -127,6 +134,20 @@ DisplayOverlay display_overlay(std::uint64_t pmode, std::uint64_t smode2, std::u
+ std::uint64_t g_writes[128];
+ std::vector<std::uint32_t> g_gpu_frame;
+ bool g_odd_field = false;
++// SKYO_FIELD_FIX=1 (Sky Odyssey patch, off by default): in field mode (SMODE2 INT=1 FFMD=1) the game draws one of its two buffers with
++// XYOFFSET Y = n + 0.5 (0x7908) and the other with n + 0.0 (0x7900), so a TV shows them half a field line apart. At PS2_SCALE >= 2 that
++// half line is whole inner rows, and the display pass (which shows every field at the same height) makes the picture bounce. Here: the
++// fraction of XYOFFSET Y (1/16 pixel) of the last shape drawn into each FRAME base (FBP), read by present()/display() for the shown buffer.
++const bool g_field_fix = [] { const char *v = std::getenv("SKYO_FIELD_FIX"); return v && *v && *v != '0'; }();
++std::uint8_t g_ofy_frac[512];
++// Inner rows (of SCALE per PS2 line) to move the shown field down: the half line the game drew it up; 0 when the switch is off.
++std::uint32_t field_shift(std::uint32_t fbp, bool halved, std::uint32_t scale) {
++    if (!g_field_fix || !halved) return 0;
++    const std::uint32_t shift = g_ofy_frac[fbp & 0x1FFu] * scale / 16u;  // rounded down: 0 at 1x (half a line cannot be moved there; the fields differ, a weave would be needed)
++    static unsigned logged = 0;  // proof the switch works: the first 8 shown buffers
++    if (logged < 8) ++logged, std::fprintf(stderr, "[skyo-field] SKYO_FIELD_FIX on: shown FBP 0x%X, XYOFFSET Y fraction %u/16, scale %u -> moved down %u inner rows\n", fbp & 0x1FFu, g_ofy_frac[fbp & 0x1FFu], scale, shift);
++    return shift;
++}
+ 
+ struct Transfer {
+     bool active = false;
+@@ -366,6 +387,378 @@ void exact_download() {
+ #endif
+ }
+ 
++// SKYO_VR=1 (only in builds made with SKYO_VR_DIR, see CMakeLists.txt): implies the tap in memory mode with the texture cache and the feedback
++// counter, so the one switch turns the VR feed on. Variables that are set explicitly win. Without SKYO_VR_BUILD this is plain getenv.
++static const char *skyo_getenv(const char *name) {
++    if (const char *v = std::getenv(name)) return v;
++#ifdef SKYO_VR_BUILD
++    if (skyo_vr_enabled() && !std::strncmp(name, "SKYO_TAP", 8)) {
++        if (!std::strcmp(name, "SKYO_TAP")) return "mem";
++        if (!std::strcmp(name, "SKYO_TAP_NODUMP") || !std::strcmp(name, "SKYO_TAP_SHADOW") || !std::strcmp(name, "SKYO_TAP_FEEDBACK")) return "1";
++    }
++#endif
++    return nullptr;
++}
++
++// SKYO_TAP texture cache (SKYO_TAP_SHADOW=1 with SKYO_TAP set; off by default; only acts when the CPU rasteriser is off, i.e. default GPU mode).
++// Host->local uploads are hashed (own 64-bit hash) and recorded per 256-byte GS block: a block fully covered by an upload gets the id
++// hash(payload, place of the block in the upload) and a lazy "writer" (the payload is copied into the CPU memory only when a texture that
++// uses the block must be decoded). Blocks only partly covered (edges, CT24/T8H/T4HL/T4HH) are written at once and their id chained.
++// CLUT loads fill a CLUT copy of our own from that memory. The texture cache key = TEX0 + TEXA + CLUT content + ids of the texture's blocks,
++// so the same content in the same place gives the same key in every field (no generation counter).
++namespace skyo_shadow {
++const bool g_on = [] { const char *t = skyo_getenv("SKYO_TAP"); return t && *t && skyo_getenv("SKYO_TAP_SHADOW") != nullptr; }();
++bool active() { return g_on && !cpu_raster(); }
++constexpr std::uint32_t kBlocks = kMemorySize / 256;
++using Clock = std::chrono::steady_clock;
++struct Record { std::shared_ptr<const std::vector<std::uint8_t>> data; std::uint32_t bp, bw, psm, sx, sy, w, h; };
++std::uint64_t g_id[kBlocks];
++std::shared_ptr<const Record> g_writer[kBlocks];
++std::uint32_t g_origin[kBlocks];   // the block's top-left pixel (x | y << 16) in GS coordinates, for its writer
++std::uint64_t g_epoch = 1, g_fresh = 0;
++std::unordered_map<std::uint64_t, std::shared_ptr<const std::vector<std::uint8_t>>> g_payloads;
++std::size_t g_payload_bytes = 0;
++std::vector<std::uint8_t> g_buf;
++bool g_open = false;
++std::uint64_t g_bb = 0, g_pos = 0, g_reg = 0;
++std::size_t g_expect = 0;
++std::uint32_t g_clut[512];
++std::uint64_t g_clut_id = 0;
++double g_ms = 0;   // time spent here since the tap last took it (render thread)
++struct Counts { std::uint64_t uploads, bytes, new_payloads, full_blocks, part_blocks, materialized, cluts, local_copies, wrapped; } g_n{};
++
++constexpr std::uint64_t P1 = 0x9E3779B185EBCA87ull, P2 = 0xC2B2AE3D27D4EB4Full, P3 = 0x165667B19E3779F9ull;
++inline std::uint64_t rotl(std::uint64_t v, int r) { return (v << r) | (v >> (64 - r)); }
++inline std::uint64_t fmix(std::uint64_t h) { h ^= h >> 33; h *= 0xFF51AFD7ED558CCDull; h ^= h >> 33; h *= 0xC4CEB9FE1A85EC53ull; h ^= h >> 33; return h; }
++inline std::uint64_t mix(std::uint64_t h, std::uint64_t v) { return rotl(h ^ (v * P2), 29) * P1 + P3; }
++std::uint64_t hash64(const std::uint8_t *p, std::size_t n) {   // 4-lane multiply-rotate hash (xxh-like, written for this tap)
++    std::uint64_t a = P1 + P2, b = P2, c = 0, d = 0 - P1;
++    std::size_t i = 0;
++    for (; i + 32 <= n; i += 32) {
++        std::uint64_t w[4];
++        std::memcpy(w, p + i, 32);
++        a = rotl(a + w[0] * P2, 31) * P1; b = rotl(b + w[1] * P2, 31) * P1;
++        c = rotl(c + w[2] * P2, 31) * P1; d = rotl(d + w[3] * P2, 31) * P1;
++    }
++    std::uint64_t h = rotl(a, 1) + rotl(b, 7) + rotl(c, 12) + rotl(d, 18) + n;
++    for (; i + 8 <= n; i += 8) { std::uint64_t w; std::memcpy(&w, p + i, 8); h = mix(h, w); }
++    for (; i < n; ++i) h = mix(h, p[i]);
++    return fmix(h);
++}
++
++std::uint32_t byte_addr(std::uint32_t psm, std::uint32_t bp, std::uint32_t bw, std::uint32_t x, std::uint32_t y) {
++    x &= 0x7FFu, y &= 0x7FFu;
++    switch (psm) {
++    case PSMZ32: case PSMZ24: return wrap(page_address(bp, bw, x, y, 64, 32) + g_offz32[y & 31][x & 63]);
++    case PSMCT16: return wrap(page_address(bp, bw, x, y, 64, 64) + g_off16[y & 63][x & 63]);
++    case PSMCT16S: return wrap(page_address(bp, bw, x, y, 64, 64) + g_off16s[y & 63][x & 63]);
++    case PSMZ16: return wrap(page_address(bp, bw, x, y, 64, 64) + g_offz16[y & 63][x & 63]);
++    case PSMZ16S: return wrap(page_address(bp, bw, x, y, 64, 64) + g_offz16s[y & 63][x & 63]);
++    case PSMT8: return wrap(page_address(bp, bw, x, y, 128, 64) + g_off8[y & 63][x & 127]);
++    case PSMT4: return wrap(page_address(bp, bw, x, y, 128, 128) + g_off4[y & 127][x & 127] / 2);
++    default: return wrap(page_address(bp, bw, x, y, 64, 32) + g_off32[y & 31][x & 63]);
++    }
++}
++void block_dims(std::uint32_t psm, std::uint32_t &bw, std::uint32_t &bh) {
++    const std::uint32_t bits = bits_per_pixel(psm);
++    if (psm == PSMT4) bw = 32, bh = 16;
++    else if (psm == PSMT8) bw = 16, bh = 16;
++    else if (bits == 16) bw = 16, bh = 8;
++    else bw = 8, bh = 8;   // 32/24-bit and the T8H/T4HL/T4HH formats (32-bit layout)
++}
++bool full_word(std::uint32_t psm) {   // an upload in this format replaces every byte of the blocks it covers
++    return psm == PSMCT32 || psm == PSMZ32 || psm == PSMCT16 || psm == PSMCT16S || psm == PSMZ16 || psm == PSMZ16S || psm == PSMT8 || psm == PSMT4;
++}
++std::uint32_t pixel(const Record &r, std::uint32_t i) {
++    const std::uint8_t *d = r.data->data();
++    const std::size_t n = r.data->size();
++    switch (bits_per_pixel(r.psm)) {
++    case 32: { std::uint32_t v = 0; if (4ull * i + 4 <= n) std::memcpy(&v, d + 4ull * i, 4); return v; }
++    case 24: return 3ull * i + 3 <= n ? d[3ull * i] | (d[3ull * i + 1] << 8) | (d[3ull * i + 2] << 16) : 0u;
++    case 16: { std::uint16_t v = 0; if (2ull * i + 2 <= n) std::memcpy(&v, d + 2ull * i, 2); return v; }
++    case 8: return i < n ? d[i] : 0u;
++    default: return i / 2 < n ? (d[i / 2] >> ((i & 1u) * 4)) & 15u : 0u;
++    }
++}
++// Perf switches (render thread, I4b 2026-12-14): each is on unless PS2_GS_<NAME>=0. The output is identical with every one on or off.
++bool perf_flag(const char *n) { const char *v = std::getenv(n); return !(v && v[0] == '0' && !v[1]); }
++const bool g_blockcopy = perf_flag("PS2_GS_BLOCKCOPY");   // whole-block copies in apply_block
++const bool g_clutmemo = perf_flag("PS2_GS_CLUT_MEMO");    // CLUT rebuild memo
++const bool g_small = perf_flag("PS2_GS_SMALL");           // small per-prim items (no per-call clock reads in the shadow, wants_data once per field)
++const bool g_shtime = !g_small || std::getenv("SKYO_SHADOW_TIME") != nullptr;   // the shadow's own timing (the shadow ms column of SKYO_TAP_TIMES / stats)
++std::FILE *const g_perflog = [] { const char *v = std::getenv("PS2_GS_PERF_LOG"); return v && *v ? std::fopen(v, "w") : nullptr; }();
++const bool g_blockcheck = [] { const char *v = std::getenv("PS2_GS_BLOCKCHECK"); return v && v[0] == '1'; }();   // debug: compare each fast block with the per-pixel path
++std::uint64_t g_n_fast = 0, g_n_slow = 0, g_n_mismatch = 0, g_n_clut_hit = 0;
++// One table per layout: where pixel (lx, ly) of an aligned block lands inside the block's 256 bytes (T4: the nibble index 0..511). Built from the page
++// tables and checked against every pixel of a page: the same layout in every block of the page, one block per cell, one slot per pixel.
++struct BlockTab { bool ok = false, built = false; std::uint32_t bw = 0, bh = 0, bits = 0; std::uint16_t off[512]; };
++BlockTab g_bt[8];
++BlockTab &block_tab(std::uint32_t psm) {
++    int k;
++    switch (psm) { case PSMCT32: k = 0; break; case PSMZ32: k = 1; break; case PSMCT16: k = 2; break; case PSMCT16S: k = 3; break; case PSMZ16: k = 4; break; case PSMZ16S: k = 5; break; case PSMT8: k = 6; break; default: k = 7; break; }
++    BlockTab &t = g_bt[k];
++    if (t.built) return t;
++    t.built = true;
++    std::uint32_t bw, bh;
++    block_dims(psm, bw, bh);
++    t.bw = bw, t.bh = bh, t.bits = bits_per_pixel(psm);
++    const std::uint32_t pw = psm == PSMT4 ? 128 : psm == PSMT8 ? 128 : (t.bits == 16 ? 64 : 64), ph = psm == PSMT4 ? 128 : (t.bits == 16 || psm == PSMT8) ? 64 : 32;
++    auto offof = [&](std::uint32_t x, std::uint32_t y) -> std::uint32_t {
++        switch (psm) {
++        case PSMCT32: return g_off32[y][x];
++        case PSMZ32: return g_offz32[y][x];
++        case PSMCT16: return g_off16[y][x];
++        case PSMCT16S: return g_off16s[y][x];
++        case PSMZ16: return g_offz16[y][x];
++        case PSMZ16S: return g_offz16s[y][x];
++        case PSMT8: return g_off8[y][x];
++        default: return g_off4[y][x];
++        }
++    };
++    const std::uint32_t unit = psm == PSMT4 ? 512 : 256;   // offsets per block in the table's unit
++    bool ok = bw * bh * t.bits == 2048 && (psm != PSMT4 ? true : true);
++    for (std::uint32_t y = 0; y < bh && ok; ++y)
++        for (std::uint32_t x = 0; x < bw; ++x) t.off[y * bw + x] = static_cast<std::uint16_t>(offof(x, y) % unit);
++    std::vector<std::uint8_t> seen;
++    for (std::uint32_t cy = 0; cy < ph && ok; cy += bh)
++        for (std::uint32_t cx = 0; cx < pw && ok; cx += bw) {
++            const std::uint32_t blockid = offof(cx, cy) / unit;
++            seen.assign(unit, 0);
++            for (std::uint32_t y = 0; y < bh && ok; ++y)
++                for (std::uint32_t x = 0; x < bw; ++x) {
++                    const std::uint32_t o = offof(cx + x, cy + y);
++                    if (o / unit != blockid || o % unit != t.off[y * bw + x] || (t.bits >= 16 && (o % unit) % (t.bits / 8))) { ok = false; break; }
++                    const std::uint32_t slot = psm == PSMT4 ? o % unit : (o % unit);   // distinct start offsets
++                    if (seen[slot]) { ok = false; break; }
++                    seen[slot] = 1;
++                }
++        }
++    t.ok = ok;
++    return t;
++}
++// Write the part of record r that falls in the block whose top-left pixel is (bx, by) into the CPU memory.
++void apply_block_px(const Record &r, std::uint32_t bx, std::uint32_t by) {
++    std::uint32_t bw, bh;
++    block_dims(r.psm, bw, bh);
++    const std::uint32_t x0 = std::max(bx, r.sx), x1 = std::min(bx + bw, r.sx + r.w), y0 = std::max(by, r.sy), y1 = std::min(by + bh, r.sy + r.h);
++    for (std::uint32_t y = y0; y < y1; ++y)
++        for (std::uint32_t x = x0; x < x1; ++x)
++            write_pixel(r.psm, r.bp, r.bw, x & 0x7FFu, y & 0x7FFu, pixel(r, (y - r.sy) * r.w + (x - r.sx)));
++}
++// A block lying completely inside the record: the 256 bytes are built from the record directly (every byte of the block is overwritten).
++bool apply_block_fast(const Record &r, std::uint32_t bx, std::uint32_t by, std::uint8_t *out_copy) {
++    if (!full_word(r.psm)) return false;
++    BlockTab &t = block_tab(r.psm);
++    if (!t.ok) return false;
++    if (bx < r.sx || by < r.sy || bx + t.bw > r.sx + r.w || by + t.bh > r.sy + r.h) return false;
++    const std::uint64_t px = static_cast<std::uint64_t>(r.w) * r.h;
++    if (r.data->size() < (px * t.bits + 7) / 8) return false;
++    const std::uint8_t *d = r.data->data();
++    std::uint8_t *dst = g_memory + (static_cast<std::uint32_t>(byte_addr(r.psm, r.bp, r.bw, bx & 0x7FFu, by & 0x7FFu) >> 8) << 8);
++    std::uint8_t tmp[256];
++    std::uint8_t *w = t.bits == 4 ? tmp : dst;
++    if (t.bits == 4) std::memset(tmp, 0, sizeof tmp);
++    for (std::uint32_t ly = 0; ly < t.bh; ++ly) {
++        const std::uint64_t row = static_cast<std::uint64_t>(by - r.sy + ly) * r.w + (bx - r.sx);
++        const std::uint16_t *o = t.off + ly * t.bw;
++        switch (t.bits) {
++        case 32: for (std::uint32_t lx = 0; lx < t.bw; ++lx) std::memcpy(w + o[lx], d + 4 * (row + lx), 4); break;
++        case 16: for (std::uint32_t lx = 0; lx < t.bw; ++lx) std::memcpy(w + o[lx], d + 2 * (row + lx), 2); break;
++        case 8: for (std::uint32_t lx = 0; lx < t.bw; ++lx) w[o[lx]] = d[row + lx]; break;
++        default:
++            for (std::uint32_t lx = 0; lx < t.bw; ++lx) {
++                const std::uint64_t i = row + lx;
++                const std::uint8_t v = (d[i / 2] >> ((i & 1u) * 4)) & 15u;
++                w[o[lx] >> 1] |= static_cast<std::uint8_t>(v << ((o[lx] & 1u) * 4));
++            }
++        }
++    }
++    if (t.bits == 4) std::memcpy(dst, tmp, 256);
++    if (out_copy) std::memcpy(out_copy, dst, 256);
++    return true;
++}
++void apply_block(const Record &r, std::uint32_t bx, std::uint32_t by) {
++    if (g_blockcopy) {
++        std::uint8_t chk[256];
++        if (apply_block_fast(r, bx, by, g_blockcheck ? chk : nullptr)) {
++            ++g_n_fast;
++            if (g_blockcheck) {
++                apply_block_px(r, bx, by);
++                const std::uint32_t a = byte_addr(r.psm, r.bp, r.bw, bx & 0x7FFu, by & 0x7FFu) >> 8 << 8;
++                if (std::memcmp(chk, g_memory + a, 256) != 0 && ++g_n_mismatch <= 8) std::fprintf(stderr, "[gs-perf] BLOCKCHECK MISMATCH psm %u block at %u,%u\n", r.psm, bx, by);
++            }
++            return;
++        }
++    }
++    ++g_n_slow;
++    apply_block_px(r, bx, by);
++}
++void materialize(std::uint32_t blk) {
++    if (!g_writer[blk]) return;
++    const std::shared_ptr<const Record> r = std::move(g_writer[blk]);
++    g_writer[blk].reset();
++    apply_block(*r, g_origin[blk] & 0xFFFFu, g_origin[blk] >> 16);
++    ++g_n.materialized;
++}
++void materialize_all() { for (std::uint32_t b = 0; b < kBlocks; ++b) materialize(b); }
++
++void finalize() {   // the open upload is complete (or cut short by the next TRXDIR): record it
++    if (!g_open) return;
++    g_open = false;
++    const Clock::time_point t0 = g_shtime ? Clock::now() : Clock::time_point{};
++    const std::uint32_t bp = static_cast<std::uint32_t>(g_bb >> 32) & 0x3FFFu, bw = static_cast<std::uint32_t>(g_bb >> 48) & 0x3Fu, psm = static_cast<std::uint32_t>(g_bb >> 56) & 0x3Fu;
++    const std::uint32_t sx = static_cast<std::uint32_t>(g_pos >> 32) & 0x7FFu, sy = static_cast<std::uint32_t>(g_pos >> 48) & 0x7FFu;
++    const std::uint32_t w = static_cast<std::uint32_t>(g_reg) & 0xFFFu, h = static_cast<std::uint32_t>(g_reg >> 32) & 0xFFFu;
++    const std::uint64_t hash = hash64(g_buf.data(), g_buf.size());
++    ++g_n.uploads, g_n.bytes += g_buf.size();
++    auto it = g_payloads.find(hash);
++    if (it == g_payloads.end() || it->second->size() != g_buf.size()) {
++        if (g_payload_bytes > (256u << 20)) {   // bound: drop payloads no block refers to
++            for (auto i = g_payloads.begin(); i != g_payloads.end();)
++                if (i->second.use_count() == 1) { g_payload_bytes -= i->second->size(); i = g_payloads.erase(i); } else ++i;
++        }
++        g_payload_bytes += g_buf.size();
++        it = g_payloads.insert_or_assign(hash, std::make_shared<const std::vector<std::uint8_t>>(g_buf)).first;
++        ++g_n.new_payloads;
++    }
++    const auto rec = std::make_shared<const Record>(Record{it->second, bp, bw, psm, sx, sy, w, h});
++    const std::uint64_t place = mix(mix(mix(hash, bp | (bw << 14) | (psm << 20)), sx | (sy << 16)), w | (static_cast<std::uint64_t>(h) << 16));
++    std::uint32_t bwp, bhp;
++    block_dims(psm, bwp, bhp);
++    if (w && h) {
++        if (sx + w > 2048 || sy + h > 2048) {   // wraps around the 2048-pixel space: write it all now, fresh ids (not expected in this game)
++            ++g_n.wrapped;
++            for (std::uint32_t by = sy / bhp * bhp; by < sy + h; by += bhp)
++                for (std::uint32_t bx = sx / bwp * bwp; bx < sx + w; bx += bwp) {
++                    const std::uint32_t blk = byte_addr(psm, bp, bw, bx, by) >> 8;
++                    materialize(blk);
++                    apply_block(*rec, bx, by);
++                    g_id[blk] = mix(++g_fresh, 0xF1E5u);
++                }
++        } else {
++            const bool full = full_word(psm);
++            for (std::uint32_t by = sy / bhp * bhp; by < sy + h; by += bhp)
++                for (std::uint32_t bx = sx / bwp * bwp; bx < sx + w; bx += bwp) {
++                    const std::uint32_t blk = byte_addr(psm, bp, bw, bx, by) >> 8;
++                    const std::uint64_t local = mix(place, (bx - std::min(bx, sx)) | (static_cast<std::uint64_t>(by - std::min(by, sy)) << 16) | (static_cast<std::uint64_t>(bx < sx) << 32) | (static_cast<std::uint64_t>(by < sy) << 33));
++                    if (full && bx >= sx && by >= sy && bx + bwp <= sx + w && by + bhp <= sy + h) {
++                        g_writer[blk] = rec;
++                        g_origin[blk] = bx | (by << 16);
++                        g_id[blk] = local;
++                        ++g_n.full_blocks;
++                    } else {
++                        materialize(blk);
++                        apply_block(*rec, bx, by);
++                        g_id[blk] = mix(g_id[blk], local);
++                        ++g_n.part_blocks;
++                    }
++                }
++        }
++    }
++    ++g_epoch;
++    if (g_shtime) g_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
++}
++void trxdir(const State &s, std::uint64_t value) {   // render thread, at a TRXDIR write
++    finalize();
++    if ((value & 3u) == 0) {
++        g_open = true;
++        g_bb = s.bitbltbuf, g_pos = s.trxpos, g_reg = s.trxreg;
++        const std::uint64_t px = (g_reg & 0xFFFu) * ((g_reg >> 32) & 0xFFFu);
++        g_expect = static_cast<std::size_t>((px * bits_per_pixel(static_cast<std::uint32_t>(g_bb >> 56) & 0x3Fu) + 7) / 8);
++        g_buf.clear();
++    }
++}
++void data(const std::uint8_t *d, std::size_t bytes) {
++    if (!g_open) return;
++    const Clock::time_point t0 = g_shtime ? Clock::now() : Clock::time_point{};
++    const std::size_t take = std::min(bytes, g_expect - g_buf.size());
++    g_buf.insert(g_buf.end(), d, d + take);
++    if (g_shtime) g_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
++    if (g_buf.size() >= g_expect) finalize();
++}
++// A local->local copy: make the memory exact, copy, then fresh ids for the destination blocks (not expected in this game; counted).
++void local(const State &s);
++// CLUT memo (PS2_GS_CLUT_MEMO=0 off): the entries of a CLUT load depend only on the load's parameters and the content of the source blocks; the ids of those
++// blocks (g_id) change with every write to them (upload, partial write, local copy), so equal parameters + equal ids = the same 16/256 values. A hit
++// writes the remembered values into g_clut and rehashes only if a slot changed.
++struct ClutKey {
++    std::uint32_t eight, rp, csm, cbp, bw, x0, y, slotbase, n;
++    std::uint64_t ids[40];
++    bool operator==(const ClutKey &o) const {
++        if (eight != o.eight || rp != o.rp || csm != o.csm || cbp != o.cbp || bw != o.bw || x0 != o.x0 || y != o.y || slotbase != o.slotbase || n != o.n) return false;
++        for (std::uint32_t i = 0; i < n; ++i) if (ids[i] != o.ids[i]) return false;
++        return true;
++    }
++};
++struct ClutMemo { bool valid = false; ClutKey key; std::uint32_t vals[256]; };
++ClutMemo g_cm[128];
++void clut(std::uint64_t tex0) {   // after load_clut decided the CLUT is loaded: the same fill as the CPU path, into g_clut
++    finalize();
++    const Clock::time_point t0 = g_shtime ? Clock::now() : Clock::time_point{};
++    ++g_n.cluts;
++    const std::uint32_t psm = static_cast<std::uint32_t>(tex0 >> 20) & 0x3Fu, cpsm = static_cast<std::uint32_t>(tex0 >> 51) & 0xFu;
++    const std::uint32_t csm = static_cast<std::uint32_t>(tex0 >> 55) & 1u, csa = static_cast<std::uint32_t>(tex0 >> 56) & 0x1Fu;
++    const std::uint32_t cbp = static_cast<std::uint32_t>(tex0 >> 37) & 0x3FFFu;
++    const bool eight = psm == PSMT8 || psm == PSMT8H;
++    const std::uint32_t entries = eight ? 256u : 16u, texclut = static_cast<std::uint32_t>(g_state.texclut), rp = cpsm == 0 ? PSMCT32 : cpsm;
++    auto slot_of = [&](std::uint32_t i) -> std::uint32_t { return csm ? (csa * 16 + i) & 511u : eight ? i : ((csa & 15u) * 16u + i) & 255u; };
++    ClutMemo *memo = nullptr;
++    if (g_clutmemo) {
++        ClutKey k{};
++        k.eight = eight, k.rp = rp, k.csm = csm, k.cbp = cbp;
++        std::uint32_t maxx, maxy;
++        if (csm) {
++            k.bw = texclut & 0x3Fu, k.x0 = ((texclut >> 6) & 0x3Fu) * 16, k.y = (texclut >> 12) & 0x3FFu, k.slotbase = csa;
++            maxx = k.x0 + entries - 1, maxy = k.y;
++        } else {
++            k.bw = 1, k.slotbase = eight ? 0 : (csa & 15u);
++            maxx = eight ? 15 : 7, maxy = eight ? 15 : 1;
++        }
++        std::uint32_t bwp, bhp;
++        block_dims(rp, bwp, bhp);
++        const std::uint32_t xs = csm ? k.x0 : 0, ys = csm ? k.y : 0;
++        for (std::uint32_t cy = ys; cy <= maxy; cy += csm ? bhp : bhp)
++            for (std::uint32_t cx = xs; cx <= maxx; cx += bwp)
++                k.ids[k.n++] = g_id[byte_addr(rp, cbp, k.bw, cx, cy) >> 8];
++            // (csm: one row y; the loop above runs once in y because maxy == ys)
++        std::uint64_t h = mix(mix(mix(mix(k.eight | (k.csm << 1) | (k.rp << 2), k.cbp | (static_cast<std::uint64_t>(k.bw) << 16)), k.x0 | (static_cast<std::uint64_t>(k.y) << 16)), k.slotbase), k.n);
++        for (std::uint32_t i = 0; i < k.n; ++i) h = mix(h, k.ids[i]);
++        memo = &g_cm[fmix(h) & 127u];
++        if (memo->valid && memo->key == k) {
++            bool changed = false;
++            for (std::uint32_t i = 0; i < entries; ++i) {
++                std::uint32_t &c = g_clut[slot_of(i)];
++                if (c != memo->vals[i]) c = memo->vals[i], changed = true;
++            }
++            if (changed) g_clut_id = hash64(reinterpret_cast<const std::uint8_t *>(g_clut), sizeof g_clut);
++            ++g_n_clut_hit;
++            if (g_shtime) g_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
++            return;
++        }
++        memo->key = k;
++    }
++    for (std::uint32_t i = 0; i < entries; ++i) {
++        std::uint32_t x, y, bw = 1, slot;
++        if (csm) {
++            bw = texclut & 0x3Fu;
++            x = ((texclut >> 6) & 0x3Fu) * 16 + i, y = (texclut >> 12) & 0x3FFu;
++            slot = (csa * 16 + i) & 511u;
++        } else if (eight) {
++            const std::uint32_t j = (i & ~0x18u) | ((i & 0x08u) << 1) | ((i & 0x10u) >> 1);
++            x = j & 15u, y = j >> 4, slot = i;
++        } else {
++            x = i & 7u, y = i >> 3, slot = ((csa & 15u) * 16u + i) & 255u;
++        }
++        materialize(byte_addr(rp, cbp, bw, x, y) >> 8);
++        g_clut[slot] = read_pixel(rp, cbp, bw, x, y);
++        if (memo) memo->vals[i] = g_clut[slot];
++    }
++    if (memo) memo->valid = true;
++    g_clut_id = hash64(reinterpret_cast<const std::uint8_t *>(g_clut), sizeof g_clut);
++    if (g_shtime) g_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
++}
++}  // namespace skyo_shadow
++
+ void transfer_pixel(std::uint32_t value) {
+     const std::uint64_t buf = g_state.bitbltbuf, pos = g_state.trxpos, reg = g_state.trxreg;
+     const std::uint32_t dbp = static_cast<std::uint32_t>(buf >> 32) & 0x3FFFu;
+@@ -390,6 +783,7 @@ void feed_image(const std::uint8_t *data, std::size_t bytes) {
+ #ifdef PS2_GPU
+     if (gpu_on() && (g_state.trxdir & 3u) == 0) gpu::image_data(data, bytes);
+ #endif
++    if (skyo_shadow::g_on && (g_state.trxdir & 3u) == 0 && skyo_shadow::active()) [[unlikely]] skyo_shadow::data(data, bytes);   // SKYO_TAP shadow
+     if (!cpu_raster()) return;
+     if (!g_transfer.active || (g_state.trxdir & 3u) != 0) return;
+     const std::uint32_t psm = static_cast<std::uint32_t>(g_state.bitbltbuf >> 56) & 0x3Fu;
+@@ -433,6 +827,21 @@ void local_copy() {
+     }
+ }
+ 
++void skyo_shadow::local(const State &s) {   // SKYO_TAP shadow
++    finalize();
++    materialize_all();
++    local_copy();
++    ++g_n.local_copies;
++    const std::uint32_t dbp = static_cast<std::uint32_t>(s.bitbltbuf >> 32) & 0x3FFFu, dbw = static_cast<std::uint32_t>(s.bitbltbuf >> 48) & 0x3Fu, dpsm = static_cast<std::uint32_t>(s.bitbltbuf >> 56) & 0x3Fu;
++    const std::uint32_t dx = static_cast<std::uint32_t>(s.trxpos >> 32) & 0x7FFu, dy = static_cast<std::uint32_t>(s.trxpos >> 48) & 0x7FFu;
++    const std::uint32_t w = static_cast<std::uint32_t>(s.trxreg) & 0xFFFu, h = static_cast<std::uint32_t>(s.trxreg >> 32) & 0xFFFu;
++    std::uint32_t bwp, bhp;
++    block_dims(dpsm, bwp, bhp);
++    for (std::uint32_t by = dy / bhp * bhp; by < dy + h; by += bhp)
++        for (std::uint32_t bx = dx / bwp * bwp; bx < dx + w; bx += bwp) g_id[byte_addr(dpsm, dbp, dbw, bx, by) >> 8] = mix(++g_fresh, 0xC0B1u);
++    ++g_epoch;
++}
++
+ void load_clut(std::uint64_t tex0) {
+     const std::uint32_t cld = static_cast<std::uint32_t>(tex0 >> 61) & 7u;
+     static std::uint32_t cbp0 = ~0u, cbp1 = ~0u;
+@@ -461,6 +870,7 @@ void load_clut(std::uint64_t tex0) {
+ #ifdef PS2_GPU
+     if (gpu_on()) gpu::load_clut(tex0, g_state.texclut);
+ #endif
++    if (skyo_shadow::g_on && skyo_shadow::active()) [[unlikely]] skyo_shadow::clut(tex0);   // SKYO_TAP shadow
+     if (!cpu_raster()) return;
+     const bool eight = psm == PSMT8 || psm == PSMT8H;
+     const std::uint32_t entries = eight ? 256u : 16u;
+@@ -851,6 +1261,619 @@ void transfer(const State &s, std::uint64_t dir) {
+ 
+ }
+ 
++// SKYO_TAP (Sky Odyssey VR prototype, off by default): SKYO_TAP=<dir> SKYO_TAP_FRAMES=<a>-<b>. Per primitive drawn in frames a..b
++// (trace::g_frame) one 248-byte record in <dir>/prims_<frame>.bin; textured prims get their whole texture decoded to RGBA at kick time
++// (tex_<hash>.bin, deduplicated by content). At each EE vblank a-1..b+2: camera words from EE RAM (ram_<frame>.bin) and the displayed picture.
++namespace skyo_tap {
++const char *g_dir = skyo_getenv("SKYO_TAP");
++extern const bool g_on = g_dir != nullptr && *g_dir;
++std::uint64_t g_first = 0, g_last = 0, g_vram_gen = 0, g_file_frame = ~0ull;
++std::uint32_t g_seq = 0;
++std::FILE *g_file = nullptr;
++std::unordered_map<std::uint64_t, std::uint64_t> g_cache;   // (texture key) -> content hash
++std::unordered_set<std::uint64_t> g_written;
++
++// SKYO_TAP measure mode (SKYO_TAP_NODUMP=1, off by default; needs SKYO_TAP set too): the same capture (248-byte prim records, whole-texture
++// decode + hash, RAM camera words at vblank) into memory only, no files, every field unless SKYO_TAP_FRAMES says otherwise. Timing:
++// SKYO_TAP_STATS=<n> (default 600 in measure mode) prints a summary of the tap's time per field every n fields; SKYO_TAP_TIMES=<file>
++// writes one line per field (frame, tap ms, texture ms, prims, decodes).
++const bool g_nodump = g_on && skyo_getenv("SKYO_TAP_NODUMP") != nullptr;
++#ifdef SKYO_VR_BUILD
++const bool g_vr = skyo_vr_enabled() != 0;   // SKYO_VR: the memory-mode tap feeds our renderer through vr_bridge.h
++#else
++constexpr bool g_vr = false;
++#endif
++using Clock = std::chrono::steady_clock;
++std::vector<std::uint8_t> g_mem_prims;                                   // this field's prim records (measure mode)
++std::unordered_map<std::uint64_t, std::vector<std::uint32_t>> g_mem_tex; // decoded textures by content hash (measure mode)
++std::size_t g_mem_tex_bytes = 0, g_mem_tex_flushes = 0;
++std::uint32_t g_decodes = 0;
++std::unordered_map<std::uint64_t, std::uint64_t> g_tcache;   // SKYO_TAP shadow: content key -> texture hash, kept across fields
++std::uint64_t m_t = ~0ull, m_texa = 0, m_clut = 0, m_epoch = 0, m_hash = 0, g_memo_hits = 0, g_keys = 0;   // one-entry memo of the last texture
++struct FieldStat { std::uint64_t frame; double tap_ms, tex_ms; std::uint32_t prims, decodes; double shadow_ms = 0; };
++FieldStat g_cur{};
++std::vector<FieldStat> g_stats;
++std::uint32_t g_stats_every = 0;
++std::FILE *g_times = nullptr;
++// SKYO_TAP_FAST / SKYO_TAP_PROF / SKYO_VR_SKIP_GS3D (docs\PERF_TAP.md), read once in range().
++bool g_fast = false;        // SKYO_TAP_FAST (default 1 in skyo_vf via vr_bridge.cpp; unset here = off): no per-prim clocks (1 in 16 sampled), memo in fb::check, bigger reserve
++bool g_prof = false;        // SKYO_TAP_PROF=1: exact per-prim clocks and a split line every SKYO_TAP_STATS fields
++bool g_skip3d = false;      // SKYO_VR_SKIP_GS3D=1 (VR only): world 3D prims are recorded but not drawn by the GS emulation
++bool g_skip_draw = false;   // set by prim() for the prim being kicked, read by kick()
++std::uint64_t g_hash_field = ~0ull;   // SKYO_TAP_HASH=<field>: log the record count + hash of 3 fields from here
++struct Prof { double fb = 0, snap = 0, rec = 0, fld = 0, all = 0; std::uint64_t prims = 0, fields = 0, skipped = 0, p1tris = 0; } g_p;
++std::uint32_t g_main_fbp[2] = {0x200, 0x200};   // SKYO_VR_SKIP_GS3D: the FRAME base most world prims were drawn to, the last two fields
++std::uint32_t g_fbp_cnt[0x200];
++
++double ms(Clock::duration d) { return std::chrono::duration<double, std::milli>(d).count(); }
++
++void field_done() {   // render thread, at the first prim of the next field
++    if (g_hash_field != ~0ull && g_cur.frame >= g_hash_field && g_cur.frame < g_hash_field + 3) {   // SKYO_TAP_HASH: FNV of the whole record block
++        std::uint64_t h = 1469598103934665603ull;
++        for (std::size_t i = 0; i < g_mem_prims.size(); ++i) h = (h ^ g_mem_prims[i]) * 1099511628211ull;
++        std::fprintf(stderr, "[skyo-tap] hash field %llu records %zu fnv %016llx\n", static_cast<unsigned long long>(g_cur.frame), g_mem_prims.size() / 248, static_cast<unsigned long long>(h));
++    }
++    if (g_skip3d) {   // main FRAME base of this field's world prims -> used from the next field on
++        std::uint32_t best = 0x200, bn = 0;
++        for (std::uint32_t i = 0; i < 0x200; ++i) if (g_fbp_cnt[i] > bn) bn = g_fbp_cnt[i], best = i;
++        g_main_fbp[1] = g_main_fbp[0], g_main_fbp[0] = best;
++        std::memset(g_fbp_cnt, 0, sizeof g_fbp_cnt);
++    }
++    if (g_prof || g_skip3d) ++g_p.fields;
++    if (g_prof && g_stats_every && g_p.fields >= g_stats_every) {
++        const double n = static_cast<double>(g_p.fields);
++        std::fprintf(stderr, "[skyo-tap] prof %llu fields, ms/field: fb::check %.3f | snapshot (key+hash+decode) %.3f | record build+append %.3f | field change (shadow, submit copy) %.3f | prim() total %.3f | prims/field %.0f\n",
++                     static_cast<unsigned long long>(g_p.fields), g_p.fb / n, g_p.snap / n, g_p.rec / n, g_p.fld / n, g_p.all / n, g_p.prims / n);
++        g_p.fb = g_p.snap = g_p.rec = g_p.fld = g_p.all = 0, g_p.prims = 0;
++        if (!g_skip3d) g_p.fields = 0;
++    }
++    if (g_skip3d && g_stats_every && g_p.fields >= g_stats_every) {
++        std::fprintf(stderr, "[skyo-tap] skip_gs3d: %llu of %llu path-1 triangles per window not drawn (%.1f%%), main FRAME base now 0x%X\n", static_cast<unsigned long long>(g_p.skipped),
++                     static_cast<unsigned long long>(g_p.p1tris), g_p.p1tris ? 100.0 * g_p.skipped / g_p.p1tris : 0.0, g_main_fbp[0]);
++        g_p.skipped = g_p.p1tris = 0, g_p.fields = 0;
++    }
++    if (!g_stats_every && !g_times) return;
++    if (g_times) std::fprintf(g_times, "%llu %.4f %.4f %u %u %.4f\n", static_cast<unsigned long long>(g_cur.frame), g_cur.tap_ms, g_cur.tex_ms, g_cur.prims, g_cur.decodes, g_cur.shadow_ms);
++    if (!g_stats_every) return;
++    g_stats.push_back(g_cur);
++    if (g_stats.size() < g_stats_every) return;
++    std::vector<double> tap, tex;
++    double tap_sum = 0, tex_sum = 0, prim_sum = 0, dec_sum = 0;
++    std::uint32_t prim_max = 0, dec_max = 0;
++    const FieldStat *worst = &g_stats[0];
++    for (const FieldStat &f : g_stats) {
++        tap.push_back(f.tap_ms);
++        tex.push_back(f.tex_ms);
++        tap_sum += f.tap_ms, tex_sum += f.tex_ms, prim_sum += f.prims, dec_sum += f.decodes;
++        prim_max = std::max(prim_max, f.prims), dec_max = std::max(dec_max, f.decodes);
++        if (f.tap_ms > worst->tap_ms) worst = &f;
++    }
++    std::sort(tap.begin(), tap.end());
++    std::sort(tex.begin(), tex.end());
++    const std::size_t n = g_stats.size(), p95 = std::min(n - 1, n * 95 / 100);
++    std::fprintf(stderr, "[skyo-tap] stats fields %llu-%llu (%zu): tap ms/field mean %.3f p95 %.3f max %.3f (frame %llu) | of it texture mean %.3f p95 %.3f max %.3f"
++                         " | prims mean %.0f max %u | decodes mean %.1f max %u | texture store %.1f MB (%zu flushes)\n",
++                 static_cast<unsigned long long>(g_stats.front().frame), static_cast<unsigned long long>(g_stats.back().frame), n, tap_sum / n, tap[p95], tap.back(),
++                 static_cast<unsigned long long>(worst->frame), tex_sum / n, tex[p95], tex.back(), prim_sum / n, prim_max, dec_sum / n, dec_max,
++                 static_cast<double>(g_mem_tex_bytes) / 1048576.0, g_mem_tex_flushes);
++    if (skyo_shadow::g_on) {   // SKYO_TAP shadow: totals since start
++        double sh = 0; for (const FieldStat &f : g_stats) sh += f.shadow_ms;
++        const auto &c = skyo_shadow::g_n;
++        std::fprintf(stderr, "[skyo-tap] shadow active %d: shadow ms/field mean %.3f | totals uploads %llu (%.1f MB) new payloads %llu (store %.1f MB) full blocks %llu partial %llu"
++                             " materialized %llu clut loads %llu local copies %llu wrapped %llu | keys %llu memo hits %llu cache %zu\n",
++                     skyo_shadow::active() ? 1 : 0, sh / g_stats.size(), (unsigned long long)c.uploads, c.bytes / 1048576.0, (unsigned long long)c.new_payloads,
++                     skyo_shadow::g_payload_bytes / 1048576.0, (unsigned long long)c.full_blocks, (unsigned long long)c.part_blocks, (unsigned long long)c.materialized,
++                     (unsigned long long)c.cluts, (unsigned long long)c.local_copies, (unsigned long long)c.wrapped, (unsigned long long)g_keys, (unsigned long long)g_memo_hits, g_tcache.size());
++        std::fprintf(stderr, "[gs-perf] BLOCKCOPY %s (fast blocks %llu, per-pixel blocks %llu, check %s mismatches %llu) | CLUT_MEMO %s (hits %llu of %llu loads) | SMALL %s (shadow timing %s)\n",
++                     skyo_shadow::g_blockcopy ? "on" : "off", (unsigned long long)skyo_shadow::g_n_fast, (unsigned long long)skyo_shadow::g_n_slow, skyo_shadow::g_blockcheck ? "on" : "off",
++                     (unsigned long long)skyo_shadow::g_n_mismatch, skyo_shadow::g_clutmemo ? "on" : "off", (unsigned long long)skyo_shadow::g_n_clut_hit, (unsigned long long)c.cluts,
++                     skyo_shadow::g_small ? "on" : "off", skyo_shadow::g_shtime ? "on" : "off");
++    }
++    g_stats.clear();
++}
++
++void range() {
++    static bool done = false;
++    if (done) return;
++    done = true;
++    const char *r = std::getenv("SKYO_TAP_FRAMES");
++    if (r) {
++        g_first = std::strtoull(r, nullptr, 10);
++        g_last = std::strchr(r, '-') ? std::strtoull(std::strchr(r, '-') + 1, nullptr, 10) : g_first;
++    } else if (g_nodump) {
++        g_first = 0;
++        g_last = ~0ull - 8;   // every field (room for the vblank check's +2)
++    }
++    if (g_nodump) {
++        const char *n = std::getenv("SKYO_TAP_STATS");
++        g_stats_every = n ? static_cast<std::uint32_t>(std::strtoul(n, nullptr, 10)) : 600u;
++        if (const char *t = std::getenv("SKYO_TAP_TIMES"); t && *t) g_times = os::open(t, "w");
++        auto flag = [](const char *n, bool dflt) { const char *v = skyo_getenv(n); return v && *v ? !(v[0] == '0' && !v[1]) : dflt; };
++        g_fast = flag("SKYO_TAP_FAST", false);
++        g_prof = flag("SKYO_TAP_PROF", false);
++        g_skip3d = g_vr && flag("SKYO_VR_SKIP_GS3D", false);
++        if (const char *h = std::getenv("SKYO_TAP_HASH"); h && *h) g_hash_field = std::strtoull(h, nullptr, 10);
++        g_mem_prims.reserve((g_fast ? 16u : 4u) << 20);
++        std::fprintf(stderr, "[skyo-tap] perf switches: SKYO_TAP_FAST=%d (%s) SKYO_TAP_PROF=%d SKYO_VR_SKIP_GS3D=%d%s SKYO_TAP_HASH=%lld\n", g_fast ? 1 : 0,
++                     g_fast ? "no per-prim clocks, stats sampled 1 in 16 prims, fb::check memo, 16 MB record reserve" : "old behaviour: clocks on every prim", g_prof ? 1 : 0, g_skip3d ? 1 : 0,
++                     g_skip3d ? " (world 3D prims recorded, NOT drawn by the GS emulation; feedback prims kept)" : (std::getenv("SKYO_VR_SKIP_GS3D") && !g_vr ? " (ignored: VR off)" : ""), g_hash_field == ~0ull ? -1ll : (long long)g_hash_field);
++    }
++    std::fprintf(stderr, "[skyo-tap] on, dir %s frames %llu-%llu%s\n", g_dir, static_cast<unsigned long long>(g_first), static_cast<unsigned long long>(g_last),
++                 g_nodump ? " MEASURE MODE (SKYO_TAP_NODUMP: memory only, no files)" : "");
++#ifdef SKYO_VR_BUILD
++    if (g_vr) {   // SKYO_VR: the renderer runs on its own thread, never on this one
++        if (!g_nodump || !skyo_shadow::g_on) std::fprintf(stderr, "[skyo-vr] SKYO_VR needs the memory-mode tap with the texture cache (SKYO_TAP_NODUMP, SKYO_TAP_SHADOW): not set up, VR off\n");
++        else skyo_vr_start();
++    }
++#endif
++}
++
++std::uint64_t fnv(std::uint64_t h, const void *p, std::size_t n) {
++    const auto *b = static_cast<const std::uint8_t *>(p);
++    for (std::size_t i = 0; i < n; ++i) h = (h ^ b[i]) * 1099511628211ull;
++    return h;
++}
++
++std::uint32_t expand16(std::uint32_t c, std::uint64_t texa) {
++    const std::uint32_t r = (c & 0x1Fu) << 3, g = ((c >> 5) & 0x1Fu) << 3, b = ((c >> 10) & 0x1Fu) << 3;
++    const std::uint32_t ta0 = static_cast<std::uint32_t>(texa) & 0xFFu, ta1 = static_cast<std::uint32_t>(texa >> 32) & 0xFFu;
++    const bool aem = (texa >> 15) & 1u;
++    const std::uint32_t a = (c & 0x8000u) ? ta1 : (aem && !(c & 0x7FFFu)) ? 0u : ta0;
++    return r | (g << 8) | (b << 16) | (a << 24);
++}
++
++// Whole texture as RGBA, as raster.cpp fetch() converts it (no wrap: the reader applies CLAMP).
++std::uint64_t snapshot(const State &s, const Context &c) {
++    const std::uint64_t t = c.tex0;
++    const std::uint32_t tbp = t & 0x3FFFu, tbw = (t >> 14) & 0x3Fu, psm = (t >> 20) & 0x3Fu, cpsm = (t >> 51) & 0xFu, csa = (t >> 56) & 0x1Fu;
++    const std::uint32_t w = std::min(1u << ((t >> 26) & 0xFu), 1024u), h = std::min(1u << ((t >> 30) & 0xFu), 1024u);
++    const bool t8 = psm == PSMT8 || psm == PSMT8H, t4 = psm == PSMT4 || psm == PSMT4HL || psm == PSMT4HH;
++    const bool shadow = skyo_shadow::active();
++    const std::uint32_t *clut = shadow ? skyo_shadow::g_clut : s.clut;
++    std::uint64_t key;
++    if (shadow) {   // SKYO_TAP shadow: content key, persistent cache; repeated calls with nothing changed return at once
++        namespace sh = skyo_shadow;
++        sh::finalize();
++        const std::uint64_t tm = t & ((1ull << 61) - 1);   // TEX0 without CLD (the CLUT content is in g_clut_id)
++        const std::uint64_t cid = (t8 || t4) ? sh::g_clut_id : 0;
++        if (tm == m_t && s.texa == m_texa && cid == m_clut && sh::g_epoch == m_epoch) { ++g_memo_hits; return m_hash; }
++        ++g_keys;
++        key = sh::mix(sh::mix(sh::mix(tm, s.texa), cid), w | (h << 16));
++        std::uint32_t bwp, bhp;
++        sh::block_dims(psm, bwp, bhp);
++        for (std::uint32_t by = 0; by < h; by += bhp)
++            for (std::uint32_t bx = 0; bx < w; bx += bwp) key = sh::mix(key, sh::g_id[sh::byte_addr(psm, tbp, tbw, bx, by) >> 8]);
++        key = sh::fmix(key);
++        m_t = tm, m_texa = s.texa, m_clut = cid, m_epoch = sh::g_epoch;
++        if (auto it = g_tcache.find(key); it != g_tcache.end()) return m_hash = it->second;
++        for (std::uint32_t by = 0; by < h; by += bhp)
++            for (std::uint32_t bx = 0; bx < w; bx += bwp) sh::materialize(sh::byte_addr(psm, tbp, tbw, bx, by) >> 8);
++        if (g_tcache.size() > 200000) g_tcache.clear();
++        m_t = ~0ull;   // the memo is valid again once the hash below is stored
++    } else {
++        key = fnv(1469598103934665603ull, &t, 8);
++        key = fnv(key, &s.texa, 8);
++        key = fnv(key, &g_vram_gen, 8);
++        if (t8 || t4) key = fnv(key, s.clut, sizeof s.clut);
++        if (auto it = g_cache.find(key); it != g_cache.end()) return it->second;
++    }
++    ++g_decodes;   // SKYO_TAP measure mode counter
++    std::vector<std::uint32_t> px(static_cast<std::size_t>(w) * h);
++    for (std::uint32_t y = 0; y < h; ++y)
++        for (std::uint32_t x = 0; x < w; ++x) {
++            const std::uint32_t raw = read_pixel(psm, tbp, tbw, x, y);
++            std::uint32_t v = raw;
++            if (psm == PSMCT24 || psm == PSMZ24) v = (raw & 0xFFFFFFu) | (((((s.texa >> 15) & 1u) && !(raw & 0xFFFFFFu)) ? 0u : static_cast<std::uint32_t>(s.texa) & 0xFFu) << 24);
++            else if (psm == PSMCT16 || psm == PSMCT16S || psm == PSMZ16 || psm == PSMZ16S) v = expand16(raw, s.texa);
++            else if (t8 || t4) {
++                const std::uint32_t e = t8 ? clut[raw & 255u] : clut[((csa & 15u) * 16u + (raw & 15u)) & 511u];
++                v = cpsm == PSMCT32 || cpsm == PSMCT24 ? e : expand16(e, s.texa);
++            }
++            px[static_cast<std::size_t>(y) * w + x] = v;
++        }
++    std::uint64_t hash = fnv(fnv(1469598103934665603ull, &w, 4), &h, 4);
++    if (shadow) {   // SKYO_TAP shadow: the fast hash, the persistent cache, the memo
++        hash = skyo_shadow::mix(hash, skyo_shadow::hash64(reinterpret_cast<const std::uint8_t *>(px.data()), px.size() * 4));
++        g_tcache.emplace(key, hash);
++        m_t = t & ((1ull << 61) - 1), m_texa = s.texa, m_clut = (t8 || t4) ? skyo_shadow::g_clut_id : 0, m_epoch = skyo_shadow::g_epoch, m_hash = hash;
++    } else {
++        hash = fnv(hash, px.data(), px.size() * 4);
++        g_cache.emplace(key, hash);
++    }
++#ifdef SKYO_VR_BUILD
++    if (g_vr) {   // SKYO_VR: a texture seen for the first time goes to the renderer (copied there), by content hash
++        if (g_written.insert(hash).second) skyo_vr_texture(hash, w, h, px.data());
++        return hash;
++    }
++#endif
++    if (g_nodump) {   // SKYO_TAP measure mode: keep the texture in memory (as a renderer would upload it), flushed past 512 MB
++        if (g_written.insert(hash).second) {
++            if (g_mem_tex_bytes > (512u << 20)) { g_mem_tex.clear(); g_written.clear(); g_written.insert(hash); g_mem_tex_bytes = 0; ++g_mem_tex_flushes; }
++            g_mem_tex_bytes += px.size() * 4;
++            g_mem_tex.emplace(hash, std::move(px));
++        }
++        return hash;
++    }
++    if (g_written.insert(hash).second) {
++        char name[64];
++        std::snprintf(name, sizeof name, "/tex_%016llx.bin", static_cast<unsigned long long>(hash));
++        if (std::FILE *f = os::open(std::string(g_dir) + name, "wb")) {
++            std::fwrite(&w, 4, 1, f);
++            std::fwrite(&h, 4, 1, f);
++            std::fwrite(px.data(), 4, px.size(), f);
++            std::fclose(f);
++        }
++    }
++    return hash;
++}
++
++// SKYO_TAP camsrc (SKYO_TAP_CAM=1, off by default): at each primitive of the tapped frames, if EE RAM 0x57A600 (view), 0x57A0C0
++// (view x clip) or 0x57A000 (local -> clip) changed since the last primitive, one stderr line "[skyo-cam] frame seq path addr 16 floats",
++// so it interleaves with PS2_WATCH lines (single thread: --frames-dir).
++const std::uint8_t *g_ram = nullptr;
++const bool g_cam = std::getenv("SKYO_TAP_CAM") != nullptr;
++std::uint8_t g_last_m[3][64] = {};
++void cam(std::uint64_t frame) {
++    static const std::uint32_t addr[3] = {0x57A600u, 0x57A0C0u, 0x57A000u};
++    static std::uint64_t field = ~0ull;
++    const bool first = frame != field;
++    field = frame;
++    static int last_path = 0;   // SKYO_TAP camsrc: VU1 data memory at the first VU1 (path 1) primitive after a path change and when 0x57A000 changes
++    const bool p1 = trace::g_path == 1 && (last_path != 1 || std::memcmp(g_last_m[2], g_ram + addr[2], 64) != 0);
++    last_path = trace::g_path;
++    if (p1) {
++        char name[64];
++        std::snprintf(name, sizeof name, "/vu1_%llu_%u.bin", static_cast<unsigned long long>(frame), g_seq);
++        if (std::FILE *f = os::open(std::string(g_dir) + name, "wb")) { std::fwrite(ps2::g_vu1_mem, 1, 16384, f); std::fclose(f); }
++    }
++    for (int k = 0; k < 3; ++k) {
++        if (!first && std::memcmp(g_last_m[k], g_ram + addr[k], 64) == 0) continue;
++        std::memcpy(g_last_m[k], g_ram + addr[k], 64);
++        float m[16];
++        std::memcpy(m, g_last_m[k], 64);
++        std::fprintf(stderr, "[skyo-cam] f %llu seq %u path %d %06X", static_cast<unsigned long long>(frame), g_seq, static_cast<int>(trace::g_path), addr[k]);
++        for (float x : m) std::fprintf(stderr, " %.7g", x);
++        std::fprintf(stderr, "\n");
++    }
++}
++
++// SKYO_TAP feedback (SKYO_TAP_FEEDBACK=1 with SKYO_TAP set; off by default): a prim is "feedback" when its TEX0 range (TBP0 + TBW x TH pages)
++// overlaps a FRAME range drawn to in this field or the previous one, or a DISPFB1/2 range. Counted every field (also outside SKYO_TAP_FRAMES);
++// one "[skyo-fb] field" stderr line per field with any, a "[skyo-fb] new kind" line the first time an (ALPHA, PRIM type, TBP0) is seen, and a
++// summary every SKYO_TAP_STATS fields (default 600). In the 248-byte prim record, byte 6 = 1 for feedback prims (0 otherwise).
++namespace fb {
++const bool g_on = skyo_getenv("SKYO_TAP") && *skyo_getenv("SKYO_TAP") && skyo_getenv("SKYO_TAP_FEEDBACK") != nullptr;
++struct R { std::uint32_t lo, hi; std::uint64_t key; };
++std::vector<R> g_cur, g_prev;
++struct Kind { std::uint64_t alpha; std::uint32_t type, tbp; bool operator==(const Kind &) const = default; };
++std::vector<std::pair<Kind, std::uint32_t>> g_field_kinds;
++struct Tot { Kind k; std::uint64_t first, last, prims, fields; };
++std::vector<Tot> g_tot;
++std::uint64_t g_field = ~0ull, g_fields_seen = 0, g_fields_fb = 0, g_prims_fb = 0, g_prims_all = 0;
++std::uint32_t g_n = 0, g_all = 0, g_every = 0;
++std::uint64_t g_last_key = ~0ull;
++
++void page_dims(std::uint32_t psm, std::uint32_t &pw, std::uint32_t &ph) {
++    switch (psm) {
++    case PSMCT16: case PSMCT16S: case PSMZ16: case PSMZ16S: pw = 64, ph = 64; break;
++    case PSMT8: pw = 128, ph = 64; break;
++    case PSMT4: pw = 128, ph = 128; break;
++    default: pw = 64, ph = 32; break;   // 32/24-bit, T8H/T4HL/T4HH (stored in 32-bit pixels)
++    }
++}
++// [lo, hi) in 256-byte blocks of a buffer at block bp, width bw*64 pixels, height h
++R span(std::uint32_t bp, std::uint32_t bw, std::uint32_t psm, std::uint32_t w, std::uint32_t h) {
++    std::uint32_t pw, ph;
++    page_dims(psm, pw, ph);
++    const std::uint32_t width = std::max(bw * 64u, std::min(w, 64u));
++    const std::uint32_t pages = std::max(1u, (width + pw - 1) / pw) * std::max(1u, (h + ph - 1) / ph);
++    return R{bp, bp + pages * 32u, 0};
++}
++void add(std::vector<R> &v, const R &r) {
++    for (const R &x : v) if (x.key == r.key) return;
++    v.push_back(r);
++}
++void summary(std::uint64_t frame) {
++    std::fprintf(stderr, "[skyo-fb] summary at field %llu: fields %llu, with feedback %llu, feedback prims %llu of %llu, kinds %zu\n", static_cast<unsigned long long>(frame),
++                 static_cast<unsigned long long>(g_fields_seen), static_cast<unsigned long long>(g_fields_fb), static_cast<unsigned long long>(g_prims_fb),
++                 static_cast<unsigned long long>(g_prims_all), g_tot.size());
++    for (const Tot &t : g_tot)
++        std::fprintf(stderr, "[skyo-fb]   kind alpha 0x%llX prim %u tbp 0x%X: prims %llu fields %llu first %llu last %llu\n", static_cast<unsigned long long>(t.k.alpha), t.k.type, t.k.tbp,
++                     static_cast<unsigned long long>(t.prims), static_cast<unsigned long long>(t.fields), static_cast<unsigned long long>(t.first), static_cast<unsigned long long>(t.last));
++}
++void end_field() {
++    ++g_fields_seen;
++    if (g_n) {
++        ++g_fields_fb;
++        if (!g_vr) {   // (under SKYO_VR the VR log counts them; the fan is in every field of a demo flight)
++            std::fprintf(stderr, "[skyo-fb] field %llu feedback %u of %u prims |", static_cast<unsigned long long>(g_field), g_n, g_all);
++            for (const auto &[k, n] : g_field_kinds) std::fprintf(stderr, " alpha 0x%llX prim %u tbp 0x%X x%u;", static_cast<unsigned long long>(k.alpha), k.type, k.tbp, n);
++            std::fprintf(stderr, "\n");
++        }
++    }
++    if (!g_every) { const char *n = std::getenv("SKYO_TAP_STATS"); g_every = n ? std::max(1ul, std::strtoul(n, nullptr, 10)) : 600u; }
++    if (g_fields_seen % g_every == 0) summary(g_field);
++}
++// render thread, every drawn prim; returns true for a feedback prim
++bool check(const State &, std::uint64_t attr, const Context &c) {
++    const std::uint64_t frame = trace::g_frame;
++    if (frame != g_field) {
++        if (g_field != ~0ull) end_field();
++        g_prev.swap(g_cur);
++        g_cur.clear();
++        g_field_kinds.clear();
++        g_n = g_all = 0;
++        g_last_key = ~0ull;
++        g_field = frame;
++    }
++    ++g_all, ++g_prims_all;
++    {   // this prim's FRAME (height from the scissor)
++        const std::uint32_t fbp = static_cast<std::uint32_t>(c.frame) & 0x1FFu, fbw = static_cast<std::uint32_t>(c.frame >> 16) & 0x3Fu, psm = static_cast<std::uint32_t>(c.frame >> 24) & 0x3Fu;
++        const std::uint32_t h = static_cast<std::uint32_t>(c.scissor >> 48) & 0x7FFu;
++        const std::uint64_t key = (c.frame & 0xFFFFFFFFull) | (static_cast<std::uint64_t>(h) << 32);
++        if (!(g_fast && key == g_last_key)) {   // SKYO_TAP_FAST: the same FRAME + height as the last prim of this field is already in g_cur
++            R r = span(fbp * 32u, fbw, psm, fbw * 64u, h + 1u);
++            r.key = key;
++            add(g_cur, r);
++            g_last_key = key;
++        }
++    }
++    if (!(attr & 0x10u)) return false;
++    const std::uint64_t t = c.tex0;
++    const std::uint32_t tbp = t & 0x3FFFu, tbw = (t >> 14) & 0x3Fu, psm = (t >> 20) & 0x3Fu;
++    const std::uint32_t tw = std::min(1u << ((t >> 26) & 0xFu), 1024u), th = std::min(1u << ((t >> 30) & 0xFu), 1024u);
++    const R tr = span(tbp, tbw, psm, tw, th);
++    bool hit = false;
++    for (const std::vector<R> *v : {&g_cur, &g_prev})
++        for (const R &r : *v) hit |= tr.lo < r.hi && r.lo < tr.hi;
++    for (int i = 0; i < 2 && !hit; ++i) {   // DISPFB1/2 (written by the EE thread; a stale read is harmless here)
++        const std::uint64_t d = g_dispfb[i], disp = g_display[i];
++        const std::uint32_t magv = static_cast<std::uint32_t>(disp >> 27) & 3u, dh = static_cast<std::uint32_t>(disp >> 44) & 0x7FFu, dby = static_cast<std::uint32_t>(d >> 43) & 0x7FFu;
++        const std::uint32_t fbw = static_cast<std::uint32_t>(d >> 9) & 0x3Fu;
++        const R r = span((static_cast<std::uint32_t>(d) & 0x1FFu) * 32u, fbw, static_cast<std::uint32_t>(d >> 15) & 0x1Fu, fbw * 64u, dby + (dh + 1u) / (magv + 1u));
++        hit |= fbw && tr.lo < r.hi && r.lo < tr.hi;
++    }
++    if (!hit) return false;
++    ++g_n, ++g_prims_fb;
++    const Kind k{c.alpha, static_cast<std::uint32_t>(attr & 7u), tbp};
++    bool found = false;
++    for (auto &[kk, n] : g_field_kinds) if (kk == k) { ++n; found = true; break; }
++    if (!found) g_field_kinds.push_back({k, 1u});
++    for (Tot &x : g_tot)
++        if (x.k == k) { ++x.prims; if (x.last != frame) ++x.fields; x.last = frame; return true; }
++    g_tot.push_back(Tot{k, frame, frame, 1, 1});
++    std::fprintf(stderr, "[skyo-fb] new kind alpha 0x%llX prim %u tbp 0x%X tex0 0x%llX frame 0x%llX at field %llu\n", static_cast<unsigned long long>(c.alpha), k.type, tbp,
++                 static_cast<unsigned long long>(t), static_cast<unsigned long long>(c.frame), static_cast<unsigned long long>(frame));
++    return true;
++}
++}  // namespace fb
++
++#ifdef SKYO_VR_BUILD
++// SKYO_VR: the camera words at each EE vblank (written by vblank() on the EE thread, read at the end of a field on the render thread). The prims of
++// field f were drawn with the words read at vblank f+1 (docs\CAMERA_SOURCE.md), 4 slots keep them apart (the EE runs at most 2 fields ahead).
++struct VrCam { std::atomic<std::uint64_t> frame{~0ull}; std::uint8_t view[64], proj[64], k[12]; };
++VrCam g_vr_cams[4];
++void vr_field_end(std::uint64_t field) {
++    SkyoVrCamera cam{};
++    cam.field = field;
++    VrCam &c = g_vr_cams[(field + 1) & 3u];
++    if (c.frame.load(std::memory_order_acquire) == field + 1) {
++        cam.valid = 1, cam.cam_frame = field + 1;
++        std::memcpy(cam.view, c.view, 64);
++        std::memcpy(cam.proj, c.proj, 64);
++        std::memcpy(cam.k, c.k, 12);
++    }
++    skyo_vr_fill_steer(&cam);   // SKYO_VR slice step 2: the steering words written for this field (src\vr), view_pre
++    skyo_vr_submit_field(g_mem_prims.data(), static_cast<std::uint32_t>(g_mem_prims.size() / 248), &cam);
++}
++#endif
++
++[[gnu::noinline]] void prim(const State &s, int needed) {
++    g_skip_draw = false;
++    range();
++#ifdef SKYO_VR_BUILD
++    if (g_vr) {   // SKYO_VR: no headset session, nothing to feed: no tap work at all (PS2_GS_SMALL: asked once per field)
++        static std::uint64_t want_frame = ~0ull;
++        static bool want = true;
++        if (!skyo_shadow::g_small || want_frame != trace::g_frame) want = skyo_vr_wants_data() != 0, want_frame = trace::g_frame;
++        if (!want) return;
++    }
++#endif
++    const std::uint64_t frame = trace::g_frame;
++    std::uint8_t is_fb = 0;   // SKYO_TAP feedback
++    // timing: old behaviour (not FAST) or PROF = every prim; FAST = 1 prim in 16 (scaled), only when stats / times are wanted; else none
++    static std::uint32_t sample_n = 0;
++    const bool timed = g_nodump && (!g_fast || g_prof || ((g_stats_every || g_times) && (++sample_n & 15u) == 0));
++    const double scale = (g_fast && !g_prof) ? 16.0 : 1.0;
++    const Clock::time_point tp0 = g_prof ? Clock::now() : Clock::time_point{};
++    if (fb::g_on) [[unlikely]] {
++        const std::uint64_t a = s.prmodecont & 1u ? s.prim : (s.prim & 7u) | (s.prmode & ~7ull);
++        is_fb = fb::check(s, a, s.ctx[(a >> 9) & 1u]) ? 1u : 0u;
++    }
++    if (frame < g_first || frame > g_last) return;
++    const Clock::time_point t0 = timed ? Clock::now() : Clock::time_point{};
++    if (g_prof) g_p.fb += ms(t0 - tp0);
++    if (g_nodump && frame != g_file_frame) {   // SKYO_TAP measure mode: a new field
++        if (g_file_frame != ~0ull) {
++            g_cur.shadow_ms = skyo_shadow::g_ms, g_cur.tap_ms += skyo_shadow::g_ms;   // SKYO_TAP shadow: uploads + CLUT loads since the last field start
++            if (skyo_shadow::g_perflog) [[unlikely]] {   // PS2_GS_PERF_LOG=<file> (debug, proof of identical output): per field the hash of all prim records (they carry the decoded texture content hashes); every 100 fields the hash of the whole shadow memory
++                std::uint64_t mh = 0;
++                if (g_file_frame % 100 == 0) { skyo_shadow::finalize(); skyo_shadow::materialize_all(); mh = skyo_shadow::hash64(g_memory, kMemorySize); }
++                std::fprintf(skyo_shadow::g_perflog, "%llu %zu %016llx %016llx %016llx\n", (unsigned long long)g_file_frame, g_mem_prims.size() / 248,
++                             (unsigned long long)skyo_shadow::hash64(g_mem_prims.data(), g_mem_prims.size()), (unsigned long long)skyo_shadow::g_clut_id, (unsigned long long)mh);
++            }
++#ifdef SKYO_VR_BUILD
++            if (g_vr) vr_field_end(g_file_frame);   // SKYO_VR: the finished field goes to the renderer
++#endif
++            field_done();
++        }
++        if (g_prof && g_file_frame != ~0ull) g_p.fld += ms(Clock::now() - t0);
++        skyo_shadow::g_ms = 0;
++        g_cur = FieldStat{frame, 0, 0, 0, 0};
++        g_mem_prims.clear();
++        g_file_frame = frame;
++        g_seq = 0;
++        g_cache.clear();
++    }
++    if (g_nodump) {
++        const std::uint64_t attr = s.prmodecont & 1u ? s.prim : (s.prim & 7u) | (s.prmode & ~7ull);
++        const Clock::time_point tr0 = g_prof ? Clock::now() : Clock::time_point{};
++        double snap_d = 0;
++        std::uint8_t rec[248] = {};
++        const std::uint32_t magic = 0x31504B53u;
++        std::memcpy(rec, &magic, 4);
++        rec[4] = static_cast<std::uint8_t>(trace::g_path);
++        rec[5] = static_cast<std::uint8_t>(needed);
++        rec[6] = is_fb;   // SKYO_TAP feedback
++        const Context &c = s.ctx[(attr >> 9) & 1u];
++        const std::uint64_t regs[13] = {attr, s.prim, c.tex0, c.clamp, c.tex1, c.alpha, c.test, c.frame, c.zbuf, c.xyoffset, c.scissor, s.texa, s.fogcol};
++        std::memcpy(rec + 8, regs, sizeof regs);
++        std::uint64_t tex = 0;
++        if (attr & 0x10u) {
++            const std::uint32_t d0 = g_decodes;
++            const Clock::time_point ts = timed ? Clock::now() : Clock::time_point{};
++            tex = snapshot(s, c);
++            if (timed) { const double d = ms(Clock::now() - ts); g_cur.tex_ms += d * scale; if (g_prof) g_p.snap += d, snap_d = d; }
++            g_cur.decodes += g_decodes - d0;
++        }
++        std::memcpy(rec + 112, &tex, 8);
++        std::memcpy(rec + 120, &g_seq, 4);
++        ++g_seq;
++        for (int i = 0; i < needed && i < 3; ++i) {
++            const Vertex &v = s.queue[i];
++            const std::uint32_t rgba = v.r | (v.g << 8) | (v.b << 16) | (static_cast<std::uint32_t>(v.a) << 24), f = v.f;
++            const std::uint32_t w[10] = {v.x, v.y, v.z, 0, 0, 0, v.u, v.v, rgba, f};
++            std::uint8_t *o = rec + 128 + i * 40;
++            std::memcpy(o, w, sizeof w);
++            std::memcpy(o + 12, &v.s, 4);
++            std::memcpy(o + 16, &v.t, 4);
++            std::memcpy(o + 20, &v.q, 4);
++        }
++        if (g_skip3d && !is_fb) {   // SKYO_VR_SKIP_GS3D: a world 3D prim (the VR mesh builder's rule: path 1, triangle, not FST, no vertex at the Z ceiling, not flat) on the main FRAME
++            const std::uint32_t type = attr & 7u;
++            if (trace::g_path == 1 && needed >= 3 && type >= 3 && type <= 5 && !(attr & 0x100u)) {
++                const Vertex &v0 = s.queue[0], &v1 = s.queue[1], &v2 = s.queue[2];
++                const bool sat = v0.z >= 0xFFFF00u || v1.z >= 0xFFFF00u || v2.z >= 0xFFFF00u;
++                const bool flat = v0.z == v1.z && v1.z == v2.z && v0.q == v1.q && v1.q == v2.q;
++                if (!sat && !flat) {
++                    const std::uint32_t fbp = static_cast<std::uint32_t>(c.frame) & 0x1FFu;
++                    ++g_fbp_cnt[fbp], ++g_p.p1tris;
++                    if (fbp == g_main_fbp[0] || fbp == g_main_fbp[1]) g_skip_draw = true, ++g_p.skipped;
++                }
++            }
++        }
++        g_mem_prims.insert(g_mem_prims.end(), rec, rec + sizeof rec);
++        ++g_cur.prims;
++        if (timed) g_cur.tap_ms += ms(Clock::now() - t0) * scale;
++        if (g_prof) { const Clock::time_point te = Clock::now(); g_p.rec += ms(te - tr0) - snap_d; ++g_p.prims; g_p.all += ms(te - tp0); }
++        return;
++    }
++    if (frame != g_file_frame) {
++        if (g_file) std::fclose(g_file);
++        char name[64];
++        std::snprintf(name, sizeof name, "/prims_%llu.bin", static_cast<unsigned long long>(frame));
++        g_file = os::open(std::string(g_dir) + name, "wb");
++        g_file_frame = frame;
++        g_seq = 0;
++        g_cache.clear();
++    }
++    if (!g_file) return;
++    if (g_ram && g_cam) [[unlikely]] cam(frame);   // SKYO_TAP camsrc
++    const std::uint64_t attr = s.prmodecont & 1u ? s.prim : (s.prim & 7u) | (s.prmode & ~7ull);
++    const Context &c = s.ctx[(attr >> 9) & 1u];
++    std::uint8_t rec[248] = {};
++    const std::uint32_t magic = 0x31504B53u;   // "SKP1"
++    std::memcpy(rec, &magic, 4);
++    rec[4] = static_cast<std::uint8_t>(trace::g_path);
++    rec[5] = static_cast<std::uint8_t>(needed);
++    rec[6] = is_fb;   // SKYO_TAP feedback
++    const std::uint64_t regs[13] = {attr, s.prim, c.tex0, c.clamp, c.tex1, c.alpha, c.test, c.frame, c.zbuf, c.xyoffset, c.scissor, s.texa, s.fogcol};
++    std::memcpy(rec + 8, regs, sizeof regs);
++    const std::uint64_t tex = (attr & 0x10u) ? snapshot(s, c) : 0;
++    std::memcpy(rec + 112, &tex, 8);
++    std::memcpy(rec + 120, &g_seq, 4);
++    ++g_seq;
++    for (int i = 0; i < needed && i < 3; ++i) {
++        const Vertex &v = s.queue[i];
++        const std::uint32_t rgba = v.r | (v.g << 8) | (v.b << 16) | (static_cast<std::uint32_t>(v.a) << 24), f = v.f;
++        const std::uint32_t w[10] = {v.x, v.y, v.z, 0, 0, 0, v.u, v.v, rgba, f};
++        std::uint8_t *o = rec + 128 + i * 40;
++        std::memcpy(o, w, sizeof w);
++        std::memcpy(o + 12, &v.s, 4);
++        std::memcpy(o + 16, &v.t, 4);
++        std::memcpy(o + 20, &v.q, 4);
++    }
++    std::fwrite(rec, 1, sizeof rec, g_file);
++}
++
++void vblank(std::uint64_t frame, const std::uint8_t *ram) {
++    range();
++    g_ram = ram;   // SKYO_TAP camsrc
++    if (frame + 1 < g_first || frame > g_last + 2) return;
++    if (g_nodump) {   // SKYO_TAP measure mode, EE thread: the same RAM words as ram_<f>.bin, into memory; no picture
++        struct Cam { std::uint64_t frame; std::uint8_t view[64], proj[64], m2[64], k[12]; };
++        static Cam cams[4];
++        static double cam_sum = 0, cam_max = 0;
++        static std::uint32_t cam_n = 0;
++        const Clock::time_point t0 = Clock::now();
++        Cam &c = cams[frame & 3u];
++        c.frame = frame;
++        std::memcpy(c.view, ram + 0x57A600, 64);
++        std::memcpy(c.proj, ram + 0x57A970, 64);
++        std::memcpy(c.m2, ram + 0x57A9F0, 64);
++        std::memcpy(c.k, ram + 0x283484, 12);
++#ifdef SKYO_VR_BUILD
++        if (g_vr) {   // SKYO_VR: the same words for the renderer (published last)
++            VrCam &v = g_vr_cams[frame & 3u];
++            v.frame.store(~0ull, std::memory_order_relaxed);
++            std::memcpy(v.view, ram + 0x57A600, 64);
++            std::memcpy(v.proj, ram + 0x57A970, 64);
++            std::memcpy(v.k, ram + 0x283484, 12);
++            v.frame.store(frame, std::memory_order_release);
++        }
++#endif
++        const double t = ms(Clock::now() - t0);
++        cam_sum += t, cam_max = std::max(cam_max, t);
++        if (g_stats_every && ++cam_n >= g_stats_every) {
++            std::fprintf(stderr, "[skyo-tap] camera read at vblank %llu (%u vblanks): mean %.4f ms max %.4f ms\n", static_cast<unsigned long long>(frame), cam_n, cam_sum / cam_n, cam_max);
++            cam_sum = cam_max = 0;
++            cam_n = 0;
++        }
++        return;
++    }
++    if (g_cam) {   // SKYO_TAP camsrc: vblank marker, camera mode 0x283FC0, view 0x57A600
++        std::int32_t mode; float m[16];
++        std::memcpy(&mode, ram + 0x283FC0, 4);
++        std::memcpy(m, ram + 0x57A600, 64);
++        std::fprintf(stderr, "[skyo-cam] vblank %llu mode %d 57A600", static_cast<unsigned long long>(frame), mode);
++        for (float x : m) std::fprintf(stderr, " %.7g", x);
++        std::fprintf(stderr, "\n");
++    }
++    char name[64];
++    std::snprintf(name, sizeof name, "/ram_%llu.bin", static_cast<unsigned long long>(frame));
++    if (std::FILE *f = os::open(std::string(g_dir) + name, "wb")) {   // frame u64, then 0x57A600/0x57A970/0x57A9F0 (64 B each), 0x283484..0x28348F
++        std::fwrite(&frame, 8, 1, f);
++        std::fwrite(ram + 0x57A600, 1, 64, f);
++        std::fwrite(ram + 0x57A970, 1, 64, f);
++        std::fwrite(ram + 0x57A9F0, 1, 64, f);
++        std::fwrite(ram + 0x283484, 1, 12, f);
++        std::fclose(f);
++    }
++    std::vector<std::uint32_t> rgba;
++    std::uint32_t w = 0, h = 0;
++    if (!display(rgba, w, h)) return;
++    std::snprintf(name, sizeof name, "/shown_%llu.ppm", static_cast<unsigned long long>(frame));
++    if (std::FILE *f = os::open(std::string(g_dir) + name, "wb")) {
++        std::fprintf(f, "P6\n%u %u\n255\n", w, h);
++        for (std::uint32_t p : rgba) {
++            const std::uint8_t px[3] = {static_cast<std::uint8_t>(p), static_cast<std::uint8_t>(p >> 8), static_cast<std::uint8_t>(p >> 16)};
++            std::fwrite(px, 1, 3, f);
++        }
++        std::fclose(f);
++    }
++}
++}  // namespace skyo_tap
++
+ // Inlined into the PACKED run (write_packed_run): as a call of its own it cost the ship about 0.15 ms of the drawing thread a frame.
+ [[gnu::always_inline]] static inline void kick(bool draw) {
+     State &s = g_state;
+@@ -858,7 +1881,14 @@ void transfer(const State &s, std::uint64_t dir) {
+     const int needed = prim == 0 ? 1 : (prim == 1 || prim == 2 || prim == 6) ? 2 : prim == 7 ? 1 : 3;
+     if (s.count < needed) return;
+     if (draw) {
+-        if (!trace::any() || trace::draw(s, needed)) {
++        if (skyo_tap::g_on) [[unlikely]] skyo_tap::prim(s, needed);   // SKYO_TAP
++        if (g_field_fix) [[unlikely]] {   // SKYO_FIELD_FIX: note the Y offset fraction the FRAME base is drawn with
++            const std::uint64_t attr = s.prmodecont & 1u ? s.prim : (s.prim & 7u) | (s.prmode & ~7ull);
++            const Context &c = s.ctx[(attr >> 9) & 1u];
++            g_ofy_frac[static_cast<std::uint32_t>(c.frame) & 0x1FFu] = static_cast<std::uint8_t>((c.xyoffset >> 32) & 0xFu);
++        }
++        if (skyo_tap::g_skip_draw) [[unlikely]] { /* SKYO_VR_SKIP_GS3D: recorded for VR, not drawn here */ }
++        else if (!trace::any() || trace::draw(s, needed)) {
+             if (cpu_raster()) raster::draw(s, s.queue, needed);
+ #ifdef PS2_GPU
+             if (gpu_on()) gpu::draw(s, s.queue, needed);
+@@ -995,6 +2025,11 @@ void write(std::uint32_t reg, std::uint64_t value) {
+                          static_cast<unsigned long long>(s.bitbltbuf), static_cast<unsigned long long>(s.trxpos), static_cast<unsigned long long>(s.trxreg));
+         }
+         trace::transfer(s, value);
++        ++skyo_tap::g_vram_gen;   // SKYO_TAP: GS memory may change, texture snapshots keyed on this
++        if (skyo_shadow::g_on && skyo_shadow::active()) [[unlikely]] {   // SKYO_TAP shadow
++            skyo_shadow::trxdir(s, value);
++            if ((value & 3u) == 2) skyo_shadow::local(s);
++        }
+         s.trxdir = value;
+         g_transfer = Transfer{};
+         g_carried = 0;
+@@ -1910,7 +2945,8 @@ bool present(const DisplayRegs &r) {
+     const std::uint32_t width = ((static_cast<std::uint32_t>(disp >> 32) & 0xFFFu) + 1) / magh, height = display_height(disp, r.smode2);
+     if (!width || !height || width > 2048 || height > 2048) return true;
+     const gpu::DisplaySource src{(static_cast<std::uint32_t>(fb) & 0x1FFu) * 32, static_cast<std::uint32_t>(fb >> 9) & 0x3Fu, static_cast<std::uint32_t>(fb >> 15) & 0x1Fu,
+-                                 static_cast<std::uint32_t>(fb >> 32) & 0x7FFu, static_cast<std::uint32_t>(fb >> 43) & 0x7FFu, width, height, (r.smode2 & 3u) == 3u, display_overlay(r.pmode, r.smode2, r.dispfb[0], r.display[0], r.display[1])};
++                                 static_cast<std::uint32_t>(fb >> 32) & 0x7FFu, static_cast<std::uint32_t>(fb >> 43) & 0x7FFu, width, height, (r.smode2 & 3u) == 3u, display_overlay(r.pmode, r.smode2, r.dispfb[0], r.display[0], r.display[1]),
++                                 field_shift(static_cast<std::uint32_t>(fb) & 0x1FFu, (r.smode2 & 3u) == 3u, gpu::scale())};
+     return gpu::present(src);
+ #else
+     return false;
+@@ -1934,7 +2970,7 @@ bool display(const DisplayRegs &r, std::vector<std::uint32_t> &rgba, std::uint32
+     const bool halved = (r.smode2 & 3u) == 3u;
+ #ifdef PS2_GPU
+     if (gpu_on()) {
+-        const gpu::DisplaySource src{fbp * 32, fbw, psm, dbx, dby, width, height, halved, display_overlay(r.pmode, r.smode2, r.dispfb[0], r.display[0], r.display[1])};
++        const gpu::DisplaySource src{fbp * 32, fbw, psm, dbx, dby, width, height, halved, display_overlay(r.pmode, r.smode2, r.dispfb[0], r.display[0], r.display[1]), field_shift(fbp, halved, gpu::scale())};
+         if (!cpu_raster()) return gpu::display(src, rgba, width, height);
+         static const bool compare = std::getenv("PS2_GS_COMPARE") != nullptr;
+         std::uint32_t gw = 0, gh = 0;
+diff --git a/runtime/src/iop/sio2.cpp b/runtime/src/iop/sio2.cpp
+index 2162bf4..889196f 100644
+--- a/runtime/src/iop/sio2.cpp
++++ b/runtime/src/iop/sio2.cpp
+@@ -94,6 +94,18 @@ Dma g_dma[2];
+ 
+ void no_device() { g_stat |= 0xC000u | (0x10000u << (g_index & 15u)); }
+ 
++// SKYO_PAD_ANALOG (Sky Odyssey VR, docs\ALL_VIEWS_BUILD.md): 1 = the pad starts in analog mode (id 0x73) and the game's set-mode command (0x44) no longer
++// puts it back to digital, so the game gets the left stick bytes (the ANALOG button always on). Unset = on when SKYO_VR is on; 0 = the pad behaves as before.
++bool skyo_pad_analog() {
++    static const bool on = [] {
++        const std::string a = os::env("SKYO_PAD_ANALOG");
++        if (!a.empty()) return a != "0";
++        const std::string v = os::env("SKYO_VR");
++        return !v.empty() && v != "0";
++    }();
++    return on;
++}
++
+ // PS2_PAD_LOG=1: what the game's pad driver asks of a controller port. Every command except the poll (0x42) is printed once
+ // per use with its argument bytes and the mode the pad is in afterwards, and so is the first poll after the mode changed, with
+ // the number of polls before it.
+@@ -185,7 +197,7 @@ void controller(int port, std::size_t at, std::uint32_t out_size) {
+         break;
+     case 0x44:
+         if (in.size() > 4) {
+-            p.mode = in[3] ? kAnalog : kDigital;
++            p.mode = in[3] || skyo_pad_analog() ? kAnalog : kDigital;
+             p.locked = in[4] == 3;
+         }
+         for (int i = 3; i < 9; ++i) put(static_cast<std::size_t>(i), 0);
+@@ -717,6 +729,7 @@ void reset() {
+     g_out.clear();
+     g_pads[0] = Pad{};
+     g_pads[1] = Pad{};
++    if (skyo_pad_analog()) g_pads[0].mode = g_pads[1].mode = kAnalog;
+     g_pads[0].connected = g_plugged[0];
+     g_pads[1].connected = g_plugged[1];
+     for (Feel &f : g_feel) {
+diff --git a/runtime/src/kernel.cpp b/runtime/src/kernel.cpp
+index 74036c4..38aa03b 100644
+--- a/runtime/src/kernel.cpp
++++ b/runtime/src/kernel.cpp
+@@ -11,6 +11,9 @@
+ #include "ps2/pace.hpp"
+ #include "ipu/ipu.hpp"
+ #include "ps2/crash.hpp"
++#ifdef SKYO_VR_BUILD
++#include "vr_bridge.h"  // Sky Odyssey VR: skyo_vr_eye_hook (src\vr)
++#endif
+ 
+ #include <algorithm>
+ #include <array>
+@@ -295,6 +298,44 @@ std::uint32_t run_guest(Cpu &c, Routine kind, std::uint32_t number, std::uint32_
+     return result;
+ }
+ 
++#ifdef SKYO_VR_BUILD
++// Sky Odyssey VR (docs\ALL_VIEWS_BUILD.md): runs the translated game function at `address` to its return with 64-bit arguments (the camera code's world
++// positions are int64) and returns v0. The same entry as run_guest (a handler's own stack, interrupts off), without its bookkeeping lines.
++std::uint64_t skyo_call_guest64(Cpu &c, std::uint32_t address, std::uint64_t a0, std::uint64_t a1, std::uint64_t a2) {
++    ThreadContext saved;
++    save_context(c, saved);
++    const bool nested = g_in_handler;
++    g_in_handler = true;
++    const std::uint32_t status = c.cop0[12];
++    c.cop0[12] = (status & ~0x10001u) | 0x2u;
++    c.r[4].d[0] = a0;
++    c.r[5].d[0] = a1;
++    c.r[6].d[0] = a2;
++    c.r[29].sd[0] = static_cast<std::int32_t>(kKernelStackTop - (nested ? 0x4000u : 0u));
++    c.r[31].sd[0] = static_cast<std::int32_t>(kHandlerReturn);
++    c.pc = address;
++    while (!halted()) {
++        c.pc &= ~kUnwind;
++        if (c.pc == kHandlerReturn) break;
++        if (c.budget <= 0) set_budget(c, 20000);
++        dispatch(c, 0, 0);
++    }
++    const std::uint64_t result = c.r[2].d[0];
++    load_context(c, saved);
++    c.cop0[12] = status;
++    g_in_handler = nested;
++    return result;
++}
++// the game's terrain functions (src\vr\vr_bridge.h SkyoTerrainFn): 0x168490(x, y, z) says whether the point is below the terrain, 0x169090(y) then gives the surface height
++int skyo_terrain_query(void *ctx, int op, std::int64_t x, std::int64_t y, std::int64_t z, std::int64_t *out) {
++    Cpu &c = *static_cast<Cpu *>(ctx);
++    const std::uint64_t v = op == 0 ? skyo_call_guest64(c, 0x168490u, static_cast<std::uint64_t>(x), static_cast<std::uint64_t>(y), static_cast<std::uint64_t>(z))
++                                    : skyo_call_guest64(c, 0x169090u, static_cast<std::uint64_t>(y), 0, 0);
++    if (out) *out = static_cast<std::int64_t>(v);
++    return op == 0 ? (v != 0 ? 1 : 0) : 1;
++}
++#endif
++
+ void run_traced(Cpu &c, bool dmac, unsigned cause, const std::vector<Handler> &handlers);
+ 
+ void run_intc(Cpu &c, unsigned cause) {
+@@ -1097,6 +1138,17 @@ void handle_syscall(Cpu &c, std::uint32_t pc) {
+     const bool interrupt_variant = (n & 0x80000000u) != 0;
+     if (interrupt_variant) n = 0u - n;
+     crash::note_syscall(n, pc);  // a crash report names the game's last system call (one relaxed store)
++#ifdef SKYO_VR_BUILD
++    // Sky Odyssey VR: the camera cave at 0x1F9CD0 (tools\pnr_patches\steer_cave) calls 0xE0 before and 0xE1 after the flight loop's camera build 0x1B5718
++    // (src\vr\vr_bridge.cpp skyo_vr_eye_hook). Both return at once unless SKYO_VR is on; 0xE1 leaves v0 alone.
++    if (n == 0xE0u || n == 0xE1u) {
++        if (skyo_vr_enabled()) {
++            const std::int64_t r = skyo_vr_eye_hook(static_cast<int>(n - 0xE0u), g_ram, c.r[4].w[0], skyo_terrain_query, &c);
++            if (n == 0xE0u) ret(c, r);
++        }
++        return;
++    }
++#endif
+     if (n < 0x100u) {
+         const std::uint32_t custom = ld32(kSyscallTable + n * 4u);
+         if (custom && has_code(custom & 0x1FFFFFFFu)) {
+diff --git a/runtime/src/memory.cpp b/runtime/src/memory.cpp
+index af8f980..703238c 100644
+--- a/runtime/src/memory.cpp
++++ b/runtime/src/memory.cpp
+@@ -2,6 +2,7 @@
+ #include "ipu/ipu.hpp"
+ #include "vu_micro.hpp"
+ #include "ps2/memory.hpp"
++#include "ps2/os.hpp"   // SKYO_CAMLOG
+ #include "ps2/system.hpp"
+ 
+ #include <atomic>
+@@ -30,7 +31,84 @@ enum class Region { Ram, Scratchpad, Io, Vu, Rom, None };
+ bool g_watch_on = false;
+ std::uint32_t g_watch_base = 0, g_watch_end = 0;
+ 
++// SKYO_CAMLOG=<file> (Sky Odyssey port, docs\CAM_E_FIRSTPERSON.md; off unless set): camera test E log. Uses the write watch on the
++// view matrix 0x57A600..0x57A63F without printing each write: per frame the distinct (ra, pc) of the writes are collected and a line
++// is written only when that set differs from the previous frame's. The camera mode word 0x283FC0 is read at each vblank and a line is
++// written when it changes. Every 600 frames a line with mode, yaw word and view-matrix row 0. Ignored while PS2_WATCH is set.
++// SKYO_CAME_YAW=<radians> (any build; only the camE_gpu pnach reads it): written each vblank to the yaw word 0x225774 that the camera
++// test E cave loads (0 = no turn, the cave then applies an identity rotation). Unset: the word keeps the pnach's 0.5.
++namespace skyo_camlog {
++std::FILE *g_file = nullptr;
++struct Writer { std::uint32_t ra, pc, n; };
++Writer g_cur[8], g_prev[8];
++unsigned g_ncur = 0, g_nprev = 0, g_words = 0;
++std::int32_t g_mode = 0x7FFFFFFF;
++bool g_yaw_set = false;
++float g_yaw = 0.5f;
++bool init() {
++    const std::string path = os::env("SKYO_CAMLOG");
++    if (const char *y = std::getenv("SKYO_CAME_YAW")) { g_yaw = static_cast<float>(std::atof(y)); g_yaw_set = true; }
++    if (g_yaw_set) std::fprintf(stderr, "[skyo-camlog] SKYO_CAME_YAW %s: yaw word 0x225774 = %.4f at each vblank\n", std::getenv("SKYO_CAME_YAW"), g_yaw);
++    if (path.empty()) return false;
++    g_file = os::open(path, "w");
++    std::fprintf(stderr, "[skyo-camlog] %s %s\n", g_file ? "writing" : "CANNOT OPEN", path.c_str());
++    if (!g_file) return false;
++    std::fprintf(g_file, "# SKYO_CAMLOG: mode = word 0x283FC0 (read at vblank); writers = distinct ra/pc of stores to 0x57A600..0x57A63F in a frame (line only when the set changes); yaw = float at 0x225774\n");
++    std::fprintf(g_file, "# SKYO_CAME_YAW %s\n", g_yaw_set ? std::getenv("SKYO_CAME_YAW") : "unset");
++    std::fflush(g_file);
++    return true;
++}
++void hit(std::uint32_t ra, std::uint32_t pc) {
++    ++g_words;
++    for (unsigned i = 0; i < g_ncur; ++i)
++        if (g_cur[i].ra == ra && g_cur[i].pc == pc) { ++g_cur[i].n; return; }
++    if (g_ncur < 8) g_cur[g_ncur++] = {ra, pc, 1};
++}
++}  // namespace skyo_camlog
++
++void skyo_camlog_vblank(std::uint64_t frame) {
++    using namespace skyo_camlog;
++    if (g_yaw_set) std::memcpy(g_ram + 0x225774, &g_yaw, 4);
++    if (!g_file) return;
++    std::int32_t mode; float yaw, m[4];
++    std::memcpy(&mode, g_ram + 0x283FC0, 4);
++    std::memcpy(&yaw, g_ram + 0x225774, 4);
++    std::memcpy(m, g_ram + 0x57A600, 16);
++    const unsigned long long f = static_cast<unsigned long long>(frame);
++    bool changed = false;
++    if (mode != g_mode) {
++        if (g_mode == 0x7FFFFFFF) std::fprintf(g_file, "frame %llu mode %d (first read)\n", f, mode);
++        else std::fprintf(g_file, "frame %llu mode %d (was %d)\n", f, mode, g_mode);
++        g_mode = mode;
++        changed = true;
++    }
++    bool same = g_ncur == g_nprev;
++    for (unsigned i = 0; same && i < g_ncur; ++i) same = g_cur[i].ra == g_prev[i].ra && g_cur[i].pc == g_prev[i].pc;
++    if (!same) {
++        std::fprintf(g_file, "frame %llu writers %u words:", f, g_words);
++        for (unsigned i = 0; i < g_ncur; ++i) std::fprintf(g_file, " ra %08X pc %08X x%u;", g_cur[i].ra, g_cur[i].pc, g_cur[i].n);
++        if (!g_ncur) std::fprintf(g_file, " none");
++        std::fprintf(g_file, "\n");
++        changed = true;
++    }
++    if (frame % 600 == 0) {
++        std::fprintf(g_file, "frame %llu status mode %d yaw %.4f writes %u row0 %.4f %.4f %.4f %.4f\n", f, mode, yaw, g_words, m[0], m[1], m[2], m[3]);
++        changed = true;
++    }
++    std::memcpy(g_prev, g_cur, sizeof g_cur);
++    g_nprev = g_ncur;
++    g_ncur = 0;
++    g_words = 0;
++    if (changed) std::fflush(g_file);
++}
++
+ void init_watch() {
++    if (!std::getenv("PS2_WATCH") && skyo_camlog::init()) {   // SKYO_CAMLOG
++        g_watch_base = 0x57A600;
++        g_watch_end = 0x57A640;
++        g_watch_on = true;
++        g_store_ram_end = 0;
++    }
+     if (const char *spec = std::getenv("PS2_WATCH")) {
+         std::uint32_t base = 0, len = 0;
+         if (std::sscanf(spec, "%x,%x", &base, &len) == 2 && len) {
+@@ -45,6 +123,7 @@ void init_watch() {
+ }
+ 
+ void watch_hit(std::uint32_t a, std::uint32_t v, const char *via) {
++    if (skyo_camlog::g_file) { skyo_camlog::hit(g_cpu.r[31].w[0], g_cpu.pc); return; }   // SKYO_CAMLOG
+     const std::uint8_t *at = (a < kRamSize) ? g_ram + a : ((a >> 14) == (kScratchpadBase >> 14) ? g_spr + (a & (kScratchpadSize - 1)) : nullptr);
+     std::uint32_t was = 0;
+     if (at) std::memcpy(&was, at, 4);
+@@ -417,3 +496,6 @@ void slow_ld128(std::uint32_t a, Reg128 &out) {
+ }
+ 
+ }
++
++// Sky Odyssey VR (docs\FAR_BUILD.md): read-only view of the VU0 micro (code) memory for the SKYO_FAR read-back log (src\vr\vr_bridge.cpp).
++extern "C" const std::uint8_t *skyo_vu0_code_ptr() { return ps2::g_vu0_code; }
+diff --git a/runtime/src/system.cpp b/runtime/src/system.cpp
+index 62cb04f..58bfa42 100644
+--- a/runtime/src/system.cpp
++++ b/runtime/src/system.cpp
+@@ -5,7 +5,9 @@
+ #include "gs/gs.hpp"
+ #include "gs/queue.hpp"
+ #include "hw.hpp"
++#ifdef PS2_GPU  // PNR_TRIAL: build without wgpu
+ #include "gs/gpu/hwdraw.hpp"
++#endif
+ #include "interp.hpp"
+ #include "iop/iop.hpp"
+ #include "iop/sif.hpp"
+@@ -59,6 +61,11 @@
+ #include <vector>
+ #endif
+ 
++namespace ps2::gs::skyo_tap { extern const bool g_on; void vblank(std::uint64_t frame, const std::uint8_t *ram); }  // SKYO_TAP
++namespace ps2 { void skyo_camlog_vblank(std::uint64_t frame); }  // SKYO_CAMLOG / SKYO_CAME_YAW (memory.cpp)
++#ifdef SKYO_VR_BUILD
++#include "vr_bridge.h"  // SKYO_VR slice step 2: skyo_vr_vblank (our head-steering words, Sky Odyssey repository src\vr)
++#endif
+ namespace ps2 {
+ 
+ Cpu g_cpu;
+@@ -183,6 +190,52 @@ void dump_frame() {
+     std::fclose(f);
+ }
+ 
++// SKYO_SKIP_INTRO (Sky Odyssey repository, docs\INTRO_SKIP.md): unset or 0 = nothing (the code below is not reached, no log line).
++// 1: Start is pulsed on pad 0 (SKYO_SKIP_INTRO_PERIOD fields apart, 6 fields down) from field SKYO_SKIP_INTRO_FROM (default 900, the logos
++// before it ignore the pad) until field SKYO_SKIP_INTRO_UNTIL (default 1500), then the pad is handed back; Start skips the intro movie and
++// the "Press START" screen and does nothing on the NEW GAME / LOAD GAME menu where the game then stays.
++// 2: as 1, and until field SKYO_SKIP_INTRO_UNTIL the window run's frame limiter is off (skyo_skip_fast(), read by host/window.cpp pace()),
++// which shortens the logos (they cannot be skipped by the pad) in wall time; the game logic still sees the same fields.
++std::atomic<bool> g_skip_fast{false};
++void skyo_skip_intro() {
++    static const int mode = [] {
++        const std::string v = os::env("SKYO_SKIP_INTRO");
++        return v.empty() ? 0 : std::atoi(v.c_str());
++    }();
++    if (mode <= 0) return;
++    static const auto num = [](const char *name, std::uint64_t def) {
++        const std::string v = os::env(name);
++        return v.empty() ? def : static_cast<std::uint64_t>(std::strtoull(v.c_str(), nullptr, 10));
++    };
++    static const std::uint64_t from = num("SKYO_SKIP_INTRO_FROM", 900), until = num("SKYO_SKIP_INTRO_UNTIL", 1500),
++                               period = std::max<std::uint64_t>(num("SKYO_SKIP_INTRO_PERIOD", 20), 7);
++    static bool announced = false, done = false, down = false;
++    static std::chrono::steady_clock::time_point t0;
++    if (done) return;
++    if (!announced) {
++        announced = true;
++        t0 = std::chrono::steady_clock::now();
++        std::fprintf(stderr, "[skyo-skip] SKYO_SKIP_INTRO=%d on: Start pulses on pad 1 from field %llu to %llu every %llu fields%s\n", mode,
++                     static_cast<unsigned long long>(from), static_cast<unsigned long long>(until), static_cast<unsigned long long>(period),
++                     mode >= 2 ? ", frame limiter off meanwhile" : "");
++        if (mode >= 2) g_skip_fast.store(true);
++    }
++    if (g_frames >= until) {
++        done = true;
++        g_skip_fast.store(false);
++        if (down) set_pad_buttons(0, 0);
++        std::fprintf(stderr, "[skyo-skip] field %llu: pad handed back (%.2f s since the first field)\n", static_cast<unsigned long long>(g_frames),
++                     std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
++        return;
++    }
++    if (g_frames < from) return;
++    const bool want = (g_frames - from) % period < 6;
++    if (want == down) return;
++    down = want;
++    set_pad_buttons(want ? 0x0008 : 0, 0);   // bit 3 = Start
++    if (want) std::fprintf(stderr, "[skyo-skip] field %llu: Start down\n", static_cast<unsigned long long>(g_frames));
++}
++
+ void apply_presses() {
+     // Once the last press is over the pad is left alone, so the web page's live input works after a scripted start.
+     std::uint64_t last = 0;
+@@ -231,7 +284,15 @@ void latch_pads() {
+         apply = g_pad_dirty;
+         g_pad_dirty = 0;
+     }
++    const PadSample host0 = pads[0];
+     quick::pads_hook(pads, apply);
++    {   // TEST ONLY: SKYO_HOTAS_TEST_LIVE_FROM=<frame>: from that frame a replay no longer owns port 0, the host's (HOTAS) state goes to the game (docs\HOTAS_INPUT.md)
++        static const long long live_from = [] { const char *v = std::getenv("SKYO_HOTAS_TEST_LIVE_FROM"); return v && *v ? std::atoll(v) : -1ll; }();
++        if (live_from >= 0 && static_cast<long long>(g_frames) >= live_from) { pads[0] = host0; apply |= 1u; }
++    }
++#ifdef SKYO_VR_BUILD
++    skyo_vr_pad_filter(&pads[0].buttons, pads[0].axes, g_frames);   // only the copy the game gets (apply is the host's / the replay's: a replay holds the port's state only on its event frames)   // SKYO_VR: the right stick / L3 are ours (camera, world size); the game gets neutral (src\vr\vr_bridge.cpp)
++#endif
+     for (int p = 0; p < 2; ++p) {
+         if (!(apply & (1u << p))) continue;
+         iop::sio2::set_buttons(p, pads[p].buttons);
+@@ -427,12 +488,18 @@ void vblank() {
+     report_load();
+     time_frames();
+     apply_presses();
++    skyo_skip_intro();   // SKYO_SKIP_INTRO: nothing unless set
+     latch_pads();
+     quick::frame_check();
+     apply_patches(false);
+     track_words();
+     ee::live::frame_tick();   // code windows that settled are translated in the background, finished libraries come in here (docs/gvz.md)
+     path1_vblank_fence();
++    if (gs::skyo_tap::g_on) gs::skyo_tap::vblank(g_frames, g_ram);   // SKYO_TAP
++    skyo_camlog_vblank(g_frames);   // SKYO_CAMLOG / SKYO_CAME_YAW: nothing unless set
++#ifdef SKYO_VR_BUILD
++    skyo_vr_vblank(g_frames, g_ram);   // SKYO_VR slice step 2: head-steering words for this field's camera (src\vr; nothing unless SKYO_VR)
++#endif
+     if (g_options.on_vblank) g_options.on_vblank();
+     path1_vblank_hand_on();
+     iop::sio2::flush_cards();
+@@ -1290,6 +1357,7 @@ int run() {
+                      100.0 * static_cast<double>(skipped) / static_cast<double>(std::max<std::uint64_t>(now() - started_at, 1)));
+     std::fprintf(stderr, "[ee] stopped after %llu frames, %llu cycles: %s\n",
+                  static_cast<unsigned long long>(g_frames), static_cast<unsigned long long>(now()), g_halt_reason.c_str());
++    skyo_vr_halt(g_halt_reason.c_str());   // SKYO_VR: the window thread ends the process with _Exit (no atexit), so stop the VR threads here (src\vr\vr_bridge.cpp)
+     return 0;
+ }
+ 
+@@ -1300,7 +1368,9 @@ bool present_frame() { return gs::present(); }
+ void read_switches() {
+     kernel::g_trace_irq = std::getenv("PS2_TRACE_INTC") != nullptr;  // PS2_TRACE_INTC=1: the interrupt trace
+     read_dispatch_switches();                                          // PS2_INTERP_RANGE
++#ifdef PS2_GPU  // PNR_TRIAL
+     gs::gpu::hw::read_switches();                                      // PS2_GPU_HW_MEMLOG
++#endif
+ }
+ void init_graphics() { gs::init(); }
+ void start_render_thread() { gs::start_thread(); }
+@@ -1500,6 +1570,15 @@ void browser_yield() {}
+ #endif
+ 
+ std::uint64_t frames_run() { return g_frames; }
++std::uint32_t read_guest_u32(std::uint32_t addr) { std::uint32_t v; std::memcpy(&v, g_ram + ((addr & (kRamSize - 1)) & ~3u), 4); return v; }   // SKYO_HOTAS (host\window.cpp)
++int skyo_flight_state() {
++#ifdef SKYO_VR_BUILD
++    return skyo_vr_in_flight();
++#else
++    return -1;
++#endif
++}
++bool skyo_skip_fast() { return g_skip_fast.load(std::memory_order_relaxed); }   // SKYO_SKIP_INTRO=2
+ std::uint64_t primitives_drawn() { return gs::primitives_drawn(); }
+ // The host's pad state waits in g_pad_in until the next frame (latch_pads); only the values that change mark a port as changed.
+ void set_pad_buttons(std::uint16_t pressed, int pad) {

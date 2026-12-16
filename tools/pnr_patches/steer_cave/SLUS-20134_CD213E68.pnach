@@ -1,0 +1,41 @@
+gametitle=Sky Odyssey (USA) (SLUS-20134)
+
+// Sky Odyssey VR, slice step 2 (docs\SLICE_STEP2.md): head-steering cave. After the game's LookAt, the view matrix 0x57A600 is rotated by two angle words and then
+// transposed into 0x579FC0 as before (hooks at 0x1B55B4 and 0x1B56F8 call the cave instead of 0x1CDB48). The cave is 12 words at 0x225750 (padding after .text, no code or data uses it):
+//   rotY(a) then rotX(b) on the matrix at a1 (rotY 0x1CD898, rotX 0x1CD860: dst = a0, src = a1, angle = f12), then the original 0x1CDB48.
+// The angle words are NOT patched (they stay 0.0 = identity): a = float at 0x1F9CC8 (rotY), b = float at 0x1F9CCC (rotX), in the zero padding before the syscall stubs at 0x1F9D00.
+// The runtime (src\vr\vr_bridge.cpp skyo_vr_vblank, only with SKYO_VR=1 and SKYO_VR_STEER not 0) writes them at every vblank. The PCSX2 version of this file is untested.
+patch=1,EE,00225750,word,03E0482D
+patch=1,EE,00225754,word,0080502D
+patch=1,EE,00225758,word,3C010020
+patch=1,EE,0022575C,word,C42C9CC8
+patch=1,EE,00225760,word,0C073626
+patch=1,EE,00225764,word,00A0202D
+patch=1,EE,00225768,word,C42C9CCC
+patch=1,EE,0022576C,word,0C073618
+patch=1,EE,00225770,word,00A0202D
+patch=1,EE,00225774,word,0140202D
+patch=1,EE,00225778,word,080736D2
+patch=1,EE,0022577C,word,0120F82D
+patch=1,EE,001B55B4,word,0C0895D4
+patch=1,EE,001B56F8,word,0C0895D4
+
+// All views (docs\ALL_VIEWS_BUILD.md): the flight loop's camera build `jal 0x1B5718` at 0x100914 now calls a 12-word cave at 0x1F9CD0 (zero padding after the two angle words,
+// before the syscall stubs at 0x1F9D00). The cave only wraps the call in two private system calls the runtime handles (kernel.cpp, src\vr\vr_bridge.cpp skyo_vr_eye_hook):
+//   addiu sp,sp,-0x20 ; sd ra,0(sp) ; sd a0,8(sp) ; li v1,0xE0 ; syscall   (before: head angles into the words above, stick offset into the camera record a0)
+//   jal 0x1B5718 (delay slot: ld a0,8(sp)) ; li v1,0xE1 ; syscall           (after: angles back to 0)
+//   ld ra,0(sp) ; jr ra ; addiu sp,sp,0x20
+// Without SKYO_VR both system calls return at once and the game is unchanged. The pnach is applied to the ELF BEFORE the translation, so the translated code calls the cave.
+patch=1,EE,001F9CD0,word,27BDFFE0
+patch=1,EE,001F9CD4,word,FFBF0000
+patch=1,EE,001F9CD8,word,FFA40008
+patch=1,EE,001F9CDC,word,240300E0
+patch=1,EE,001F9CE0,word,0000000C
+patch=1,EE,001F9CE4,word,0C06D5C6
+patch=1,EE,001F9CE8,word,DFA40008
+patch=1,EE,001F9CEC,word,240300E1
+patch=1,EE,001F9CF0,word,0000000C
+patch=1,EE,001F9CF4,word,DFBF0000
+patch=1,EE,001F9CF8,word,03E00008
+patch=1,EE,001F9CFC,word,27BD0020
+patch=1,EE,00100914,word,0C07E734

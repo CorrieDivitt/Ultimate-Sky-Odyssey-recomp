@@ -1,0 +1,1107 @@
+// Sky Odyssey VR: records -> mesh. See vr_mesh.h and docs\TAP_PROTOTYPE.md / docs\UNPROJECT_TEST.md for the projection:
+//   x_gs = cx + fx*X/w, y_gs = cy + fy*Y/w (GS pixels, vertex words are 12.4), Q = 1/w for textured prims, Zgs = A/w + B (untextured prims:
+//   Q is stale, w comes from Z). View space is x right, y down, z forward; the mesh is turned into x right, y up, -z forward (OpenXR).
+#include "vr_mesh.h"
+#include "vr_steer.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <set>
+#include <string>
+
+namespace skyovr {
+float skyo_far_m();   // vr_bridge.cpp
+std::atomic<float> g_fog_k{0.03f}, g_fog_near{0.0f};
+std::atomic<float> g_fog_start{0.0f}, g_fog_end{0.0f};
+std::atomic<bool> g_farland_active{false};
+bool farland_requested() {
+    static const bool on = [] { const char *v = std::getenv("SKYO_VR_FARLAND"); return v && *v && !(v[0] == '0' && v[1] == 0); }();
+    return on;
+}
+bool farobj_requested() {
+    static const bool on = [] { const char *v = std::getenv("SKYO_VR_FAROBJ"); return v && *v && !(v[0] == '0' && v[1] == 0); }();
+    return on;
+}
+bool farobj_diag() {
+    static const bool on = [] { const char *v = std::getenv("SKYO_VR_FAROBJ_DIAG"); return v && *v && !(v[0] == '0' && v[1] == 0); }();
+    return on;
+}
+std::atomic<std::uint64_t> g_sea_hash{0};
+std::atomic<std::uint32_t> g_sea_vc{0x808080u};
+std::atomic<std::uint64_t> g_sea_tex0{0};
+bool farsea_fix() {
+    static const bool on = [] { const char *v = std::getenv("SKYO_VR_FARSEA_FIX"); return !(v && v[0] == '0' && v[1] == 0); }();
+    return on;
+}
+bool flatdiag() {   // B19 diagnostic: SKYO_VR_FLATDIAG=1 logs the distinct flat (Z and Q all equal) prims the "flat" rule sees
+    static const bool on = [] { const char *v = std::getenv("SKYO_VR_FLATDIAG"); return v && *v && !(v[0] == '0' && v[1] == 0); }();
+    return on;
+}
+bool flat_keep() {   // B19 (SKYO_VR_FLAT_KEEP, default 1; 0 = the old rule): a textured triangle with equal Z and Q (a marker facing the eye) is kept when it is a real 3D depth
+    static const bool on = [] { const char *v = std::getenv("SKYO_VR_FLAT_KEEP"); return !(v && v[0] == '0' && v[1] == 0); }();
+    return on;
+}
+bool sea_wash_off() {
+    static const bool off = [] { const char *v = std::getenv("SKYO_VR_SEA_WASH"); return v && v[0] == '0' && v[1] == 0; }();
+    return off;
+}
+// B16 (SKYO_VR_BANNER_TILE, default 1; 0 = the old routing). The level-start banner ("Take Off") is drawn by the game as 8 wide textured strips of the HUD atlas (TBP 0x1A40) that
+// wipe in over the whole screen; on the sphere layout their pieces showed in every gauge tile they overlapped (compass, clock, altitude): they are kept apart (Mesh::banner).
+// B17 (SKYO_VR_FULLSCREEN_PANEL, default 1; 0 = the old routing): a full-screen 2D layer drawn while the game is still in flight mode (mission results "Mission Clear / Checkpoint Rings / Total Points",
+// seen in run 34) is shown as the whole flat panel instead of the sphere gauge tiles (which cut it at their rectangles). Detected by a full-field alpha-blended prim (see add_panel_prim).
+bool fullscreen_panel() {
+    static const bool on = [] { const char *v = std::getenv("SKYO_VR_FULLSCREEN_PANEL"); return !(v && v[0] == '0' && v[1] == 0); }();
+    return on;
+}
+bool popup_tile() {
+    static const bool on = [] { const char *v = std::getenv("SKYO_VR_POPUP_TILE"); return !(v && v[0] == '0' && v[1] == 0); }();
+    return on;
+}
+bool acro_tile() {
+    static const bool on = [] { const char *v = std::getenv("SKYO_VR_ACRO_TILE"); return !(v && v[0] == '0' && v[1] == 0); }();
+    return on;
+}
+bool tile_owner() {
+    static const bool on = [] { const char *v = std::getenv("SKYO_VR_TILE_OWNER"); return !(v && v[0] == '0' && v[1] == 0); }();
+    return on;
+}
+bool banner_tile() {
+    static const bool on = [] { const char *v = std::getenv("SKYO_VR_BANNER_TILE"); return !(v && v[0] == '0' && v[1] == 0); }();
+    return on;
+}
+
+// B16 (SKYO_VR_WASH_FULL, default 1; needs FARSEA_WASH): the game's wash lattice is held back (Mesh::wash_game) and our own copy of it (the fitted UV map) is drawn over the WHOLE plane
+// after the world, so that the parts of its lattice the game did not draw (outside its own view, behind and below us) are filled and the old edges are gone. 0 = B14.
+bool wash_full() {
+    static const bool on = [] { const char *v = std::getenv("SKYO_VR_WASH_FULL"); return !(v && v[0] == '0' && v[1] == 0) && farsea_wash(); }();
+    return on;
+}
+bool wash_debug() {
+    static const bool on = [] { const char *v = std::getenv("SKYO_VR_WASH_DEBUG"); return v && v[0] == '1' && v[1] == 0; }();
+    return on;
+}
+bool farsea_wash() {
+    static const bool on = [] { const char *v = std::getenv("SKYO_VR_FARSEA_WASH"); return !(v && v[0] == '0' && v[1] == 0); }();
+    return on;
+}
+bool farsea_tex() {
+    static const bool on = [] { const char *v = std::getenv("SKYO_VR_FARSEA_TEX"); return !(v && v[0] == '0' && v[1] == 0); }();
+    return on;
+}
+bool farsea_requested() {
+    static const bool on = [] { const char *v = std::getenv("SKYO_VR_FARSEA"); return v && *v && !(v[0] == '0' && v[1] == 0); }();
+    return on;
+}
+bool fog_edge() {
+    static const bool on = [] { const char *v = std::getenv("SKYO_VR_FOG_EDGE"); return !(v && v[0] == '0' && v[1] == 0); }();
+    return on && !g_farland_active.load(std::memory_order_relaxed);
+}
+bool fog_radial() {
+    static const bool on = [] { const char *v = std::getenv("SKYO_VR_FOG_RADIAL"); return !(v && v[0] == '0' && v[1] == 0); }();
+    return on;
+}
+float fog_far_m() { const float f = skyo_far_m(); return f > 0.0f ? f : 2000.0f; }
+void fog_edge_defaults(float *start, float *end) {
+    const float far_m = fog_far_m();
+    const char *a = std::getenv("SKYO_VR_FOG_START"), *b = std::getenv("SKYO_VR_FOG_END");
+    float s = a && *a ? static_cast<float>(std::atof(a)) : 0.6f * far_m, e = b && *b ? static_cast<float>(std::atof(b)) : 0.97f * far_m;
+    if (!(s >= 0.0f)) s = 0.6f * far_m;
+    if (!(e > s + 1.0f)) e = s + 1.0f;
+    *start = s, *end = e;
+}
+void fog_edge_init() {
+    if (g_fog_end.load() > 0.0f) return;
+    float s, e;
+    fog_edge_defaults(&s, &e);
+    g_fog_start.store(s), g_fog_end.store(e);
+}
+namespace {
+
+// SKYO_VR_NEAR_KEEP (default 1, 0 = old behaviour): a vertex the game clipped at its near plane (w = 1) has Z = 0xFFFF28; do not drop the prim for that
+// (docs\GROUND_HOLE_FIX.md). Textured prims take w from Q; untextured ones are dropped only when all three depths are saturated.
+bool near_keep() {
+    static const bool on = [] { const char *v = std::getenv("SKYO_VR_NEAR_KEEP"); return !(v && v[0] == '0' && v[1] == 0); }();
+    return on;
+}
+
+// SKYO_VR_FOG_FIX (default 1, 0 = the game's fog byte as sent) and SKYO_VR_FOG_SCALE (default 1 = the flat game's fog; clamp 0.25..8): docs\FOG.md.
+// The game's fog byte is F = min(255, floor(K * Z)), Z = the 24-bit GS depth. SKYO_VR_GAME_NEAR (stock 1.0) makes Z smaller by near/1.0 (measured 10x at 0.1), so F is
+// recomputed as F' = clamp(K * Z * (1/near) * S) from the Z the game sent (before our pull-back, which only moves the view-space position). Prims whose F is not K*Z are left alone.
+bool fog_fix() {
+    static const bool on = [] { const char *v = std::getenv("SKYO_VR_FOG_FIX"); return !(v && v[0] == '0' && v[1] == 0); }();
+    return on;
+}
+// SKYO_VR_NO_FOG (default 1; 0 = FOG_FIX behaviour as before): every FGE prim that passes the same K*Z consistency check (not sky / cloud layer) gets F = 255 (no fog).
+bool no_fog() {
+    static const bool on = [] { const char *v = std::getenv("SKYO_VR_NO_FOG"); return !(v && v[0] == '0' && v[1] == 0); }();
+    return on;
+}
+// SKYO_VR_SKY_DEBUG=1 / SKYO_VR_SKY_BAND=1 (default off; docs\SKY_CLASSIFY.md): the sky heuristic (textured, one Z, Q varies) may also catch far terrain whose three integer Z agree.
+// DEBUG: prims it calls sky whose w (from Q) is < 0.99 * game far are drawn as world geometry in solid magenta. BAND: sky only if all three w are in the cloud band
+// (1200..2200 m, measured 1379..1792) or all >= 0.99 * far; everything else goes to normal world drawing.
+bool sky_debug() { static const bool on = [] { const char *v = std::getenv("SKYO_VR_SKY_DEBUG"); return v && v[0] == '1'; }(); return on; }
+bool sky_band() { static const bool on = [] { const char *v = std::getenv("SKYO_VR_SKY_BAND"); return v && v[0] == '1'; }(); return on; }
+std::uint64_t g_sky_all = 0, g_sky_lowfar = 0, g_sky_inband = 0, g_sky_magenta = 0, g_sky_moved = 0, g_sky_kept = 0, g_sky_z320 = 0;
+float fog_scale() {
+    static const float s = [] { const char *v = std::getenv("SKYO_VR_FOG_SCALE"); float f = v ? static_cast<float>(std::atof(v)) : 1.0f; if (!(f > 0.0f)) f = 1.0f; return std::min(std::max(f, 0.25f), 8.0f); }();
+    return s;
+}
+
+// SKYO_VR_PRIM_DUMP=<field>,<file> (diagnostic, default off; docs\NEAR_PARTS.md): writes every PATH1 triangle record of the first mesh at or after <field>
+// (raw GS vertex words and the view-space position this file computes) to <file>, once.
+struct PrimDump { bool on = false; std::uint64_t field = 0; std::string path; bool done = false; };
+PrimDump &prim_dump() {
+    static PrimDump d = [] {
+        PrimDump r;
+        if (const char *v = std::getenv("SKYO_VR_PRIM_DUMP")) {
+            const char *c = std::strchr(v, ',');
+            if (c) r.on = true, r.field = std::strtoull(v, nullptr, 10), r.path = c + 1;
+        }
+        return r;
+    }();
+    return d;
+}
+
+// SKYO_VR_PULLBACK (default off; docs\NEAR_PARTS.md): vr_bridge.cpp moved the first-person game camera back along its view axis by writing the view matrix's translation row.
+// The field's own view matrix (cam->view, row 3) gives the move; it is taken off every 3D vertex (not the sky, drawn at infinity) so the picture is seen from the real eye.
+bool pullback_on() {
+    static const bool on = [] { const char *v = std::getenv("SKYO_VR_PULLBACK"); return v && *v && std::atof(v) > 0.0; }();
+    return on;
+}
+
+constexpr float kDefFx = 450.0f, kDefFy = 211.5f, kDefCx = 2048.0f, kDefCy = 2048.0f, kDefB = -8391.7f, kDefA = 16785392.0f;
+
+std::set<std::uint64_t> g_logged;
+void once(std::uint64_t key, const char *fmt, ...) {
+    if (!g_logged.insert(key).second) return;
+    std::fprintf(stderr, "[skyo-vr] unsupported (logged once): ");
+    va_list ap;
+    va_start(ap, fmt);
+    std::vfprintf(stderr, fmt, ap);
+    va_end(ap);
+    std::fprintf(stderr, "\n");
+}
+
+struct RecVert {
+    std::uint32_t x, y, z, u, v, rgba, f;
+    float s, t, q;
+};
+
+RecVert read_vert(const std::uint8_t *rec, int i) {
+    const std::uint8_t *o = rec + 128 + 40 * i;
+    RecVert r;
+    std::uint32_t w[10];
+    std::memcpy(w, o, sizeof w);
+    r.x = w[0], r.y = w[1], r.z = w[2], r.u = w[6], r.v = w[7], r.rgba = w[8], r.f = w[9];
+    std::memcpy(&r.s, o + 12, 4);
+    std::memcpy(&r.t, o + 16, 4);
+    std::memcpy(&r.q, o + 20, 4);
+    return r;
+}
+
+bool blend_mode(std::uint64_t alpha, DrawKey &k) {
+    const unsigned a = alpha & 3, b = (alpha >> 2) & 3, c = (alpha >> 4) & 3, d = (alpha >> 6) & 3;
+    const unsigned fix = static_cast<unsigned>((alpha >> 32) & 0xFF);
+    // A, B, D: 0 = Cs, 1 = Cd, 2 = 0.   (A - B) * C + D
+    bool ok = true;
+    if (a == 0 && b == 1 && d == 1) k.blend = 1;
+    else if (a == 0 && b == 2 && d == 1) k.blend = 2;
+    else if (a == 2 && b == 0 && d == 1) k.blend = 3;
+    else if (a == 0 && b == 2 && d == 2) k.blend = 4;
+    else {
+        k.blend = 1;
+        ok = false;
+    }
+    if (c == 2) k.alpha_mode = 1, k.alpha_fix = static_cast<std::uint8_t>(fix);
+    else if (c == 1) {   // destination alpha: not kept by this renderer, treated as opaque
+        k.alpha_mode = 1, k.alpha_fix = 128;
+        once(0x100, "blend with destination alpha (ALPHA C=Ad) treated as alpha 1.0");
+    }
+    if (!ok) once(0x200 | (alpha & 0xFF), "blend equation A=%u B=%u D=%u (ALPHA %016llX) drawn as Cs*As+Cd*(1-As)", a, b, d, static_cast<unsigned long long>(alpha));
+    return ok;
+}
+
+
+// B15: SKYO_VR_FLARE_DUMP=<file> (+ SKYO_VR_FLARE_DUMP_FIELD, default 4320): every post-PATH1 prim of the main FRAME of the first field >= that, with its registers and the classifier verdict
+struct FlareDump { bool on = false, first = true; std::uint64_t field = 4320, every = 0, next = 0; std::string path; };
+FlareDump &flare_dump() {
+    static FlareDump d = [] {
+        FlareDump x;
+        if (const char *p = std::getenv("SKYO_VR_FLARE_DUMP")) { x.on = true, x.path = p; }
+        if (const char *f = std::getenv("SKYO_VR_FLARE_DUMP_FIELD")) x.field = std::strtoull(f, nullptr, 10);
+        if (const char *f = std::getenv("SKYO_VR_FLARE_DUMP_EVERY")) x.every = std::strtoull(f, nullptr, 10);   // 0 = one field only
+        x.next = x.field;
+        return x;
+    }();
+    return d;
+}
+// B15 (SKYO_VR_FLARE_WORLD, default 1; 0 = the old routing: the flare prims go to the HUD panel with the gauges)
+bool flare_world() {
+    static const bool on = [] { const char *v = std::getenv("SKYO_VR_FLARE_WORLD"); return !(v && v[0] == '0' && v[1] == 0); }();
+    return on;
+}
+
+// SKYO_VR_HUD_ZMASK (default 1): the HUD prims keep the GS depth test / write among themselves on a depth buffer cleared at the start of the panel (the Z-only sprites are kept): the compass
+// is clipped to its disc by Z (a rotating square texture, masked by depth). 0 = the decided first rule: depth ignored, Z-only sprites dropped (shows the compass as a diamond).
+bool hud_zmask() {
+    static const bool on = [] { const char *v = std::getenv("SKYO_VR_HUD_ZMASK"); return !(v && v[0] == '0' && v[1] == 0); }();
+    return on;
+}
+
+// ---- slice step 3: HUD panel / flat picture (docs\HUD_PANEL_BUILD.md). Prims are drawn in game field pixels (640 x 224) with the GS's own raw vertices: the XYOFFSET is
+// rounded down to whole lines, so the alternating half-line offset of the two fields is ignored (HUD_CLASSIFY.md). Depth is ignored for the HUD (order kept), used for the flat picture.
+bool panel_key(std::uint64_t attr, std::uint64_t tex0, std::uint64_t clamp, std::uint64_t tex1, std::uint64_t alpha, std::uint64_t test, std::uint64_t frame, std::uint64_t zbuf, std::uint64_t tex, bool flat, DrawKey &k,
+               bool &never) {
+    const bool tme = (attr & 0x10) != 0;
+    never = false;
+    k = DrawKey{};
+    k.tme = tme;
+    k.tfx = static_cast<std::uint8_t>((tex0 >> 35) & 3);
+    k.tcc = static_cast<std::uint8_t>((tex0 >> 34) & 1);
+    k.fge = 0;
+    k.tex = tme ? tex : 0;
+    k.ate = static_cast<std::uint8_t>(test & 1);
+    k.atst = static_cast<std::uint8_t>((test >> 1) & 7);
+    k.aref = static_cast<std::uint8_t>((test >> 4) & 0xFF);
+    k.afail = static_cast<std::uint8_t>((test >> 12) & 3);
+    if (flat) {
+        const bool zte = (test >> 16) & 1;
+        const unsigned ztst = static_cast<unsigned>((test >> 17) & 3);
+        const bool zmsk = (zbuf >> 32) & 1;
+        k.depth_test = zte && ztst >= 2;
+        k.depth_write = zte && !zmsk;
+        if (zte && ztst == 0) { never = true; return false; }
+    }
+    if (((frame >> 32) & 0xFFFFFFu) == 0xFFFFFFu) k.color_write = 0;
+    if (k.ate) {
+        if (k.atst == 1) k.ate = 0;
+        else if (k.atst == 0) {
+            if (k.afail == 0) { never = true; return false; }
+            if (k.afail == 2) k.color_write = 0;
+            else k.depth_write = 0;
+            k.ate = 0;
+        }
+    }
+    if (attr & 0x40) blend_mode(alpha, k);
+    if (tme) {
+        const unsigned wms = clamp & 3, wmt = (clamp >> 2) & 3;
+        k.wrap_u = wms == 1 || wms == 2, k.wrap_v = wmt == 1 || wmt == 2;
+        k.filter = static_cast<std::uint8_t>((tex1 >> 5) & 1);
+        k.pad = static_cast<std::uint8_t>(std::min<std::uint64_t>((tex0 >> 26) & 0xF, 10) | std::min<std::uint64_t>((tex0 >> 30) & 0xF, 10) << 4);
+    }
+    return true;
+}
+
+// one record -> the panel's vertex list. flat = the whole picture of a non-flight field (depth used); else the flight HUD (no depth, Z-only sprites and the full-screen add / subtract pair dropped; the pair becomes the fade)
+struct FlareXf { float fx, fy, cx, cy, scale, dist_m; };   // B15: the steered game camera of the field (screen pixels -> view directions) and the distance (metres) the flare quads are placed at
+
+// B15: the lens flare of the game: additive source-alpha blend (ALPHA = 0x48: Cs * As + Cd), drawn after the last PATH1 prim. A textured prim of the HUD atlas (TBP 0x1A40) is never flare.
+// Rule (docs\SUN_FLARE.md "B15"): ABE, ALPHA A=Cs B=0 C=As D=Cd (low byte 0x48); a line without texture (the star's rays) or a textured triangle / fan / sprite (the ghosts and rings);
+// not an untextured sprite (the full-screen fade pair) and not TBP 0x1A40.
+bool is_flare_prim(const std::uint8_t *rec) {
+    std::uint64_t regs[13];
+    std::memcpy(regs, rec + 8, sizeof regs);
+    const std::uint64_t attr = regs[0], tex0 = regs[2], alpha = regs[5];
+    const unsigned type = attr & 7;
+    const bool tme = (attr & 0x10) != 0;
+    if (!(attr & 0x40) || (alpha & 0xFF) != 0x48) return false;
+    if (tme && (tex0 & 0x3FFF) == 0x1A40) return false;
+    if (type == 1) return !tme;
+    if (type >= 3 && type <= 6) return tme;
+    return false;
+}
+
+// B18 (SKYO_VR_POPUP_TILE, default 1; 0 = the old routing). Rectangles (960 x 672 picture, = field x 1.5 / x 3) of the sphere gauge tiles; keep in step with default_gauges() in vr_render.cpp.
+// 2 = the bbox (field px) lies wholly inside one gauge tile, 1 = it overlaps a tile, 0 = it lies in no tile at all (a prim of that kind is lost on the sphere layout)
+int hud_tile_class(float fx0, float fy0, float fx1, float fy1) {
+    static const float T[][4] = {{14, 16, 246, 236}, {570, 30, 814, 112}, {814, 36, 916, 136}, {745, 134, 932, 414}, {752, 416, 936, 652}, {14, 402, 104, 656}, {158, 425, 720, 620}, {235, 170, 730, 310}, {14, 236, 246, 302}, {104, 510, 146, 650}};
+    const float x0 = fx0 * 1.5f, x1 = fx1 * 1.5f, y0 = fy0 * 3.0f, y1 = fy1 * 3.0f;
+    int best = 0;
+    const int nt = acro_tile() ? 10 : 8;
+    for (int ti = 0; ti < nt; ++ti) {
+        const float *t = T[ti];
+        if (x1 <= t[0] || x0 >= t[2] || y1 <= t[1] || y0 >= t[3]) continue;
+        if (x0 >= t[0] - 1 && x1 <= t[2] + 1 && y0 >= t[1] - 1 && y1 <= t[3] + 1) return 2;
+        best = 1;
+    }
+    return best;
+}
+// the message zone (picture px): popup prims are centred in it
+constexpr float kPopZone[4] = {0.0f, 300.0f, 960.0f, 425.0f};
+// the largest share of the bbox's area that lies inside any one gauge tile (0 = in no tile, 1 = wholly inside one)
+float hud_tile_share(float fx0, float fy0, float fx1, float fy1) {
+    static const float T[][4] = {{14, 16, 246, 236}, {570, 30, 814, 112}, {814, 36, 916, 136}, {745, 134, 932, 414}, {752, 416, 936, 652}, {14, 402, 104, 656}, {158, 425, 720, 620}, {235, 170, 730, 310}, {14, 236, 246, 302}, {104, 510, 146, 650}};
+    const float x0 = fx0 * 1.5f, x1 = fx1 * 1.5f, y0 = fy0 * 3.0f, y1 = fy1 * 3.0f, area = std::fmax(1.0f, (x1 - x0) * (y1 - y0));
+    float best = 0.0f;
+    const int nt = acro_tile() ? 10 : 8;
+    for (int ti = 0; ti < nt; ++ti) {
+        const float *t = T[ti];
+        const float w = std::fmin(x1, t[2]) - std::fmax(x0, t[0]), h = std::fmin(y1, t[3]) - std::fmax(y0, t[1]);
+        if (w > 0.0f && h > 0.0f) best = std::fmax(best, w * h / area);
+    }
+    return best;
+}
+// B22 (SKYO_VR_TILE_OWNER, default 1; 0 = the old shared picture): each flight-field panel prim belongs to ONE gauge tile (= one HUD element); the renderer draws a tile from a picture holding only its own prims.
+// Returns the index in the sphere gauge list (compass 0 clock 1 icon 2 altitude 3 speed 4 throttle 5 messages 6 warning 7 [popup 8] points 9 thrbar 10), or 255 = no tile, 254 = a full-field prim (depth / fade set-up) that goes into every tile's picture.
+// Rule: (1) the compass owns the area its disc AND its direction pointer cover (picture x 0-256, y 0-236: the pointer is a wide band whose ends swing out past the disc);
+// (2) an untextured triangle drawn right after a compass prim and still near the compass (the pointer's lower pieces, below the disc, in the 'points' rectangle) is the compass's too;
+// (3) otherwise the tile whose rectangle holds the prim's centre. A prim that also overlaps another tile's rectangle is counted in `split` (its piece in that tile is the stray this removes).
+int hud_owner(float fx0, float fy0, float fx1, float fy1, bool tme, unsigned type, int prev, bool *split) {
+    static const float T[][4] = {{14, 16, 246, 236}, {570, 30, 814, 112}, {814, 36, 916, 136}, {745, 134, 932, 414}, {752, 416, 936, 652}, {14, 402, 104, 656}, {158, 425, 720, 620}, {235, 170, 730, 310}, {14, 236, 246, 302}, {104, 510, 146, 650}};
+    static const int G[] = {0, 1, 2, 3, 4, 5, 6, 7, 9, 10};
+    const float x0 = fx0 * 1.5f, x1 = fx1 * 1.5f, y0 = fy0 * 3.0f, y1 = fy1 * 3.0f, cx = (x0 + x1) * 0.5f, cy = (y0 + y1) * 0.5f;
+    if (fx1 - fx0 >= 560.0f && fy1 - fy0 >= 180.0f) return 254;   // a full-field prim (the GS depth / fade set-up sprites): part of every tile's picture
+    int own = -1;
+    if (cx >= 0.0f && cx <= 256.0f && cy >= 0.0f && cy <= 236.0f) own = 0;
+    else if (!tme && type >= 3 && type <= 5 && prev == 0 && cx >= 0.0f && cx <= 256.0f && cy > 236.0f && cy <= 306.0f) own = 0;
+    const int nt = acro_tile() ? 10 : 8;
+    for (int ti = 0; ti < nt && own < 0; ++ti)
+        if (cx >= T[ti][0] && cx <= T[ti][2] && cy >= T[ti][1] && cy <= T[ti][3]) own = G[ti];
+    if (split) {
+        *split = false;
+        for (int ti = 0; ti < nt && own >= 0; ++ti)
+            if (G[ti] != own && !(x1 <= T[ti][0] || x0 >= T[ti][2] || y1 <= T[ti][1] || y0 >= T[ti][3])) *split = true;
+    }
+    return own < 0 ? 255 : own;
+}
+std::FILE *popup_diag_file() {
+    static std::FILE *f = [] { const char *p = std::getenv("SKYO_VR_POPUP_DIAG"); return p && *p ? std::fopen(p, "w") : nullptr; }();
+    return f;
+}
+
+void add_panel_prim(Mesh &out, const std::uint8_t *rec, bool flat, const FlareXf *fxf = nullptr) {
+    const int need = rec[5];
+    std::uint64_t regs[13];
+    std::memcpy(regs, rec + 8, sizeof regs);
+    const std::uint64_t attr = regs[0], tex0 = regs[2], clamp = regs[3], tex1 = regs[4], alpha = regs[5], test = regs[6], frame = regs[7], zbuf = regs[8], xyoff = regs[9];
+    std::uint64_t tex = 0;
+    std::memcpy(&tex, rec + 112, 8);
+    const unsigned type = attr & 7;
+    const bool sprite = type == 6, lineish = type <= 2;   // 0 point, 1 line, 2 line strip (the tap hands over one segment per record)
+    if (!(sprite ? need >= 2 : lineish ? need >= (type == 0 ? 1 : 2) : (type >= 3 && type <= 5 && need >= 3))) { ++out.st.hud_unsupported; return; }
+    if (lineish && (attr & 0x10)) { ++out.st.hud_unsupported; return; }   // textured lines: not seen in the HUD
+    if (type == 0 && ++out.st.hud_points > 4000) { ++out.st.hud_unsupported; return; }   // the intro movie is 172,800 PATH1 points per field: not drawn (a black panel), nothing else uses that many
+    DrawKey k;
+    bool never = false;
+    const bool zmask = flat || hud_zmask();   // depth used (the whole picture of menus, or the HUD's own Z masks)
+    if (!panel_key(attr, tex0, clamp, tex1, alpha, test, frame, zbuf, tex, zmask, k, never)) { ++out.st.hud_never; return; }
+    if (!zmask && !k.color_write) { ++out.st.hud_zonly; return; }
+    const float xo = static_cast<float>(xyoff & 0xFFF0u), yo = static_cast<float>((xyoff >> 32) & 0xFFF0u);
+    const bool tme = k.tme, fst = (attr & 0x100) != 0;
+    const float tw = tme ? static_cast<float>(1u << std::min<std::uint64_t>((tex0 >> 26) & 0xF, 10)) : 1.0f, th = tme ? static_cast<float>(1u << std::min<std::uint64_t>((tex0 >> 30) & 0xF, 10)) : 1.0f;
+    const int nv = lineish ? (type == 0 ? 1 : 2) : sprite ? 2 : 3;
+    RecVert v[3];
+    Vertex pv[3];
+    for (int i = 0; i < nv; ++i) {
+        v[i] = read_vert(rec, i);
+        Vertex &o = pv[i];
+        o.x = (static_cast<float>(v[i].x) - xo) / 16.0f, o.y = (static_cast<float>(v[i].y) - yo) / 16.0f;
+        o.z = static_cast<float>(v[i].z) / 16777216.0f;
+        o.rgba = v[i].rgba;
+        o.fog = 1.0f;   // clip w
+        o.u = o.v = 0.0f;
+        if (tme) {
+            if (fst) o.u = static_cast<float>(v[i].u) / 16.0f / tw, o.v = static_cast<float>(v[i].v) / 16.0f / th;
+            else if (v[i].q > 0.0f && std::isfinite(v[i].q)) {
+                o.u = v[i].s / v[i].q, o.v = v[i].t / v[i].q;
+                if (!sprite) o.fog = 1.0f / v[i].q;   // perspective-correct interpolation as the GS does (clip w = 1/Q)
+            }
+        }
+    }
+    if (!sprite && !lineish && !(attr & 8)) pv[0].rgba = pv[1].rgba = pv[2].rgba;
+    if (!flat && sprite && !tme && (k.blend == 2 || k.blend == 3)) {   // the full-screen add / subtract sprite: a fade of the whole picture, not HUD
+        const float w = std::fabs(pv[1].x - pv[0].x), h = std::fabs(pv[1].y - pv[0].y);
+        if (w >= 600.0f && h >= 200.0f) {
+            ++out.st.hud_fade_sprites;
+            const bool keep_depth = zmask && k.depth_write;   // its depth write still happens in the GS: keep it, colour off
+            const unsigned as = k.alpha_mode == 1 ? k.alpha_fix : (v[1].rgba >> 24) & 0xFF;
+            float *dst = k.blend == 2 ? out.fade_add : out.fade_sub;
+            for (int c = 0; c < 3; ++c) dst[c] += static_cast<float>((v[1].rgba >> (8 * c)) & 0xFF) / 255.0f * static_cast<float>(as) / 128.0f;
+            if (!keep_depth) return;
+            k.color_write = 0;
+        }
+    }
+    if (!zmask) k.depth_test = k.depth_write = 0;
+    Vertex q[6];
+    int n = 3;
+    if (lineish) {   // a point is a 1 x 1 field pixel; a line is one field pixel thick across its minor axis (as the GS steps it)
+        const Vertex a = pv[0], b = nv == 2 ? pv[1] : pv[0];
+        const bool xmajor = std::fabs(b.x - a.x) >= std::fabs(b.y - a.y);
+        const float tx = nv == 1 ? 0.5f : (xmajor ? 0.0f : 0.5f), ty = nv == 1 ? 0.5f : (xmajor ? 0.5f : 0.0f);
+        Vertex p0 = a, p1 = b, p2 = b, p3 = a;
+        p0.x -= tx, p0.y -= ty, p1.x -= tx, p1.y -= ty, p2.x += tx, p2.y += ty, p3.x += tx, p3.y += ty;
+        if (nv == 1) { p1 = a; p2 = a; p1.x += 0.5f, p1.y -= 0.5f; p2.x += 0.5f, p2.y += 0.5f; p0.x = a.x - 0.5f, p0.y = a.y - 0.5f; p3 = a; p3.x -= 0.5f, p3.y += 0.5f; }
+        q[0] = p0, q[1] = p1, q[2] = p3, q[3] = p1, q[4] = p2, q[5] = p3;
+        n = 6;
+    } else if (sprite) {   // two corners -> two triangles; the colour and the depth are the second vertex's
+        Vertex c00 = pv[1], c10 = pv[1], c01 = pv[1], c11 = pv[1];
+        c00.x = pv[0].x, c00.y = pv[0].y, c00.u = pv[0].u, c00.v = pv[0].v;
+        c10.x = pv[1].x, c10.y = pv[0].y, c10.u = pv[1].u, c10.v = pv[0].v;
+        c01.x = pv[0].x, c01.y = pv[1].y, c01.u = pv[0].u, c01.v = pv[1].v;
+        c11.x = pv[1].x, c11.y = pv[1].y, c11.u = pv[1].u, c11.v = pv[1].v;
+        q[0] = c00, q[1] = c10, q[2] = c01, q[3] = c10, q[4] = c11, q[5] = c01;
+        n = 6;
+    } else {
+        q[0] = pv[0], q[1] = pv[1], q[2] = pv[2];
+    }
+    if (!flat && !fxf) if (std::FILE *pd = popup_diag_file()) {   // B18 diagnostic: every prim that is not wholly inside one tile
+        float bx0 = pv[0].x, bx1 = pv[0].x, by0 = pv[0].y, by1 = pv[0].y;
+        for (int i = 1; i < nv; ++i) bx0 = std::fmin(bx0, pv[i].x), bx1 = std::fmax(bx1, pv[i].x), by0 = std::fmin(by0, pv[i].y), by1 = std::fmax(by1, pv[i].y);
+        const int c = hud_tile_class(bx0, by0, bx1, by1);
+        if (c != 2) std::fprintf(pd, "f %llu cls %d type %u tme %d tbp %llx abe %d bbox %.0f %.0f %.0f %.0f rgba %08x\n", static_cast<unsigned long long>(out.field), c, type, tme ? 1 : 0, static_cast<unsigned long long>(tex0 & 0x3FFF), (attr & 0x40) ? 1 : 0, bx0, by0, bx1, by1, v[nv - 1].rgba);
+    }
+    if (!flat && !fxf && fullscreen_panel() && k.color_write && (attr & 0x40)) {   // B17: a full-screen alpha-blended 2D layer in a flight field (the mission-results dimmer: two black triangles of 640 x 224 field px, alpha 0x64). No flight gauge is that big and blended.
+        float bx0 = pv[0].x, bx1 = pv[0].x, by0 = pv[0].y, by1 = pv[0].y;
+        for (int i = 1; i < nv; ++i) bx0 = std::fmin(bx0, pv[i].x), bx1 = std::fmax(bx1, pv[i].x), by0 = std::fmin(by0, pv[i].y), by1 = std::fmax(by1, pv[i].y);
+        if (bx1 - bx0 >= 560.0f && by1 - by0 >= 180.0f) ++out.st.fullscreen_prims;
+    }
+    if (fxf) {   // B15: the flare: each vertex's screen position back to a direction through the steered game camera, placed dist_m ahead on the view axis (the sky pass draws it rotation-only = at infinity, no depth)
+        k.depth_test = k.depth_write = 0;
+        for (int i = 0; i < n; ++i) {
+            const float sx = q[i].x + xo / 16.0f - fxf->cx, sy = q[i].y + yo / 16.0f - fxf->cy;
+            q[i].x = sx / fxf->fx * fxf->dist_m, q[i].y = -sy / fxf->fy * fxf->dist_m, q[i].z = -fxf->dist_m;
+            q[i].fog = 1.0f;
+        }
+        if (out.flare.empty() || !(out.flare.back().key == k) || out.flare.back().first + out.flare.back().count != out.verts.size()) {
+            Draw d;
+            d.key = k;
+            d.first = static_cast<std::uint32_t>(out.verts.size());
+            out.flare.push_back(d);
+        }
+        out.flare.back().count += static_cast<std::uint32_t>(n);
+        out.verts.insert(out.verts.end(), q, q + n);
+        ++out.st.flare_prims;
+        return;
+    }
+    if (!flat && tme && !lineish && !sprite && banner_tile()) {   // B16: a textured triangle at least 200 field px wide (the banner strips: 360 px at rest, up to 866 while wiping in; no gauge element is that wide and textured)
+        float x0 = pv[0].x, x1 = pv[0].x;
+        for (int i = 1; i < nv; ++i) x0 = std::fmin(x0, pv[i].x), x1 = std::fmax(x1, pv[i].x);
+        if (x1 - x0 >= 200.0f) {
+            if (out.banner.empty() || !(out.banner.back().key == k) || out.banner.back().first + out.banner.back().count != out.verts.size()) {
+                Draw d;
+                d.key = k;
+                d.first = static_cast<std::uint32_t>(out.verts.size());
+                out.banner.push_back(d);
+            }
+            out.banner.back().count += static_cast<std::uint32_t>(n);
+            out.verts.insert(out.verts.end(), q, q + n);
+            ++out.st.hud_prims, ++out.st.banner_prims;
+            return;
+        }
+    }
+    if (!flat && !lineish && popup_tile()) {   // B18: a prim that lies in no gauge tile at all, centred in the message zone between the top gauges and the message box (the "MISS!" / points / trick pop-ups): it would be lost on the sphere layout
+        float x0 = pv[0].x, x1 = pv[0].x, y0 = pv[0].y, y1 = pv[0].y;
+        for (int i = 1; i < nv; ++i) x0 = std::fmin(x0, pv[i].x), x1 = std::fmax(x1, pv[i].x), y0 = std::fmin(y0, pv[i].y), y1 = std::fmax(y1, pv[i].y);
+        const float cx = (x0 + x1) * 0.75f, cy = (y0 + y1) * 1.5f;   // picture px
+        if (x1 - x0 >= 3.0f && y1 - y0 >= 3.0f && x1 - x0 <= 300.0f && y1 - y0 <= 45.0f && hud_tile_share(x0, y0, x1, y1) < 0.35f && cx >= kPopZone[0] && cx <= kPopZone[2] && cy >= kPopZone[1] && cy <= kPopZone[3]) {
+            if (out.popup.empty() || !(out.popup.back().key == k) || out.popup.back().first + out.popup.back().count != out.verts.size()) {
+                Draw d;
+                d.key = k;
+                d.first = static_cast<std::uint32_t>(out.verts.size());
+                out.popup.push_back(d);
+            }
+            out.popup.back().count += static_cast<std::uint32_t>(n);
+            out.verts.insert(out.verts.end(), q, q + n);
+            float *r = out.popup_rect;
+            if (!out.st.popup_prims) r[0] = x0 * 1.5f, r[1] = y0 * 3.0f, r[2] = x1 * 1.5f, r[3] = y1 * 3.0f;
+            else r[0] = std::fmin(r[0], x0 * 1.5f), r[1] = std::fmin(r[1], y0 * 3.0f), r[2] = std::fmax(r[2], x1 * 1.5f), r[3] = std::fmax(r[3], y1 * 3.0f);
+            ++out.st.hud_prims, ++out.st.popup_prims;
+            return;
+        }
+    }
+    std::uint8_t owner = 255;
+    if (!flat && tile_owner()) {   // B22: this prim belongs to one tile
+        float x0 = pv[0].x, x1 = pv[0].x, y0 = pv[0].y, y1 = pv[0].y;
+        for (int i = 1; i < nv; ++i) x0 = std::fmin(x0, pv[i].x), x1 = std::fmax(x1, pv[i].x), y0 = std::fmin(y0, pv[i].y), y1 = std::fmax(y1, pv[i].y);
+        bool split = false;
+        owner = static_cast<std::uint8_t>(hud_owner(x0, y0, x1, y1, tme, type, out.prev_owner, &split));
+        out.prev_owner = owner;
+        if (owner < 254) { ++out.st.owned_prims; if (split) ++out.st.owner_split; }
+    }
+    if (out.panel.empty() || !(out.panel.back().key == k) || out.panel.back().owner != owner || out.panel.back().first + out.panel.back().count != out.verts.size()) {
+        Draw d;
+        d.key = k;
+        d.owner = owner;
+        d.first = static_cast<std::uint32_t>(out.verts.size());
+        out.panel.push_back(d);
+    }
+    out.panel.back().count += static_cast<std::uint32_t>(n);
+    out.verts.insert(out.verts.end(), q, q + n);
+    ++out.st.hud_prims;
+}
+
+// B15: one post-PATH1 record as text (registers: TEX0 incl. CBP / CPSM / CSA, ALPHA, CLAMP, TEST, FRAME, ZBUF; per vertex x y z rgba s t q u v)
+void dump_post_prim(std::FILE *fd, const std::uint8_t *rec, std::uint32_t r, bool flare) {
+    std::uint64_t regs[13];
+    std::memcpy(regs, rec + 8, sizeof regs);
+    std::uint64_t tex = 0;
+    std::memcpy(&tex, rec + 112, 8);
+    const int need = rec[5];
+    const std::uint64_t attr = regs[0], tex0 = regs[2];
+    const int nv = std::min(need, 3);
+    std::fprintf(fd, "r %u path %d need %d type %u attr %llx tme %d abe %d fst %d | tex0 %016llx tbp %llx cbp %llx psm %llu cpsm %llu csa %llu tfx %llu | alpha %016llx clamp %llx test %llx frame %llx zbuf %llx xyoff %llx tex %016llx",
+                 r, rec[4], need, static_cast<unsigned>(attr & 7), static_cast<unsigned long long>(attr), (attr & 0x10) ? 1 : 0, (attr & 0x40) ? 1 : 0, (attr & 0x100) ? 1 : 0, static_cast<unsigned long long>(tex0),
+                 static_cast<unsigned long long>(tex0 & 0x3FFF), static_cast<unsigned long long>((tex0 >> 37) & 0x3FFF), static_cast<unsigned long long>((tex0 >> 20) & 0x3F), static_cast<unsigned long long>((tex0 >> 51) & 0xF),
+                 static_cast<unsigned long long>((tex0 >> 56) & 0x1F), static_cast<unsigned long long>((tex0 >> 35) & 3), static_cast<unsigned long long>(regs[5]), static_cast<unsigned long long>(regs[3]), static_cast<unsigned long long>(regs[6]),
+                 static_cast<unsigned long long>(regs[7]), static_cast<unsigned long long>(regs[8]), static_cast<unsigned long long>(regs[9]), static_cast<unsigned long long>(tex));
+    for (int i = 0; i < nv; ++i) {
+        const RecVert v = read_vert(rec, i);
+        std::fprintf(fd, " | %.2f %.2f z %x rgba %08x st %.4g %.4g q %.4g uv %u %u", v.x / 16.0, v.y / 16.0, v.z, v.rgba, v.s, v.t, v.q, v.u, v.v);
+    }
+    std::fprintf(fd, " | verdict %s\n", flare ? "FLARE" : "hud");
+}
+
+// B18b: a pop-up whose bounding box touches a gauge tile is moved (whole) up or down in the panel image until it touches none, so no sliver of it stays in a tile and no tile content is drawn twice
+void settle_popup(Mesh &out) {
+    if (out.popup.empty() || !out.st.popup_prims) return;
+    static const float T[][4] = {{14, 16, 246, 236}, {570, 30, 814, 112}, {814, 36, 916, 136}, {745, 134, 932, 414}, {752, 416, 936, 652}, {14, 402, 104, 656}, {158, 425, 720, 620}, {235, 170, 730, 310}, {14, 236, 246, 302}, {104, 510, 146, 650}};
+    const int nt = acro_tile() ? 10 : 8;
+    float *r = out.popup_rect, dy = 0.0f;
+    for (int it = 0; it < 6; ++it) {
+        bool moved = false;
+        for (int i = 0; i < nt; ++i) {
+            const float *t = T[i];
+            const float y0 = r[1] + dy, y1 = r[3] + dy;
+            if (r[2] <= t[0] || r[0] >= t[2] || y1 <= t[1] || y0 >= t[3]) continue;
+            dy += (y0 + y1) * 0.5f >= (t[1] + t[3]) * 0.5f ? t[3] - y0 + 1.0f : t[1] - y1 - 1.0f;
+            moved = true;
+        }
+        if (!moved) break;
+    }
+    if (dy == 0.0f) return;
+    const float fdy = dy / 3.0f;   // field px
+    for (const Draw &d : out.popup)
+        for (std::uint32_t i = 0; i < d.count; ++i) out.verts[d.first + i].y += fdy;
+    r[1] += dy, r[3] += dy;
+    static int logged = 0;
+    if (logged < 6) { ++logged; std::fprintf(stderr, "[skyo-vr] POPUP_TILE: field %llu: the pop-up touched a gauge tile, moved %.0f picture px (SKYO_VR_POPUP_TILE=0 = not moved)\n", static_cast<unsigned long long>(out.field), dy); }
+}
+
+// the game's fade (full-screen additive / subtractive sprite with a non-zero alpha) as NDC triangles: drawn over the world in each eye and over the panel
+void add_fade_draws(Mesh &out) {
+    for (int sub = 0; sub < 2; ++sub) {
+        const float *a = sub ? out.fade_sub : out.fade_add;
+        if (a[0] <= 0.0f && a[1] <= 0.0f && a[2] <= 0.0f) continue;
+        DrawKey k;
+        k.blend = sub ? 3 : 2, k.alpha_mode = 1, k.alpha_fix = 128, k.depth_test = k.depth_write = 0;
+        Vertex t[3] = {};
+        const std::uint32_t col = std::uint32_t(std::min(255.0f, a[0] * 255.0f + 0.5f)) | std::uint32_t(std::min(255.0f, a[1] * 255.0f + 0.5f)) << 8 | std::uint32_t(std::min(255.0f, a[2] * 255.0f + 0.5f)) << 16 | 0x80u << 24;
+        const float xy[3][2] = {{-1, -1}, {3, -1}, {-1, 3}};
+        for (int i = 0; i < 3; ++i) t[i].x = xy[i][0], t[i].y = xy[i][1], t[i].rgba = col, t[i].fog = 1.0f;
+        Draw d;
+        d.key = k;
+        d.first = static_cast<std::uint32_t>(out.verts.size());
+        d.count = 3;
+        out.verts.insert(out.verts.end(), t, t + 3);
+        out.fade.push_back(d);
+    }
+}
+
+}  // namespace
+
+void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCamera *cam, float scale, Mesh &out) {
+    const auto t0 = std::chrono::steady_clock::now();
+    out.verts.clear();
+    out.sky.clear();
+    out.flare.clear();
+    out.banner.clear();
+    out.popup.clear();
+    out.wash_game.clear();
+    out.world.clear();
+    out.st = MeshStats{};
+    out.st.recs = count;
+    out.field = cam ? cam->field : 0;
+    out.verts.reserve(static_cast<std::size_t>(count) * 3);
+
+    float fx = kDefFx, fy = kDefFy, cx = kDefCx, cy = kDefCy, B = kDefB, A = kDefA;
+    if (cam && cam->valid) {
+        const float *p = cam->proj;
+        if (p[0] > 1 && p[5] > 1 && p[14] > 0 && std::isfinite(p[0]) && std::isfinite(p[5]) && std::isfinite(p[8]) && std::isfinite(p[9]) && std::isfinite(p[10]) && std::isfinite(p[14]))
+            fx = p[0], fy = p[5], cx = p[8], cy = p[9], B = p[10], A = p[14];
+    } else {
+        out.st.no_cam = 1;
+    }
+    float tvx = 0, tvy = 0, tvz = 0;   // SKYO_VR_PULLBACK: the view translation of this field (game view axes), 0 when off
+    if (pullback_on() && cam && cam->valid && std::isfinite(cam->view[12]) && std::isfinite(cam->view[13]) && std::isfinite(cam->view[14]) && std::fabs(cam->view[14]) < 20.0f) {
+        tvx = cam->view[12], tvy = cam->view[13], tvz = cam->view[14];
+        static bool logged = false;
+        if (!logged && tvz != 0.0f) {
+            logged = true;
+            std::fprintf(stderr, "[skyo-vr] pull-back seen in the mesh of field %llu: view translation %.3f %.3f %.3f taken off the depth\n", static_cast<unsigned long long>(out.field), tvx, tvy, tvz);
+        }
+    }
+    out.pullback = tvz;
+    struct SeaPt { double x, y, z, u, v; std::uint32_t r; std::uint32_t vc; std::uint32_t f, zz; float w; bool fge; std::uint32_t tbp; std::uint64_t tex; std::uint8_t blend, tfx, tcc, wu, wv, flt; };
+    std::vector<SeaPt> sea_pts;   // B13
+    if (cam && cam->far_valid && cam->valid) {   // far land: the game camera of this field
+        out.far_valid = true, out.far_scale = scale;
+        for (int i = 0; i < 3; ++i) out.far_eye[i] = cam->far_eye[i];
+        for (int r = 0; r < 3; ++r) for (int k = 0; k < 3; ++k) out.far_m[r * 3 + k] = cam->view[r * 4 + k];
+        std::memcpy(out.far_obj, cam->far_obj, sizeof out.far_obj), std::memcpy(out.far_wanted, cam->far_wanted, sizeof out.far_wanted), std::memcpy(out.far_resident, cam->far_resident, sizeof out.far_resident), std::memcpy(out.far_light, cam->far_light, sizeof out.far_light);
+    }
+
+    {   // slice step 2: the steering of this field and the area the game drew around its (steered) forward axis
+        out.fx = fx, out.fy = fy;
+        float d = 450.0f, cw = 320.0f, ch = 240.0f;
+        if (cam && cam->valid && cam->k[0] > 1.0f && std::isfinite(cam->k[0])) d = cam->k[0];
+        out.focal = d;
+        if (cam && cam->mode_valid) out.mode = cam->mode, out.mode_valid = true;
+        if (cam && cam->flight_valid) out.fl_known = true, out.fl = cam->flight != 0;
+        if (cam && std::isfinite(cam->eye_fwd_m)) out.eye_fwd_m = cam->eye_fwd_m * scale;
+        if (cam && std::isfinite(cam->eye_up_m)) out.eye_up_m = cam->eye_up_m * scale;
+        if (cam && std::isfinite(cam->seat_up_m)) out.seat_up_m = cam->seat_up_m * scale;
+        if (cam && std::isfinite(cam->seat_fwd_m)) out.seat_fwd_m = cam->seat_fwd_m * scale;
+        if (cam && cam->steer_valid) {
+            out.steer_valid = true, out.steer_a = cam->steer_a, out.steer_b = cam->steer_b, out.clip_w = cam->clip_w, out.clip_h = cam->clip_h;
+            out.t_write_ns = cam->t_write_ns;
+            std::memcpy(out.view_pre, cam->view_pre, sizeof out.view_pre);
+            cw = cam->clip_w, ch = cam->clip_h;
+            R3 an = anchor_from_steered(cam->steer_a, cam->steer_b);
+            if (cam->lock_on) {   // B25: the first-person view lock: the steered camera's frame -> the plane camera's frame -> the locked base frame
+                R3 lk;
+                std::memcpy(lk.m, cam->lock_R, sizeof lk.m);
+                bool fin = true;
+                for (int i = 0; i < 9; ++i) fin = fin && std::isfinite(lk.m[i]);
+                if (fin) an = r3_mul(lk, an), out.lock_on = true, std::memcpy(out.lock_r, lk.m, sizeof out.lock_r);
+            }
+            std::memcpy(out.anchor, an.m, sizeof out.anchor);
+        }
+        out.tan_w = std::fmin(cw / d, 2048.0f / fx), out.tan_h = std::fmin(ch / d, 2048.0f / fy);
+    }
+    // slice step 3: the HUD panel. Flight (or unknown) field: the PATH3 prims after the last PATH1 prim of the main FRAME; other fields: every record, flat.
+    const bool hud = hud_enabled();
+    const bool flight = !(hud && cam && cam->flight_valid && !cam->flight);
+    std::uint32_t main_fbp = 0, first_idx = ~0u, last_p1 = 0;
+    bool have_p1 = false;
+    if (hud) {
+        out.hud = true, out.flight = flight, out.flight_known = cam && cam->flight_valid;
+        std::uint32_t cnt[0x200] = {};
+        for (std::uint32_t r = 0; r < count; ++r) {
+            const std::uint8_t *rec = records + static_cast<std::size_t>(r) * SKYO_VR_REC_BYTES;
+            std::uint32_t magic;
+            std::memcpy(&magic, rec, 4);
+            if (magic != 0x31504B53u || rec[6]) continue;
+            if (first_idx == ~0u) first_idx = r;
+            if (rec[4] == 1) last_p1 = r, have_p1 = true;
+            std::uint64_t fr;
+            std::memcpy(&fr, rec + 8 + 8 * 7, 8);
+            ++cnt[fr & 0x1ff];
+        }
+        for (std::uint32_t i = 1; i < 0x200; ++i)
+            if (cnt[i] > cnt[main_fbp]) main_fbp = i;
+        if (cnt[0] > cnt[main_fbp]) main_fbp = 0;
+    }
+    std::FILE *pd = nullptr;
+    {
+        PrimDump &d = prim_dump();
+        if (d.on && !d.done && out.field >= d.field) {
+            d.done = true;
+            pd = std::fopen(d.path.c_str(), "w");
+            std::fprintf(stderr, "[skyo-vr] SKYO_VR_PRIM_DUMP: field %llu -> %s (%s)\n", static_cast<unsigned long long>(out.field), d.path.c_str(), pd ? "writing" : "CANNOT OPEN");
+            if (pd) {
+                std::fprintf(pd, "field %llu steer %d a %.6f b %.6f fx %.4f fy %.4f cx %.4f cy %.4f A %.4f B %.4f anchor", static_cast<unsigned long long>(out.field), out.steer_valid ? 1 : 0, out.steer_a, out.steer_b, fx, fy, cx, cy, A, B);
+                for (int i = 0; i < 9; ++i) std::fprintf(pd, " %.7f", out.anchor[i]);
+                std::fprintf(pd, "\n");
+            }
+        }
+    }
+    const FlareXf fxf{fx, fy, cx, cy, scale, 100.0f};   // B15
+    std::FILE *fd = nullptr;   // B15 flare dump
+    {
+        FlareDump &d = flare_dump();
+        if (d.on && hud && flight && out.field >= d.next) {
+            d.next = d.every ? out.field - out.field % d.every + d.every : ~0ull;
+            fd = std::fopen(d.path.c_str(), d.first ? "w" : "a");
+            if (d.first) std::fprintf(stderr, "[skyo-vr] SKYO_VR_FLARE_DUMP: field %llu -> %s (%s), every %llu\n", static_cast<unsigned long long>(out.field), d.path.c_str(), fd ? "writing" : "CANNOT OPEN", static_cast<unsigned long long>(d.every));
+            d.first = false;
+            if (fd) std::fprintf(fd, "field %llu main_fbp %x first_idx %u last_p1 %u fx %.4f fy %.4f cx %.4f cy %.4f\n", static_cast<unsigned long long>(out.field), main_fbp, first_idx, last_p1, fx, fy, cx, cy);
+        }
+    }
+    std::uint32_t obj1a40 = 0;   // SKYO_VR_FAROBJ_DIAG: textured triangles of the shared object texture slot (TBP 0x1A40)
+    for (std::uint32_t r = 0; r < count; ++r) {
+        const std::uint8_t *rec = records + static_cast<std::size_t>(r) * SKYO_VR_REC_BYTES;
+        std::uint32_t magic;
+        std::memcpy(&magic, rec, 4);
+        if (magic != 0x31504B53u) continue;
+        const int path = rec[4], need = rec[5];
+        if (rec[6]) { ++out.st.feedback; continue; }
+        std::uint64_t regs[13];
+        std::memcpy(regs, rec + 8, sizeof regs);
+        const std::uint64_t attr = regs[0], tex0 = regs[2], clamp = regs[3], tex1 = regs[4], alpha = regs[5], test = regs[6], frame = regs[7], zbuf = regs[8], fogcol = regs[12];
+        std::uint64_t tex = 0;
+        std::memcpy(&tex, rec + 112, 8);
+        const unsigned type = attr & 7;
+        if (!out.has_bg && path != 1 && type == 6 && !(attr & 0x50) && need >= 2) {   // the field's first full-screen opaque sprite = the game's clear colour (the sky)
+            const RecVert c = read_vert(rec, 1);
+            const std::uint32_t x0 = read_vert(rec, 0).x, x1 = c.x;
+            if (c.z <= 0x100 && (x1 > x0 ? x1 - x0 : x0 - x1) >= 600u * 16u) out.has_bg = true, out.bg_rgba = c.rgba;
+        }
+        if (hud && (!flight || path != 1)) {
+            std::uint64_t fr;
+            std::memcpy(&fr, rec + 8 + 8 * 7, 8);
+            if ((fr & 0x1ff) != main_fbp) {
+                ++out.st.hud_other_fb;
+                if (!flight) continue;
+            } else if (!flight) {   // menu / hangar / briefing / pause: the whole picture flat, no 3D
+                add_panel_prim(out, rec, true);
+                continue;
+            } else if (r != first_idx && (!have_p1 || r > last_p1)) {
+                const bool fl = flare_world() && is_flare_prim(rec);
+                if (fd) dump_post_prim(fd, rec, r, fl);
+                if (fl) add_panel_prim(out, rec, false, &fxf);
+                else add_panel_prim(out, rec, false);
+            }
+        }
+        if (path != 1) { ++out.st.not_path1; continue; }
+        if (type != 3 && type != 4 && type != 5) { ++out.st.not_triangle; continue; }   // sprites, lines, points: not in step 1
+        if (need < 3) continue;
+        if (attr & 0x100) { ++out.st.fst; continue; }   // FST (UV, no perspective): 2D / HUD style prims
+        RecVert v[3] = {read_vert(rec, 0), read_vert(rec, 1), read_vert(rec, 2)};
+        const bool tme = (attr & 0x10) != 0;
+        if (tme && (tex0 & 0x3FFF) == 0x1A40) ++obj1a40;
+        if (pd) {
+            std::fprintf(pd, "p %u tme %d tbp %llx", r, tme ? 1 : 0, static_cast<unsigned long long>(tex0 & 0x3FFF));
+            for (int i = 0; i < 3; ++i) {
+                const float w = (tme && v[i].q > 0.0f) ? 1.0f / v[i].q : A / std::max(static_cast<float>(v[i].z) - B, 1.0f);
+                const float sx = static_cast<float>(v[i].x) / 16.0f - cx, sy = static_cast<float>(v[i].y) / 16.0f - cy;
+                std::fprintf(pd, " | %u %u %06x %.6g rgba %08x X %.5f Y %.5f w %.5f", v[i].x, v[i].y, v[i].z, v[i].q, v[i].rgba, sx * w / fx, sy * w / fy, w);
+            }
+            std::fprintf(pd, "\n");
+        }
+        const int nsat = (v[0].z >= 0xFFFF00u) + (v[1].z >= 0xFFFF00u) + (v[2].z >= 0xFFFF00u);
+        if (near_keep() ? (!tme && nsat == 3) : nsat > 0) { ++out.st.flat; ++out.st.flat_sat; continue; }
+        if (tme && (tex0 & 0x3FFF) == (farsea_fix() ? 0x3480 : 3480) && tex) g_sea_hash.store(tex), g_sea_vc.store(v[2].rgba & 0xFFFFFFu), g_sea_tex0.store(tex0);   // B13: TBP is hex (0x3480; the old test compared with decimal 3480 and never matched)   // the game's sea surface (docs\FAR_LAND.md)
+        const bool zsame = v[0].z == v[1].z && v[1].z == v[2].z, qsame = v[0].q == v[1].q && v[1].q == v[2].q;
+        if (zsame && qsame) {
+            if (flatdiag() && tme) {   // one line per distinct (tbp, z, q-bucket), first 200
+                static std::set<std::uint64_t> seen;
+                const std::uint64_t key = (tex0 & 0x3FFF) | (static_cast<std::uint64_t>(v[0].z) << 16) | (static_cast<std::uint64_t>(tme) << 40) | (static_cast<std::uint64_t>(static_cast<std::uint32_t>(std::min(1.0e6f, std::fabs(v[0].q) * 1.0e6f))) << 41);
+                if (seen.size() < 200 && seen.insert(key).second) std::fprintf(stderr, "[skyo-flatdiag] tme %d tbp %llx z %06x q %.6g rgba %08x xy %u,%u %u,%u %u,%u\n", tme ? 1 : 0, static_cast<unsigned long long>(tex0 & 0x3FFF), v[0].z, v[0].q, v[0].rgba, v[0].x, v[0].y, v[1].x, v[1].y, v[2].x, v[2].y);
+            }
+            const long long area2 = (static_cast<long long>(v[1].x) - v[0].x) * (static_cast<long long>(v[2].y) - v[0].y) - (static_cast<long long>(v[2].x) - v[0].x) * (static_cast<long long>(v[1].y) - v[0].y);   // doubled area in 1/16 px^2: 0 = a point / line (what the rule is for)
+            if (!(flat_keep() && tme && v[0].q > 0.0f && std::isfinite(v[0].q) && area2 != 0 && (tex0 & 0x3FFF) == 0x1A40 && 1.0f / v[0].q > 20.0f))   /* only the marker texture (TBP 0x1A40) with w > 20 m: HUD atlas prims have Q = 1 (w = 1); the other flat textured prims with an area (TBP 0x2D23, small puffs at w ~ 28 m) stay dropped as before */ { ++out.st.flat; ++out.st.flat_other; continue; }
+            ++out.st.flat_kept;
+            { static std::atomic<std::uint64_t> n{0}; const std::uint64_t c = ++n; if (c == 1 || c % 2000 == 0) std::fprintf(stderr, "[skyo-flatkeep] SKYO_VR_FLAT_KEEP on: %llu equal-Z/Q marker-texture triangles kept so far (stock rule dropped them), last: z %06x w %.0f m\n", static_cast<unsigned long long>(c), v[0].z, 1.0f / v[0].q); }
+        }
+        // sky / cloud layer (docs\UNPROJECT_TEST.md k5): textured, one constant Z, Q varies. Position by Q, drawn at infinity.
+        bool sky = tme && zsame && !qsame;
+        bool magenta = false;
+        if (sky && (sky_debug() || sky_band())) {
+            const float farm = skyo_far_m() > 0.0f ? skyo_far_m() : 2000.0f;
+            float wmn = 1e30f, wmx = 0.0f;
+            for (int i = 0; i < 3; ++i) { const float w = v[i].q > 0.0f && std::isfinite(v[i].q) ? 1.0f / v[i].q : 1e30f; wmn = std::min(wmn, w); wmx = std::max(wmx, w); }
+            const bool lowfar = wmx < 0.99f * farm, inband = v[0].z == 320 || wmn >= 0.99f * farm;   // Z == 320: the measured constant Z of the sky / cloud layer (docs\UNPROJECT_TEST.md k5); the first try with a w band 1200..2200 moved 80% of the clouds to the world
+            ++g_sky_all; if (lowfar) ++g_sky_lowfar; if (inband) ++g_sky_inband; if (v[0].z == 320) ++g_sky_z320;
+            if (sky_band() && !inband) sky = false, ++g_sky_moved;
+            else ++g_sky_kept;
+            if (sky_debug() && !sky && lowfar) magenta = true, ++g_sky_magenta;
+            else if (sky_debug() && sky && lowfar) sky = false, magenta = true, ++g_sky_magenta;
+        }
+
+        DrawKey k;
+        k.tme = tme;
+        k.tfx = static_cast<std::uint8_t>((tex0 >> 35) & 3);
+        k.tcc = static_cast<std::uint8_t>((tex0 >> 34) & 1);
+        k.fge = (attr & 0x20) != 0;
+        k.fogcol = static_cast<std::uint32_t>(fogcol & 0xFFFFFF);
+        k.tex = tme ? tex : 0;
+        k.sky = sky;
+        if (magenta) { k.tme = 0; k.tex = 0; k.fge = 0; k.tfx = 0; k.tcc = 0; k.wrap_u = k.wrap_v = 0; }
+        // alpha test
+        k.ate = static_cast<std::uint8_t>(test & 1);
+        k.atst = static_cast<std::uint8_t>((test >> 1) & 7);
+        k.aref = static_cast<std::uint8_t>((test >> 4) & 0xFF);
+        k.afail = static_cast<std::uint8_t>((test >> 12) & 3);
+        // depth
+        const bool zte = (test >> 16) & 1;
+        const unsigned ztst = static_cast<unsigned>((test >> 17) & 3);
+        const bool zmsk = (zbuf >> 32) & 1;
+        k.depth_test = zte && ztst >= 2;
+        k.depth_write = zte && !zmsk;
+        if (zte && ztst == 0) { ++out.st.never; continue; }
+        if (!zte) once(0x300, "ZTE=0 (no depth test) on a 3D prim: drawn with ALWAYS and no depth write");
+        if (((frame >> 32) & 0xFFFFFFu) == 0xFFFFFFu) k.color_write = 0;
+        if (k.ate) {
+            if (k.atst == 1) k.ate = 0;   // ALWAYS
+            else if (k.atst == 0) {       // NEVER: every pixel fails, AFAIL says what is still written
+                if (k.afail == 0) { ++out.st.never; continue; }
+                if (k.afail == 2) k.color_write = 0;     // ZB_ONLY
+                else k.depth_write = 0;                  // FB_ONLY / RGB_ONLY
+                k.ate = 0;
+            } else if (k.afail != 0) {
+                once(0x400 | k.afail, "alpha test AFAIL=%u with ATST=%u treated as KEEP (failing pixels discarded)", k.afail, k.atst);
+            }
+        }
+        if ((test >> 14) & 1) once(0x500, "destination alpha test (DATE) ignored");
+        if (attr & 0x40) blend_mode(alpha, k);   // ABE
+        if (tme) {
+            const unsigned wms = clamp & 3, wmt = (clamp >> 2) & 3;
+            k.wrap_u = wms == 1 || wms == 2, k.wrap_v = wmt == 1 || wmt == 2;
+            if (wms >= 2 || wmt >= 2) once(0x600 | wms << 2 | wmt, "CLAMP region mode WMS=%u WMT=%u (region clamp = edge clamp, region repeat = repeat)", wms, wmt);
+            k.filter = static_cast<std::uint8_t>((tex1 >> 5) & 1);
+        }
+
+        if (magenta) { k.ate = 0; k.blend = 0; k.alpha_mode = 0; k.depth_test = 1; k.depth_write = 1; k.color_write = 1; }
+        // fog (SKYO_VR_FOG_FIX): is F = min(255, floor(K * Z)) for all three vertices (K * Z within 2, as measured: F - K*Z in -1..0)? Then recompute it for the stock near.
+        bool fog_re = false;
+        float fog_ratio = 1.0f;
+        float fogK = 0.03f;
+        if ((fog_fix() || no_fog() || fog_edge()) && !sky && k.fge) {
+            fogK = g_fog_k.load();
+            const float nr = g_fog_near.load();
+            fog_ratio = nr > 0.0f ? 1.0f / nr : 1.0f;
+            fog_re = true;
+            for (int i = 0; i < 3; ++i) {
+                const float e = std::min(255.0f, fogK * static_cast<float>(v[i].z));
+                if (std::fabs(static_cast<float>(v[i].f & 0xFF) - e) > 2.0f) { fog_re = false; break; }
+            }
+            if (fog_re) ++out.st.fog_recomp; else ++out.st.fog_skip;
+        }
+
+        // vertices
+        Vertex out_v[3];
+        bool bad = false;
+        const bool edge = fog_re && fog_edge();
+        float fe_s = 0.0f, fe_e = 1.0f;
+        if (edge) { fog_edge_init(); fe_s = g_fog_start.load(), fe_e = g_fog_end.load(); ++out.st.fog_edge; }
+        float pw[3] = {0, 0, 0}, px[3] = {0, 0, 0}, py[3] = {0, 0, 0};   // docs\FAR_BUILD.md: view-space w and x / y of the vertices (game metres) for the depth statistics
+        for (int i = 0; i < 3; ++i) {
+            float w;
+            if (tme && v[i].q > 0.0f && std::isfinite(v[i].q)) w = 1.0f / v[i].q;
+            else if (tme) { bad = true; break; }
+            else w = A / std::max(static_cast<float>(v[i].z) - B, 1.0f);
+            if (!(w > 0.0f) || !std::isfinite(w)) { bad = true; break; }
+            const float sx = static_cast<float>(v[i].x) / 16.0f - cx, sy = static_cast<float>(v[i].y) / 16.0f - cy;
+            float X = sx * w / fx, Y = sy * w / fy, Z = w;
+            pw[i] = w, px[i] = X, py[i] = Y;
+            if (!sky) X -= tvx, Y -= tvy, Z -= tvz;   // SKYO_VR_PULLBACK (0 when off)
+            Vertex &o = out_v[i];
+            o.x = X * scale, o.y = -Y * scale, o.z = -Z * scale;
+            if (magenta) {
+                o.u = o.v = 0.0f;
+            } else if (tme) {
+                o.u = v[i].s / v[i].q, o.v = v[i].t / v[i].q;
+            } else {
+                o.u = o.v = 0.0f;
+            }
+            o.rgba = magenta ? 0x80FF00FFu : v[i].rgba;
+            if (edge) {   // SKYO_VR_FOG_RADIAL: distance from the head centre (game camera origin, before the pullback) = sqrt(X^2+Y^2+w^2), per vertex; 0 = view depth w
+                const float d = fog_radial() ? std::sqrt(px[i] * px[i] + py[i] * py[i] + w * w) : w;
+                o.fog = 1.0f - std::min(1.0f, std::max(0.0f, (d - fe_s) / (fe_e - fe_s)));
+            }   // o.fog = F/255: 1 = no fog
+            else if (fog_re && no_fog()) o.fog = 1.0f;   // F = 255: no fog
+            else if (fog_re) o.fog = std::min(1.0f, std::max(0.0f, fogK * static_cast<float>(v[i].z) * fog_ratio * fog_scale() / 255.0f));
+            else o.fog = static_cast<float>(v[i].f & 0xFF) / 255.0f;
+        }
+        if (bad) { ++out.st.bad_q; continue; }
+        bool is_wash = false;   // B16: a planar TBP 0x1A40 triangle (the sea glitter wash)
+        if (farsea_tex() && tme && ((tex0 & 0x3FFF) == 0x3480 || (tex0 & 0x3FFF) == 0x1A40) && tex && out.far_valid) {   // B13: the sea prim's vertices in world coordinates, with their UVs (cam = off * M, so off = M * cam)
+            const std::size_t sea_first = sea_pts.size();
+            for (int i = 0; i < 3; ++i) {
+                const double cam3[3] = {px[i], py[i], pw[i]};
+                double off[3];
+                for (int j = 0; j < 3; ++j) off[j] = out.far_m[j * 3 + 0] * cam3[0] + out.far_m[j * 3 + 1] * cam3[1] + out.far_m[j * 3 + 2] * cam3[2];
+                sea_pts.push_back({out.far_eye[0] + off[0], out.far_eye[1] + off[1], out.far_eye[2] + off[2], static_cast<double>(out_v[i].u), static_cast<double>(out_v[i].v), r, v[i].rgba, v[i].f & 0xFF, v[i].z, pw[i], k.fge != 0, static_cast<std::uint32_t>(tex0 & 0x3FFF), tex, k.blend, k.tfx, k.tcc, k.wrap_u, k.wrap_v, k.filter});
+            }
+            if ((tex0 & 0x3FFF) == 0x1A40) {   // TBP 0x1A40 is also terrain / objects: only triangles lying in the sea plane count (the streak layer)
+                bool planar = true;
+                for (std::size_t i = sea_first; i < sea_pts.size(); ++i) planar &= std::fabs(sea_pts[i].y) < 3.0;
+                if (planar && wash_full()) {   // B16: only the big glitter lattice is the wash (UV density 1 / (4469 x 2419 m)); a planar 0x1A40 triangle of the small repeat (80 x 80 m, other ground details) is not: it stays in the world draws and out of the wash fit
+                    const SeaPt &a = sea_pts[sea_first], &b = sea_pts[sea_first + 1], &c = sea_pts[sea_first + 2];
+                    const double dxz = (b.x - a.x) * (c.z - a.z) - (b.z - a.z) * (c.x - a.x), duv = (b.u - a.u) * (c.v - a.v) - (b.v - a.v) * (c.u - a.u);
+                    if (!(std::fabs(dxz) > 1.0 && std::fabs(duv) / std::fabs(dxz) < 4.0e-6)) { planar = false; ++out.st.wash_decoy; }
+                }
+                if (!planar) sea_pts.resize(sea_first);
+                else if (sea_wash_off()) { ++out.st.flat; continue; }   // B13 test switch SKYO_VR_SEA_WASH=0: the game's additive wash layer over the sea is not drawn
+                else {
+                    is_wash = true;
+                    if (wash_debug()) for (int i = 0; i < 3; ++i) out_v[i].rgba &= 0xFF0000FFu;   // debug (SKYO_VR_WASH_DEBUG=1): the game's own wash lattice drawn red only
+                }
+            }
+        }
+        if (!sky) {   // far statistics: max w per drawn prim; "big" (longest edge >= 40 m in view space) is a guess for terrain, the rest for objects
+            const float wm = std::max(pw[0], std::max(pw[1], pw[2]));
+            auto e2 = [&](int a, int b) { const float dx = px[a] - px[b], dy = py[a] - py[b], dz = pw[a] - pw[b]; return dx * dx + dy * dy + dz * dz; };
+            const bool big = std::max(e2(0, 1), std::max(e2(1, 2), e2(0, 2))) >= 1600.0f;
+            const int bin = std::min(1199, std::max(0, static_cast<int>(wm / 50.0f)));
+            ++out.st.wbin[big ? 1 : 0][bin];
+        }
+        if (!(attr & 8) && !magenta) out_v[0].rgba = out_v[1].rgba = out_v[2].rgba;   // IIP off: flat, the last vertex's colour
+
+        std::vector<Draw> &list = sky ? out.sky : (is_wash && wash_full()) ? out.wash_game : out.world;   // B16: the game's wash lattice apart (the renderer draws it itself over the whole plane, or as the fallback)
+        if (list.empty() || !(list.back().key == k) || list.back().first + list.back().count != out.verts.size()) {
+            Draw d;
+            d.key = k;
+            d.first = static_cast<std::uint32_t>(out.verts.size());
+            list.push_back(d);
+        }
+        list.back().count += 3;
+        out.verts.insert(out.verts.end(), out_v, out_v + 3);
+        ++out.st.prims;
+        if (nsat) ++out.st.near_kept;
+        if (sky) ++out.st.sky_prims;
+    }
+    if (pd) std::fclose(pd);
+    if (fd) std::fclose(fd);
+    if (hud && flight && !flare_world()) {
+        static bool first = true;
+        if (first) { first = false; std::fprintf(stderr, "[skyo-vr] FLARE_WORLD OFF (SKYO_VR_FLARE_WORLD=0): the lens-flare prims go to the HUD panel with the gauges, as before B15\n"); }
+    }
+    if (hud && flight && flare_world()) {   // B15: one line per 120 flight fields: flare prims redrawn in the eyes / kept for the panel
+        static std::uint64_t n = 0, with = 0, tot = 0;
+        ++n, tot += out.st.flare_prims, with += out.st.flare_prims ? 1 : 0;
+        static bool first = true;
+        if (first) { first = false; std::fprintf(stderr, "[skyo-vr] FLARE_WORLD ON (SKYO_VR_FLARE_WORLD=0 = the flare prims go to the HUD panel as before): additive flare prims are drawn in each eye at infinity\n"); }
+        if (out.st.flare_prims && (with <= 3 || with % 120 == 0)) std::fprintf(stderr, "[skyo-vr] FLARE_WORLD field %llu: %u flare prims redrawn in the eyes, %u prims left on the HUD panel (flight fields so far %llu, with flare %llu)\n", static_cast<unsigned long long>(out.field), out.st.flare_prims, out.st.hud_prims, static_cast<unsigned long long>(n), static_cast<unsigned long long>(with));
+        (void)tot;
+    }
+    if (sea_pts.size() >= 9 && std::getenv("SKYO_VR_SEA_DIAG")) {   // B13 diagnostic: the sea vertices (world x y z, u v), first mesh fields with a sea only
+        static int shown = 0;
+        if (shown < 8 && out.field % 40 == 0 && out.field >= 5600) {
+            ++shown;
+            std::fprintf(stderr, "[skyo-far] SEA_DIAG field %llu eye %.2f %.2f %.2f, %zu verts | camera forward world x %.4f y %.4f z %.4f, right x %.4f z %.4f, up x %.4f y %.4f z %.4f\n", static_cast<unsigned long long>(out.field), out.far_eye[0], out.far_eye[1], out.far_eye[2], sea_pts.size(), out.far_m[2], out.far_m[5], out.far_m[8], out.far_m[0], out.far_m[6], out.far_m[1], out.far_m[4], out.far_m[7]);
+            for (std::size_t i = 0; i < sea_pts.size() && i < 4000; ++i) std::fprintf(stderr, "[skyo-far] SEA_DIAG v %zu %.2f %.2f %.2f u %.4f v %.4f r %u vc %08x F %u Z %u w %.1f fge %d tbp %x blend %u tfx %u tcc %u\n", i, sea_pts[i].x, sea_pts[i].y, sea_pts[i].z, sea_pts[i].u, sea_pts[i].v, sea_pts[i].r, sea_pts[i].vc, sea_pts[i].f, sea_pts[i].zz, sea_pts[i].w, sea_pts[i].fge, sea_pts[i].tbp, sea_pts[i].blend, sea_pts[i].tfx, sea_pts[i].tcc);
+        }
+    }
+    if (sea_pts.size() >= 9) {   // B13: per layer (vertex colour), an affine fit of the sea's UVs over the world plane: median gradients of the triangles, then the circular mean of the phase
+        std::uint64_t cols[3] = {0, 0, 0};   // layer key = tbp << 32 | vertex colour, in order of first appearance
+        int ncol = 0;
+        std::vector<double> allys;
+        auto key_of = [](const SeaPt &p) { return static_cast<std::uint64_t>(p.tbp) << 32 | p.vc; };
+        for (const SeaPt &p : sea_pts) {
+            bool known = false;
+            for (int i = 0; i < ncol; ++i) known |= cols[i] == key_of(p);
+            if (!known && ncol < 3) cols[ncol++] = key_of(p);
+        }
+        int n3480 = 0;
+        for (int L = 0; L < ncol; ++L) {
+            std::vector<SeaPt> pts;
+            for (std::size_t t = 0; t + 2 < sea_pts.size(); t += 3) if (key_of(sea_pts[t + 2]) == cols[L]) pts.insert(pts.end(), sea_pts.begin() + t, sea_pts.begin() + t + 3);
+            std::vector<double> g[4];
+            for (std::size_t t = 0; t + 2 < pts.size(); t += 3) {
+                const SeaPt &a = pts[t], &b = pts[t + 1], &c = pts[t + 2];
+                const double e1x = b.x - a.x, e1z = b.z - a.z, e2x = c.x - a.x, e2z = c.z - a.z, det = e1x * e2z - e1z * e2x;
+                if (std::fabs(det) < 400.0) continue;   // thin / tilted: skip (m^2)
+                const double du1 = b.u - a.u, du2 = c.u - a.u, dv1 = b.v - a.v, dv2 = c.v - a.v;
+                g[0].push_back((du1 * e2z - du2 * e1z) / det), g[1].push_back((e1x * du2 - e2x * du1) / det);
+                g[2].push_back((dv1 * e2z - dv2 * e1z) / det), g[3].push_back((e1x * dv2 - e2x * dv1) / det);
+                if (a.tbp == 0x3480) allys.push_back(a.y), allys.push_back(b.y), allys.push_back(c.y);
+            }
+            if (g[0].size() < 3) continue;
+            double m[4], sd[4];
+            for (int k = 0; k < 4; ++k) {
+                std::sort(g[k].begin(), g[k].end());
+                const std::size_t n = g[k].size();
+                m[k] = g[k][n / 2];
+                sd[k] = std::fabs(m[k]) > 1e-12 ? (g[k][n * 9 / 10] - g[k][n / 10]) * 0.5 / std::fabs(m[k]) : 0.0;
+            }
+            double cu[2] = {0, 0}, su[2] = {0, 0};
+            for (const SeaPt &p : pts) {
+                const double ru = p.u - (m[0] * p.x + m[1] * p.z), rv = p.v - (m[2] * p.x + m[3] * p.z);
+                cu[0] += std::cos(6.283185307179586 * ru), su[0] += std::sin(6.283185307179586 * ru);
+                cu[1] += std::cos(6.283185307179586 * rv), su[1] += std::sin(6.283185307179586 * rv);
+            }
+            const bool streak = (cols[L] >> 32) == 0x1A40;
+            if (!streak && n3480 >= 2) continue;
+            Mesh::SeaLayer &o = out.sea[streak ? 2 : n3480++];
+            o.fit = true, o.vc = static_cast<std::uint32_t>(cols[L] & 0xFFFFFFFFu), o.tbp = static_cast<std::uint32_t>(cols[L] >> 32), o.tex = pts[0].tex, o.blend = pts[0].blend, o.tfx = pts[0].tfx, o.tcc = pts[0].tcc, o.tris = static_cast<std::uint32_t>(g[0].size());
+            for (int k = 0; k < 4; ++k) o.g[k] = m[k], o.gsd[k] = static_cast<float>(sd[k]);
+            if (streak) {   // B14: the absolute UV map of the glitter wash in eye-relative metres (u = g0*rx + g1*rz + u0), the lattice's extent in UV, and the plane's world y. The wash is anchored to the game camera's yaw, not to the world.
+                std::vector<double> ru, rv, ys;
+                for (const SeaPt &p : pts) {
+                    ys.push_back(p.y);
+                    if (p.u > -0.05 && p.u < 1.3 && p.v > -0.05 && p.v < 1.3) { const double rx = p.x - out.far_eye[0], rz = p.z - out.far_eye[2]; ru.push_back(p.u - (m[0] * rx + m[1] * rz)), rv.push_back(p.v - (m[2] * rx + m[3] * rz)); }
+                }
+                if (ru.size() >= 6) {
+                    std::sort(ru.begin(), ru.end()), std::sort(rv.begin(), rv.end()), std::sort(ys.begin(), ys.end());
+                    o.u0 = ru[ru.size() / 2], o.v0 = rv[rv.size() / 2], o.y = ys[ys.size() / 2];
+                    double ul = 1e9, uh = -1e9, vl = 1e9, vh = -1e9, se = 0;
+                    std::uint32_t inl = 0;
+                    for (const SeaPt &p : pts) {
+                        if (!(p.u > -0.05 && p.u < 1.3 && p.v > -0.05 && p.v < 1.3)) continue;
+                        const double rx = p.x - out.far_eye[0], rz = p.z - out.far_eye[2];
+                        const double du = p.u - (m[0] * rx + m[1] * rz + o.u0), dv = p.v - (m[2] * rx + m[3] * rz + o.v0);
+                        if (std::fabs(du) > 0.01 || std::fabs(dv) > 0.01) {
+                            static const std::uint64_t dbg_field = std::getenv("SKYO_VR_WASH_OUT") ? std::strtoull(std::getenv("SKYO_VR_WASH_OUT"), nullptr, 10) : 0;
+                            static int shown = 0;
+                            if (dbg_field && out.field >= dbg_field && shown < 40) { ++shown; std::fprintf(stderr, "[skyo-far] WASH_OUT field %llu outlier: rx %.0f rz %.0f u %.4f v %.4f (map says u %.4f v %.4f) vc %08x\n", static_cast<unsigned long long>(out.field), rx, rz, p.u, p.v, m[0] * rx + m[1] * rz + o.u0, m[2] * rx + m[3] * rz + o.v0, p.vc); }
+                            continue;
+                        }
+                        ++inl, ul = std::min(ul, p.u), uh = std::max(uh, p.u), vl = std::min(vl, p.v), vh = std::max(vh, p.v);
+                        se += (du * du + dv * dv);
+                    }
+                    o.nv = static_cast<std::uint32_t>(pts.size()), o.inl = inl, o.urng[0] = ul, o.urng[1] = uh, o.vrng[0] = vl, o.vrng[1] = vh;
+                    o.uv_rms = inl ? std::sqrt(se / inl) : 1.0;
+                    o.wrap_u = pts[0].wu, o.wrap_v = pts[0].wv, o.filter = pts[0].flt;
+                    if (inl < 6) o.fit = false;
+                }
+            }
+            for (int k = 0; k < 2; ++k) {
+                double ph = std::atan2(su[k], cu[k]) / 6.283185307179586;
+                ph -= std::floor(ph);
+                o.ph[k] = ph;
+                o.R[k] = static_cast<float>(std::sqrt(cu[k] * cu[k] + su[k] * su[k]) / static_cast<double>(pts.size()));
+            }
+        }
+        if (!allys.empty()) { std::sort(allys.begin(), allys.end()); out.sea_y = allys[allys.size() / 2]; }
+    }
+    {   // far statistics every 600 meshes (docs\FAR_BUILD.md)
+        static std::uint64_t n = 0, prims = 0, ns = 0;
+        static std::uint32_t acc[2][1200];
+        for (int c = 0; c < 2; ++c) for (int b = 0; b < 1200; ++b) acc[c][b] += out.st.wbin[c][b];
+        prims += out.st.prims, ns += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+        if (n % 600 == 599 && (sky_debug() || sky_band())) {
+            std::fprintf(stderr, "[skyo-sky] SKY_DEBUG=%d SKY_BAND=%d mesh %llu (last 600 meshes, sum; counts only prims the old test called sky, i.e. tme && same Z && Q differs): sky-classified %llu, sky-classified with w<far(0.99*far): %llu, in cloud band or >=far: %llu, Z==320: %llu; band moved to world: %llu, kept sky: %llu; drawn magenta: %llu\n",
+                         sky_debug() ? 1 : 0, sky_band() ? 1 : 0, static_cast<unsigned long long>(n + 1), (unsigned long long)g_sky_all, (unsigned long long)g_sky_lowfar, (unsigned long long)g_sky_inband, (unsigned long long)g_sky_z320, (unsigned long long)g_sky_moved, (unsigned long long)g_sky_kept, (unsigned long long)g_sky_magenta);
+            g_sky_all = g_sky_lowfar = g_sky_inband = g_sky_magenta = g_sky_moved = g_sky_kept = g_sky_z320 = 0;
+        }
+        if (++n % 600 == 0) {
+            char line[400]; int len = std::snprintf(line, sizeof line, "[skyo-far] w stats mesh %llu (last 600 meshes, drawn world prims, game m): prims/field %.0f, build ms/field %.2f;", static_cast<unsigned long long>(n), prims / 600.0, ns / 600.0 / 1e6);
+            const char *nm[2] = {"small(objects?)", "big(terrain?)"};
+            for (int c = 0; c < 2; ++c) {
+                std::uint64_t tot = 0; for (int b = 0; b < 1200; ++b) tot += acc[c][b];
+                std::uint64_t run = 0; int p99 = 0, mx = 0;
+                for (int b = 0; b < 1200; ++b) { if (acc[c][b]) mx = b; }
+                for (int b = 0; b < 1200; ++b) { run += acc[c][b]; if (run >= tot * 0.99 && tot) { p99 = b; break; } }
+                std::uint64_t over2k = 0; for (int b = 40; b < 1200; ++b) over2k += acc[c][b];
+                len += std::snprintf(line + len, sizeof line - len, " %s n=%llu p99<%d max<%d >2000m:%llu;", nm[c], static_cast<unsigned long long>(tot), (p99 + 1) * 50, (mx + 1) * 50, static_cast<unsigned long long>(over2k));
+                std::memset(acc[c], 0, sizeof acc[c]);
+            }
+            std::fprintf(stderr, "%s\n", line);
+            prims = 0, ns = 0;
+        }
+    }
+    if ((fog_fix() || no_fog()) && out.st.fog_recomp > 0) {
+        static bool logged = false;
+        if (!logged) { logged = true; std::fprintf(stderr, "[skyo-vr] %s applied (first mesh with fog prims): K=%.5f near_ratio=%.3f scale=%.3f, prims %s %u, left as sent %u (sky/F not K*Z)\n", no_fog() ? "NO_FOG" : "FOG_FIX", g_fog_k.load(), g_fog_near.load() > 0.0f ? 1.0f / g_fog_near.load() : 1.0f, fog_scale(), no_fog() ? "forced to F=255" : "recomputed", out.st.fog_recomp, out.st.fog_skip); }
+    }
+    if (fog_edge()) {
+        static std::uint64_t n = 0, sum = 0;
+        static bool logged = false;
+        fog_edge_init();
+        if (!logged) { logged = true; std::fprintf(stderr, "[skyo-vr] FOG_EDGE ON: start %.0f m, end %.0f m (far %.0f; SKYO_VR_FOG_EDGE=0 off)\n", g_fog_start.load(), g_fog_end.load(), fog_far_m());
+            if (fog_radial()) std::fprintf(stderr, "[skyo-vr] FOG_RADIAL ON (radial distance from head; SKYO_VR_FOG_RADIAL=0 = view depth)\n");
+            else std::fprintf(stderr, "[skyo-vr] FOG_RADIAL OFF (view depth w)\n"); }
+        sum += out.st.fog_edge;
+        if (++n % 600 == 0) { std::fprintf(stderr, "[skyo-vr] FOG_EDGE mesh %llu: last 600 meshes: %llu prims fogged by edge fog (start %.0f end %.0f)\n", static_cast<unsigned long long>(n), static_cast<unsigned long long>(sum), g_fog_start.load(), g_fog_end.load()); sum = 0; }
+    }
+    if (fog_fix() || no_fog()) {   // every 600 meshes: forced vs left counts (sum over the 600) and K used (prims may silently fail the K*Z check after visibility changes)
+        static std::uint64_t n = 0, sum_re = 0, sum_skip = 0;
+        sum_re += out.st.fog_recomp, sum_skip += out.st.fog_skip;
+        if (++n % 600 == 0) {
+            std::fprintf(stderr, "[skyo-vr] %s mesh %llu: last 600 meshes: %s %llu prims, left as sent %llu; this mesh %u / %u; K=%.5f\n", no_fog() ? "NO_FOG" : "FOG_FIX", static_cast<unsigned long long>(n), no_fog() ? "forced F=255" : "recomputed",
+                         static_cast<unsigned long long>(sum_re), static_cast<unsigned long long>(sum_skip), out.st.fog_recomp, out.st.fog_skip, g_fog_k.load());
+            sum_re = sum_skip = 0;
+        }
+    }
+    if (hud && flight) settle_popup(out);
+    if (hud && flight) add_fade_draws(out);
+    out.built_ns = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+}
+
+}  // namespace skyovr

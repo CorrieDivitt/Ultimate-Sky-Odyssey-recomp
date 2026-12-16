@@ -1,0 +1,71 @@
+# Patches to ps2-native-recomp
+
+Base: exoteric33/ps2-native-recomp commit b33a00b (MIT).
+
+- `skyo_trial_and_tap.patch`: two build fixes (PNR_TRIAL: a PS2_GPU ifdef in system.cpp, and linking synchronization in CMakeLists.txt), plus the SKYO_TAP primitive/texture/camera tap.
+  The tap is OFF unless the env vars SKYO_TAP / SKYO_TAP_CAM are set. See docs\TAP_PROTOTYPE.md and docs\CAMERA_SOURCE.md.
+  Measure mode (2026-12-12): SKYO_TAP_NODUMP=1 (with SKYO_TAP set) captures prims + texture snapshots + RAM camera words into memory only,
+  every field, no files; SKYO_TAP_STATS=<n> prints a timing summary every n fields (default 600), SKYO_TAP_TIMES=<file> one line per field.
+  Off unless those env vars are set. See docs\TAP_COST_GPU.md.
+  Texture cache (2026-12-12): SKYO_TAP_SHADOW=1 (with SKYO_TAP set) in default GPU mode only (PS2_GS unset): host->local uploads and
+  CLUT loads go to a lazy CPU shadow keyed per 256-byte GS block by a content hash; texture snapshots use a persistent content-keyed cache
+  plus a one-entry memo. Adds a `[skyo-tap] shadow` stats line and a 6th column (shadow ms) to SKYO_TAP_TIMES. Off unless those env vars
+  are set. See docs\TAP_TEXCACHE.md.
+  Feedback counter (2026-12-12): SKYO_TAP_FEEDBACK=1 (with SKYO_TAP set) flags prims whose TEX0 range (TBP0 + TBW x TH pages) overlaps a FRAME
+  range drawn in this or the previous field, or DISPFB1/2. Counted every field; stderr `[skyo-fb] field ...` per field with any,
+  `[skyo-fb] new kind ...` per new (ALPHA, PRIM type, TBP0), `[skyo-fb] summary ...` every SKYO_TAP_STATS fields; byte 6 of the prim record = 1.
+  Off unless those env vars are set. See docs\FEEDBACK_PRIMS.md.
+  Field jitter fix (2026-12-12): SKYO_FIELD_FIX=1 (any value but 0) records, per FRAME base, the XYOFFSET Y fraction of the last shape drawn
+  there (gs.cpp kick), and the display pass (gs.wgsl `display`, bits 8+ of param 7) moves a halved field down by fraction x scale / 16 inner
+  rows (rounded down: 0 at 1x). Removes the 2x up/down bounce from the game's half-line field offset. stderr `[skyo-field]` for the first 8
+  shown buffers. Off unless set; with it off the pictures are bit-identical to before. Touches gs.cpp, gpu.hpp, gpu.cpp, gs.wgsl.
+  See docs\PNR_FIELD_JITTER.md. Build dir: build\native-skyo_sharp.
+  Camera log + yaw switch (2026-12-12): SKYO_CAMLOG=<file> turns on the write watch on the view matrix 0x57A600..0x57A63F without printing
+  each write (memory.cpp watch_hit): per frame the distinct (ra, pc) of the writes; a line only when that set changes, a line per change of
+  the camera mode word 0x283FC0 (read at vblank), and a status line every 600 frames (mode, yaw word, row 0 of 0x57A600). Ignored while
+  PS2_WATCH is set. SKYO_CAME_YAW=<rad> writes that float to 0x225774 at every vblank (system.cpp vblank -> skyo_camlog_vblank); only the
+  yaw-word variant of camera test E (`camE_yawword\SLUS-20134_CD213E68.pnach`, cave loads f12 from 0x225774, default 0.5) reads it.
+  Both off unless set. Note: with SKYO_CAMLOG set every guest store takes the watched path (slower). See docs\CAM_E_FIRSTPERSON.md.
+  Build dir: build\native-skyo_camE_gpu (game dir games\skyo_camE_gpu).
+
+Apply with: `git -C external\ps2-native-recomp apply ..\..\tools\pnr_patches\skyo_trial_and_tap.patch`
+  VR feed (2026-12-12, docs\SLICE_STEP1.md): SKYO_VR=1 (only in builds made with SKYO_VR_DIR=<repo>\src\vr, which CMakeLists.txt then compiles into the
+  runtime with SKYO_VR_BUILD) implies SKYO_TAP=mem + SKYO_TAP_NODUMP + SKYO_TAP_SHADOW + SKYO_TAP_FEEDBACK (gs.cpp skyo_getenv), starts the renderer thread of
+  src\vr (own OpenXR/Vulkan thread, never the window thread), sends each new texture (content hash, RGBA) and, at the end of every field, the field's
+  248-byte prim records + the camera words read at vblank f+1 to src\vr\vr_bridge.h. Without SKYO_VR_BUILD or without SKYO_VR the code is not compiled /
+  not run (same pictures as before). Build: `bash tools\build_skyo_vr.sh` -> build\native-skyo_vr (game dir games\skyo_vr, copy of skyo_aot).
+  Menu at frame 0 + Guide (2026-12-12, docs\SLICE_STEP1.md): gpu.cpp present_again(): with nothing presented yet and SKYO_VR=1 or SKYO_MENU_EARLY=1, it presents a
+  black surface with the quick-menu overlay (encode_present skips the blit; log `[skyo-vr] menu shown on a black surface`); otherwise unchanged. host\window.cpp: with SKYO_VR=1
+  the controller's Guide button does not open the quick menu (log `[skyo-vr] Guide button ignored (frame N) from "<name>" (type, GUID, instance)`); F1 and Select+Start still do.
+  With SKYO_VR=1 each controller taken at start is logged `[skyo-vr] controller: "<name>" type .. GUID .. port ..`. Both read the env directly (no SKYO_VR_BUILD needed).
+  Head steering (2026-12-12, docs\SLICE_STEP2.md): two more hooks, both inside SKYO_VR_BUILD and doing nothing unless SKYO_VR is set: system.cpp vblank() calls
+  skyo_vr_vblank(g_frames, g_ram) (src\vr\vr_bridge.cpp) right after the camlog hook: it writes the head-steering words into EE RAM (the rotY / rotX angles of the code cave at
+  0x1F9CC8 / 0x1F9CCC and the clip half width / height 0x26C300 / 0x26C304) for the camera the game builds in that field; gs.cpp vr_field_end() calls skyo_vr_fill_steer(&cam), which adds the
+  words written for that field (and the pre-steering view matrix) to the camera record. The code cave itself is a PCSX2-style pnach applied to the ELF by scripts\port.sh:
+  `tools\pnr_patches\steer_cave\SLUS-20134_CD213E68.pnach` (12 words at 0x225750 + the two hooks at 0x1B55B4 / 0x1B56F8; tools\build_skyo_vr.sh passes it). Run the VR build with
+  `games/skyo_vr/patched/SLUS_201.34 ... --patches games/skyo_vr/patches.txt`. SKYO_VR_STEER=0 leaves the words at 0 (identity) and the clip words at their stock values.
+  Checked: `git apply --check` of skyo_trial_and_tap.patch on a clean b33a00b tree.
+  Intro skip (2026-12-12, docs\INTRO_SKIP.md): SKYO_SKIP_INTRO=1 pulses Start on pad 1 (from field 900 to 1500, every 20 fields; knobs SKYO_SKIP_INTRO_FROM / _UNTIL / _PERIOD) so boot goes
+  logos -> (intro movie skipped) -> title menu (NEW GAME / LOAD GAME) at field ~1220 instead of ~4350 + a manual Start; =2 also turns the window run's frame limiter off until field 1500
+  (runtime system.cpp skyo_skip_intro(), skyo_skip_fast(); host\window.cpp pace()). Unset/0 = nothing (no log line, same pictures). Log lines `[skyo-skip] ...`. Works with and without SKYO_VR.
+
+- Near-keep / shutdown (docs\GROUND_HOLE_FIX.md): system.cpp calls `skyo_vr_halt()` (src\vr\vr_bridge.cpp) after the "[ee] stopped after" line, because the window thread ends the process with _Exit and skips atexit. `SKYO_VR_EXIT_JOIN=0` turns it off; nothing happens unless SKYO_VR is on.
+
+- All views (docs\ALL_VIEWS_BUILD.md, 2026-12-12): three more hooks, all inside SKYO_VR_BUILD / SKYO_VR: `runtime\src\kernel.cpp` handles the private system calls 0xE0 / 0xE1 (the camera cave around the flight
+  loop's camera build, `steer_cave\SLUS-20134_CD213E68.pnach` at 0x1F9CD0) by calling `skyo_vr_eye_hook` (src\vr\vr_bridge.cpp), and runs the game's terrain functions 0x168490 / 0x169090 as nested guest calls
+  (`skyo_call_guest64`); `system.cpp latch_pads()` calls `skyo_vr_pad_filter` (right stick / R3 / L3 are ours: the game gets neutral); `runtime\src\iop\sio2.cpp`: SKYO_PAD_ANALOG (default 1 when SKYO_VR is on,
+  0 = as before) starts the pad in analog mode and keeps the game's set-mode command from putting it back to digital.
+  Switches: SKYO_VR_STEER_ALLMODES, SKYO_VR_STICK_CAM, SKYO_VR_SCALE_LIVE, SKYO_PAD_ANALOG (each 0 = off); the rest in docs\ALL_VIEWS_BUILD.md. `tools\build_skyo_vr.sh` takes SKYO_VR_GAME=<name> for a test build beside the real one.
+
+- HOTAS v1 (2026-12-13, docs\HOTAS_INPUT.md): `SKYO_HOTAS=1` (host\window.cpp hotas_* block; mapping `hotas.ini` in the game dir, `SKYO_HOTAS_INI` overrides; `SKYO_HOTAS_LOG=<file>` raw axes/buttons every 0.25 s;
+  `SKYO_HOTAS_TEST_THROTTLE=<0..100>` test override of the lever). Needs `ps2::read_guest_u32` / `ps2::skyo_flight_state` (runtime system.cpp / system.hpp; flight state from src\vr `skyo_vr_in_flight`).
+  Test-only: `SKYO_HOTAS_TEST_LIVE_FROM=<frame>` (system.cpp latch_pads) lets the host pad reach the game during a replay from that frame. Unset = no change.
+
+- Render-thread speed-ups (2026-12-14, docs\SMOOTHNESS_VISUALS.md I4b; gs.cpp, in namespace skyo_shadow): three fixes, each on unless `PS2_GS_<NAME>=0`, identical output with each on or off.
+  `PS2_GS_CLUT_MEMO=0` off: a CLUT load with the same parameters and the same ids of its source blocks reuses the remembered 16/256 values (128-entry memo) and rehashes only if a slot changed.
+  `PS2_GS_BLOCKCOPY=0` off: a 256-byte GS block lying wholly inside an upload is built from the upload with a per-layout swizzle table (checked against the page tables at first use) instead of write_pixel per pixel;
+  `PS2_GS_BLOCKCHECK=1` (debug) also runs the per-pixel path on each block and counts mismatches. `PS2_GS_SMALL=0` off: no clock reads around the shadow's data/finalize/clut (the shadow ms column of SKYO_TAP_TIMES reads 0 unless `SKYO_SHADOW_TIME=1`), `skyo_vr_wants_data()` asked once per field.
+  `PS2_GS_PERF_LOG=<file>` (debug): per field the hash of the prim records (they carry the decoded texture content hashes), the CLUT id, and every 100 fields a hash of the whole shadow memory; used to prove identical output (cmp of the files).
+  `[gs-perf]` line after each `[skyo-tap] shadow` stats line shows the switches and counters. Regenerated with: `git -C external\ps2-native-recomp diff HEAD -- <the 11 source files>` (CMakeLists.txt host/window.cpp runtime/include/ps2/system.hpp runtime/src/gs/gpu/{gpu.cpp,gpu.hpp,gs.wgsl} runtime/src/gs/gs.cpp runtime/src/iop/sio2.cpp runtime/src/kernel.cpp runtime/src/memory.cpp runtime/src/system.cpp) > tools\pnr_patches\skyo_trial_and_tap.patch; `git apply --check` on an extracted clean b33a00b tree passes.
+
+- B19 (2026-12-15): far_cave pnach now also holds the mission-marker (class 0x92) patch with stock values; run-time switch SKYO_MARKER_DIST=<m> (docs\COURSE_MARKERS.md B19).

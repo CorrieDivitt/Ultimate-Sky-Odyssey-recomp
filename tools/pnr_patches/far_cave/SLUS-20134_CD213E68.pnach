@@ -1,0 +1,42 @@
+gametitle=Sky Odyssey (USA) (SLUS-20134)
+
+// Sky Odyssey VR, run-time switchable far distance (docs\FAR_BUILD.md, docs\FAR_DISTANCE.md). Applied to the ELF BEFORE translation (like steer_cave), only in the skyo_vf test build.
+// Two data words in the padding after .text (0x225744..0x22574C is zero padding, the steer cave starts at 0x225750). Their stock values are written here, so with nothing else
+// the game behaves as before. The runtime (src\vr\vr_bridge.cpp, SKYO_FAR=<metres> > 0) overwrites them at every vblank:
+//   0x225744 = float far base (stock 2000.0 = 0x44FA0000), 0x225748 = terrain chunk range (stock 0x07D00000 = 2000 << 16 = metres << 16).
+// (1) 0x1B1768/0x1B176C (per-frame far = base - 10 * visibility): `lui at,0x44FA ; mtc1 at,f1`  ->  `lui at,0x22 ; lwc1 f1,0x5744(at)`.
+// (2) 0x1DA16C (terrain chunk range t1, first used at 0x1DA1C0 / 0x1DA1D8): `lui t1,0x7D0` -> `lui t1,0x22`; 0x1DA174 `move fp,zero` -> `lw t1,0x5748(t1)`;
+//     the `move fp,zero` moves to the nop at 0x1DA2BC (fp is first read at 0x1DA318; nothing branches to 0x1DA2BC, 0x1DA174 is not a branch target).
+patch=1,EE,00225744,word,44FA0000
+patch=1,EE,00225748,word,07D00000
+patch=1,EE,001B1768,word,3C010022
+patch=1,EE,001B176C,word,C4215744
+patch=1,EE,001DA16C,word,3C090022
+patch=1,EE,001DA174,word,8D295748
+patch=1,EE,001DA2BC,word,0000F02D
+
+// Course-ring draw cut (docs\COURSE_MARKERS.md fix (a)): 0x1B3950/0x1B3954 `lui at,0x44E1 ; mtc1 at,f0` (1800.0 m view depth) -> `lui at,0x22 ; lwc1 f0,0x574C(at)`.
+// 0x22574C = float ring far (padding word, no references; stock 1800.0 = 0x44E10000). The runtime (SKYO_RING_DIST=<metres>) overwrites it, and when > 3000 also writes the
+// behind-the-eye depth constant 0x282C94 (stock 3000.0) = 1e30 so rings behind the eye (w < 1) are not drawn.
+patch=1,EE,0022574C,word,44E10000
+patch=1,EE,001B3950,word,3C010022
+patch=1,EE,001B3954,word,C420574C
+
+// B19 mission checkpoint markers, class 0x92 (docs\COURSE_MARKERS.md I11 / B19), four limits lifted with stock values in place (unset = original game):
+// 0x1CDDB0 = float marker cut (stock 2000.0), 0x1CDDB4 = spawn box in metres << 15 (stock 2500 m = 0x04E20000): both are data words in the unused routine 0x1CDDA0..0x1CDE4C
+// (no call/jump/pointer to it in the ELF). The runtime (SKYO_MARKER_DIST=<metres>) overwrites both. 0x1CDDA0..AC = helper: clamp the sort depth f12 to 1992.0 (min.s), then j 0x19C350.
+// 0x1B4048: jal 0x1CDE50 (first-corner depth, no 2000 limit) instead of the VU0 routine 0x460; 0x1B4054/58: cut read from 0x1CDDB0; 0x1416AC/B4: spawn box read from 0x1CDDB4;
+// 0x1B412C (markers) and 0x1B3A74 (class 0x6A rings) call the helper instead of the sort routine 0x19C350 directly.
+patch=1,EE,001CDDB0,word,44FA0000
+patch=1,EE,001CDDB4,word,04E20000
+patch=1,EE,001CDDA0,word,3C0144F9
+patch=1,EE,001CDDA4,word,44810000
+patch=1,EE,001CDDA8,word,080670D4
+patch=1,EE,001CDDAC,word,46006329
+patch=1,EE,001B4048,word,0C073794
+patch=1,EE,001B4054,word,3C01001D
+patch=1,EE,001B4058,word,C420DDB0
+patch=1,EE,001416AC,word,3C11001D
+patch=1,EE,001416B4,word,8E31DDB4
+patch=1,EE,001B412C,word,0C073768
+patch=1,EE,001B3A74,word,0C073768

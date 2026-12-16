@@ -1,0 +1,23 @@
+gamefiles/
+extracted/
+build/
+*.iso
+external/
+*.bak_*
+__pycache__/
+*.pyc
+saves/
+*.mp4
+# pictures in the docs show the game: they stay on this PC (docs/GO_PUBLIC.md)
+docs/**/*.png
+docs/**/*.jpg
+docs/**/*.webp
+# working notes: kept in the PC-only repo build/notes.git (tools/save_notes.sh)
+/CLAUDE.md
+/.claude/
+/docs/HYPOTHESES*
+/docs/HANDOFF*
+/docs/TRACKER.md
+/docs/GO_PUBLIC.md
+/docs/OWNER_FLIGHT_RUN1.md
+/docs/dashboard.html
