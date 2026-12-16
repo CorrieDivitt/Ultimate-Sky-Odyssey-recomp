@@ -20,3 +20,8 @@
 #define SKYO_FLAT2_BUILD 0
 #endif
 #define SKYO_FLAT2_BUILD_ON (SKYO_FLAT2_BUILD != 0)
+// SKYO_FLAT3_BUILD (docs\SMOOTH_OUTSIDE.md): 1 only for the game name skyo_flat3 (which is also a SKYO_FLAT2_BUILD): smooth motion in every view (SKYO_VR_SMOOTH=1, SKYO_VR_SMOOTH_OUTSIDE=1) is ON by default there; SKYO_FLAT_SMOOTH=0 = neither. OFF in every other build.
+#ifndef SKYO_FLAT3_BUILD
+#define SKYO_FLAT3_BUILD 0
+#endif
+#define SKYO_FLAT3_BUILD_ON (SKYO_FLAT3_BUILD != 0)

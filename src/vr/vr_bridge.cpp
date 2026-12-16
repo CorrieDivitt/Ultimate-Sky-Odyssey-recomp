@@ -56,6 +56,7 @@ const DefEnv kFlatExtra[] = {   // settings that are not in kDefaults and are sw
 // The skyo_flat2 build only (compile-time flag SKYO_FLAT2_BUILD from tools\build_skyo_flat.sh), only with SKYO_FLAT=1: the HUD2 work and the new picture work are ON by default. SKYO_FLAT_HUD2=0 = none of the HUD ones,
 // SKYO_FLAT_PIC=0 = none of the picture ones; a variable that is set (even to 0) always wins. Smooth motion is not part of it (out of scope for flat).
 const DefEnv kFlat2HudDefaults[] = {{"SKYO_VR_HUD_CLIP", "1"}, {"SKYO_VR_HUD_MISSION", "1"}, {"SKYO_VR_HUD_PANEL_SCALE", "2"}};
+const DefEnv kFlat3SmoothDefaults[] = {{"SKYO_VR_SMOOTH", "1"}, {"SKYO_VR_SMOOTH_OUTSIDE", "1"}, {"SKYO_VR_SMOOTH_ADAPT", "1"}};   // skyo_flat3 only (docs\SMOOTH_OUTSIDE.md); SKYO_FLAT_SMOOTH=0 = neither
 const DefEnv kFlat2PicDefaults[] = {{"SKYO_VR_FLAT_KEEP_3D", "1"}, {"SKYO_VR_GAMMA_BLEND", "1"}, {"SKYO_VR_RAIN", "1"}, {"SKYO_VR_SEA", "1"}};
 bool flat_env_on() {
     const char *v = std::getenv("SKYO_FLAT");
@@ -118,6 +119,15 @@ __attribute__((constructor(101))) void apply_default_env() {
         const bool set = cur && *cur;
         if (!set) put_env(d.name, d.value);
         line += std::string(" ") + d.name + "=" + (set ? cur : d.value) + (set ? "(env)" : "(default next2)");
+    }
+    if (flat && SKYO_FLAT3_BUILD_ON) {
+        auto sw3 = [](const char *n) { const char *v = std::getenv(n); return !(v && v[0] == '0' && !v[1]); };
+        if (sw3("SKYO_FLAT_SMOOTH")) for (const DefEnv &d : kFlat3SmoothDefaults) {
+            const char *cur = std::getenv(d.name);
+            const bool set = cur && *cur;
+            if (!set) put_env(d.name, d.value);
+            line += std::string(" ") + d.name + "=" + (set ? cur : d.value) + (set ? "(env)" : "(default flat3)");
+        }
     }
     if (flat && SKYO_FLAT2_BUILD_ON) {
         auto sw = [](const char *n) { const char *v = std::getenv(n); return !(v && v[0] == '0' && !v[1]); };
@@ -267,6 +277,7 @@ void smooth_push(const SkyoVrCamera *cam) {   // SKYO_VR_SMOOTH (docs\SMOOTH_MOT
     in.scale = world_scale();
     in.seat_fwd = std::isfinite(cam->seat_fwd_m) ? cam->seat_fwd_m : 0.0f, in.seat_up = std::isfinite(cam->seat_up_m) ? cam->seat_up_m : 0.0f;
     std::memcpy(in.view_pre, cam->view_pre, sizeof in.view_pre), std::memcpy(in.lock_r, cam->lock_R, sizeof in.lock_r);
+    if (cam->own_valid) in.own_ok = true, std::memcpy(in.own_pos, cam->own_pos, sizeof in.own_pos), std::memcpy(in.own_att, cam->own_att, sizeof in.own_att);
     static const smooth::Config cfg = smooth::config_from_env();
     const double ns = static_cast<double>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count());
     smooth::history().push(cam->field, ns, in, cfg);
@@ -1549,14 +1560,55 @@ int smooth_pad(std::uint16_t *buttons, std::uint64_t frame) {
     if (!init) {
         init = true;
         if (const char *k = std::getenv("SKYO_VR_SMOOTH_KEY")) vk = std::atoi(k);
-        std::fprintf(stderr, "[skyo-smooth] live toggle: key %s | gamepad L3 + D-pad UP in first person | SKYO_VR_SMOOTH_KEYS=0 turns it off | start mode %d (SKYO_VR_SMOOTH)\n", vk ? "F6 (virtual-key code 117; SKYO_VR_SMOOTH_KEY changes it)" : "none", smooth::mode_atomic().load());
+        std::fprintf(stderr, "[skyo-smooth] live toggle: key %s (Shift + that key: outside views on / off, SKYO_VR_SMOOTH_OUTSIDE now %d) | gamepad L3 + D-pad UP in first person | SKYO_VR_SMOOTH_KEYS=0 turns it off | start mode %d (SKYO_VR_SMOOTH)\n", vk ? "F6 (virtual-key code 117; SKYO_VR_SMOOTH_KEY changes it)" : "none", smooth::outside_on() ? 1 : 0, smooth::mode_atomic().load());
     }
     int swallowed = 0;
+    {   // SKYO_VR_SMOOTH_SCRIPT=<frame>:<cycle|outside>[,...] (test only): the same two actions as F6 and Shift + F6, at the given emulation frames (for hidden-window replays; the key polling itself is not exercised)
+        static std::vector<std::pair<std::uint64_t, int>> sc;
+        static bool parsed = false;
+        if (!parsed) {
+            parsed = true;
+            if (const char *e = std::getenv("SKYO_VR_SMOOTH_SCRIPT"))
+                for (const char *c = e; *c;) {
+                    char *end = nullptr;
+                    const unsigned long long f = std::strtoull(c, &end, 10);
+                    if (end == c || *end != ':') break;
+                    const bool ou = !std::strncmp(end + 1, "outside", 7);
+                    sc.push_back({f, ou ? 1 : 0});
+                    c = end + 1;
+                    while (*c && *c != ',') ++c;
+                    if (*c == ',') ++c;
+                }
+        }
+        static std::size_t next = 0;
+        while (next < sc.size() && frame >= sc[next].first) {
+            if (sc[next].second) {
+                const int nv = smooth::outside_on() ? 0 : 1;
+                smooth::outside_atomic().store(nv);
+                std::fprintf(stderr, "[skyo-smooth] (test script) outside views %s at field %llu (SKYO_VR_SMOOTH_OUTSIDE)\n", nv ? "ON" : "OFF", static_cast<unsigned long long>(frame));
+            } else {
+                smooth_cycle("(test script) the key F6", frame);
+            }
+            ++next;
+        }
+    }
     const bool chord = (*buttons & 2u) != 0 && (*buttons & 0x10u) != 0 && vl_first_person();
     if (chord && !c_last) smooth_cycle("gamepad L3 + D-pad up", frame);
     c_last = chord;
     if (chord) { g_vl_combo = true; *buttons = static_cast<std::uint16_t>(*buttons & ~0x10u), swallowed = 1; }
-    if (vk) { const bool k = (GetAsyncKeyState(vk) & 0x8000) != 0; if (k && !k_last) smooth_cycle("the key F6", frame); k_last = k; }
+    if (vk) {
+        const bool k = (GetAsyncKeyState(vk) & 0x8000) != 0;
+        if (k && !k_last) {
+            if (GetAsyncKeyState(0x10) & 0x8000) {   // Shift + F6: smooth motion in the outside views (chase and the others) on / off (docs\SMOOTH_OUTSIDE.md)
+                const int nv = smooth::outside_on() ? 0 : 1;
+                smooth::outside_atomic().store(nv);
+                std::fprintf(stderr, "[skyo-smooth] Shift + the key F6: outside views %s at field %llu (SKYO_VR_SMOOTH_OUTSIDE)\n", nv ? "ON" : "OFF", static_cast<unsigned long long>(frame));
+            } else {
+                smooth_cycle("the key F6", frame);
+            }
+        }
+        k_last = k;
+    }
     return swallowed;
 }
 // The new picture work, live (docs\NEXT_BUILD.md): key Home or the gamepad chord L3 + D-pad DOWN (in flight) = birds + rain + new sea all on / all off; key End = the new sea alone.
@@ -1839,7 +1891,7 @@ void far_anim_vblank(std::uint64_t frame, std::uint8_t *ram, const std::int32_t 
     std::lock_guard<std::mutex> l(g_anim_m);
     g_live.swap(live), g_live_frame = frame;
 }
-struct FarRec { std::uint64_t frame = ~0ull; double eye[3] = {}; std::int32_t wanted[9] = {}, resident[9] = {}; float light[28] = {}; std::uint8_t obj[9 * 0x400] = {}; };
+struct FarRec { std::uint64_t frame = ~0ull; double eye[3] = {}; bool own_ok = false; double apos[3] = {}; float att[9] = {}; std::int32_t wanted[9] = {}, resident[9] = {}; float light[28] = {}; std::uint8_t obj[9 * 0x400] = {}; };
 std::mutex g_far_m;
 FarRec g_far_ring[8];
 std::uint64_t g_far_reuse = 0;
@@ -1848,6 +1900,16 @@ void far_land_vblank(std::uint64_t frame, std::uint8_t *ram) {
     FarRec r;
     r.frame = frame;
     for (int i = 0; i < 3; ++i) r.eye[i] = static_cast<double>(rd<std::int64_t>(ram, 0x57A830u + 8u * i)) / 32768.0;
+    if (smooth::available()) {   // SKYO_VR_SMOOTH_OUTSIDE: the own aircraft's pose, read at this vblank like the eye (docs\SMOOTH_OUTSIDE.md)
+        bool ok = true;
+        for (int i = 0; i < 3; ++i) r.apos[i] = static_cast<double>(rd<std::int64_t>(ram, 0x457240u + 8u * i)) / 32768.0, ok = ok && std::isfinite(r.apos[i]);
+        for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) r.att[i * 3 + j] = rd<float>(ram, 0x4572C0u + 16u * i + 4u * j), ok = ok && std::isfinite(r.att[i * 3 + j]);
+        if (ok) {   // a rotation matrix: rows of length 1 and the third row the cross product of the first two
+            double n[3];
+            for (int i = 0; i < 3; ++i) n[i] = std::sqrt(double(r.att[i * 3]) * r.att[i * 3] + double(r.att[i * 3 + 1]) * r.att[i * 3 + 1] + double(r.att[i * 3 + 2]) * r.att[i * 3 + 2]), ok = ok && std::fabs(n[i] - 1.0) < 0.02;
+        }
+        r.own_ok = ok;
+    }
     for (int i = 0; i < 9; ++i) r.wanted[i] = rd<std::int32_t>(ram, 0x57AC80u + 4u * i), r.resident[i] = rd<std::int32_t>(ram, 0x585CC0u + 4u * i);
     for (int i = 0; i < 12; ++i) r.light[i] = rd<float>(ram, 0x57A640u + 4u * i);   // SKYO_VR_FARLAND_LIGHT (docs\FAR_TEX.md): L matrix rows q0..q2 (+ the discarded 4th row words of q3 are not read)
     for (int i = 0; i < 12; ++i) r.light[12 + i] = rd<float>(ram, 0x57A050u + 4u * i);
@@ -2102,6 +2164,7 @@ extern "C" void skyo_vr_fill_steer(SkyoVrCamera *cam) {
     if (!cam || !skyo_vr_enabled()) return;
     cam->lock_on = 0;
     cam->far_reused = 0;
+    cam->own_valid = 0;
     { static const float id[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1}; std::memcpy(cam->lock_R, id, sizeof id); }
     if (hud_enabled() || cockpit_enabled()) {   // slice step 3 (and the cockpit, step 4): flight or not (a field whose class is not in the ring yet keeps the previous field's class)
         std::lock_guard<std::mutex> l(g_fl_m);
@@ -2118,6 +2181,7 @@ extern "C" void skyo_vr_fill_steer(SkyoVrCamera *cam) {
         const FarRec &f = *fp;
         if (f.frame != ~0ull && (f.frame == cf || fp != &g_far_ring[cf & 7u])) {
             cam->far_valid = 1;
+            if (f.own_ok && !cam->far_reused) cam->own_valid = 1, std::memcpy(cam->own_pos, f.apos, sizeof f.apos), std::memcpy(cam->own_att, f.att, sizeof f.att);
             std::memcpy(cam->far_eye, f.eye, sizeof f.eye), std::memcpy(cam->far_wanted, f.wanted, sizeof f.wanted), std::memcpy(cam->far_resident, f.resident, sizeof f.resident), std::memcpy(cam->far_light, f.light, sizeof f.light), std::memcpy(cam->far_obj, f.obj, sizeof f.obj);
         }
     }
