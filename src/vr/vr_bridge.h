@@ -78,6 +78,9 @@ typedef struct SkyoVrDash {
 } SkyoVrDash;
 void skyo_vr_get_dash(SkyoVrDash *out);
 
+// SKYO_VR_SMOOTH (docs\SMOOTH_MOTION.md): 1 when the smooth-motion feature exists in this run (the skyo_hfr exe, or SKYO_VR_SMOOTH set to something other than 0). The runtime's own-aircraft hook runs only then.
+int skyo_vr_smooth_available(void);
+
 // 1 when SKYO_VR is set (decided once at the first call).
 int skyo_vr_enabled(void);
 // 1 while the renderer is starting or running (the runtime should keep capturing), 0 once it failed or was never started.

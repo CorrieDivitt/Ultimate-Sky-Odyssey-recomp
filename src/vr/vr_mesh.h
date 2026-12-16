@@ -36,6 +36,9 @@ bool tile_owner();                                      // B22: SKYO_VR_TILE_OWN
 bool banner_tile();                                     // B16: SKYO_VR_BANNER_TILE (default 1; 0 = the banner stays among the gauge prims and bleeds into every tile it overlaps)
 bool farsea_wash();                                      // B14: SKYO_VR_FARSEA_WASH (default 1; 0 = the B13 state: the game's glitter wash only inside its own rectangle)
 bool farsea_tex();                                        // B13: SKYO_VR_FARSEA_TEX (default 1; 0 = the far sea stays one flat colour)
+// New sea (docs\NEW_SEA.md): SKYO_VR_SEA=1 draws our own world-fixed sea and drops the game's sea prims (its translucent layers TBP 0x3480, the black sheet under them, the glitter wash TBP 0x1A40). g_sea2_active is set by the renderer once the new sea can be drawn.
+bool sea2_requested();
+extern std::atomic<bool> g_sea2_active;
 extern std::atomic<std::uint32_t> g_sea_vc;                // their vertex colour r | g<<8 | b<<16 (PS2 scale, 0x80 = 1.0)
 bool fog_radial();                                  // SKYO_VR_FOG_RADIAL (default 1; 0 = fade by view depth w): edge fog uses sqrt(X^2+Y^2+w^2) from the head centre, per vertex
 float fog_far_m();                                   // SKYO_FAR if > 0 else 2000

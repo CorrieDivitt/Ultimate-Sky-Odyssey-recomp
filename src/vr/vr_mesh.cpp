@@ -33,6 +33,11 @@ bool farobj_diag() {
 }
 std::atomic<std::uint64_t> g_sea_hash{0};
 std::atomic<std::uint32_t> g_sea_vc{0x808080u};
+std::atomic<bool> g_sea2_active{false};
+bool sea2_requested() {   // SKYO_VR_SEA = 0 (default): the game's own sea, output unchanged; 1: the new sea
+    static const bool on = [] { const char *v = std::getenv("SKYO_VR_SEA"); return v && v[0] == '1' && v[1] == 0; }();
+    return on;
+}
 std::atomic<std::uint64_t> g_sea_tex0{0};
 bool farsea_fix() {
     static const bool on = [] { const char *v = std::getenv("SKYO_VR_FARSEA_FIX"); return !(v && v[0] == '0' && v[1] == 0); }();
@@ -722,6 +727,8 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
             if (fd) std::fprintf(fd, "field %llu main_fbp %x first_idx %u last_p1 %u fx %.4f fy %.4f cx %.4f cy %.4f\n", static_cast<unsigned long long>(out.field), main_fbp, first_idx, last_p1, fx, fy, cx, cy);
         }
     }
+    const bool sea2_drop = sea2_requested() && g_sea2_active.load() && out.far_valid;   // docs\NEW_SEA.md: the game's sea prims are dropped (our own sea is drawn instead)
+    std::uint32_t sea2_dropped = 0;
     std::uint32_t obj1a40 = 0;   // SKYO_VR_FAROBJ_DIAG: textured triangles of the shared object texture slot (TBP 0x1A40)
     for (std::uint32_t r = 0; r < count; ++r) {
         const std::uint8_t *rec = records + static_cast<std::size_t>(r) * SKYO_VR_REC_BYTES;
@@ -911,7 +918,7 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
             if ((tex0 & 0x3FFF) == 0x1A40) {   // TBP 0x1A40 is also terrain / objects: only triangles lying in the sea plane count (the streak layer)
                 bool planar = true;
                 for (std::size_t i = sea_first; i < sea_pts.size(); ++i) planar &= std::fabs(sea_pts[i].y) < 3.0;
-                if (planar && wash_full()) {   // B16: only the big glitter lattice is the wash (UV density 1 / (4469 x 2419 m)); a planar 0x1A40 triangle of the small repeat (80 x 80 m, other ground details) is not: it stays in the world draws and out of the wash fit
+                if (planar && (wash_full() || sea2_drop)) {   // B16: only the big glitter lattice is the wash (UV density 1 / (4469 x 2419 m)); a planar 0x1A40 triangle of the small repeat (80 x 80 m, other ground details) is not: it stays in the world draws and out of the wash fit
                     const SeaPt &a = sea_pts[sea_first], &b = sea_pts[sea_first + 1], &c = sea_pts[sea_first + 2];
                     const double dxz = (b.x - a.x) * (c.z - a.z) - (b.z - a.z) * (c.x - a.x), duv = (b.u - a.u) * (c.v - a.v) - (b.v - a.v) * (c.u - a.u);
                     if (!(std::fabs(dxz) > 1.0 && std::fabs(duv) / std::fabs(dxz) < 4.0e-6)) { planar = false; ++out.st.wash_decoy; }
@@ -923,6 +930,24 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
                     if (wash_debug()) for (int i = 0; i < 3; ++i) out_v[i].rgba &= 0xFF0000FFu;   // debug (SKYO_VR_WASH_DEBUG=1): the game's own wash lattice drawn red only
                 }
             }
+        }
+        if (sea2_drop) {   // docs\NEW_SEA.md: recognise the game's sea prims by what they are, in WORLD coordinates (cam = off * M, off = M * cam)
+            double wy[3], wx[3], wz[3];
+            for (int i = 0; i < 3; ++i) {
+                const double cam3[3] = {px[i], py[i], pw[i]};
+                double off[3];
+                for (int j = 0; j < 3; ++j) off[j] = out.far_m[j * 3 + 0] * cam3[0] + out.far_m[j * 3 + 1] * cam3[1] + out.far_m[j * 3 + 2] * cam3[2];
+                wx[i] = off[0], wy[i] = out.far_eye[1] + off[1], wz[i] = off[2];
+            }
+            bool drop = false;
+            if (tme && (tex0 & 0x3FFF) == 0x3480) drop = std::fabs(wy[0]) < 3.0 && std::fabs(wy[1]) < 3.0 && std::fabs(wy[2]) < 3.0;   // the two translucent sea layers: textured TBP 0x3480 triangles lying in the sea plane (a lake or river above the sea keeps its own height)
+            else if (is_wash) drop = true;                                                                                            // the glitter wash (planar TBP 0x1A40, the big lattice, UV density test above)
+            else if (!tme && v[0].rgba == 0x80000000u && v[1].rgba == 0x80000000u && v[2].rgba == 0x80000000u) {                      // the untextured black sheet 70..120 m under the sea (colour 0x80000000, edges 40..900 m)
+                const double e = std::max({std::hypot(wx[0] - wx[1], wz[0] - wz[1]), std::hypot(wx[1] - wx[2], wz[1] - wz[2]), std::hypot(wx[0] - wx[2], wz[0] - wz[2])});
+                drop = e >= 30.0;
+                for (int i = 0; i < 3; ++i) drop = drop && wy[i] > 40.0 && wy[i] < 260.0;
+            }
+            if (drop) { ++sea2_dropped; continue; }
         }
         if (!sky) {   // far statistics: max w per drawn prim; "big" (longest edge >= 40 m in view space) is a guess for terrain, the rest for objects
             const float wm = std::max(pw[0], std::max(pw[1], pw[2]));
@@ -948,6 +973,11 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
     }
     if (pd) std::fclose(pd);
     if (fd) std::fclose(fd);
+    if (sea2_drop) {   // docs\NEW_SEA.md: how many of the game's sea prims were left out (first mesh with some, then every 1200 meshes)
+        static std::uint64_t meshes = 0, total = 0, with = 0;
+        ++meshes, total += sea2_dropped, with += sea2_dropped ? 1 : 0;
+        if ((sea2_dropped && with == 1) || meshes % 1200 == 0) std::fprintf(stderr, "[skyo-sea] field %llu: %u of the game's sea prims dropped (TBP 0x3480 layers in the sea plane, the black sheet, the planar glitter wash); %llu meshes so far, %llu with a sea, %llu prims dropped in all\n", static_cast<unsigned long long>(out.field), sea2_dropped, static_cast<unsigned long long>(meshes), static_cast<unsigned long long>(with), static_cast<unsigned long long>(total));
+    }
     if (hud && flight && !flare_world()) {
         static bool first = true;
         if (first) { first = false; std::fprintf(stderr, "[skyo-vr] FLARE_WORLD OFF (SKYO_VR_FLARE_WORLD=0): the lens-flare prims go to the HUD panel with the gauges, as before B15\n"); }
