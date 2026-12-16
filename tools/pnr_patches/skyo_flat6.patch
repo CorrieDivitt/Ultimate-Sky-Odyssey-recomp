@@ -1,0 +1,111 @@
+--- a/runtime/src/system.cpp
++++ b/runtime/src/system.cpp
+@@ -117,6 +117,7 @@
+ std::uint64_t g_base = 0;
+ std::int64_t g_given = 0;
+ std::uint64_t g_slices = 0;  // slices begun (slice_number)
++std::uint64_t g_skyo_q_calls = 0, g_skyo_q_cycles = 0, g_skyo_idle = 0;   // SKYO_EE_LOG: terrain queries and idle time of the field
+ // The EE's speed against the console's clock, in percent (PS2_EE_SPEED, 100 to 400; 100 = the console). The budget counts
+ // guest cycles; now() moves on by (cycles given - budget left) * 100 / speed, so at 200 the EE does twice the work per
+ // vblank (a game that drops frames because its frame takes longer than the console allows, e.g. a 60 fps patch, keeps up).
+@@ -486,6 +487,15 @@
+             } else std::fprintf(stderr, "[aot-capture] cannot write %s\n", path.c_str());
+         }
+     }
++    {   // SKYO_EE_LOG=1 (test): the terrain queries of the camera and the idle time of the field that just ended
++        static const bool ee_log = [] { const char *v = std::getenv("SKYO_EE_LOG"); return v && *v && !(v[0] == '0' && !v[1]); }();
++        static std::uint64_t spin_before = 0;
++        const std::uint64_t spin_now = hw::spin_skipped_cycles();
++        if (ee_log) std::fprintf(stderr, "[skyo-ee] f %llu calls %llu query_cycles %llu idle %llu spin_skipped %llu\n", static_cast<unsigned long long>(g_frames), static_cast<unsigned long long>(g_skyo_q_calls),
++                                 static_cast<unsigned long long>(g_skyo_q_cycles), static_cast<unsigned long long>(g_skyo_idle), static_cast<unsigned long long>(spin_now - spin_before));
++        spin_before = spin_now;
++        g_skyo_q_calls = g_skyo_q_cycles = g_skyo_idle = 0;
++    }
+     report_load();
+     time_frames();
+     apply_presses();
+@@ -525,7 +535,9 @@
+         return;
+     }
+     next = std::min(next, now() + kEeClock / 2000);
++    const std::uint64_t idle_from = now();
+     g_base = std::max(now(), next);
++    g_skyo_idle += g_base - idle_from;   // SKYO_EE_LOG
+     g_given = 0;
+     c.budget = 0;
+     run_due_events();
+@@ -575,6 +587,50 @@
+     c.budget = static_cast<std::int32_t>(g_given);
+ }
+ 
++// SKYO_FLAT_EE_HOLD (Sky Odyssey skyo_flat6, docs\FLAT_MODE.md fault 23): the stick camera's terrain queries (kernel.cpp skyo_terrain_query -> skyo_call_guest64) run game code
++// on this EE, and the cycles they use are charged to the game's budget (now() = g_base + (g_given - budget) * 100 / speed): a camera that asks 100+ times a build
++// made the game need two fields for one picture. With the hold on, a query runs with a huge extra budget (g_given and c.budget raised by the same amount, so now() does not move
++// and no backward branch ever sees budget < 0: no event runs, no slice is refilled inside the query) and afterwards both are put back exactly: the EE clock did not advance.
++// No event is passed over: events only run in preempt() / refill, which the query cannot reach. Off (default here; the flat6 build turns it on) = the old behaviour.
++// SKYO_EE_LOG=1: one line per field: [skyo-ee] f N calls C query_cycles Q idle I spin_skipped S (EE cycles of the field that ended; a field is about 4.92 M; idle + spin_skipped = time the game waited for the next field).
++namespace {
++bool skyo_ee_hold_on() {
++    static const bool on = [] { const char *v = std::getenv("SKYO_FLAT_EE_HOLD"); return v && *v && !(v[0] == '0' && !v[1]); }();
++    return on;
++}
++}  // namespace
++
++// s[0..3] = g_base, g_given, budget, slice count at the start; s[4] = 1 when the hold is on for this call, s[5] = now() at the start
++void skyo_ee_query_begin(Cpu &c, std::int64_t *s) {
++    s[0] = static_cast<std::int64_t>(g_base), s[1] = g_given, s[2] = c.budget, s[3] = static_cast<std::int64_t>(g_slices), s[5] = static_cast<std::int64_t>(now());
++    s[4] = 0;
++    if (skyo_ee_hold_on() && &c == &g_cpu) {
++        constexpr std::int64_t kHeadroom = 0x30000000;   // about 800 M cycles: a terrain query is a few thousand
++        g_given += kHeadroom;
++        c.budget += static_cast<std::int32_t>(kHeadroom);
++        s[4] = 1;
++    }
++}
++
++void skyo_ee_query_end(Cpu &c, std::int64_t *s) {
++    std::int64_t used;
++    if (s[4]) {
++        used = (g_given - c.budget) - (s[1] - s[2]);   // budget units spent by the query
++        if (g_slices == static_cast<std::uint64_t>(s[3]) && g_base == static_cast<std::uint64_t>(s[0])) {
++            g_given = s[1];
++            c.budget = static_cast<std::int32_t>(s[2]);
++        } else {   // cannot happen with the headroom; if it did, the time stays spent
++            static bool said = false;
++            if (!said) { said = true; std::fprintf(stderr, "[skyo-ee] a slice began inside a held terrain query: the time stays spent\n"); }
++        }
++        used = used * 100 / g_ee_speed;
++    } else {
++        used = static_cast<std::int64_t>(now()) - s[5];
++    }
++    ++g_skyo_q_calls;
++    g_skyo_q_cycles += static_cast<std::uint64_t>(used > 0 ? used : 0);
++}
++
+ void schedule(int event, std::uint64_t at, std::function<void()> action) {
+     g_events.erase(std::remove_if(g_events.begin(), g_events.end(), [&](const Event &e) { return e.id == event; }), g_events.end());
+     g_events.push_back({event, at, std::move(action)});
+--- a/runtime/src/kernel.cpp
++++ b/runtime/src/kernel.cpp
+@@ -26,6 +26,9 @@
+ #include <map>
+ #include <vector>
+ 
++#ifdef SKYO_VR_BUILD
++namespace ps2 { void skyo_ee_query_begin(Cpu &c, std::int64_t *s); void skyo_ee_query_end(Cpu &c, std::int64_t *s); }   // system.cpp, SKYO_FLAT_EE_HOLD
++#endif
+ namespace ps2::kernel {
+ 
+ // PS2_TRACE_INTC=1: the EE interrupt side in the log. Off by default; every place that traces tests this one flag.
+@@ -329,8 +332,11 @@
+ // the game's terrain functions (src\vr\vr_bridge.h SkyoTerrainFn): 0x168490(x, y, z) says whether the point is below the terrain, 0x169090(y) then gives the surface height
+ int skyo_terrain_query(void *ctx, int op, std::int64_t x, std::int64_t y, std::int64_t z, std::int64_t *out) {
+     Cpu &c = *static_cast<Cpu *>(ctx);
++    std::int64_t hold[6];
++    ps2::skyo_ee_query_begin(c, hold);   // SKYO_FLAT_EE_HOLD: the query does not use the game's time (system.cpp)
+     const std::uint64_t v = op == 0 ? skyo_call_guest64(c, 0x168490u, static_cast<std::uint64_t>(x), static_cast<std::uint64_t>(y), static_cast<std::uint64_t>(z))
+                                     : skyo_call_guest64(c, 0x169090u, static_cast<std::uint64_t>(y), 0, 0);
++    ps2::skyo_ee_query_end(c, hold);
+     if (out) *out = static_cast<std::int64_t>(v);
+     return op == 0 ? (v != 0 ? 1 : 0) : 1;
+ }

@@ -127,6 +127,10 @@ __attribute__((constructor(101))) void apply_default_env() {
         if (!set) put_env(d.name, d.value);
         line += std::string(" ") + d.name + "=" + (set ? cur : d.value) + (set ? "(env)" : "(default next2)");
     }
+    if (flat && SKYO_FLAT6_BUILD_ON && !(std::getenv("SKYO_FLAT_EE_HOLD") && *std::getenv("SKYO_FLAT_EE_HOLD"))) {   // skyo_flat6: the stick camera's terrain queries do not use the game's time (runtime system.cpp; 0 = they do)
+        put_env("SKYO_FLAT_EE_HOLD", "1");
+        line += " SKYO_FLAT_EE_HOLD=1(default flat6)";
+    }
     if (SKYO_HITCH_BUILD_ON) for (const DefEnv &d : kHitchDefaults) {
         const char *cur = std::getenv(d.name);
         const bool set = cur && *cur;
@@ -542,6 +546,9 @@ std::uint64_t g_look_frame = ~0ull, g_fs_resets = 0;
 bool fmap_on() { return flat::StickCfg::get().mode == 1 && rig_cfg().stick_cam; }   // the flat mapping of the right stick is in use (skyo_flat4, SKYO_FLAT=1, SKYO_FLAT_STICK not 0 / vr, SKYO_VR_STICK_CAM not 0)
 struct ModeOff { double yaw = 0, logk = 0, fwd = 0, h = 0, el = 0; };   // el: skyo_flat4 flat mapping, radians the camera is raised (+) / lowered round the aircraft, on top of the game's own angle   // h: metres the eye is raised (+ = up; chase views, not in orbit mode)   // per camera mode 0-3; yaw: + = the eye moves to the aircraft's right (rear camera), logk = ln(distance factor), fwd: metres (mode 2)
 ModeOff g_off[4];
+struct ThrMemo { bool ok = false; double hi = 0; std::uint64_t frame = 0; int mode = -1; };   // skyo_flat6: the elevation at which the stick camera's eye last touched the ground
+ThrMemo g_thr;
+std::uint64_t g_thr_hits = 0;
 std::uint64_t g_last_build_frame = ~0ull;
 // statistics for the per-second line
 std::uint64_t g_offs_builds = 0, g_offs_clamped = 0, g_builds_total = 0, g_under = 0;
@@ -656,7 +663,28 @@ bool stick_sea_on() {
     }();
     return on;
 }
-bool ground_find(SkyoTerrainFn terrain, void *ctx, std::int64_t x, std::int64_t z, std::int64_t y0, double margin_m, std::int64_t *g) {
+// skyo_flat6 (docs\FLAT_MODE.md fault 23): the game's terrain functions run on the emulated EE, so every query costs game time. SKYO_FLAT_GROUND_FAST (default ON in the skyo_flat6 build, 0 = the
+// old search of skyo_flat4b / 5) searches the same 2 m grid with far fewer queries: the points below y0 + j * 2 m (j = -40 .. 40) are "below the terrain" from one j on (a height field),
+// so the first such j is found by bisection (open sea: one query says there is nothing within 80 m below), starting from where the ground was a moment ago at a nearby point
+// (two queries when the guess is right). The result is the same grid point, so the same surface height, as the old linear search. SKYO_FLAT_GROUND_CHECK=1 (test only) runs the old search too and counts differences.
+bool ground_fast_on() {
+    static const bool on = [] {
+        const char *v = std::getenv("SKYO_FLAT_GROUND_FAST");
+        const bool o = v && *v ? !(v[0] == '0' && !v[1]) : SKYO_FLAT6_BUILD_ON;
+        std::fprintf(stderr, "[skyo-flat] SKYO_FLAT_GROUND_FAST=%d: stick camera ground search %s\n", o ? 1 : 0, o ? "reuses the last height nearby and bisects (few terrain queries)" : "steps 2 m at a time (old)");
+        return o;
+    }();
+    return on;
+}
+bool ground_check_on() { static const bool on = std::getenv("SKYO_FLAT_GROUND_CHECK") != nullptr; return on; }
+bool ground_log_on() { static const bool on = std::getenv("SKYO_FLAT_GROUND_LOG") != nullptr; return on; }
+std::uint64_t g_tq = 0, g_tq_searches = 0, g_gc_n = 0, g_gc_bad = 0, g_gc_old_q = 0, g_gc_new_q = 0;
+struct GndMemo { std::int64_t x = 0, z = 0, g = 0; std::uint64_t frame = 0; bool ok = false; };
+GndMemo g_gm[8];
+unsigned g_gm_next = 0;
+int tq(SkyoTerrainFn terrain, void *ctx, int op, std::int64_t x, std::int64_t y, std::int64_t z, std::int64_t *out) { ++g_tq; return terrain(ctx, op, x, y, z, out); }
+bool ground_find_old(SkyoTerrainFn terrain0, void *ctx, std::int64_t x, std::int64_t z, std::int64_t y0, double margin_m, std::int64_t *g) {
+    auto terrain = [&](void *c, int op, std::int64_t xx, std::int64_t yy, std::int64_t zz, std::int64_t *o) { return tq(terrain0, c, op, xx, yy, zz, o); };
     const std::int64_t step = static_cast<std::int64_t>(2.0 * kUnit), mg = static_cast<std::int64_t>(margin_m * kUnit);
     std::int64_t dummy = 0, y = y0;
     if (terrain(ctx, 0, x, y + mg, z, &dummy)) {
@@ -680,11 +708,68 @@ bool ground_find(SkyoTerrainFn terrain, void *ctx, std::int64_t x, std::int64_t 
     }
     return terrain(ctx, 1, x, y, z, g) != 0;
 }
+bool ground_find_fast(SkyoTerrainFn terrain, void *ctx, std::int64_t x, std::int64_t z, std::int64_t y0, double margin_m, std::int64_t *g) {
+    const std::int64_t step = static_cast<std::int64_t>(2.0 * kUnit), mg = static_cast<std::int64_t>(margin_m * kUnit);
+    int last = 99;   // the j of the last query (its state is what the surface height query reads)
+    auto below = [&](int j) { std::int64_t d = 0; last = j; return tq(terrain, ctx, 0, x, y0 + j * step + mg, z, &d) != 0; };
+    int a = -41, b = 41;   // a: the largest j known not below, b: the smallest j known below (outside -40 .. 40 = not known yet)
+    // a guess from a nearby result of the last few fields: the first j whose point is below
+    const GndMemo *best = nullptr;
+    double bd = 30.0 * kUnit * 30.0 * kUnit;
+    for (const GndMemo &m : g_gm) {
+        if (!m.ok || g_frame - m.frame > 8) continue;
+        const double dx = static_cast<double>(m.x - x), dz = static_cast<double>(m.z - z), d2 = dx * dx + dz * dz;
+        if (d2 < bd) bd = d2, best = &m;
+    }
+    if (best) {
+        const double jd = std::ceil((static_cast<double>(best->g - mg - y0)) / static_cast<double>(step));
+        const int jp = static_cast<int>(std::fmax(-39.0, std::fmin(40.0, jd)));
+        if (jp - 1 >= -40) {
+            if (below(jp - 1)) b = jp - 1;
+            else {
+                a = jp - 1;
+                if (below(jp)) b = jp; else a = jp;
+            }
+        } else if (below(jp)) b = jp;
+        else a = jp;
+    } else if (below(0)) b = 0;
+    else a = 0;
+    if (b > 40 && !below(40)) return false;   // nothing within 80 m below (the open sea): the old search stepped 40 times to find that out
+    if (b > 40) b = 40;
+    if (a < -40) { if (below(-40)) return false; a = -40; }   // below the terrain 80 m up: the old search gave up too
+    while (b - a > 1) {
+        const int m = a + (b - a) / 2;
+        if (below(m)) b = m; else a = m;
+    }
+    if (last != b) below(b);   // the surface height query reads the state the last query left
+    const std::int64_t y = y0 + b * step;
+    ++g_tq_searches;
+    if (tq(terrain, ctx, 1, x, y, z, g) == 0) return false;
+    GndMemo &m = g_gm[g_gm_next++ & 7u];
+    m.x = x, m.z = z, m.g = *g, m.frame = g_frame, m.ok = true;
+    return true;
+}
+bool ground_find(SkyoTerrainFn terrain, void *ctx, std::int64_t x, std::int64_t z, std::int64_t y0, double margin_m, std::int64_t *g) {
+    if (!ground_fast_on()) return ground_find_old(terrain, ctx, x, z, y0, margin_m, g);
+    if (!ground_check_on()) return ground_find_fast(terrain, ctx, x, z, y0, margin_m, g);
+    const std::uint64_t q0 = g_tq;
+    std::int64_t g1 = 0, g2 = 0;
+    const bool f1 = ground_find_fast(terrain, ctx, x, z, y0, margin_m, &g1);
+    const std::uint64_t q1 = g_tq;
+    const bool f2 = ground_find_old(terrain, ctx, x, z, y0, margin_m, &g2);
+    g_gc_new_q += q1 - q0, g_gc_old_q += g_tq - q1, ++g_gc_n;
+    if (f1 != f2 || (f1 && g1 != g2)) {
+        if (++g_gc_bad <= 20) std::fprintf(stderr, "[skyo-gnd] MISMATCH f %llu x %lld z %lld y0 %lld: fast %d %lld old %d %lld\n", static_cast<unsigned long long>(g_frame), static_cast<long long>(x), static_cast<long long>(z), static_cast<long long>(y0), f1, static_cast<long long>(g1), f2, static_cast<long long>(g2));
+    }
+    *g = g2;
+    return f2;
+}
 
 // phase 0: add the stick offset of the current camera mode to the eye of the camera record (before 0x1B5718 copies it to 0x57A820, which culling and drawing read)
 void rig_offset_eye(std::uint8_t *ram, std::uint32_t record, SkyoTerrainFn terrain, void *ctx) {
     const RigCfg &c = rig_cfg();
     ++g_builds_total;
+    const std::uint64_t tq0 = g_tq, ts0 = g_tq_searches;
     if (record != kRecord) return;   // a scripted camera record: untouched
     const std::int32_t mode = rd<std::int32_t>(ram, kMode);
     if (mode < 0 || mode > 3) return;
@@ -789,11 +874,26 @@ void rig_offset_eye(std::uint8_t *ram, std::uint32_t record, SkyoTerrainFn terra
                         if (!ground_find(terrain, ctx, x, z, std::min(e[1], p[1]), c.margin_m, &g)) return false;
                         return y > static_cast<double>(g) - c.margin_m * kUnit;
                     };
+                    g_thr.ok = false;
                     if (eye_below(el1)) {
                         double hi = el0, lo = el1;
-                        if (!eye_below(hi)) {
+                        bool done = false;
+                        if (ground_fast_on() && g_thr.mode == mode && g_frame - g_thr.frame <= 4 && g_thr.frame <= g_frame) {
+                            // skyo_flat6: the elevation where the eye touches the ground moves little from one field to the next: look at a +-1 degree bracket round the last one first
+                            const double dl = 3.14159265358979 / 180.0, L = std::fmax(el1, g_thr.hi - dl), H = std::fmin(el0, g_thr.hi + dl);
+                            if (L < H && eye_below(L)) {
+                                if (!eye_below(H)) {
+                                    lo = L, hi = H;
+                                    for (int it = 0; it < 9 && hi - lo > 0.1 * dl; ++it) { const double mid = 0.5 * (hi + lo); if (eye_below(mid)) lo = mid; else hi = mid; }
+                                    done = true;
+                                    ++g_thr_hits;
+                                } else if (H >= el0) hi = el0, done = true;   // the game's own eye is already under
+                            }
+                        }
+                        if (!done && !eye_below(hi)) {
                             for (int it = 0; it < 9; ++it) { const double mid = 0.5 * (hi + lo); if (eye_below(mid)) lo = mid; else hi = mid; }
                         }
+                        g_thr.ok = true, g_thr.hi = hi, g_thr.frame = g_frame, g_thr.mode = mode;
                         const double floor_el = hi - slide_deg * 3.14159265358979 / 180.0;
                         if (el1 < floor_el) el1 = floor_el;
                     }
@@ -827,7 +927,7 @@ void rig_offset_eye(std::uint8_t *ram, std::uint32_t record, SkyoTerrainFn terra
         std::int64_t g = 0, dummy = 0;
         const std::int64_t nx = static_cast<std::int64_t>(std::llround(n[0])), ny = static_cast<std::int64_t>(std::llround(n[1])), nz = static_cast<std::int64_t>(std::llround(n[2]));
         const bool found = gnd ? ground_find(terrain, ctx, nx, nz, std::min(e[1], p[1]), c.margin_m, &g)   // the surface found from above (skyo_flat4b)
-                               : terrain(ctx, 0, nx, ny + static_cast<std::int64_t>(c.margin_m * kUnit), nz, &dummy) && terrain(ctx, 1, nx, ny, nz, &g);
+                               : tq(terrain, ctx, 0, nx, ny + static_cast<std::int64_t>(c.margin_m * kUnit), nz, &dummy) && tq(terrain, ctx, 1, nx, ny, nz, &g);
         if (found) {
             ground = 1;
             // y points down: the eye must not be lower (larger y) than the ground minus the margin; where the game's own eye already sat lower than that margin it may stay
@@ -902,6 +1002,9 @@ void rig_offset_eye(std::uint8_t *ram, std::uint32_t record, SkyoTerrainFn terra
         const float sx = rd<float>(ram, ap + 0xB0), sy = rd<float>(ram, ap + 0xB4), sz = rd<float>(ram, ap + 0xB8);
         side_m = (static_cast<double>(ex - e[0]) * sx + static_cast<double>(ey - e[1]) * sy + static_cast<double>(ez - e[2]) * sz) / kUnit;
     }
+    if (ground_log_on() && g_tq != tq0) std::fprintf(stderr, "[skyo-gnd] f %llu m%d queries %llu searches %llu bracket_hits %llu clamped %d ground %d\n", static_cast<unsigned long long>(g_frame), mode, static_cast<unsigned long long>(g_tq - tq0),
+                                                       static_cast<unsigned long long>(g_tq_searches - ts0), static_cast<unsigned long long>(g_thr_hits), clamped, ground);
+    if (ground_check_on() && g_gc_n && g_frame % 600 == 0) std::fprintf(stderr, "[skyo-gnd] check f %llu: %llu searches compared, %llu different; terrain queries: fast %llu, old %llu\n", static_cast<unsigned long long>(g_frame), static_cast<unsigned long long>(g_gc_n), static_cast<unsigned long long>(g_gc_bad), static_cast<unsigned long long>(g_gc_new_q), static_cast<unsigned long long>(g_gc_old_q));
     log_o_line(g_frame, mode, o.yaw * 180.0 / 3.14159265358979, std::exp(o.logk), o.fwd, mv, clamped, ground, clear_m, under, side_m, o.h, o.el * 180.0 / 3.14159265358979);
     if (g_dbg_on) {   // SKYO_FLAT_STICK_DBG=1: the game's eye / target, the aircraft, ours (metres, relative to the aircraft)
         std::int64_t t2[3];

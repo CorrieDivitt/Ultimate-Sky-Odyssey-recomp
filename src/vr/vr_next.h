@@ -42,3 +42,9 @@
 #define SKYO_SUN_BUILD 0
 #endif
 #define SKYO_SUN_BUILD_ON (SKYO_SUN_BUILD != 0)
+// SKYO_FLAT6_BUILD (docs\FLAT_MODE.md fault 23): 1 only for the game name skyo_flat6 (a skyo_flat5 plus): the stick camera's ground search asks far fewer terrain questions (SKYO_FLAT_GROUND_FAST=0 = the old search) and the
+// questions do not use the game's EE time (SKYO_FLAT_EE_HOLD=0 = they do). OFF in every other build.
+#ifndef SKYO_FLAT6_BUILD
+#define SKYO_FLAT6_BUILD 0
+#endif
+#define SKYO_FLAT6_BUILD_ON (SKYO_FLAT6_BUILD != 0)
