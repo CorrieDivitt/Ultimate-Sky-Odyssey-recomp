@@ -25,3 +25,9 @@
 #define SKYO_FLAT3_BUILD 0
 #endif
 #define SKYO_FLAT3_BUILD_ON (SKYO_FLAT3_BUILD != 0)
+// SKYO_FLAT4_BUILD (docs\FLAT_MODE.md): 1 only for the game name skyo_flat4 (which is also a SKYO_FLAT3 / SKYO_FLAT2 build): the HUD side gauges go to the window's edges (SKYO_FLAT_HUD_SAFE default 0) and the right-stick camera is ON in flat
+// (SKYO_FLAT_STICK=1; 0 = off, vr = the VR mapping). OFF in every other build.
+#ifndef SKYO_FLAT4_BUILD
+#define SKYO_FLAT4_BUILD 0
+#endif
+#define SKYO_FLAT4_BUILD_ON (SKYO_FLAT4_BUILD != 0)
