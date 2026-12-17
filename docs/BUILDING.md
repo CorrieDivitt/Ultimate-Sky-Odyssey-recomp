@@ -92,7 +92,7 @@ In Git Bash, in the project folder:
 bash tools/build_skyo_vr.sh
 
 # flat screen
-SKYO_FLAT_PNR="$PWD/build/wt_flat_pnr" SKYO_FLAT_GAME=skyo_flat7 \
+SKYO_FLAT_PNR="$PWD/build/wt_flat_pnr" SKYO_FLAT_GAME=skyo_flat8 \
   SKYO_FLAT_SEED="$PWD/external/ps2-native-recomp/games/skyo_aot" bash tools/build_skyo_flat.sh
 ```
 
@@ -111,7 +111,7 @@ VR: double-click `Play Sky Odyssey VR.cmd`.
 Flat screen:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File tools\play_skyo_flat.ps1 -Build skyo_flat7
+powershell -ExecutionPolicy Bypass -File tools\play_skyo_flat.ps1 -Build skyo_flat8
 ```
 
 Each start writes its logs to a folder under `build`.

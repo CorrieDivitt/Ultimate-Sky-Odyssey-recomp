@@ -15,7 +15,7 @@ export VULKAN_SDK="${VULKAN_SDK:-C:\\VulkanSDK\\1.4.363.1}"
 # compile-time flag of the skyo_next test build (docs/NEXT_BUILD.md): src/vr/vr_build_flags.h (not in git) says SKYO_NEXT_BUILD 1 for that game name, 0 for every other; rewritten only when its content changes
 FLAGS_H="$ROOT/src/vr/vr_build_flags.h"; WANT="#define SKYO_NEXT_BUILD $([ "$GAME" = skyo_vr ] || [ "$GAME" = skyo_next ] || [ "$GAME" = skyo_next2 ] || [ "$GAME" = skyo_next3 ] || [ "$GAME" = skyo_next4 ] || [ "$GAME" = skyo_next5 ] || [ "$GAME" = skyo_next6 ] || [ "$GAME" = skyo_next7 ] && echo 1 || echo 0)
 #define SKYO_HUD2_BUILD $([ "$GAME" = skyo_vr ] || [ "$GAME" = skyo_next2 ] || [ "$GAME" = skyo_next3 ] || [ "$GAME" = skyo_next4 ] || [ "$GAME" = skyo_next5 ] || [ "$GAME" = skyo_next6 ] || [ "$GAME" = skyo_next7 ] && echo 1 || echo 0)
-#define SKYO_SEA2_BUILD $([ "$GAME" = skyo_next7 ] && echo 1 || echo 0)"
+#define SKYO_SEA2_BUILD $([ "$GAME" = skyo_vr ] || [ "$GAME" = skyo_next7 ] && echo 1 || echo 0)"
 # skyo_next3 (docs/HITCH.md): the block timer, log writer thread and disc image in memory are defaults there; a flag line is added only for that name, so the file of every other name is as before
 if [ "$GAME" = skyo_vr ] || [ "$GAME" = skyo_next3 ] || [ "$GAME" = skyo_next4 ] || [ "$GAME" = skyo_next5 ] || [ "$GAME" = skyo_next6 ] || [ "$GAME" = skyo_next7 ]; then WANT="$WANT
 #define SKYO_HITCH_BUILD 1

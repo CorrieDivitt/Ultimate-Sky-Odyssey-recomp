@@ -16,9 +16,7 @@ Only one PC has been used so far. AMD and Intel graphics cards and other headset
 
 ## Known faults
 
-- **Foam on shallow water:** the white water along the shore is too busy up close. Where the water is shallow everywhere, such as inside caves, it covers the whole surface and looks like static. Being fixed.
-- **F11 (full screen) does nothing in the flat version.** Being looked at. The launcher's `-Fullscreen` option starts the game in full screen.
-- **Minimap (flat):** a tiny orange speck can show beside the map for a moment ([MINIMAP_MARKER.md](MINIMAP_MARKER.md)).
+- **Foam along the shore:** calmer since the latest builds, and no longer like static in caves, but the shoreline still needs work. Set aside for now ([NEW_SEA.md](NEW_SEA.md)).
 - **Saving in the flat version** can pause the picture for about 0.6 seconds.
 
 ## Planned

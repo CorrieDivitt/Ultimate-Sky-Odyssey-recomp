@@ -53,3 +53,9 @@ Go back: copy `ps2run.exe.good_run48` over `ps2run.exe`. This exe is kept as `ps
 `build\native-skyo_vr\ps2run.exe` is a byte copy of the skyo_next6 exe flown in run 52 (md5 d9d0e97d...). New against run50: texture packs on by default (docs\TEXPACK.md), moving wing parts and wing-tip lights stay attached (docs\SMOOTH_MOTION.md, fault 23), see-through scenery such as vines no longer vanishes about 2 km away (docs\OBJECT_POPIN.md, O7). `games\skyo_vr` is unchanged.
 `tools\build_skyo_vr.sh` gives skyo_vr the same compile flags; the main build has not been rebuilt from source since.
 Go back: copy `ps2run.exe.good_run50` over `ps2run.exe`. This exe is kept as `ps2run.exe.good_run52`.
+
+## Main = the run53 version since 2026-12-16 (owner decision)
+`build\native-skyo_vr\ps2run.exe` is a byte copy of the skyo_next7 exe flown in run 53 (md5 05ef3742...). New against run52: calmer shore foam, none of the static in caves (docs\NEW_SEA.md, `SKYO_VR_SEA_FOAM_STYLE`), and the minimap speck rule (docs\MINIMAP_MARKER.md, `SKYO_VR_MINIMAP_OWNER`). `games\skyo_vr` is unchanged.
+`tools\build_skyo_vr.sh` gives skyo_vr the same compile flags; the main build has not been rebuilt from source since.
+Go back: copy `ps2run.exe.good_run52` over `ps2run.exe`. This exe is kept as `ps2run.exe.good_run53`.
+The default flat build is skyo_flat8 (flown as flat08), which also fixes F11 (docs\FLAT_MODE.md, fault 26).
