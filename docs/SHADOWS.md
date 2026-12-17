@@ -117,7 +117,7 @@ Ask: are the mountain shadows right and soft enough? No cascades yet.
 |---|---|
 | `SKYO_VR_LAND_OWN` | 0 = the game's land (today), 1 = ours in the ring |
 | `SKYO_VR_SHADOW` | 0 (default) / 1; needs LAND_OWN=1 |
-| `SKYO_VR_SHADOW_STRENGTH` | 0.7 |
+| `SKYO_VR_SHADOW_STRENGTH` | 0.8 (was 0.7 until B59: the owner found the shadows slightly too faint; `skyo_flat_shadow` and `skyo_vshadow` stay at 0.7) |
 | `SKYO_VR_SHADOW_SOFT` | edge width factor, 1 |
 | `SKYO_VR_SHADOW_ROOF` | strength under other land, 0.5 |
 | `SKYO_VR_SHADOW_MIN_EL` | 4 deg |

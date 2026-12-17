@@ -244,7 +244,7 @@ void create_shadow() {
         sh_.req = false;
         return;
     }
-    sh_.strength = static_cast<float>(env_num("SKYO_VR_SHADOW_STRENGTH", 0.7));
+    sh_.strength = static_cast<float>(env_num("SKYO_VR_SHADOW_STRENGTH", 0.8));
     sh_.roof = static_cast<float>(env_num("SKYO_VR_SHADOW_ROOF", 0.4));
     sh_.soft = static_cast<float>(env_num("SKYO_VR_SHADOW_SOFT", 1.0));
     sh_.min_el = static_cast<float>(env_num("SKYO_VR_SHADOW_MIN_EL", 4.0));
