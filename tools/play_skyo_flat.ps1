@@ -21,7 +21,7 @@
 #       skyo_flat8 = skyo_flat7 plus: calm shore foam (SKYO_VR_SEA_FOAM_STYLE), the minimap owner rule (SKYO_VR_MINIMAP_OWNER), F11 that always switches window / full screen (docs\FLAT_MODE.md fault 26)
 # Other settings are SKYO_FLAT_* variables (FOV, resolution scale, MSAA, vsync, limiter, HUD safe width): see docs\FLAT_MODE.md. This script clears every SKYO_*/PS2_* variable first.
 param([string]$Run = ("flat_" + (Get-Date -Format "yyyy-MM-dd_HH-mm")), [switch]$CheckOnly, [int]$Width = 0, [int]$Height = 0, [switch]$Windowed, [switch]$Fullscreen,
-      [string]$Save = "", [string]$Pnr = "", [string]$Data = "", [switch]$Pause, [string]$Build = "skyo_flat_light", [string]$Landing = "", [switch]$NoLanding, [switch]$NoOpenWorld, [switch]$NoShadows, [switch]$NoLightning, [switch]$NoSharpMenus, [switch]$NoHighFlight)
+      [string]$Save = "", [string]$Pnr = "", [string]$Data = "", [switch]$Pause, [string]$Build = "skyo_flat_fix", [string]$Landing = "", [switch]$NoLanding, [switch]$NoOpenWorld, [switch]$NoShadows, [switch]$NoLightning, [switch]$NoSharpMenus, [switch]$NoHighFlight)
 
 $root = Split-Path -Parent $PSScriptRoot
 if ($Data) { $data = $Data }

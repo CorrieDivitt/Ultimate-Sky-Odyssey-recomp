@@ -67,3 +67,7 @@ The exe was built in the runtime copy `build\wt_shadow_pnr`, which has `skyo_lan
 `games\skyo_vr` is unchanged (patched ELF and patches.txt identical to skyo_vlight's). Checked: a hidden start with the launcher's settings reached the briefing with the right picture; flight was not repeated in the main folder.
 Go back: copy `ps2run.exe.good_run53` over `ps2run.exe` AND use the launcher switches `-NoLanding -NoOpenWorld -NoShadows -NoLightning` (the old exe ignores the new settings anyway). This exe is kept as `ps2run.exe.good_run56`.
 The default flat build is now skyo_flat_light (flown as flat12; copy `ps2run.exe.good_flat12`). The previous one: `-Build skyo_flat8`.
+
+## Flat main = skyo_flat_fix since 2026-12-17 (owner flew fix01: "it looked good")
+Sharp menus with our renderer and the colour fade at the sides (docs\MENUS.md), the Free Flight height limit at 15 km (docs\ALTITUDE.md), the minimap clamp, no Vulkan validation messages, the last good picture held at hand-overs, the lightning glow along the bolt. Kept as `ps2run.exe.good_fix01`. Previous: `-Build skyo_flat_light`.
+VR main is still run56 (skyo_vlight): the menu, altitude and fix changes have not been flown in VR yet.
