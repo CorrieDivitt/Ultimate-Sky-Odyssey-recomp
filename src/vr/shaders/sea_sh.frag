@@ -163,6 +163,7 @@ void main() {
         }
         col += vec3(0.3137, 0.3922, 0.7843) * streak * 1.5;
     }
+    if (SH.pl1.x > 0.0) col += body * pool_light(vec3(lp.x, lp.y - SH.p3.w, lp.z)) * 2.0;   // B63: the UFO's blue pool on the water
     col = max(col, vec3(0.0));
     col = mix(col, vec3(0.8) + 0.2 * (1.0 - exp(-(col - 0.8) / 0.2)), greaterThan(col, vec3(0.8)));   // soft knee above 0.8
     if (SH.p2.w > 0.5) col = sh_debug(col * 255.0, shl, shk, shw) / 255.0;

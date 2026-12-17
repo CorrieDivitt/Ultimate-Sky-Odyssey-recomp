@@ -57,7 +57,7 @@ std::vector<std::uint64_t> sh_toggle_at_;
 bool sh_key_last_ = false;
 const char *sh_reason_ = "";
 VkDeviceSize sh_bytes_ = 0;
-static constexpr int kShUboFloats = 128;
+static constexpr int kShUboFloats = 136;   // B63: + pl0, pl1 (the UFO's pool, shaders\shadow_common.glsl)
 // B58 lightning (docs\LIGHTNING.md): rides on the shadow pipelines (their shaders carry the eye-relative position); with the sun shadows off or faded out it runs them with strength 0 and no maps, only while a flash is on
 bool sh_lt_cfg_ = false, sh_lt_frame_ = false, sh_lay_done_ = false, sh_lt_logged_ = false;
 float sh_lt_R_ = 900.0f, sh_lt_gain_ = 1.3f;
@@ -66,6 +66,11 @@ bool sh_lt_active(const Mesh &ms) const { return sh_lt_cfg_ && ms.far_valid && m
 void sh_fill_lt(float *u, const Mesh &ms) {
     u[120] = static_cast<float>(ms.far_lt[1] - ms.far_eye[0]), u[121] = static_cast<float>(ms.far_lt[2] - ms.far_eye[2]), u[122] = ms.far_lt[3], u[123] = ms.far_lt[4];
     u[124] = ms.far_lt[0], u[125] = sh_lt_R_, u[126] = sh_lt_gain_, u[127] = ms.far_lt[5];
+}
+void sh_fill_pool(float *u) {   // B63 (docs\UFO_LOOK.md): the UFO's blue pool on land and sea: place relative to the eye, strength, radius at the UFO, the height it is gone at
+    if (!ufo_pool_on_) return;
+    u[128] = ufo_pool_rel_[0], u[129] = ufo_pool_rel_[1], u[130] = ufo_pool_rel_[2], u[131] = 0.0f;
+    u[132] = ufo_pool_k_now_, u[133] = 3.0f, u[134] = 25.0f, u[135] = 0.0f;
 }
 void sh_fill_game(float *u, const Mesh &ms) {   // the game's prims: mesh -> eye-relative world (columns), and the game's lights (the same as the main path)
     const float sc = ms.far_scale;
@@ -78,14 +83,15 @@ void sh_fill_game(float *u, const Mesh &ms) {   // the game's prims: mesh -> eye
     for (int j = 0; j < 3; ++j) u[112 + j] = ms.far_light[24 + j];
 }
 void sh_lt_only(const Mesh &ms) {   // a flash while the sun shadows give nothing this picture: the shadow pipelines with strength 0 and no map read
-    if (!sh_lt_active(ms)) return;
+    if (!sh_lt_active(ms) && !ufo_pool_on_) return;   // B63: also while the UFO's pool needs the shadow pipelines' light
     float *u = sh_ubo_ptr_;
     std::memset(u, 0, kShUboFloats * 4);
     sh_fill_game(u, ms);
     u[56 + 1] = -1.0f, u[59] = 0.5f, u[75] = static_cast<float>(ms.far_eye[1]);   // sun (up), never read with no maps
     u[72] = 0.0f;                                                                   // map mask 0: nothing is sampled
-    sh_fill_lt(u, ms);
-    sh_use_ = sh_lt_frame_ = true;
+    if (sh_lt_active(ms)) sh_fill_lt(u, ms);
+    sh_fill_pool(u);
+    sh_use_ = true, sh_lt_frame_ = sh_lt_active(ms);
     sh_world_on_ = sh_.obj, sh_sea_on_ = sh_.sea && sea_sh_pipe_ != VK_NULL_HANDLE, sh_farobj_on_ = sh_.farobj;
     ++sh_lt_frames_;
 }
@@ -326,7 +332,7 @@ void create_shadow() {
         a.descriptorPool = sh_dp_, a.descriptorSetCount = 1, a.pSetLayouts = &sh_dsl_;
         vk_check(vkAllocateDescriptorSets(dev_, &a, &sh_set_), "vkAllocateDescriptorSets(shadow)");
         void *mp = nullptr;
-        make_buffer(512, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, sh_ubo_, sh_ubo_mem_, &mp);
+        make_buffer(640, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, sh_ubo_, sh_ubo_mem_, &mp);
         sh_ubo_ptr_ = static_cast<float *>(mp);
         std::memset(sh_ubo_ptr_, 0, 512);
         const VkDescriptorBufferInfo bi{sh_ubo_, 0, kShUboFloats * 4};
@@ -718,6 +724,7 @@ void shadow_frame() {
         std::fprintf(stderr, "[skyo-shadow] alt field %llu bits %u | previous frame GPU ms: far land %.3f eye pass %.3f\n", static_cast<unsigned long long>(ms.field), b, far_gpu_ms_.v.empty() ? -1.0 : far_gpu_ms_.v.back(), eyes_gpu_ms_.v.empty() ? -1.0 : eyes_gpu_ms_.v.back());
     }
     if (sh_lt_active(ms)) { sh_fill_lt(u, ms); sh_lt_frame_ = true; ++sh_lt_frames_; }
+    sh_fill_pool(u);   // B63
     sh_use_ = true;
     sh_world_on_ = sh_.obj, sh_sea_on_ = sh_.sea && sea_sh_pipe_ != VK_NULL_HANDLE, sh_farobj_on_ = sh_.farobj;
     ++sh_frames_on_;

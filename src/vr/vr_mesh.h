@@ -96,6 +96,23 @@ struct Draw {
     std::uint8_t owner = 255;             // B22: HUD panel draws in a flight field: the gauge tile (index in the sphere gauge list) whose element this prim belongs to; 255 = none / not assigned
 };
 
+// B63 (docs\UFO_LOOK.md): the own UFO (aircraft 9 silver, 10 gold) rebuilt as a rounded hull and balls, in the mesh's space (metres, stage axes), ready for the vertex buffer of the UFO pipeline
+struct UfoVertex { float x, y, z, nx, ny, nz, u, v; };   // balls: u = the ball's index, v = 0
+struct UfoData {
+    bool valid = false;           // the hull / balls below replace the game's two hull passes and its balls in this mesh
+    int kind = 0;                 // 1 silver, 2 gold
+    std::vector<UfoVertex> hull;  // triangle list (empty in first person: the hull is left out)
+    std::vector<UfoVertex> balls; // triangle list
+    std::uint64_t cloud_tex = 0;  // texture hash of the game's cloud picture (TBP 0x2710)
+    int nballs = 0;
+    float ball[8][4] = {};        // centre xyz, radius
+    float centre[3] = {};         // the mean of the ball centres (the propulsion light's place)
+    float axis[3] = {};           // the hull's axis of turning, pointing up the aircraft
+    float build_ms = 0;
+    float rpm = 0;                // engine rpm 0..100 (float 0x3765C4) at the field's vblank: the glow's strength
+    bool hull_left_out = false;   // first person (camera mode 2): hull and balls of the game left out, nothing drawn in their place
+};
+
 struct MeshStats {
     std::uint32_t recs = 0, prims = 0, sky_prims = 0;
     std::uint32_t feedback = 0, not_path1 = 0, not_triangle = 0, fst = 0, flat = 0, bad_q = 0, never = 0, no_cam = 0;
@@ -190,6 +207,8 @@ struct Mesh {
     };
     SeaLayer sea[3];
     double sea_y = 0;              // world y of the sea plane (median over both layers)
+    UfoData ufo;                 // B63: SKYO_UFO_LOOK (vr_ufo.h)
+    std::uint32_t ufo_at = 0;    // B63: world.size() when the game's first hull pass came: our UFO is drawn there
     float far_lt[12] = {};       // B59: [8] = 1 while a vertical bolt of the game is cut at the ground, [9] = the ground (game y, down positive). docs\LIGHTNING.md (B58): the lightning light of this field: intensity 0..1, x, z, bolt top y, bottom y (game y), 1 vertical / 2 horizontal, age in fields
     float far_light[28] = {};   // docs\FAR_TEX.md: L rows q0..q2, C0..C2, ambient (float4 each), read at the same vblank
     float seat_fwd_m = 0;                // metres (mesh scale applied): the seat part of eye_fwd_m (B11)

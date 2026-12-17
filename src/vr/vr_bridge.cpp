@@ -2433,7 +2433,7 @@ void lightning_vblank(std::uint64_t frame, std::uint8_t *ram) {
     if (a >= R + F + 4.0) { L.cur_valid = false; return; }
     L.out[0] = static_cast<float>(std::min(1.0, env) * L.strength), L.out[1] = static_cast<float>(L.x), L.out[2] = static_cast<float>(L.z), L.out[3] = static_cast<float>(L.ytop), L.out[4] = static_cast<float>(L.ybot), L.out[5] = L.vertical ? 1.0f : 2.0f, L.out[6] = static_cast<float>(a);
 }
-struct FarRec { std::uint64_t frame = ~0ull; double eye[3] = {}; bool own_ok = false; double apos[3] = {}; float att[9] = {}; std::int32_t wanted[9] = {}, resident[9] = {}; float light[28] = {}; float lt[12] = {}; std::uint8_t obj[9 * 0x400] = {}; };
+struct FarRec { std::uint32_t gmode = 0; std::int32_t aircraft = -1; float rpm = 0.0f; std::uint64_t frame = ~0ull; double eye[3] = {}; bool own_ok = false; double apos[3] = {}; float att[9] = {}; std::int32_t wanted[9] = {}, resident[9] = {}; float light[28] = {}; float lt[12] = {}; std::uint8_t obj[9 * 0x400] = {}; };
 std::mutex g_far_m;
 FarRec g_far_ring[8];
 std::uint64_t g_far_reuse = 0;
@@ -2458,6 +2458,7 @@ void far_land_vblank(std::uint64_t frame, std::uint8_t *ram) {
     for (int i = 0; i < 12; ++i) r.light[i] = rd<float>(ram, 0x57A640u + 4u * i);   // SKYO_VR_FARLAND_LIGHT (docs\FAR_TEX.md): L matrix rows q0..q2 (+ the discarded 4th row words of q3 are not read)
     for (int i = 0; i < 12; ++i) r.light[12 + i] = rd<float>(ram, 0x57A050u + 4u * i);
     for (int i = 0; i < 4; ++i) r.light[24 + i] = rd<float>(ram, 0x57A080u + 4u * i);
+    r.aircraft = rd<std::int32_t>(ram, 0x283F24u), r.gmode = rd<std::uint32_t>(ram, 0x283F7Cu), r.rpm = rd<float>(ram, 0x3765C4u);   // B63 (docs\UFO_LOOK.md): read only
     if (farobj_requested()) {   // SKYO_VR_FAROBJ: the spawn flags and the actors holding them, in the SAME vblank as the ring words (docs\OBJECT_POPIN.md O6)
         for (int s = 0; s < 9; ++s) {
             if (r.wanted[s] < 0 || r.wanted[s] != r.resident[s]) continue;
@@ -2582,6 +2583,7 @@ extern "C" void skyo_vr_vblank(uint64_t frame, uint8_t *ram) {
     if (!skyo_vr_enabled() || !ram) return;
     g_frame = frame;
     skyo::landing::detail::ceiling::tick(ram, frame);   // SKYO_FLIGHT_CEILING (docs\ALTITUDE.md): nothing unless the switch is set
+    skyo::landing::detail::density::tick(ram, frame);   // SKYO_FLIGHT_DENSITY_HOLD (B63, docs\ALTITUDE.md): nothing unless the switch is set
     { static const bool lg = (skyo::landing::mode(), true); (void)lg; }   // SKYO_LANDING_GUIDE: the switch state in the log at start
     if (skyovr::dash_enabled() || skyovr::vstick_enabled()) dash_vblank(frame, ram);
     {   // SKYO_VR_GAME_NEAR=<game m> (test, default unset = the game's 1.0; docs\SHOW_PLANE.md): the game's near-plane float 0x28349C (read by its projection setup
@@ -2770,6 +2772,7 @@ extern "C" void skyo_vr_fill_steer(SkyoVrCamera *cam) {
         if (f.frame != ~0ull && (f.frame == cf || fp != &g_far_ring[cf & 7u])) {
             cam->far_valid = 1;
             if (f.own_ok && !cam->far_reused) cam->own_valid = 1, std::memcpy(cam->own_pos, f.apos, sizeof f.apos), std::memcpy(cam->own_att, f.att, sizeof f.att);
+            cam->ufo_valid = 1, cam->aircraft = f.aircraft, cam->game_mode = f.gmode, cam->rpm = f.rpm;   // B63
             std::memcpy(cam->far_eye, f.eye, sizeof f.eye), std::memcpy(cam->far_wanted, f.wanted, sizeof f.wanted), std::memcpy(cam->far_resident, f.resident, sizeof f.resident), std::memcpy(cam->far_light, f.light, sizeof f.light), std::memcpy(cam->far_lt, f.lt, sizeof f.lt), std::memcpy(cam->far_obj, f.obj, sizeof f.obj);
         }
     }

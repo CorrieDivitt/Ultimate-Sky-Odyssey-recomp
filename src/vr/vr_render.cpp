@@ -25,6 +25,8 @@
 #include "vr_shadow_spv.h"   // SKYO_VR_SUN_SHADOWS (docs\SHADOWS.md Gate B)
 #include "vr_smooth.h"
 #include "vr_sun.h"
+#include "vr_ufo.h"      // B63: the own UFO (docs\UFO_LOOK.md)
+#include "vr_ufo_spv.h"
 #include "vr_texpack.h"
 
 #include <algorithm>
@@ -207,6 +209,7 @@ public:
         create_farobj();
         create_sea();
         create_sea2();
+        create_ufo();   // B63: SKYO_UFO_LOOK (default 0 here): the own UFO's rounded hull, balls and halo (vr_ufo.inc)
         create_shadow();   // SKYO_VR_SUN_SHADOWS=1 (default 0) with SKYO_VR_LAND_OWN=1: the sun depth maps and the shadow pipelines (vr_shadow.inc); nothing without them
         if (far_ready_) pipeline_for(1u | 8u | 16u | 32u | (1u << 12)), pipeline_for(8u | 16u | 32u | (1u << 12));
         for (std::uint32_t blend = 0; blend <= 4; ++blend)
@@ -1428,6 +1431,7 @@ private:
             make_buffer(vb_cap_, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, vb_, vb_mem_, reinterpret_cast<void **>(&vb_ptr_));
         }
         if (need) std::memcpy(vb_ptr_, mesh_->verts.data(), need);
+        ufo_upload();   // B63
         ++mesh_swaps_;
     }
 
@@ -1492,6 +1496,8 @@ private:
         sphere_state_log();
         dash_frame();
         sea2_frame_begin();
+        ufo_frame_begin();
+        ufo_frame_update();   // B63: the eased glow and the pool, before the shadow frame (it carries the pool's light)
         if (far_qp_) { vkCmdResetQueryPool(cmd_, far_qp_, 0, 6); vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, far_qp_, 4); far_ts_pending_ = true; ts_flash_ = mesh_ && mesh_->far_valid && mesh_->far_lt[0] > 0.0f; }
         sun_prepare();   // SKYO_VR_SUN_OCCLUDE / SKYO_VR_FLARE_SIZE / SKYO_VR_FLARE_STRENGTH (nothing when all are at their off values)
         if (sun_use_ && sun_ts_) { vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, sun_ts_, 0); sun_ts_pending_ = true; }
@@ -1528,12 +1534,24 @@ private:
                 {   // the world list; SKYO_VR_LAND_OWN with the game as the land source: the game's land (its own list) goes in at the place it had
                     const bool game_land_here = !mesh_->land_game.empty() && !land_use_own_;
                     const std::size_t la = game_land_here ? std::min<std::size_t>(mesh_->land_at, mesh_->world.size()) : 0, wn = mesh_->world.size();
-                    auto world_part = [&](std::size_t i0, std::size_t i1) {
+                    auto world_raw = [&](std::size_t i0, std::size_t i1) {
                         if (view_own) { const Mat4 vpo = mul(proj[e], (*view_own)[e]); const Mat4 vps = view_sh ? mul(proj[e], (*view_sh)[e]) : vpo, vpt = view_tr ? mul(proj[e], (*view_tr)[e]) : vpo; record_list(mesh_->world, false, mul(proj[e], view[e]), &vpo, &vps, &vpt, i0, i1, true); }   // SKYO_VR_SMOOTH: the own aircraft keeps the uncorrected view (outside views: its own pose; the shadow: its horizontal move)
                         else record_list(mesh_->world, false, mul(proj[e], view[e]), nullptr, nullptr, nullptr, i0, i1, true);
                     };
+                    // B63: the own UFO is drawn at the place in the world list where the game drew its hull (so the see-through windows after it still blend over the hull)
+                    const std::size_t ufo_at = (ufo_has_ && mesh_->ufo.valid) ? std::min<std::size_t>(mesh_->ufo_at, wn) : static_cast<std::size_t>(-1);
+                    bool ufo_done = !(ufo_has_ && mesh_->ufo.valid);
+                    auto world_part = [&](std::size_t i0, std::size_t i1) {
+                        if (!ufo_done && ufo_at >= i0 && ufo_at <= i1) {
+                            world_raw(i0, ufo_at);
+                            record_ufo(e, proj[e], view_own ? (*view_own)[e] : view[e]);
+                            ufo_done = true;
+                            world_raw(ufo_at, i1);
+                        } else world_raw(i0, i1);
+                    };
                     if (!game_land_here) world_part(0, wn);
                     else { world_part(0, la); record_list(mesh_->land_game, false, mul(proj[e], view[e])); world_part(la, wn); }
+                    if (!ufo_done) { record_ufo(e, proj[e], view_own ? (*view_own)[e] : view[e]); ufo_done = true; }   // B63: (no place found in the list: after it)
                 }
                 if (wash_replaced_) record_wash_late();   // B16: the whole glitter wash in place of the game's own prims
                 else if (!mesh_->wash_game.empty() && !sm_only_own_) record_list(mesh_->wash_game, false, mul(proj[e], view[e]));   // the game's own wash prims (held back by the mesh), as the game drew them
@@ -1803,6 +1821,7 @@ private:
         }
         sun_poll();
         sea2_poll();
+        ufo_poll();
         sh_poll();
         vkResetCommandBuffer(cmd_, 0);
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -2786,6 +2805,7 @@ private:
     bool sea_tex_logged_ = false, sea_cap_logged_ = false;
     std::uint64_t sea_last_logged_ = 0, sea_last_field_ = ~0ull;
     std::uint32_t sea_fit_n_ = 0, sea_rej_ = 0;
+#include "vr_ufo.inc"   // B63: the own UFO
 #include "vr_sea.inc"   // the new sea (SKYO_VR_SEA=1, docs\NEW_SEA.md)
 #include "vr_shadow.inc"   // sun shadows of the land (SKYO_VR_SUN_SHADOWS=1, docs\SHADOWS.md Gate B)
     void create_sea() {

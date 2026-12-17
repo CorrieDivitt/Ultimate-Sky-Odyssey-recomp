@@ -5,6 +5,7 @@
 #include "vr_next.h"
 #include "vr_smooth.h"
 #include "vr_steer.h"
+#include "vr_ufo.h"
 
 #include <algorithm>
 #include <chrono>
@@ -1245,6 +1246,16 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
         ltb.cut = lt_cut && out.far_valid && out.far_lt[8] > 0.5f, ltb.cut_y = out.far_lt[9];
     }
     std::uint32_t rain_n_field = 0;   // SKYO_VR_RAIN_LOG: rain ribbons of this field
+    // B63 (docs\UFO_LOOK.md): the own UFO's hull passes (TBP 0x2710 and the TBP 0x1A40 pass, own tag) are held back here and rebuilt after the loop; any doubt = they go back into the world list as the game sent them
+    out.ufo.valid = false, out.ufo.hull_left_out = false;
+    const bool ufo_try = ufo::look() > 0 && own_on && cam && cam->ufo_valid && (cam->aircraft == 9 || cam->aircraft == 10) && flight && cam->mode_valid;
+    const bool ufo_fp = ufo_try && cam->mode == 2;   // first person: the hull (and the underneath) of the game are left out, nothing replaces them
+    struct UfoHold { Vertex v[3]; DrawKey key; std::uint8_t own; };
+    std::vector<UfoHold> ufo_hold;
+    std::vector<ufo::Tri3> ufo_p2, ufo_p1;
+    std::vector<std::uint8_t> ufo_is2;
+    std::uint64_t ufo_cloud = 0;
+    std::uint32_t ufo_fp_dropped = 0;
     const bool land_on = land_own_requested();   // SKYO_VR_LAND_OWN: the runtime's land tag (record byte 124 bit 1) routes the game's land prims into out.land_game
     bool land_open = false, world_after_land = false;
     std::uint32_t obj1a40 = 0;   // SKYO_VR_FAROBJ_DIAG: textured triangles of the shared object texture slot (TBP 0x1A40)
@@ -1608,6 +1619,21 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
             audit.add(own == 2 ? 2 : own ? 1 : 0, static_cast<std::uint32_t>(tex0 & 0x3FFF), static_cast<std::uint32_t>(alpha & 0xFF), static_cast<int>(k.blend), tme ? 1 : 0, static_cast<unsigned long long>(k.tex), dmax, out.field);
         }
         own_h = (own_h ^ (own ? static_cast<std::uint64_t>(out.st.prims + 1) : 0ull)) * 1099511628211ull;
+        if (ufo_try && own == 1 && !sky && k.tme && ((tex0 & 0x3FFF) == 0x2710 || (tex0 & 0x3FFF) == 0x1A40) && (ufo_fp || nv == 3)) {   // B63: held back (see above)
+            const bool pass2 = (tex0 & 0x3FFF) == 0x2710;
+            if (ufo_fp) { ++ufo_fp_dropped; continue; }
+            if (ufo_hold.empty()) out.ufo_at = static_cast<std::uint32_t>(out.world.size());
+            UfoHold h;
+            for (int i = 0; i < 3; ++i) h.v[i] = out_v[i];
+            h.key = k, h.own = own;
+            ufo_hold.push_back(h);
+            ufo::Tri3 t3;
+            for (int i = 0; i < 3; ++i) t3.p[i][0] = out_v[i].x, t3.p[i][1] = out_v[i].y, t3.p[i][2] = out_v[i].z, t3.uv[i][0] = out_v[i].u, t3.uv[i][1] = out_v[i].v;
+            (pass2 ? ufo_p2 : ufo_p1).push_back(t3);
+            ufo_is2.push_back(pass2 ? 1 : 0);
+            if (pass2) ufo_cloud = k.tex;
+            continue;
+        }
         const bool land = land_tag && !sky && !is_wash;   // SKYO_VR_LAND_OWN
         if (land) {
             if (!land_open) { land_open = true; out.land_at = static_cast<std::uint32_t>(out.world.size()); }
@@ -1627,6 +1653,39 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
         ++out.st.prims;
         if (nsat) ++out.st.near_kept;
         if (sky) ++out.st.sky_prims;
+    }
+    if (ufo_try) {   // B63: the UFO's rebuilt hull and balls, or (any doubt) the held prims back as the game sent them
+        auto readd = [&](const UfoHold &h) {
+            std::vector<Draw> &list = out.world;
+            if (list.empty() || !(list.back().key == h.key) || list.back().own != h.own || list.back().first + list.back().count != out.verts.size()) {
+                Draw d;
+                d.key = h.key, d.own = h.own, d.first = static_cast<std::uint32_t>(out.verts.size());
+                list.push_back(d);
+            }
+            list.back().count += 3;
+            out.verts.insert(out.verts.end(), h.v, h.v + 3);
+            ++out.st.prims;
+        };
+        static std::uint64_t ufo_n_ok = 0, ufo_n_fail = 0, ufo_n_fp = 0;
+        static std::string ufo_last_why;
+        if (ufo_fp) {
+            if (ufo_fp_dropped) { out.ufo.hull_left_out = true; if (++ufo_n_fp == 1 || ufo_n_fp % 3000 == 0) std::fprintf(stderr, "[skyo-ufo] field %llu: first person (camera mode 2): the game's hull and underneath (%u triangles) left out, %llu fields so far\n", static_cast<unsigned long long>(out.field), ufo_fp_dropped, static_cast<unsigned long long>(ufo_n_fp)); }
+        } else if (!ufo_hold.empty()) {
+            float up[3] = {0, 1, 0};
+            if (out.far_valid) up[0] = -out.far_m[3], up[1] = out.far_m[4], up[2] = out.far_m[5];
+            std::vector<std::uint8_t> giveback;
+            std::string why;
+            if (ufo::build(ufo_p2, ufo_p1, cam->aircraft, up, static_cast<double>(scale), true, out.ufo, giveback, why)) {
+                out.ufo.cloud_tex = ufo_cloud, out.ufo.rpm = cam->rpm;
+                std::size_t i1 = 0;
+                for (std::size_t i = 0; i < ufo_hold.size(); ++i) if (!ufo_is2[i]) { if (giveback[i1]) readd(ufo_hold[i]); ++i1; }
+                if (++ufo_n_ok == 1 || ufo_n_ok % 3000 == 0) std::fprintf(stderr, "[skyo-ufo] field %llu: UFO look takes over: aircraft %d (%s), hull %zu triangles (from %zu), %d balls (%zu triangles), %zu floor triangles left to the game, rebuilt in %.2f ms, %llu fields so far\n", static_cast<unsigned long long>(out.field), cam->aircraft, cam->aircraft == 9 ? "silver" : "gold", out.ufo.hull.size() / 3, ufo_p2.size(), out.ufo.nballs, out.ufo.balls.size() / 3, static_cast<std::size_t>(std::count(giveback.begin(), giveback.end(), std::uint8_t(1))), static_cast<double>(out.ufo.build_ms), static_cast<unsigned long long>(ufo_n_ok));
+            } else {
+                out.ufo.valid = false;
+                for (const UfoHold &h : ufo_hold) readd(h);
+                if (why != ufo_last_why || ++ufo_n_fail % 3000 == 0) { ufo_last_why = why; std::fprintf(stderr, "[skyo-ufo] field %llu: UFO look NOT used, the game's own draw stays: %s (%llu such fields)\n", static_cast<unsigned long long>(out.field), why.c_str(), static_cast<unsigned long long>(ufo_n_fail)); }
+            }
+        }
     }
     if (ltb.glow) lt_build_glow(out, ltb);   // B59: our own glow and sky light of the bolt (additive, own vertices at the end of the lists)
     {   // SKYO_VR_LAND_LOG=1 (debug, works with the switch off too): one line per field with the number of prims and a hash of all vertices in order: the same with SKYO_VR_LAND_OWN on and off = no prim dropped or changed by the land list
