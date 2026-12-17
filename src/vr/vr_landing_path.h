@@ -167,15 +167,41 @@ struct Runway {
     double half[2] = {};         // half extent along each axis
     int naxes = 1;
     bool buried = false;         // the terrain over the record is far above it: not a landable surface
+    bool oneway = false;         // a ship's deck (several records with one id): approached over its stern only = end +1 of axis 0
     bool cave = false;           // buried, but the cave layers show a floor at its height under a roof: a cave runway (checked against the cave layers, not the terrain raster)
     double up() const { return -c[1]; }
 };
+// O (I59): the aircraft carrier is SIX records with the same id 0 (stern slope, main deck 215 x 37 m, three narrowing bow pieces, a lift at the side; the game writes them at 0x176BA0 from the local corners
+// at 0x260CC0), and the game never reads a direction from a record: it only asks which record the aircraft is over (0x1F1060). The small pieces are wider than long, so a piece on its own gives an axis
+// ACROSS the deck. One guide per id: the largest piece is the runway. A land runway's id is used once, so nothing changes for it. Returns 0 when the id is not in the list.
+inline double record_area(const std::uint8_t *ram, std::uint32_t rec) {
+    double x[4], z[4];
+    for (int i = 0; i < 4; ++i) x[i] = rd64(ram, rec + 8 + 16 * i) / 32768.0, z[i] = rd64(ram, rec + 16 + 16 * i) / 32768.0;
+    return std::fabs((x[2] - x[0]) * (z[3] - z[1]) - (x[3] - x[1]) * (z[2] - z[0])) * 0.5;
+}
+inline std::uint32_t main_record(const std::uint8_t *ram, std::uint32_t id, int *pieces = nullptr) {
+    std::uint32_t node = rd32(ram, kRunwayHeadAddr), best = 0;
+    double area = -1.0;
+    int n = 0;
+    for (int guard = 0; node != kRunwayHeadAddr && node != 0 && node < 0x01FF0000u && guard < 512; ++guard) {
+        const std::uint32_t rec = rd32(ram, node + 8);
+        if (rec != 0 && rec < 0x01FF0000u && static_cast<std::uint32_t>(rd64(ram, rec)) == id) {
+            const double a = record_area(ram, rec);
+            ++n;
+            if (a > area) area = a, best = rec;
+        }
+        node = rd32(ram, node);
+    }
+    if (pieces) *pieces = n;
+    return best;
+}
 inline bool read_runways(const std::uint8_t *ram, std::vector<Runway> &out) {
     out.clear();
     std::uint32_t node = rd32(ram, kRunwayHeadAddr);
     for (int guard = 0; node != kRunwayHeadAddr && node != 0 && node < 0x01FF0000u && guard < 256; ++guard) {
         const std::uint32_t rec = rd32(ram, node + 8);
-        if (rec != 0 && rec < 0x01FF0000u) {
+        int pieces = 1;
+        if (rec != 0 && rec < 0x01FF0000u && main_record(ram, static_cast<std::uint32_t>(rd64(ram, rec)), &pieces) == rec) {   // a ship's smaller pieces are left out
             Runway r;
             r.id = static_cast<std::uint32_t>(rd64(ram, rec)), r.rec = rec;
             double cx = 0, cz = 0;
@@ -193,6 +219,9 @@ inline bool read_runways(const std::uint8_t *ram, std::vector<Runway> &out) {
                 r.ax[0][0] = eL[0] / lL, r.ax[0][1] = eL[1] / lL, r.half[0] = lL * 0.5;
                 r.ax[1][0] = eS[0] / lS, r.ax[1][1] = eS[1] / lS, r.half[1] = lS * 0.5;
                 r.naxes = lL < 1.6 * lS ? 2 : 1;   // near-square: both axes can be approached along
+                // a ship: corner 1 to corner 2 of the main deck points from the bow to the stern (local corners (72, -22) to (-143, -22), bow = +x), and the game wants the landing from stern to bow:
+                // its carrier lesson (0x14F9C0) asks for exactly that heading, the arresting wires are 39 to 55 m behind the main deck's middle, its map arrows lead in from 200 m and more behind the stern
+                r.oneway = pieces > 1 && !first;
                 out.push_back(r);
             }
         }
