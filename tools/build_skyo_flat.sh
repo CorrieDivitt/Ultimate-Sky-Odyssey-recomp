@@ -20,8 +20,8 @@ if [ -z "${SKYO_OPENXR_DIR:-}" ]; then
   if [ -d "$ROOT/external/openxr/lib" ]; then export SKYO_OPENXR_DIR="$ROOT/external/openxr"; else export SKYO_OPENXR_DIR="$(cd "$ROOT/../../external/openxr" && pwd)"; fi
 fi
 export VULKAN_SDK="${VULKAN_SDK:-C:\\VulkanSDK\\1.4.363.1}"
-# skyo_flat_land (docs/LANDING_GUIDE.md): the same build flags as skyo_flat7 (the landing guide is a run-time switch, SKYO_LANDING_GUIDE); SKYO_FLAT_FLAGS_AS=<game name> gives any other game name the flags of that one
-FLAGS_GAME="$GAME"; [ "$GAME" = skyo_flat_land ] && FLAGS_GAME=skyo_flat7; FLAGS_GAME="${SKYO_FLAT_FLAGS_AS:-$FLAGS_GAME}"; GAME_REAL="$GAME"; GAME="$FLAGS_GAME"
+# skyo_flat_land (docs/LANDING_GUIDE.md, docs/OPEN_WORLD.md): the same build flags as skyo_flat8 (the landing guide and the open world are run-time switches, SKYO_LANDING_GUIDE and SKYO_OPEN_WORLD); SKYO_FLAT_FLAGS_AS=<game name> gives any other game name the flags of that one
+FLAGS_GAME="$GAME"; [ "$GAME" = skyo_flat_land ] && FLAGS_GAME=skyo_flat8; FLAGS_GAME="${SKYO_FLAT_FLAGS_AS:-$FLAGS_GAME}"; GAME_REAL="$GAME"; GAME="$FLAGS_GAME"
 # compile-time flag of the skyo_flat2 build (docs/FLAT_MODE.md): src/vr/vr_build_flags.h (not in git) says SKYO_FLAT2_BUILD 1 for that game name, 0 for every other; rewritten only when its content changes
 FLAGS_H="$ROOT/src/vr/vr_build_flags.h"; WANT="#define SKYO_NEXT_BUILD 0
 #define SKYO_HUD2_BUILD 0

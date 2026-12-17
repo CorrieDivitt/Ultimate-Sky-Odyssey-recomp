@@ -8,12 +8,14 @@
 #       -Save <file>          another save card (default saves\skyo_owner.ps2: the same card as the VR build)
 #       -Pnr <folder>         the runtime folder (default external\ps2-native-recomp); -Data <folder> the project folder that holds saves\ and build\farland\ (default: this project)
 #       -Pause                wait for Enter before closing the window on an error
-#       -Landing <mode>       the trial's landing guide (25 pulsing yellow to red-orange plates in the air before the goal runway; docs\LANDING_GUIDE.md): trial = stage 4 and 7 with aircraft 0 to 2 (the trial's rules), anyplane = stages 4 and 7 with any aircraft; default off. Needs a build that has it (skyo_flat_land)
+#       -Landing <mode>       the landing guide (25 pulsing yellow to red-orange plates in the air before a runway; docs\LANDING_GUIDE.md): any = on the approach to any runway (all stages, game modes and aircraft), trial = stage 4 and 7 with aircraft 0 to 2 (the trial's rules), off; needs a build that has it (skyo_flat_land, which starts with any)
+#       -NoLanding            skyo_flat_land only: start with the landing guide OFF (F12 turns it on in flight)
+#       -NoOpenWorld          skyo_flat_land only: start with the open world OFF (Free Flight keeps the game's forbidden areas; docs\OPEN_WORLD.md)
 #       -Build <name>         the game build (default skyo_flat; skyo_flat2 = flat plus the new HUD and the new picture work; skyo_flat3 = flat2 plus smooth motion in all views, docs\FLAT_MODE.md, SMOOTH_OUTSIDE.md; skyo_tex = flat3 plus the 4x texture packs from build\texpack, F10 = packs on / off, docs\TEXPACK.md section 8; skyo_flat5 = skyo_flat4b (stick camera, wide clip margin, clock keys) plus the sun fix, the texture packs (F10) and the hitch work: block timer, log writer thread, disc image in memory; docs\FLAT_MODE.md; skyo_flat6 = skyo_flat5 plus a stick camera whose ground queries cost no game time, no lost fields or flicker with the camera pulled back and low over the sea, docs\FLAT_MODE.md fault 23)
 #       skyo_flat8 (default) = skyo_flat7 plus: calm shore foam (SKYO_VR_SEA_FOAM_STYLE), the minimap owner rule (SKYO_VR_MINIMAP_OWNER), F11 that always switches window / full screen (docs\FLAT_MODE.md fault 26)
 # Other settings are SKYO_FLAT_* variables (FOV, resolution scale, MSAA, vsync, limiter, HUD safe width): see docs\FLAT_MODE.md. This script clears every SKYO_*/PS2_* variable first.
 param([string]$Run = ("flat_" + (Get-Date -Format "yyyy-MM-dd_HH-mm")), [switch]$CheckOnly, [int]$Width = 0, [int]$Height = 0, [switch]$Windowed, [switch]$Fullscreen,
-      [string]$Save = "", [string]$Pnr = "", [string]$Data = "", [switch]$Pause, [string]$Build = "skyo_flat8", [string]$Landing = "")
+      [string]$Save = "", [string]$Pnr = "", [string]$Data = "", [switch]$Pause, [string]$Build = "skyo_flat8", [string]$Landing = "", [switch]$NoLanding, [switch]$NoOpenWorld)
 
 $root = Split-Path -Parent $PSScriptRoot
 if ($Data) { $data = $Data }
@@ -57,8 +59,12 @@ $settings = [ordered]@{
     PS2_FRAME_LOG        = (Join-Path $out "frames.txt")
     SKYO_VR_STEER_LOG    = (Join-Path $out "steer.log")
 }
+if ($Build -like "*land*") {   # the landing test build (skyo_flat_land, docs\LANDING_GUIDE.md, docs\OPEN_WORLD.md): both options on unless switched off here
+    if (-not $Landing) { $Landing = if ($NoLanding) { "off" } else { "any" } }
+    $settings["SKYO_OPEN_WORLD"] = if ($NoOpenWorld) { "0" } else { "1" }
+}
 if ($Landing) {   # SKYO_LANDING_GUIDE (docs\LANDING_GUIDE.md): off unless asked for
-    if ($Landing -notin @("trial", "anyplane", "off", "0")) { Stop-WithMessage "-Landing: use trial, anyplane or off." }
+    if ($Landing -notin @("trial", "any", "anyplane", "on", "1", "off", "0")) { Stop-WithMessage "-Landing: use any, trial or off." }
     $settings["SKYO_LANDING_GUIDE"] = $Landing
 }
 foreach ($k in $settings.Keys) { Set-Item ("Env:" + $k) $settings[$k] }

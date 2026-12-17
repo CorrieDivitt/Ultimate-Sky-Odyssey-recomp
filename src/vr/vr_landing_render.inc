@@ -9,15 +9,22 @@
     static constexpr std::uint32_t kLandVerts = 25 * 6;
     std::vector<Draw> land_draws_;
     std::uint64_t land_frames_ = 0, land_shown_ = 0;
-    bool land_logged_ = false, land_nofar_logged_ = false;
+    bool land_logged_ = false, land_nofar_logged_ = false, land_had_ = false;
+    int land_why_logged_ = 0;
+    std::uint64_t land_far_skip_ = 0;
+    std::uint64_t land_why_count_ = 0;
 
     // once per display frame (before the first eye): the plates of the newest snapshot as triangles in this mesh's view space
     void land_build_() {
         land_draws_.clear();
         if (skyo::landing::mode() == skyo::landing::Mode::Off) return;
         skyo::landing::Snapshot snap;
-        if (!skyo::landing::snapshot(snap)) return;
-        if (!mesh_ || stale_ || sm_only_own_ || mesh_->verts.empty() || !mesh_->flight) return;
+        if (!skyo::landing::snapshot(snap)) { land_had_ = false; return; }
+        if (!land_had_) land_had_ = true, land_logged_ = false, land_why_logged_ = 0;   // a guide has just appeared: the first picture with it is logged again
+        if (!mesh_ || stale_ || sm_only_own_ || mesh_->verts.empty() || !mesh_->flight) {
+            if (land_why_logged_ < 3 && ++land_why_count_ % 120 == 1) ++land_why_logged_, std::fprintf(stderr, "[skyo-landing] the guide has %u plates but this picture is not drawn with them: mesh %s, stale %d, own-only %d, verts %zu, flight %d\n", snap.n, mesh_ ? "yes" : "no", stale_ ? 1 : 0, sm_only_own_ ? 1 : 0, mesh_ ? mesh_->verts.size() : 0, mesh_ && mesh_->flight ? 1 : 0);
+            return;
+        }
         const Mesh &ms = *mesh_;
         if (!ms.far_valid) {
             if (!land_nofar_logged_) land_nofar_logged_ = true, std::fprintf(stderr, "[skyo-landing] the guide has plates but this picture has no eye / view words (SKYO_VR_FARLAND off?): not drawn\n");
@@ -43,7 +50,7 @@
                 it.v[c] = Vertex{static_cast<float>(m[0]), static_cast<float>(m[1]), static_cast<float>(m[2]), 0.0f, 0.0f,
                                  static_cast<std::uint32_t>(p.rgba[0]) | static_cast<std::uint32_t>(p.rgba[1]) << 8 | static_cast<std::uint32_t>(p.rgba[2]) << 16 | static_cast<std::uint32_t>(p.rgba[3]) << 24, 1.0f};
             }
-            if (it.depth >= 2000.0f) continue;   // the trial's plates are not drawn from 2000 m or more
+            if (it.depth >= 2000.0f) { ++land_far_skip_; continue; }   // the trial's plates are not drawn from 2000 m or more
             items[ni++] = it;
         }
         if (ni == 0) return;
@@ -62,7 +69,7 @@
         ++land_shown_;
         if (!land_logged_) {
             land_logged_ = true;
-            std::fprintf(stderr, "[skyo-landing] first picture with the guide: %u of %u plates in range, field %llu, drawn blended, depth-tested, not depth-written\n", ni, snap.n, static_cast<unsigned long long>(ms.field));
+            std::fprintf(stderr, "[skyo-landing] first picture with the guide: %u of %u plates in range, field %llu, nearest plate %.0f m deep, drawn blended, depth-tested, not depth-written\n", ni, snap.n, static_cast<unsigned long long>(ms.field), static_cast<double>(items[ni ? ni - 1 : 0].depth));
         }
     }
     void record_landing(int e, const Mat4 &proj, const Mat4 &view) {

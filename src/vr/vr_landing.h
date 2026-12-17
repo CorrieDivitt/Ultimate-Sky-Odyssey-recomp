@@ -1,12 +1,16 @@
-// Sky Odyssey: the landing guide of the Japanese trial disc (PCPX-96314), recreated for the USA game (docs\LANDING_GUIDE.md). Own code.
-// Nothing here is taken from the game: it states the same behaviour, in our words, from the numbers read in the trial (docs\LANDING_GUIDE.md "Recreated").
-//   SKYO_LANDING_GUIDE   unset / 0 / off = nothing at all (no code of this feature runs but one log line at start)
-//                        1 / trial       = the trial's rules: Adventure-mode flight (mode word 0), stage 4 or 7, aircraft index 0, 1 or 2
-//                        anyplane        = the same on stage 4 and 7 with any aircraft (our small extra; not other stages)
+// Sky Odyssey: the landing guide of the Japanese trial disc (PCPX-96314), recreated for the USA game (docs\LANDING_GUIDE.md), and its extension to ANY runway. Own code.
+// Nothing here is taken from the game: it states the same behaviour, in our words, from the numbers read in the trial (docs\LANDING_GUIDE.md "Recreated", "Any runway").
+//   SKYO_LANDING_GUIDE   unset            = off at start, the key (F12) can turn it on in flight; the last state is kept in skyo_landing_guide.ini next to the memory card (never in git)
+//                        0 / off          = nothing at all (no key either; one log line at start)
+//                        1 / any / on     = the guide on the approach to ANY runway, every stage and game mode with flight, every aircraft (vr_landing_path.h picks the runway and the path)
+//                        trial            = the trial's rules only: Adventure-mode flight (mode word 0), stage 4 or 7, aircraft index 0, 1 or 2 (what the first version did)
+//   SKYO_LANDING_KEY=<virtual-key code>   the toggle key (default 123 = F12; 0 = no key)
+//   SKYO_OPEN_WORLD=1   Free Flight only: the game's "forbidden" grid cells are opened (docs\OPEN_WORLD.md); unset / 0 = the game as it is
 //   SKYO_LANDING_TEST_TELEPORT=<m>[,<up m>[,<from tick>[,<to tick>]]]   TEST ONLY: holds the aircraft's position <m> along the guide's heading from the goal runway
-//                        (default from tick 400 to 1400 of flight ticks), to get a picture without flying 23 km. Not part of the guide; never set by the launcher.
+//                        (default from tick 400 to 1400 of flight ticks), to get a picture without flying 23 km. Not part of the guide; never set by a launcher.
+//   SKYO_LANDING_TEST_SCRIPT=<file>   TEST ONLY (vr_landing_test.h): a script that puts the aircraft into Free Flight and flies it; never set by a launcher.
 // How it is drawn: the retail effect class this would need (0xA1) has an empty update and draw routine in the USA game, so the guide does not use the game's effect
-// slots at all (no crowding of the game's own effects, 512 slots): tick() below runs the trial's rules once per game frame (the flight loop's camera build), and our
+// slots at all (no crowding of the game's own effects, 512 slots): tick() below runs the rules once per game frame (the flight loop's camera build), and our
 // renderer draws the 25 plates (vr_landing_render.inc) with the trial's geometry, colours and blending.
 #pragma once
 #include <atomic>
@@ -16,26 +20,82 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <string>
+#include <vector>
+
+#include "vr_landing_path.h"
+
+#if defined(_WIN32) && !defined(SKYO_LANDING_OFFLINE)
+extern "C" __declspec(dllimport) short __stdcall GetAsyncKeyState(int vKey);
+extern "C" __declspec(dllimport) char *__stdcall GetCommandLineA(void);
+#endif
 
 namespace skyo {
 namespace landing {
 
-enum class Mode { Off, Trial, AnyPlane };
+enum class Mode { Off, Trial, AnyPlane };   // AnyPlane = the guide on the approach to any runway (the name is the first version's)
+
+namespace cfg {
+inline std::atomic<int> on{0};            // the guide is on now (the key flips it)
+inline Mode kind = Mode::AnyPlane;         // what "on" means
+inline bool locked_off = false;            // SKYO_LANDING_GUIDE=0: nothing at all, no key
+inline int key_vk = 0x7B;                  // F12
+inline std::string ini;                    // skyo_landing_guide.ini next to the memory card
+inline std::string memcard_dir() {
+#if defined(_WIN32) && !defined(SKYO_LANDING_OFFLINE)
+    const char *cl = GetCommandLineA();
+    if (!cl) return std::string();
+    const char *p = std::strstr(cl, "--memcard");
+    if (!p) return std::string();
+    p += 9;
+    while (*p == ' ' || *p == '=') ++p;
+    std::string path;
+    if (*p == '"') { ++p; while (*p && *p != '"') path += *p++; }
+    else while (*p && *p != ' ') path += *p++;
+    const std::size_t k = path.find_last_of("\\/");
+    return k == std::string::npos ? std::string() : path.substr(0, k + 1);
+#else
+    return std::string();
+#endif
+}
+inline bool read_saved() {   // true = the file says on
+    if (ini.empty()) return false;
+    std::FILE *f = std::fopen(ini.c_str(), "rb");
+    if (!f) return false;
+    char b[128] = {};
+    const std::size_t n = std::fread(b, 1, sizeof b - 1, f);
+    std::fclose(f);
+    b[n] = 0;
+    const char *q = std::strstr(b, "landing_guide=");
+    return q && (!std::strncmp(q + 14, "on", 2) || q[14] == '1');
+}
+inline void write_saved(bool v) {
+    if (ini.empty()) return;
+    if (std::FILE *f = std::fopen(ini.c_str(), "wb")) { std::fprintf(f, "landing_guide=%s\n", v ? "on" : "off"); std::fclose(f); }
+}
+struct Init {
+    Init() {
+        if (const char *k = std::getenv("SKYO_LANDING_KEY")) key_vk = std::atoi(k);
+        ini = memcard_dir();
+        if (!ini.empty()) ini += "skyo_landing_guide.ini";
+        const char *v = std::getenv("SKYO_LANDING_GUIDE");
+        const char *why = "";
+        if (v && *v) {
+            if (!std::strcmp(v, "1") || !std::strcmp(v, "any") || !std::strcmp(v, "anyplane") || !std::strcmp(v, "on")) kind = Mode::AnyPlane, on = 1, why = " (environment)";
+            else if (!std::strcmp(v, "trial")) kind = Mode::Trial, on = 1, why = " (environment)";
+            else if (!std::strcmp(v, "0") || !std::strcmp(v, "off")) locked_off = true, on = 0, why = " (environment: nothing at all, no key)";
+            else { std::fprintf(stderr, "[skyo-landing] SKYO_LANDING_GUIDE=\"%s\" not understood (use any, trial or 0): OFF\n", v); locked_off = true; }
+        } else if (read_saved()) on = 1, why = " (remembered from the last run)";
+        std::fprintf(stderr, "[skyo-landing] SKYO_LANDING_GUIDE %s%s%s; key %s; settings file %s\n", on ? (kind == Mode::Trial ? "ON, mode trial (stage 4 and 7, aircraft index 0 to 2)" : "ON, any runway (all stages, game modes and aircraft)") : "OFF", why,
+                     on ? "" : (locked_off ? "" : " (the key turns it on in flight)"), locked_off || !key_vk ? "none" : (key_vk == 0x7B ? "F12" : "custom"), ini.empty() ? "none (no --memcard on the command line)" : ini.c_str());
+    }
+};
+inline Init &init() { static Init i; return i; }
+}  // namespace cfg
 
 inline Mode mode() {
-    static const Mode m = [] {
-        const char *v = std::getenv("SKYO_LANDING_GUIDE");
-        Mode r = Mode::Off;
-        if (v && *v) {
-            if (!std::strcmp(v, "1") || !std::strcmp(v, "trial")) r = Mode::Trial;
-            else if (!std::strcmp(v, "anyplane")) r = Mode::AnyPlane;
-            else if (std::strcmp(v, "0") && std::strcmp(v, "off")) std::fprintf(stderr, "[skyo-landing] SKYO_LANDING_GUIDE=\"%s\" not understood (use trial, anyplane or 0): OFF\n", v);
-        }
-        std::fprintf(stderr, "[skyo-landing] SKYO_LANDING_GUIDE %s%s\n", r == Mode::Off ? "OFF" : r == Mode::Trial ? "ON, mode trial (stage 4 and 7, aircraft index 0 to 2)" : "ON, mode anyplane (stage 4 and 7, any aircraft)",
-                     r == Mode::Off ? " (the guide does nothing)" : "");
-        return r;
-    }();
-    return m;
+    cfg::init();
+    return cfg::on.load(std::memory_order_relaxed) ? cfg::kind : Mode::Off;
 }
 
 // ---- the USA game's variables (SLUS_201.34 1.10; found by matching the trial's routines to the retail ones, docs\LANDING_GUIDE.md "Recreated")
@@ -48,6 +108,7 @@ struct PlateOut { double c[4][3]; std::uint8_t rgba[4]; };
 struct Snapshot { std::uint32_t n = 0; std::uint64_t seq = 0; PlateOut p[25]; };
 inline std::mutex g_m;
 inline Snapshot g_snap;
+namespace test { inline void tick(std::uint8_t *ram, std::uint64_t frame); }   // vr_landing_test.h: TEST ONLY
 
 namespace detail {
 struct Plate {
@@ -81,6 +142,25 @@ struct State {
     std::uint32_t min_free = 0xFFFFFFFFu;
     bool tp_done_log = false;
 };
+// the any-runway guide (mode any): which runway and end the guide is for, the pending choice, the arming of every runway, a short history of the aircraft's position
+struct Arm { std::uint32_t id; bool armed; };
+struct Any {
+    bool active = false;
+    std::uint32_t id = 0;
+    int axis = 0, eps = 1, kind = 0;      // kind 0 = our path, 1 = the trial's own path
+    std::int64_t centre[3] = {};          // the runway's centre as last read (the plates follow it if it moves)
+    Path path;
+    int revealed = 0;                     // plates made so far (one per game frame, like the trial)
+    int invalid_ticks = 0, grounded_ticks = 0;
+    std::uint32_t pend_id = 0; int pend_axis = 0, pend_eps = 0, pend_ticks = 0;
+    std::vector<Arm> arm;
+    double hist[32][3] = {};              // the aircraft's last 32 positions (m)
+    std::uint32_t nhist = 0;
+    std::uint64_t created = 0;
+    double moved = 0;                     // metres the runway moved since the last log line
+    int move_logs = 0;
+};
+inline Any A;
 inline State S;
 
 inline std::uint32_t ld32(const std::uint8_t *r, std::uint32_t a) { std::uint32_t v; std::memcpy(&v, r + a, 4); return v; }
@@ -95,28 +175,6 @@ inline std::uint32_t stage_of(const std::uint8_t *ram) {
 inline std::uint32_t goal_of(const std::uint8_t *ram) {
     static const char *v = std::getenv("SKYO_LANDING_TEST_GOAL");
     return v && *v ? static_cast<std::uint32_t>(std::strtoul(v, nullptr, 16)) : ld32(ram, kGoalId);
-}
-
-// the 3 x 3 part of the euler matrix (row vectors, v' = v * M): roll about z, then pitch about x, then yaw about y (angles in degrees)
-struct M3 { float r[3][3]; };
-inline M3 euler(float pitch_deg, float yaw_deg, float roll_deg) {
-    const float k = 0.017453292f;   // pi / 180 as a float
-    const float sp = std::sin(pitch_deg * k), cp = std::cos(pitch_deg * k), sy = std::sin(yaw_deg * k), cy = std::cos(yaw_deg * k), sr = std::sin(roll_deg * k), cr = std::cos(roll_deg * k);
-    const float Rz[3][3] = {{cr, sr, 0}, {-sr, cr, 0}, {0, 0, 1}}, Rx[3][3] = {{1, 0, 0}, {0, cp, sp}, {0, -sp, cp}}, Ry[3][3] = {{cy, 0, -sy}, {0, 1, 0}, {sy, 0, cy}};
-    float A[3][3], B[3][3];
-    for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) { float s = 0; for (int t = 0; t < 3; ++t) s += Rz[i][t] * Rx[t][j]; A[i][j] = s; }
-    M3 m;
-    for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) { float s = 0; for (int t = 0; t < 3; ++t) s += A[i][t] * Ry[t][j]; B[i][j] = s; }
-    std::memcpy(m.r, B, sizeof B);
-    return m;
-}
-// move a position (int, 1/32768 m) by the vector (0, vy, vz) given in the frame of (pitch, yaw): the trial converts to 1/32768 m with a cut toward zero
-inline void step_pos(std::int64_t *pos, float pitch, float yaw, float vy, float vz) {
-    const M3 m = euler(pitch, yaw, 0.0f);
-    for (int k = 0; k < 3; ++k) {
-        const float d = vy * m.r[1][k] + vz * m.r[2][k];
-        pos[k] += static_cast<std::int64_t>(static_cast<std::int32_t>(d * 32768.0f));
-    }
 }
 
 // the centre of runway record <id>: the four corners' mean (x, z), the record's height; the runway list is a ring of nodes (+0 next, +8 record), a record starts with its id
@@ -170,6 +228,7 @@ inline void clear_plates(const char *why) {
     if (S.live > 0) std::fprintf(stderr, "[skyo-landing] guide removed: %d plates (%s)\n", S.live, why);
     for (Plate &p : S.pl) p = Plate();
     S.live = 0, S.made = 0, S.announced = false;
+    A.active = false, A.revealed = 0, A.invalid_ticks = 0, A.grounded_ticks = 0;
 }
 
 // one update of the helper object (the trial's landing help, run once per game frame)
@@ -257,6 +316,7 @@ inline void plates_update(std::uint8_t *ram, bool frozen) {
             p.counter = static_cast<std::uint32_t>(p.id);
             if (!runway_centre(ram, goal_of(ram), p.goal)) std::memcpy(p.goal, s.goal, sizeof p.goal);
         }
+        if (A.active) std::memcpy(p.goal, A.centre, sizeof p.goal);   // any-runway guide: the removal distance is from the runway the guide is for (and follows it)
         const std::int16_t ph = static_cast<std::int16_t>((p.counter << 10) & 0xFFFFu);
         const float angle = static_cast<float>(ph) * 9.58738e-05f;
         const float g = 191.0f - 64.0f * std::sin(angle);
@@ -292,16 +352,229 @@ inline void test_teleport(std::uint8_t *ram, std::uint32_t stage) {
     if (nocrash) std::memset(ram + kPlaneBlock + 0x730, 0, 4);
     if (!s.tp_done_log) s.tp_done_log = true, std::fprintf(stderr, "[skyo-landing] TEST: aircraft position written at tick %llu\n", static_cast<unsigned long long>(tp_ticks));
 }
-}  // namespace detail
+// ---- the toggle key and its saved state
+inline void toggle(const char *how, std::uint64_t frame) {
+    const int v = cfg::on.load() ? 0 : 1;
+    cfg::on.store(v);
+    cfg::write_saved(v != 0);
+    std::fprintf(stderr, "[skyo-landing] %s: landing guide %s at game frame %llu (%s; remembered in %s)\n", how, v ? (cfg::kind == Mode::Trial ? "ON (trial rules)" : "ON (any runway)") : "OFF", static_cast<unsigned long long>(frame),
+                 v ? "plates appear on the next approach" : "plates removed", cfg::ini.empty() ? "no file: no --memcard on the command line" : cfg::ini.c_str());
+}
+inline void poll_key(std::uint64_t frame) {
+    if (cfg::locked_off || !cfg::key_vk) return;
+#if defined(_WIN32) && !defined(SKYO_LANDING_OFFLINE)
+    static bool last = false;
+    const bool k = (GetAsyncKeyState(cfg::key_vk) & 0x8000) != 0;
+    if (k && !last) toggle("the key", frame);
+    last = k;
+#else
+    (void)frame;
+#endif
+}
 
-// once per game frame, from the flight loop's camera build (skyo_vr_eye_hook phase 0)
+// ---- SKYO_OPEN_WORLD (docs\OPEN_WORLD.md): Free Flight never turns the aircraft round inside the 160 x 280 km map.
+// O: the game keeps one byte per 1 km cell at 0x28BDD0 (160 columns, 280 rows, row z * 160 + x); a negative byte = forbidden (the player update 0x15E940 tests 8 points round the aircraft with the lookup 0x1F0E78 and calls the autopilot 0x15ED58
+// at the first negative one; the lookup answers -1 for a cell outside 160 x 280, so the map's outer edge keeps turning the aircraft back). The game fills the grid when a Free Flight area is set up (0x146930: all -1, then every opened area's rectangle).
+// This only sets every negative byte to 0 (the value 0 or more is stored in 0x284014 and has no other reader, docs\OPEN_WORLD.md section 2), every game frame, in Free Flight (game mode word 4) only. It writes nothing else: not the card, not the area flags.
+namespace openworld {
+constexpr std::uint32_t kGrid = 0x28BDD0, kW = 160, kH = 280, kArea18 = 0x383FBC + 18;
+inline bool enabled() {
+    static const bool v = [] {
+        const char *e = std::getenv("SKYO_OPEN_WORLD");
+        const bool r = e && *e && std::strcmp(e, "0") && std::strcmp(e, "off");
+        std::fprintf(stderr, "[skyo-openworld] SKYO_OPEN_WORLD %s%s\n", r ? "ON: in Free Flight (game mode 4 only) every forbidden 1 km grid cell is opened (set to 0) each game frame; the map's outer edge (outside x 0-160 km, z 0-280 km) is the game's own and still turns the aircraft back" : "OFF", r ? "" : " (the game as it is)");
+        return r;
+    }();
+    return v;
+}
 inline void tick(std::uint8_t *ram, std::uint64_t frame) {
-    if (!ram) return;
-    using namespace detail;
-    if (mode() == Mode::Off) {   // TEST ONLY: the same teleport with the guide off, for the picture without the guide; nothing at all unless SKYO_LANDING_TEST_TELEPORT is set
-        if (std::getenv("SKYO_LANDING_TEST_TELEPORT")) test_teleport(ram, stage_of(ram));
-        return;
+    if (!enabled()) return;
+    const std::uint32_t gmode = ld32(ram, kGameMode);
+    static bool inff = false;
+    static std::uint32_t events = 0;
+    static std::uint64_t total = 0;
+    if (gmode != 4) { if (inff) inff = false, std::fprintf(stderr, "[skyo-openworld] left Free Flight (game mode %u) at game frame %llu: nothing is changed any more\n", gmode, static_cast<unsigned long long>(frame)); return; }
+    if (!inff) {
+        inff = true;
+        std::fprintf(stderr, "[skyo-openworld] Free Flight at game frame %llu, stage word %u%s\n", static_cast<unsigned long long>(frame), ld32(ram, kStage), ram[kArea18] ? " (WARNING: the area 18 flag at 0x383FBC+18 is set: the game's area search can stick on it, docs\\OPEN_WORLD.md; not touched)" : "");
     }
+    std::int8_t *g = reinterpret_cast<std::int8_t *>(ram + kGrid);
+    std::uint32_t n = 0;
+    for (std::uint32_t i = 0; i < kW * kH; ++i) if (g[i] < 0) g[i] = 0, ++n;
+    if (n) {
+        total += n;
+        if (events < 12) { ++events; std::fprintf(stderr, "[skyo-openworld] game frame %llu: %u forbidden cells of %u opened (the game filled the grid; %llu opened so far)%s\n", static_cast<unsigned long long>(frame), n, kW * kH, static_cast<unsigned long long>(total), events == 12 ? " (more of these lines are not printed)" : ""); }
+    }
+}
+}  // namespace openworld
+
+inline float ldf(const std::uint8_t *r, std::uint32_t a) { float v; std::memcpy(&v, r + a, 4); return v; }
+inline Terrain &terrain() {
+    static Terrain t;
+    static bool tried = false;
+    if (!tried) {
+        tried = true;
+        std::vector<std::string> c;
+        if (const char *e = std::getenv("SKYO_LANDING_HEIGHTMAP")) c.push_back(e);
+        if (const char *e = std::getenv("SKYO_VR_FARLAND_FILE")) { std::string p = e; const std::size_t k = p.find_last_of("\\/"); if (k != std::string::npos) c.push_back(p.substr(0, k + 1) + "heightmap.bin"); }
+        c.push_back("build/farland/heightmap.bin"), c.push_back("../../build/farland/heightmap.bin"), c.push_back("heightmap.bin");
+        for (const std::string &p : c) if (t.load(p.c_str())) { std::fprintf(stderr, "[skyo-landing] terrain heights: %s (%d x %d cells of %d m): the guide's path is checked against the terrain\n", p.c_str(), t.w, t.hh, t.cell); break; }
+        if (!t.ok()) std::fprintf(stderr, "[skyo-landing] no terrain heights (build\\farland\\heightmap.bin; make it with tools\\farland\\build_heightmap.py): the guide's path is NOT checked against the terrain\n");
+    }
+    return t;
+}
+
+// the guide for any runway (mode any): once per game frame
+inline void any_tick(std::uint8_t *ram, std::uint64_t frame) {
+    State &s = S;
+    Any &a = A;
+    const std::uint32_t stage = ld32(ram, kStage), plane = ld32(ram, kPlane), gmode = ld32(ram, kGameMode), goal_id = ld32(ram, kGoalId);
+    const bool crash = ld32(ram, kPlaneBlock + 0x730) != 0;
+    // a new flight: the first tick, a gap of 3 s without flight (menus, briefing), the aircraft jumping 300 m, or the crashed flag going down (a stage change in Free Flight is NOT one: the plates stay)
+    bool fresh = !s.seen;
+    if (s.seen && frame > s.last_tick_frame + 180) fresh = true;
+    if (s.seen && s.crash_prev && !crash) fresh = true;
+    Plane pl;
+    for (int k = 0; k < 3; ++k) pl.p[k] = ld64(ram, kPlaneBlock + 0x550 + 8 * k) / 32768.0;
+    if (s.seen) {
+        double j = 0;
+        for (int k = 0; k < 3; ++k) { const double d = pl.p[k] - s.last_pos[k] / 32768.0; j += d * d; }
+        if (j > 300.0 * 300.0) fresh = true;
+    }
+    s.seen = true, s.last_tick_frame = frame, s.crash_prev = crash;
+    for (int k = 0; k < 3; ++k) s.last_pos[k] = ld64(ram, kPlaneBlock + 0x550 + 8 * k);
+    ++s.ticks;
+    pl.hag = ldf(ram, kPlaneBlock + 0x5c4);
+    if (!(pl.hag > -1000.0 && pl.hag < 1.0e6)) pl.hag = 100.0;
+    if (fresh) { clear_plates("new flight"); a = Any(); }
+    a.hist[a.nhist % 32][0] = pl.p[0], a.hist[a.nhist % 32][1] = pl.p[1], a.hist[a.nhist % 32][2] = pl.p[2];
+    ++a.nhist;
+    if (a.nhist > 16) {
+        const double *o = a.hist[(a.nhist - 17) % 32];
+        pl.v[0] = (pl.p[0] - o[0]) / 16.0, pl.v[1] = (pl.p[2] - o[2]) / 16.0;
+        pl.moving = std::hypot(pl.v[0], pl.v[1]) > 0.25;
+    }
+    static std::vector<Runway> rw;
+    Terrain &t = terrain();
+    if (!read_runways(ram, rw)) return;
+    for (Runway &r : rw) r.buried = is_buried(r, t);
+    const bool airborne = pl.hag > 8.0 && !crash, high = pl.hag > 20.0;
+    auto armed_of = [&](const Runway &r, double d3) -> bool & {
+        for (Arm &x : a.arm) if (x.id == r.id) return x.armed;
+        a.arm.push_back({r.id, high || d3 > kRemove});   // a runway met for the first time: armed when the aircraft is up in the air or far away
+        return a.arm.back().armed;
+    };
+    auto dist3 = [&](const Runway &r) { const double dx = pl.p[0] - r.c[0], dy = pl.p[1] - r.c[1], dz = pl.p[2] - r.c[2]; return std::sqrt(dx * dx + dy * dy + dz * dz); };
+    if (fresh) {
+        std::fprintf(stderr, "[skyo-landing] flight starts: stage %u, aircraft %u, game mode %u, %zu runway records, %.0f m above ground: guide on the approach to any runway%s\n", stage, plane, gmode, rw.size(), pl.hag, t.ok() ? "" : " (no terrain check)");
+        for (const Runway &r : rw) armed_of(r, dist3(r));
+        std::string ids;   // the list as the game has it now (it differs by stage: a mission can add records, the carrier is id 0)
+        for (const Runway &r : rw) { char b[64]; std::snprintf(b, sizeof b, " %X@%X%s", r.id, r.rec, r.buried ? "(buried)" : ""); ids += b; }
+        std::fprintf(stderr, "[skyo-landing] runway list (id@record address):%s\n", ids.c_str());
+    }
+    a.grounded_ticks = (pl.hag < 4.5 && !crash) ? a.grounded_ticks + 1 : 0;
+    for (const Runway &r : rw) {   // arming: a runway offers its guide after the aircraft has been away from it (2500 m, or 1500 m and up in the air); touching down near it, or a take-off from it, disarms it until then
+        const double d3 = dist3(r);
+        bool &ar = armed_of(r, d3);
+        if (d3 > kRemove || (high && d3 > 1500.0)) ar = true;
+        else if (a.grounded_ticks > 0 && d3 < 1500.0) ar = false;
+    }
+    const bool frozen = ld32(ram, kFrozen) != 0;
+    // the active guide: follow its runway, make the plates, end it
+    if (a.active) {
+        const Runway *ar = nullptr;
+        for (const Runway &r : rw) if (r.id == a.id) ar = &r;
+        std::int64_t now[3];
+        if (!ar || !runway_centre(ram, a.id, now)) {
+            clear_plates("its runway is not in the game's list any more");
+        } else {
+            if (now[0] != a.centre[0] || now[1] != a.centre[1] || now[2] != a.centre[2]) {   // the record moved: the whole path moves with it
+                for (Plate &p : s.pl) if (p.used) for (int k = 0; k < 3; ++k) p.pos[k] += now[k] - a.centre[k];
+                for (int n = 0; n < kPlates; ++n) for (int k = 0; k < 3; ++k) a.path.pos[n][k] += now[k] - a.centre[k];
+                double mv = 0;
+                for (int k = 0; k < 3; ++k) { const double d = (now[k] - a.centre[k]) / 32768.0; mv += d * d; }
+                a.moved += std::sqrt(mv);
+                if (a.moved >= 5.0 && a.move_logs < 12) { ++a.move_logs, std::fprintf(stderr, "[skyo-landing] runway 0x%X moves (%.1f m since the last line): the plates follow it%s\n", a.id, a.moved, a.move_logs == 12 ? " (no more of these lines)" : ""); a.moved = 0; }
+                std::memcpy(a.centre, now, sizeof now);
+            }
+            if (a.revealed < kPlates) {   // one plate per game frame, like the trial's helper object
+                const int n = a.revealed;
+                Plate &p = s.pl[n];
+                p = Plate();
+                p.used = true;
+                for (int k = 0; k < 3; ++k) p.pos[k] = a.path.pos[n][k];
+                p.pitch = a.path.pitch[n], p.yaw = a.path.yaw[n];
+                p.id = ((n + 1) * 255) / 30;
+                ++s.made, ++s.live, ++a.revealed;
+            }
+            if (crash) clear_plates("the aircraft is down");
+            else if (a.grounded_ticks >= 15 && a.revealed >= 1) {
+                std::fprintf(stderr, "[skyo-landing] guide removed: the aircraft has landed (on the ground for 15 frames, %.0f m from runway 0x%X's centre)\n", dist3(*ar), a.id);
+                for (Arm &x : a.arm) if (x.id == a.id) x.armed = false;
+                clear_plates("landed");
+            } else {
+                double sc = 0;
+                if (approach_ok(*ar, a.axis, a.eps, pl, 2.0, &sc)) a.invalid_ticks = 0; else ++a.invalid_ticks;
+            }
+        }
+    }
+    if (s.live > 0) plates_update(ram, frozen);
+    if (!s.live && a.active && a.revealed >= kPlates) a.active = false;
+    // choosing: the best-aligned runway end the aircraft is approaching (only when there is no guide, or the guide has not fitted the aircraft's heading for 5 s and another end has been the best for 1 s; a new guide needs the same end to be the best for 20 frames)
+    if (!a.active || a.invalid_ticks > 300) {
+        Cand best;
+        if (airborne) {
+            for (int ri = 0; ri < static_cast<int>(rw.size()); ++ri) {
+                const Runway &r = rw[ri];
+                if (r.buried) continue;
+                const double d3 = dist3(r);
+                if (d3 > kTrigger || !armed_of(r, d3)) continue;
+                for (int axis = 0; axis < r.naxes; ++axis) for (int eps = 1; eps >= -1; eps -= 2) {
+                    if (a.active && r.id == a.id && axis == a.axis && eps == a.eps) continue;
+                    double sc = 0;
+                    if (approach_ok(r, axis, eps, pl, 1.0, &sc) && sc < best.score) best.ri = ri, best.axis = axis, best.eps = eps, best.score = sc, best.d3 = d3;
+                }
+            }
+        }
+        if (best.ri >= 0 && rw[best.ri].id == a.pend_id && best.axis == a.pend_axis && best.eps == a.pend_eps) ++a.pend_ticks;
+        else if (best.ri >= 0) a.pend_id = rw[best.ri].id, a.pend_axis = best.axis, a.pend_eps = best.eps, a.pend_ticks = 1;
+        else a.pend_ticks = 0;
+        if (best.ri >= 0 && a.pend_ticks >= (a.active ? 60 : 20)) {
+            const Runway &r = rw[best.ri];
+            PathChoice pc;
+            const double ox = best.eps * r.ax[best.axis][0], oz = best.eps * r.ax[best.axis][1];
+            const double outyaw = std::atan2(ox, oz) * 57.29577951308232;
+            const double want = stage == 4 ? 135.0 : 90.0;
+            double dd = std::fmod(outyaw - want + 540.0, 360.0) - 180.0;
+            const bool trial_curve = gmode == 0 && (stage == 4 || stage == 7) && r.id == goal_id && std::fabs(dd) < 15.0;   // the mission's own goal runway, approached over the trial's end: the trial's curve exactly
+            if (trial_curve) trial_path(r, static_cast<int>(stage), pc); else choose_path(r, best.axis, best.eps, pl, t, pc);
+            bool &ar = armed_of(r, best.d3);
+            if (pc.blocked) {
+                std::fprintf(stderr, "[skyo-landing] NO guide for runway 0x%X end %c%d (way out heading %.0f): the terrain is in the way of every path tried (%d), %.0f m too low at the worst point; not armed again until the aircraft has been away\n", r.id, best.axis ? 'n' : 'a', best.eps, outyaw < 0 ? outyaw + 360 : outyaw, pc.tried, -pc.margin);
+                ar = false, a.pend_ticks = 0;
+            } else {
+                if (a.active) clear_plates("another runway end is better aligned with the aircraft's heading");
+                a.active = true, a.id = r.id, a.axis = best.axis, a.eps = best.eps, a.kind = pc.trial ? 1 : 0, a.path = pc.path, a.revealed = 0, a.invalid_ticks = 0, a.created = frame, a.pend_ticks = 0;
+                runway_centre(ram, r.id, a.centre);
+                s.made = 0, s.live = 0;
+                std::fprintf(stderr, "[skyo-landing] guide starts: runway 0x%X end %c%d (way out heading %.0f), aircraft %.0f m (3-D) from its centre and %.0f m above it, %s: bend %s, climb %.1f degrees per plate, %s%s; first plate at (%.1f, %.1f, %.1f), last at (%.1f, %.1f, %.1f)\n", r.id, best.axis ? 'n' : 'a', best.eps, outyaw < 0 ? outyaw + 360 : outyaw,
+                             best.d3, -(pl.p[1] - r.c[1]), pc.trial ? "the trial's own curve" : "our path", pc.trial ? "as the trial" : pc.bend > 0 ? "to the right of the way out" : pc.bend < 0 ? "to the left of the way out" : "none",
+                             static_cast<double>(pc.dp), pc.trial ? "no terrain check for the trial's curve" : pc.terrain_checked ? (pc.safe ? "terrain clear" : "TERRAIN PARTLY IN THE WAY") : "terrain not checked",
+                             pc.terrain_checked && !pc.trial ? "" : "", pc.path.pos[0][0] / 32768.0, pc.path.pos[0][1] / 32768.0, pc.path.pos[0][2] / 32768.0, pc.path.pos[24][0] / 32768.0, pc.path.pos[24][1] / 32768.0, pc.path.pos[24][2] / 32768.0);
+                if (pc.terrain_checked && !pc.trial) std::fprintf(stderr, "[skyo-landing]   path check: lowest clearance beyond 150 m %.1f m, margin against the required %.1f m, %d of 12 tries%s\n", pc.minclr, pc.margin, pc.tried, pc.safe ? "" : " (none clears: the best is shown)");
+            }
+        }
+    }
+    if (s.live > 0) {
+        const std::uint32_t freec = ld32(ram, kFxFree);
+        if (freec < s.min_free) s.min_free = freec;
+        if (++s.log_fx % 600 == 1) std::fprintf(stderr, "[skyo-landing] guide up: runway 0x%X, %d plates, retail effect pool free slots %u of 512 (lowest seen %u): the guide uses none\n", a.id, s.live, freec, s.min_free);
+    }
+    publish();
+}
+
+// the trial's rules (SKYO_LANDING_GUIDE=trial): as the first version
+inline void trial_tick(std::uint8_t *ram, std::uint64_t frame) {
     State &s = S;
     const std::uint32_t stage = stage_of(ram), plane = ld32(ram, kPlane), gmode = ld32(ram, kGameMode), goal_id = goal_of(ram);
     if (!g_test_goal_set) {   // TEST ONLY, see runway_centre
@@ -318,7 +591,7 @@ inline void tick(std::uint8_t *ram, std::uint64_t frame) {
     }
     test_teleport(ram, stage);   // TEST ONLY, nothing unless SKYO_LANDING_TEST_TELEPORT is set
     const bool crash = ld32(ram, kPlaneBlock + 0x730) != 0;
-    const bool eligible = gmode == 0 && (stage == 4 || stage == 7) && (mode() == Mode::AnyPlane || plane <= 2);
+    const bool eligible = gmode == 0 && (stage == 4 || stage == 7) && plane <= 2;
     // a new flight: the first tick, a gap of 3 s without flight (menus, briefing), the aircraft jumping, or the crashed flag going down
     bool fresh = !s.seen;
     if (s.seen && frame > s.last_tick_frame + 180) fresh = true;
@@ -342,7 +615,7 @@ inline void tick(std::uint8_t *ram, std::uint64_t frame) {
             for (int k = 0; k < 3; ++k) s.last_pos[k] = ld64(ram, kPlaneBlock + 0x550 + 8 * k);
             s.alive = true, s.state = 0, s.cnt = 0, s.cur_stage = static_cast<int>(stage), s.cur_plane = static_cast<int>(plane), s.cur_goal = goal_id;
             std::fprintf(stderr, "[skyo-landing] flight starts: stage %u, aircraft %u, game mode %u, goal runway 0x%X: the guide's helper object is created (%s)\n", stage, plane, gmode, goal_id,
-                         mode() == Mode::Trial ? "trial rules" : "anyplane");
+                         "trial rules");
         } else {
             std::fprintf(stderr, "[skyo-landing] flight starts: stage %u, aircraft %u, game mode %u: no guide (%s)\n", stage, plane, gmode, gmode != 0 ? "not mission mode" : stage != 4 && stage != 7 ? "stage is not 4 or 7" : "aircraft not 0 to 2 in mode trial");
         }
@@ -358,6 +631,30 @@ inline void tick(std::uint8_t *ram, std::uint64_t frame) {
     }
     publish();
 }
+}  // namespace detail
+
+// once per game frame, from the flight loop's camera build (skyo_vr_eye_hook phase 0)
+inline void tick(std::uint8_t *ram, std::uint64_t frame) {
+    if (!ram) return;
+    using namespace detail;
+    cfg::init();
+    poll_key(frame);
+    openworld::tick(ram, frame);
+    test::tick(ram, frame);   // TEST ONLY: nothing unless SKYO_LANDING_TEST_SCRIPT is set
+    static Mode was = Mode::Off;
+    const Mode m = mode();
+    if (m != was) {   // switched with the key: the plates go at once, a new start when it comes on
+        if (m == Mode::Off) clear_plates("the guide was switched off");
+        S = State(), A = Any();
+        publish();
+        was = m;
+    }
+    if (m == Mode::Off) {   // TEST ONLY: the same teleport with the guide off, for the picture without the guide; nothing at all unless SKYO_LANDING_TEST_TELEPORT is set
+        if (std::getenv("SKYO_LANDING_TEST_TELEPORT")) test_teleport(ram, stage_of(ram));
+        return;
+    }
+    if (m == Mode::Trial) trial_tick(ram, frame); else any_tick(ram, frame);
+}
 
 inline bool snapshot(Snapshot &out) {
     std::lock_guard<std::mutex> l(g_m);
@@ -367,3 +664,5 @@ inline bool snapshot(Snapshot &out) {
 
 }  // namespace landing
 }  // namespace skyo
+
+#include "vr_landing_test.h"   // TEST ONLY: a script for the hidden test runs (nothing unless SKYO_LANDING_TEST_SCRIPT is set)
