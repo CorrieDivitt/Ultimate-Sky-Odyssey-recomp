@@ -901,6 +901,7 @@ static void lt_build_glow(Mesh &out, const LtBoltAcc &B) {
     bool follow = false;
     if (B.vert && lt_follow_on() && B.uvs.size() == n * 2 && b1 - b0 > 1.0) {
         TexProf tp;
+        double dbg[5] = {0, -1, 0, 0, -1};   // diagnostics for the log: fit determinant, worst UV residual, u per a, v per b, rows with a bright line
         { std::lock_guard<std::mutex> l(g_tp_m); const auto it = g_tp.find(B.tex); if (it != g_tp.end()) tp = it->second; }
         if (tp.h) {
             double ab[3][3] = {}, rb[2][3] = {};   // normal equations of u, v = c0 + c1 a + c2 b
@@ -911,6 +912,7 @@ static void lt_build_glow(Mesh &out, const LtBoltAcc &B) {
             }
             auto det3 = [](double m[3][3]) { return m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]); };
             const double D = det3(ab);
+            dbg[0] = D;
             double cu[3] = {}, cv[3] = {};
             if (std::fabs(D) > 1e-9) {
                 for (int k = 0; k < 3; ++k) {
@@ -925,6 +927,7 @@ static void lt_build_glow(Mesh &out, const LtBoltAcc &B) {
                     const double a = p[0] * rt[0] + p[1] * rt[1] + p[2] * rt[2], b = p[0] * up[0] + p[1] * up[1] + p[2] * up[2];
                     res = std::max(res, std::max(std::fabs(cu[0] + cu[1] * a + cu[2] * b - B.uvs[2 * i]), std::fabs(cv[0] + cv[1] * a + cv[2] * b - B.uvs[2 * i + 1])));
                 }
+                dbg[1] = res, dbg[2] = cu[1], dbg[3] = cv[2];
                 if (std::fabs(cu[1]) > 1e-7 && std::fabs(cv[2]) > 1e-7 && res < 0.05) {
                     int have = 0;
                     for (int i = 0; i <= kPathN; ++i) {
@@ -942,6 +945,7 @@ static void lt_build_glow(Mesh &out, const LtBoltAcc &B) {
                             path_a[i] = static_cast<float>((u - cu[0] - cu[2] * b) / cu[1]), ++have;
                         }
                     }
+                    dbg[4] = have;
                     if (have >= 4) {   // holes: the nearest valid one; then a light smoothing; kept inside the sheet's own width
                         for (int i = 0; i <= kPathN; ++i) if (std::isnan(path_a[i])) { int d = 1; while (d <= kPathN) { if (i - d >= 0 && !std::isnan(path_a[i - d])) { path_a[i] = path_a[i - d]; break; } if (i + d <= kPathN && !std::isnan(path_a[i + d])) { path_a[i] = path_a[i + d]; break; } ++d; } }
                         float sm[kPathN + 1];
@@ -953,7 +957,27 @@ static void lt_build_glow(Mesh &out, const LtBoltAcc &B) {
             }
         }
         static int plog = 0;
-        if (plog < 6) { ++plog; std::fprintf(stderr, "[skyo-lightning] glow path (field %llu): %s (texture %016llx %s; SKYO_LIGHTNING_GLOW_FOLLOW=0 = the straight strip)%s\n", static_cast<unsigned long long>(out.field), follow ? "follows the bolt's bright line" : "not available, straight strip", static_cast<unsigned long long>(B.tex), tp.h ? "found" : "not found", follow ? "" : ""); }
+        if (plog < 6) { ++plog; std::fprintf(stderr, "[skyo-lightning] glow path (field %llu): %s (texture %016llx %s %ux%u; fit det %.3g, worst UV residual %.3f, du/da %.3g, dv/db %.3g, rows with a line %.0f; SKYO_LIGHTNING_GLOW_FOLLOW=0 = the straight strip)\n", static_cast<unsigned long long>(out.field), follow ? "follows the bolt's bright line" : "not available, straight strip", static_cast<unsigned long long>(B.tex), tp.h ? "found" : "not found", tp.w, tp.h, dbg[0], dbg[1], dbg[2], dbg[3], dbg[4]); }
+    }
+    if (!follow && B.vert && lt_follow_on() && n > 12 && b1 - b0 > 1.0) {   // the bolt sheet of the game is a ribbon of many triangles that runs along the bolt's path (the texture's u runs across the ribbon, so no UV map is needed): the middle of its vertices per height is the path
+        double sa[kPathN + 1] = {}, sw[kPathN + 1] = {};
+        for (std::size_t i = 0; i < n; ++i) {
+            double p[3] = {B.pts[3 * i] - c0[0], B.pts[3 * i + 1] - c0[1], B.pts[3 * i + 2] - c0[2]};
+            const double a = p[0] * rt[0] + p[1] * rt[1] + p[2] * rt[2], b = p[0] * up[0] + p[1] * up[1] + p[2] * up[2];
+            const double t = (b - b0) / (b1 - b0) * kPathN;
+            for (int k = std::max(0, static_cast<int>(std::floor(t))); k <= std::min(kPathN, static_cast<int>(std::floor(t)) + 1); ++k) { const double w = std::max(0.0, 1.0 - std::fabs(t - k)); sa[k] += w * a, sw[k] += w; }
+        }
+        int have = 0;
+        for (int i = 0; i <= kPathN; ++i) { path_a[i] = sw[i] > 0.5 ? static_cast<float>(sa[i] / sw[i]) : std::nanf(""); have += sw[i] > 0.5; }
+        if (have >= 6) {
+            for (int i = 0; i <= kPathN; ++i) if (std::isnan(path_a[i])) { int d = 1; while (d <= kPathN) { if (i - d >= 0 && !std::isnan(path_a[i - d])) { path_a[i] = path_a[i - d]; break; } if (i + d <= kPathN && !std::isnan(path_a[i + d])) { path_a[i] = path_a[i + d]; break; } ++d; } }
+            float sm[kPathN + 1];
+            for (int i = 0; i <= kPathN; ++i) sm[i] = 0.25f * path_a[std::max(0, i - 1)] + 0.5f * path_a[i] + 0.25f * path_a[std::min(kPathN, i + 1)];
+            for (int i = 0; i <= kPathN; ++i) path_a[i] = sm[i];
+            follow = true;
+        }
+        static int glog = 0;
+        if (glog < 6) { ++glog; std::fprintf(stderr, "[skyo-lightning] glow path (field %llu): %s from the ribbon's own vertices (%zu, %d of %d height bins filled; centre offset from %.0f to %.0f m; SKYO_LIGHTNING_GLOW_FOLLOW=0 = the straight strip)\n", static_cast<unsigned long long>(out.field), follow ? "follows the bolt" : "not available, straight strip", n, have, kPathN + 1, follow ? static_cast<double>(*std::min_element(path_a, path_a + kPathN + 1)) : 0.0, follow ? static_cast<double>(*std::max_element(path_a, path_a + kPathN + 1)) : 0.0); }
     }
     auto acf = [&](float b) -> float {   // the glow's horizontal centre at height b
         if (!follow) return ac;

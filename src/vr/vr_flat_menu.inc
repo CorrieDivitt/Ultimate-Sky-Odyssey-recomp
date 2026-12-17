@@ -9,6 +9,8 @@
     static constexpr int kTW = 80, kTH = 56, kBands = 14;
     bool menu3d_ = false;                 // resolved in flat_menu_init
     int menu_good_n_ = 3;
+    int menu_otherfb_max_ = 64;           // SKYO_FLAT_MENU_OTHERFB_MAX: up to this many prims on another buffer (nothing reads them in a field with no previous-frame prims: their result is never on screen) are ignored; 0 = every one sends the field to the GS picture
+    bool menu_verbose_ = false;           // SKYO_FLAT_MENU_LOG=1 (test): a line whenever the verdict, its reason or the counts behind it change
     double menu_dx_ = 0.5;                // our picture moved right by this many game pixels (of 640): the GS picture sits half a game pixel to the right (MENUS.md)
     std::shared_ptr<const Mesh> menu_cand_;   // the newest non-flight mesh
     bool menu_newest_menu_ = false;           // the newest mesh of all is that one
@@ -53,6 +55,8 @@
         const bool want = !e || !(e[0] == '0' && !e[1]);
         menu3d_ = want && flat_ && hud_.on && !tile_img_.empty() && tile_fb_.size() == tile_img_.size() && tile_set_.size() == tile_img_.size();
         menu_good_n_ = std::max(1, static_cast<int>(env_num("SKYO_FLAT_MENU_GOOD", 3)));
+        menu_otherfb_max_ = std::max(0, static_cast<int>(env_num("SKYO_FLAT_MENU_OTHERFB_MAX", 64)));
+        menu_verbose_ = std::getenv("SKYO_FLAT_MENU_LOG") != nullptr;
         menu_dx_ = env_num("SKYO_FLAT_MENU_DX", 0.5);
         if (const char *s = env("SKYO_FLAT_SIDES")) {
             if (!std::strcmp(s, "black") || !std::strcmp(s, "0")) sides_ = 0;
@@ -100,7 +104,7 @@
         else if (m.st.feedback) v = 1, std::snprintf(r, sizeof menu_reason_, "%u previous-frame prims", m.st.feedback);
         else if (m.st.hud_unsupported) v = 1, std::snprintf(r, sizeof menu_reason_, "%u unsupported prims", m.st.hud_unsupported);
         else if (m.st.hud_never) v = 1, std::snprintf(r, sizeof menu_reason_, "%u prims with a state we cannot draw", m.st.hud_never);
-        else if (m.st.hud_other_fb) v = 1, std::snprintf(r, sizeof menu_reason_, "%u prims on another buffer", m.st.hud_other_fb);
+        else if (m.st.hud_other_fb > menu_otherfb_max_) v = 1, std::snprintf(r, sizeof menu_reason_, "%u prims on another buffer (limit %d)", m.st.hud_other_fb, menu_otherfb_max_);
         else if (!todo_.empty()) v = 1, std::snprintf(r, sizeof menu_reason_, "%zu textures still uploading", todo_.size());
         else {
             for (const auto *list : {&m.panel, &m.popup})
@@ -110,6 +114,12 @@
         if (v == 0 && (m.verts.empty() || (m.panel.empty() && m.popup.empty()))) v = 2, std::snprintf(r, sizeof menu_reason_, "empty field (no prims)");
         menu_verdict_ = v;
         menu_judged_ = m.field;
+        if (menu_verbose_) {
+            static char last[200] = "";
+            char now[200];
+            std::snprintf(now, sizeof now, "%d|%s|otherfb %u fb %u unsup %u never %u pts %u prims %u", v, r, m.st.hud_other_fb, m.st.feedback, m.st.hud_unsupported, m.st.hud_never, m.st.hud_points, m.st.hud_prims);
+            if (std::strcmp(now, last)) { std::snprintf(last, sizeof last, "%s", now); std::fprintf(stderr, "[skyo-flat] menu verdict: field %llu: %d (%s) | other-buffer prims %u, previous-frame %u, unsupported %u, no-state %u, points %u, prims %u\n", static_cast<unsigned long long>(m.field), v, r, m.st.hud_other_fb, m.st.feedback, m.st.hud_unsupported, m.st.hud_never, m.st.hud_points, m.st.hud_prims); }
+        }
         if (v == 1) menu_run_ = 0;
         else if (v == 0) ++menu_run_;
     }
@@ -193,7 +203,7 @@
             float g = 0;
             for (int r = 0; r + 1 < kTH; ++r) g += std::fabs(lum[s][r + 1] - lum[s][r]);
             grain = std::max(grain, g / (kTH - 1));
-            for (int b = 0; b < kBands; ++b) for (int ch = 0; ch < 3; ++ch) mx = std::max(mx, raw[s][b][ch]);
+            for (int b = 0; b < kBands; ++b) mx += (0.299f * raw[s][b][0] + 0.587f * raw[s][b][1] + 0.114f * raw[s][b][2]) / (2 * kBands);   // mx = the mean brightness of the edge bands (one bright title bar does not make a bright edge)
         }
         float jump = 0;
         if (side_init_) {
@@ -206,15 +216,15 @@
         side_busy_ += (grain - side_busy_) * (snap ? 1.0f : 0.15f), side_max_ += (mx - side_max_) * (snap ? 1.0f : 0.15f);
         // auto: the edge style where the edge is dark (black stays black) or calm; the blur where the edge is busy like a photograph. Latched: it changes only after sides_latch_n_ updates in a row, or at a new screen.
         const int want = (side_max_ < sides_dark_thr_ || side_busy_ < sides_busy_thr_) ? 1 : 2;
-        if (snap) { if (want != side_mode_) std::fprintf(stderr, "[skyo-flat] sides auto: new screen, %s (edge busy %.1f, brightest edge band %.0f, present %llu)\n", want == 2 ? "blur" : "edge", side_busy_, side_max_, static_cast<unsigned long long>(flat_presents_)); side_mode_ = want, side_cand_n_ = 0; }
+        if (snap) { if (want != side_mode_) std::fprintf(stderr, "[skyo-flat] sides auto: new screen, %s (edge busy %.1f, mean edge brightness %.0f, present %llu)\n", want == 2 ? "blur" : "edge", side_busy_, side_max_, static_cast<unsigned long long>(flat_presents_)); side_mode_ = want, side_cand_n_ = 0; }
         else if (want != side_mode_) {
             if (want != side_cand_) side_cand_ = want, side_cand_n_ = 0;
-            if (++side_cand_n_ >= sides_latch_n_) { side_mode_ = want, side_cand_n_ = 0; std::fprintf(stderr, "[skyo-flat] sides auto: %s after %d updates (edge busy %.1f, brightest edge band %.0f, present %llu)\n", want == 2 ? "blur" : "edge", sides_latch_n_, side_busy_, side_max_, static_cast<unsigned long long>(flat_presents_)); }
+            if (++side_cand_n_ >= sides_latch_n_) { side_mode_ = want, side_cand_n_ = 0; std::fprintf(stderr, "[skyo-flat] sides auto: %s after %d updates (edge busy %.1f, mean edge brightness %.0f, present %llu)\n", want == 2 ? "blur" : "edge", sides_latch_n_, side_busy_, side_max_, static_cast<unsigned long long>(flat_presents_)); }
         } else side_cand_n_ = 0;
         std::memcpy(side_thumb_, th, sizeof side_thumb_);
         side_thumb_valid_ = true, side_blur_dirty_ = true;
         ++side_updates_;
-        if (side_updates_ % 300 == 1 && std::getenv("SKYO_FLAT_SIDES_LOG")) std::fprintf(stderr, "[skyo-flat] sides metrics: busy %.2f brightest %.0f grain-now %.2f jump %.1f mode %s present %llu\n", side_busy_, side_max_, grain, jump, side_mode_ == 2 ? "blur" : "edge", static_cast<unsigned long long>(flat_presents_));
+        if (side_updates_ % 300 == 1 && std::getenv("SKYO_FLAT_SIDES_LOG")) std::fprintf(stderr, "[skyo-flat] sides metrics: busy %.2f mean edge %.0f grain-now %.2f jump %.1f mode %s present %llu\n", side_busy_, side_max_, grain, jump, side_mode_ == 2 ? "blur" : "edge", static_cast<unsigned long long>(flat_presents_));
     }
 
     void flat_sides_from_pnr(const flat::Mailbox::View &v) {   // a new GS picture arrived

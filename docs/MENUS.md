@@ -87,3 +87,16 @@ Colours are the mean of the outer pixels, red/green/blue.
 6. **Risk to flight:** low if the flight gate and the GS skip rules are untouched (not tested). Watch pause and un-pause, where the picture changes between wide and 4:3.
 
 Files: `build\inv61\` (trial source, scripts, labelled sheets in `sheets\`; local only, not in git).
+
+## Built (B60, branch `menus`, games skyo_flat_menu / skyo_vmenu)
+
+Switches (all default ON; "off" = exactly as skyo_flat_light / skyo_vlight):
+- `SKYO_FLAT_MENU3D` (flat): our own menu picture, centred 4:3, 2560x1792 panel + mips, GS picture as the per-field fallback (3 good fields before ours, back at once on a bad field, empty fields hold the last picture; `SKYO_FLAT_MENU_GOOD`, `SKYO_FLAT_MENU_DX` = 0.5 game px sideways, `SKYO_FLAT_MENU_OTHERFB_MAX` = 64, `SKYO_FLAT_MENU_LOG=1` verbose).
+- `SKYO_VR_MENU_FOG` (flat and VR): GS fog on non-flight fields.
+- `SKYO_FLAT_SIDES` = black | edge | blur | auto (default auto); key Scroll Lock cycles (`SKYO_FLAT_SIDES_KEY`, test switch `SKYO_FLAT_SIDES_CYCLE_AT=presents`); auto data `SKYO_FLAT_SIDES_BUSY/_DARK/_LATCH/_LOG`.
+- `SKYO_LIGHTNING_GLOW_FOLLOW` (fault 37).
+- Launchers: `-NoSharpMenus` (flat: MENU3D=0, MENU_FOG=0, SIDES=black; VR: MENU_FOG=0).
+
+Observed: menus run 6500 fields: ours used from field 1109 to 3489, GS during the movie (172800 points) and the first legal screens; hand-over to flight at mesh field 3495. Pair compare (GS vs ours, box only): same content, edge differences only (sharpness) plus animation. Flight pictures 3800..4800 step 100: identical to skyo_flat_light. All switches off: menus identical to skyo_flat_light. Validation messages 0. Cost: CPU record 0.03 ms mean (max 0.16), panel GPU 0.08-0.24 ms mean (max under 1 ms).
+Assumptions: prims "on another buffer" (2 per menu field, always) are ignored up to 64; the half pixel shift is right to within 0.25 px (measured on 3 screens). Not done: pause, results, hangar, customize, briefing (no recording reaches them), top/bottom bars of a narrow window stay black.
+Lightning: the texture route did not work (the bolt texture is 128x64, fit failed). Now the glow centre follows the middle of the bolt ribbon's own vertices per height. In the test recording the bolt is nearly vertical (offset -1..6 m), so the picture changed by only 52 pixels. A strongly slanted bolt was not seen: not verified.

@@ -63,12 +63,12 @@ $settings = [ordered]@{
     PS2_FRAME_LOG        = (Join-Path $out "frames.txt")
     SKYO_VR_STEER_LOG    = (Join-Path $out "steer.log")
 }
-if ($Build -like "*land*" -or ($Build -like "*shadow*" -or $Build -like "*light*")) {   # the landing test build (and the shadow test build, which has it too) (skyo_flat_land, docs\LANDING_GUIDE.md, docs\OPEN_WORLD.md): both options on unless switched off here
+if ($Build -like "*land*" -or ($Build -like "*shadow*" -or $Build -like "*light*" -or $Build -like "*menu*")) {   # the landing test build (and the shadow test build, which has it too) (skyo_flat_land, docs\LANDING_GUIDE.md, docs\OPEN_WORLD.md): both options on unless switched off here
     if (-not $Landing) { $Landing = if ($NoLanding) { "off" } else { "any" } }
     $settings["SKYO_OPEN_WORLD"] = if ($NoOpenWorld) { "0" } else { "1" }
 }
 $ringFile = Join-Path $data "build\farland\farland_ring.bin"
-if (($Build -like "*shadow*" -or $Build -like "*light*")) {   # the shadow test build (skyo_flat_shadow, docs\SHADOWS.md Gate B): our own land (the ring file) and the sun shadows are ON; -NoShadows starts with the shadows off
+if (($Build -like "*shadow*" -or $Build -like "*light*" -or $Build -like "*menu*")) {   # the shadow test build (skyo_flat_shadow, docs\SHADOWS.md Gate B): our own land (the ring file) and the sun shadows are ON; -NoShadows starts with the shadows off
     $settings["SKYO_VR_LAND_OWN"] = "1"
     $settings["SKYO_VR_SUN_SHADOWS"] = "1"
     if ($Build -like "*light*") { $settings["SKYO_LIGHTNING"] = $(if ($NoLightning) { "0" } else { "full" }) }   # B58 lightning (docs\LIGHTNING.md): full by default; -NoLightning = off; Shift+F8 = on / off in flight
@@ -90,7 +90,7 @@ $files = @(
     @{ Path = (Join-Path $game "games\$Build\disc.iso");           What = "the disc image (games\$Build\disc.iso)";                  Fix = "It is a link to your Sky Odyssey disc image; the build step makes it." },
     @{ Path = (Join-Path $game "games\$Build\patches.txt");        What = "the patch list (games\$Build\patches.txt)";               Fix = "Build it first: bash tools/build_skyo_flat.sh." },
     @{ Path = (Join-Path $data "build\farland\farland.bin");       What = "the far-land data (build\farland\farland.bin)";           Fix = "Make it with: python tools\farland\build_farland.py" },
-    @{ Path = $(if (($Build -like "*shadow*" -or $Build -like "*light*")) { $ringFile } else { Join-Path $data "build\farland\farland.bin" }); What = "the land data of this build (the ring file for the shadow build)"; Fix = "Make it with: python tools\farland\build_farland.py --split-skirts --out build\farland\farland_ring.bin" },
+    @{ Path = $(if (($Build -like "*shadow*" -or $Build -like "*light*" -or $Build -like "*menu*")) { $ringFile } else { Join-Path $data "build\farland\farland.bin" }); What = "the land data of this build (the ring file for the shadow build)"; Fix = "Make it with: python tools\farland\build_farland.py --split-skirts --out build\farland\farland_ring.bin" },
     @{ Path = (Join-Path $data "build\farland\farobj.bin");        What = "the far-object data (build\farland\farobj.bin)";          Fix = "Make it with: python tools\farland\build_farobj.py" },
     @{ Path = $savePath;                                           What = "the save card ($savePath)";                                Fix = "Copy your save card to that place." }
 )
