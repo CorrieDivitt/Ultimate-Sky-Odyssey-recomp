@@ -419,7 +419,7 @@ O = observed in a run, G = guess. Scripts and logs in `build\shadow` (`chain57_*
 
 ## Pictures with the real sun, no override (item 4; flat 1280 x 720, `build\shadow\b57\mission6_off_07_10.png`, `mission13_off_07_10.png`)
 How reached: no mission could be started hidden (no known way to start one from a script; the recorded flow ends in the forced Free Flight of `vr_landing_test.h`, game stage 4). So: Free Flight forced by the script, the aircraft held at mission checkpoints (inv58 `markers.json`), the game's clock held at 12:00 (sun 40.3 deg, the game's own light, no shadow override) and its overcast word at 0 (mission 6 places) or 100 (mission 13 places; `setf 284350`). Mission 13's own dimming and mission 6's haze are NOT reproduced. The views are the checkpoints' heights, hovering ("STALL"), a few hundred metres from cliff faces: most of the picture is rock wall.
-- Share of pixels more than 20 % darker than the unshadowed picture (strength 0.7 / 1.0, G: my threshold): mission 6 spots 1.2 % / 3.4 %, 0.2 / 1.1 %..., see the table in `build\shadow\b57_stats.py` output below; mission 13: 10.9 / 29.4 % (field 9720), 25.0 / 25.5 % (9990), 3.6 / 3.7 % (10060).
+Share of pixels more than 20 % darker than the unshadowed picture (G: my threshold), and the mean change of the picture's brightness, against the same field with shadows off:
 
 | spot | 0.7: >20 % darker, mean change | 1.0: >20 % darker, mean change |
 |---|---|---|
