@@ -22,7 +22,7 @@ File (little endian):
       3 x { u32 nverts, u32 nidx, u64 voff, u64 ioff }, u32 ngroups, u64 group offset
   vertex (28 B): f32 x, y, z (chunk local metres, y negative = up), f32 u, v, u8 r, g, b, a (B colour 0..255, 128 = 1.0; a = 128), s8 nx, ny, nz, 0 (/127)
   index: u32 (triangle list, per LOD, relative to the LOD's first vertex)
-  group (20 B, L0 only, in index order): u32 texture (0xFFFFFFFF = none), u32 wrap (bit0 clamp u, bit1 clamp v), u32 first index, u32 index count, u8 tint r, g, b, 0 (mean texture colour)
+  group (20 B, L0 only, in index order): u32 texture (0xFFFFFFFF = none), u32 wrap (bit0 clamp u, bit1 clamp v), u32 first index, u32 index count, u8 tint r, g, b, 0 (mean texture colour; version 3 file: the 4th byte is 1 on the group of the 'odd' triangles = texture index >= 328, I56)
 """
 import argparse, os, struct, sys, time
 import numpy as np
@@ -432,7 +432,7 @@ def build_chunk(a):
         tn = np.clip(np.floor(tint[o] + 0.5), 0, 255).astype(np.uint8)
         if split:
             kc = np.bincount(kind[b0:b1], minlength=5)
-            groups.append(struct.pack('<IIII4B5I', tr, int(wrap[o, 0] | (wrap[o, 1] << 1)), int(b0) * 3, int(b1 - b0) * 3, int(tn[0]), int(tn[1]), int(tn[2]), 0, int(kc[0]) * 3, int(kc[1]) * 3, int(kc[2]) * 3, int(kc[3]) * 3, int(kc[4]) * 3))
+            groups.append(struct.pack('<IIII4B5I', tr, int(wrap[o, 0] | (wrap[o, 1] << 1)), int(b0) * 3, int(b1 - b0) * 3, int(tn[0]), int(tn[1]), int(tn[2]), 1 if (not textured[o] and odd[o]) else 0, int(kc[0]) * 3, int(kc[1]) * 3, int(kc[2]) * 3, int(kc[3]) * 3, int(kc[4]) * 3))
         else:
             groups.append(struct.pack('<IIII4B', tr, int(wrap[o, 0] | (wrap[o, 1] << 1)), int(b0) * 3, int(b1 - b0) * 3, int(tn[0]), int(tn[1]), int(tn[2]), 0))
     levels = [(pack_vertices(vpos0, vuv0, vcol0, vnrm0), alltris.astype('<u4'))]

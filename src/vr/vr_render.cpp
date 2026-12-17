@@ -3171,6 +3171,7 @@ private:
                 }
                 for (std::uint32_t gi = 0; gi < c.ngrp; ++gi) {
                     const FarGroup &G = far_groups_[c.grp0 + gi];
+                    if (ring_own && far_ver_ == 3 && G.tex == kFarNoTex && G.tint[3] == 1) { land_odd_skipped_ += G.count / 3; continue; }   // I56: texture index >= 328 (rivers, fences, falling water, lava): the game draws them from its see-through list, they stay the game's while the ring is ours
                     VkDescriptorSet set = white_.set;
                     std::uint32_t smp = 4;
                     if (far_tex_on_ && G.tex != kFarNoTex) {
@@ -3249,7 +3250,7 @@ private:
     int land_src_ = -1;            // -1 = none yet, 0 = the game's, 1 = ours
     std::uint64_t land_last_field_ = ~0ull;
     std::uint32_t land_changes_ = 0, land_changes_nonmenu_ = 0, land_flight_own_ = 0, land_flight_game_ = 0, land_zero_tag_ = 0, land_tagged_fields_ = 0, land_interleaved_fields_ = 0, land_ring_drawn_ = 0, land_ring_max_ = 0;
-    std::uint64_t land_skirt_dropped_ = 0;
+    std::uint64_t land_skirt_dropped_ = 0, land_odd_skipped_ = 0;
     std::string land_why_last_; int land_why_n_ = 0;
     void land_init(const std::string &path, std::uint32_t n) {
         land_req_ = land_own_requested();
@@ -3301,12 +3302,9 @@ private:
             if (!land_tex_latched_ && far_tex_resident_ >= far_tex_.size()) land_tex_latched_ = true;
             bool lz = true;
             for (int i = 12; i < 28; ++i) if (ms.far_light[i] != 0.0f) lz = false;
-            int bad = -1;
-            for (int i = 0; i < nring && bad < 0; ++i) { const int ci = far_by_xz_[ring_cz[i] * 40 + ring_cx[i]]; if (ci >= 0 && far_chunks_[ci].odd) bad = i; }
             if (!land_tex_latched_) std::snprintf(why, sizeof why, "far textures still loading (%u of %zu resident)", far_tex_resident_, far_tex_.size());
-            else if (bad >= 0) std::snprintf(why, sizeof why, "ring chunk (%d,%d) holds %u untextured / undecodable triangles", ring_cx[bad], ring_cz[bad], far_chunks_[far_by_xz_[ring_cz[bad] * 40 + ring_cx[bad]]].odd);
             else if (lz) std::snprintf(why, sizeof why, "the game's light words read as zero");
-            else own = true, std::snprintf(why, sizeof why, "far textures resident, ring chunks decodable");
+            else own = true, std::snprintf(why, sizeof why, "far textures resident (the odd triangles, texture index >= 328, stay the game's)");
         }
         if (land_force_ == 1 && flight_field && land_file_ok_ && far_ready_ && land_tex_latched_) own = true;
         const int src = own ? 1 : 0;
@@ -3332,6 +3330,7 @@ private:
     }
     void print_land_stats() {
         if (!land_req_) return;
+        std::fprintf(stderr, "[skyo-land]   odd groups (index >= 328) left to the game's own prims: %llu triangles skipped in the ring so far\n", static_cast<unsigned long long>(land_odd_skipped_));
         std::fprintf(stderr, "[skyo-land]   so far: flight fields with our land %u / the game's %u | source changes %u (outside menus and cuts, after our land was first used: %u) | flight fields with tagged land %u, with ring chunks resident but 0 tagged land prims (ours) %u, with land interleaved in the world list %u | ring chunks drawn by us last frame %u (most resident %u) | skirt triangles left out inside the ring (all frames) %llu | source now %s\n",
                      land_flight_own_, land_flight_game_, land_changes_, land_changes_nonmenu_, land_tagged_fields_, land_zero_tag_, land_interleaved_fields_, land_ring_drawn_, land_ring_max_, static_cast<unsigned long long>(land_skirt_dropped_), land_use_own_ ? "OURS" : "the game's");
     }
