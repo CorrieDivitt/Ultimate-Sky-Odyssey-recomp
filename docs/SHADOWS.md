@@ -389,3 +389,50 @@ Consequence (I, by construction): in the ring we draw nothing for odd groups and
 - No daytime river, road or tunnel recording; the one flight with rivers in the ring is at night. A picture AT the depth limit: none.
 - Night / dusk with zero light words (`far_write_lights` fallback): not forced.
 - skyo_vshadow only offscreen, no headset; it was built in `build\wt_shadow_pnr` (flat patches present in that runtime, dormant without SKYO_FLAT), not in the main clone.
+
+---
+# Gate B round 3 (B57, 2026-12-17, branch shadow)
+
+O = observed in a run, G = guess. Scripts and logs in `build\shadow` (`chain57_*.sh`, `b57_*.py`); pictures in `build\shadow\b57\`. Run recording: run51 (`run_2026-12-16_15-43-58`).
+`build_flat.sh` and `build_vr.sh` in `build\shadow` now run `src\vr\build_shadow_shaders.py` first (the shaders are not compiled by the game build).
+
+## Changes
+- **Edge strength (SKYO_VR_SHADOW_EDGE, default 1, 0 = the old single-texel way).** The roof / land strength is averaged over the blocked taps only where the filter says partly shadowed. Fully lit pixels need no strength (as before). Fully shadowed pixels (lit = 0) keep the single lookup. In between the two are blended by smoothstep(0, band, lit), band = SKYO_VR_SHADOW_EDGE_BAND, default 0.1 (band 0 = the average everywhere, the I57 way), so there is no jump where the cases meet.
+  O: debug view 3 (strength used), test sun el 9, run51 field 6300: the roof-strength teeth are gone with EDGE=1 at band 0 and at 0.1; the two differ in 26,365 pixels of 1.44 M, only 57 by more than 30 (sum of channels). I looked at the crop (`b57\edge_crop.png`): no visible step at the band.
+- **First drawing in slices (SKYO_VR_SHADOW_SLICES, default 6 per map, the world map 4).** The chunk lists of the three maps are made once (sun, centre and levels fixed at the first slice); each picture then draws about 1/6 of one map's triangles (equal triangle counts) and the first slice of a map clears it. No shadow data is used until the last slice is in, then the 1 s fade. 16 slices, 1.7 M triangles.
+  O (flat, real sun): slice GPU time max 1.54 / 1.65 ms (the slices that clear a map), the rest 0.07-0.92 ms; the whole first drawing 6.4-6.6 ms spread over 16 pictures (about 0.27 s at 60 Hz). VR offscreen: 15 of 16 slices timed, max 0.44 ms (the first, clearing, slice was not read back).
+  O: later redraws (centre moved 2 km, sun moved 0.05 deg): 0.5-1.2 ms in flat and VR runs at the real sun, 1.45 ms at the 8 deg test sun. None over 2 ms.
+- Test-only: `SKYO_VR_SHADOW_KEY_TEST="field,field"` calls the same toggle function as Shift+F10 at that field; the landing test script has `setf <hex address> <float>` (held every tick: the game's clock and weather for pictures).
+
+## Measurements
+- **VR offscreen 3472 x 3472 per eye, run51, 7200 frames, whole eye pass GPU (median of 60 one-second windows: mean / p95)**:
+
+| | off | EDGE=0 | EDGE=1 |
+|---|---|---|---|
+| real sun (el 30) | 3.68 / 4.21 | 4.20 / 4.83 | 4.35 / 4.92 |
+| test sun el 8, worst case | 3.64 / 4.17 | 4.27 / 4.96 | 4.37 / 4.96 |
+
+  So shadows add 0.5-0.7 ms mean and 0.6-0.8 ms p95 (limit 1.3 ms p95): inside. EDGE=1 costs 0.15 ms mean more than EDGE=0 (0.10 at the low sun), p95 the same within noise. Per-window p95 values are over about 60 pictures each, so these p95 are rough. Validation: no message in the VR logs; flat logs print 0.
+- **Shadows off at start** (SKYO_VR_SHADOW_START=0) against the Gate A exe (`ps2run_flat_gateA.exe.bak`), same recording, 16 fields: **identical** on 3800-5700 (includes the parked 3800-4800); 5900 differs in 18 pixels (max 1), 6100 and later 387 to 314,000 pixels (max 6-24). I: replay noise as in B56 (the replay reports DIFFERENT at frame 1500 in both runs); not proven.
+- **Sea cave** (run51 13430-13760, real sun, 1600 x 900, mean grey of the cave mouth at 13680): off 44.3, on EDGE=1 44.0, EDGE=0 44.0, roof strength 0.7 (no weaker roof) 44.0; at 13760 62.8 / 62.8 / 62.8 / 62.6. So at the real sun (el 30) the cave mouth hardly changes (0.3 of 255 levels) and the weaker roof strength makes no visible difference. Debug view 3 (13680) shows the roof strength only on small patches at the mouth, the rest full strength. G: a test with a low sun would show the roof rule better; not done.
+- **Live key:** `SKYO_VR_SHADOW_KEY_TEST=4000,5600` with START=0: log "sun shadows ON at field 4000", first drawing 16 slices, "shadows active" at field 4006, "OFF at field 5600". Same function as the key; the key itself was not pressed.
+
+## Pictures with the real sun, no override (item 4; flat 1280 x 720, `build\shadow\b57\mission6_off_07_10.png`, `mission13_off_07_10.png`)
+How reached: no mission could be started hidden (no known way to start one from a script; the recorded flow ends in the forced Free Flight of `vr_landing_test.h`, game stage 4). So: Free Flight forced by the script, the aircraft held at mission checkpoints (inv58 `markers.json`), the game's clock held at 12:00 (sun 40.3 deg, the game's own light, no shadow override) and its overcast word at 0 (mission 6 places) or 100 (mission 13 places; `setf 284350`). Mission 13's own dimming and mission 6's haze are NOT reproduced. The views are the checkpoints' heights, hovering ("STALL"), a few hundred metres from cliff faces: most of the picture is rock wall.
+- Share of pixels more than 20 % darker than the unshadowed picture (strength 0.7 / 1.0, G: my threshold): mission 6 spots 1.2 % / 3.4 %, 0.2 / 1.1 %..., see the table in `build\shadow\b57_stats.py` output below; mission 13: 10.9 / 29.4 % (field 9720), 25.0 / 25.5 % (9990), 3.6 / 3.7 % (10060).
+
+| spot | 0.7: >20 % darker, mean change | 1.0: >20 % darker, mean change |
+|---|---|---|
+| M6 field 9280 | 0.2 %, -1.3 % | 3.4 %, -1.9 % |
+| M6 9480 | 3.6 %, -1.7 % | 5.3 %, -2.4 % |
+| M6 9660 | 1.2 %, -1.5 % | 2.7 %, -2.2 % |
+| M13 9720 | 10.9 %, -6.3 % | 29.4 %, -9.0 % |
+| M13 9990 | 25.0 %, -13.0 % | 25.5 %, -18.6 % |
+| M13 10060 | 3.6 %, -2.6 % | 3.7 %, -3.7 % |
+
+- **Seen by the builder (viewed the pictures):** without comparison I could not see shadows in the three mission 6 views (strength 0.7 or 1.0): rock walls with a busy texture. Mission 13 field 9990 at strength 1.0: a dark band on the left wall with a sharp border reads as a shadow without comparison; at 0.7 it is faint. The other two mission 13 views: no visible difference at either strength. So: shadows are visible without comparison only where a large part of the view is in shadow and strength is 1.0.
+- VR eye pair in mission 6: NOT cleanly obtained. The VR run is slower, so the same field is not the same moment; field 9164 is identical on and off, 9204 (off) against 9205 (on) shows 2.3 % of pixels more than 20 % darker. The picture `b57\vr_mission6_off_on.png` is that pair; I did not view it.
+
+## Not done (budget)
+- Item 7: 60 consecutive frames at a shadow edge (crawl, flicker, popping) and a crossing of the 8-10 km blend. The dense dump (fields about 10188-10278 of the script flight, strength 1.0) was made but there is no matching off baseline and I did not analyse it; the raw dumps were deleted.
+- Item 5 with a low sun (roof rule); the key itself (only the test switch).
