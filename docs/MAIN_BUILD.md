@@ -59,3 +59,11 @@ Go back: copy `ps2run.exe.good_run50` over `ps2run.exe`. This exe is kept as `ps
 `tools\build_skyo_vr.sh` gives skyo_vr the same compile flags; the main build has not been rebuilt from source since.
 Go back: copy `ps2run.exe.good_run52` over `ps2run.exe`. This exe is kept as `ps2run.exe.good_run53`.
 The default flat build is skyo_flat8 (flown as flat08), which also fixes F11 (docs\FLAT_MODE.md, fault 26).
+
+## Main = the run56 version since 2026-12-17 (owner approved it in the headset)
+`build\native-skyo_vr\ps2run.exe` is a byte copy of the skyo_vlight exe flown in run 56 (md5 d59b2960...). New against run53: landing guide on any runway (docs\LANDING_GUIDE.md, F12), open world in Free Flight (docs\OPEN_WORLD.md), our own land with sun shadows (docs\SHADOWS.md, Shift+F10), lightning (docs\LIGHTNING.md, Shift+F8), repaired briefing screen (docs\HUD_MISSION.md).
+Unlike before, these are NOT all built-in defaults: `tools\play_skyo_vr.ps1` sets SKYO_LANDING_GUIDE, SKYO_OPEN_WORLD, SKYO_VR_LAND_OWN, SKYO_VR_SUN_SHADOWS, SKYO_LIGHTNING and the land file `farland_ring.bin`. Starting the exe by hand leaves them off.
+The exe was built in the runtime copy `build\wt_shadow_pnr`, which has `skyo_land_tag.patch`. `external\ps2-native-recomp` does NOT have that patch: rebuilding skyo_vr there gives a build without working own land and shadows, until the patch is applied.
+`games\skyo_vr` is unchanged (patched ELF and patches.txt identical to skyo_vlight's). Checked: a hidden start with the launcher's settings reached the briefing with the right picture; flight was not repeated in the main folder.
+Go back: copy `ps2run.exe.good_run53` over `ps2run.exe` AND use the launcher switches `-NoLanding -NoOpenWorld -NoShadows -NoLightning` (the old exe ignores the new settings anyway). This exe is kept as `ps2run.exe.good_run56`.
+The default flat build is now skyo_flat_light (flown as flat12; copy `ps2run.exe.good_flat12`). The previous one: `-Build skyo_flat8`.

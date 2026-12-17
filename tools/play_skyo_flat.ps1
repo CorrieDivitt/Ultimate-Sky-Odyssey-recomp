@@ -15,10 +15,11 @@
 #       -NoLightning          skyo_flat_light only: the lightning light OFF (the game's own bolt and flash as they are); default full (strength 0.35); Shift+F8 = on / off in flight
 #       -NoShadows            skyo_flat_shadow only: start with the shadows OFF (our land stays; Shift+F10 turns them on in flight)
 #       -Build <name>         the game build (default skyo_flat; skyo_flat2 = flat plus the new HUD and the new picture work; skyo_flat3 = flat2 plus smooth motion in all views, docs\FLAT_MODE.md, SMOOTH_OUTSIDE.md; skyo_tex = flat3 plus the 4x texture packs from build\texpack, F10 = packs on / off, docs\TEXPACK.md section 8; skyo_flat5 = skyo_flat4b (stick camera, wide clip margin, clock keys) plus the sun fix, the texture packs (F10) and the hitch work: block timer, log writer thread, disc image in memory; docs\FLAT_MODE.md; skyo_flat6 = skyo_flat5 plus a stick camera whose ground queries cost no game time, no lost fields or flicker with the camera pulled back and low over the sea, docs\FLAT_MODE.md fault 23)
-#       skyo_flat8 (default) = skyo_flat7 plus: calm shore foam (SKYO_VR_SEA_FOAM_STYLE), the minimap owner rule (SKYO_VR_MINIMAP_OWNER), F11 that always switches window / full screen (docs\FLAT_MODE.md fault 26)
+#       skyo_flat_light (default) = skyo_flat8 plus the landing guide (F12), the open world in Free Flight, sun shadows (Shift+F10) and lightning (Shift+F8)
+#       skyo_flat8 = skyo_flat7 plus: calm shore foam (SKYO_VR_SEA_FOAM_STYLE), the minimap owner rule (SKYO_VR_MINIMAP_OWNER), F11 that always switches window / full screen (docs\FLAT_MODE.md fault 26)
 # Other settings are SKYO_FLAT_* variables (FOV, resolution scale, MSAA, vsync, limiter, HUD safe width): see docs\FLAT_MODE.md. This script clears every SKYO_*/PS2_* variable first.
 param([string]$Run = ("flat_" + (Get-Date -Format "yyyy-MM-dd_HH-mm")), [switch]$CheckOnly, [int]$Width = 0, [int]$Height = 0, [switch]$Windowed, [switch]$Fullscreen,
-      [string]$Save = "", [string]$Pnr = "", [string]$Data = "", [switch]$Pause, [string]$Build = "skyo_flat8", [string]$Landing = "", [switch]$NoLanding, [switch]$NoOpenWorld, [switch]$NoShadows, [switch]$NoLightning)
+      [string]$Save = "", [string]$Pnr = "", [string]$Data = "", [switch]$Pause, [string]$Build = "skyo_flat_light", [string]$Landing = "", [switch]$NoLanding, [switch]$NoOpenWorld, [switch]$NoShadows, [switch]$NoLightning)
 
 $root = Split-Path -Parent $PSScriptRoot
 if ($Data) { $data = $Data }

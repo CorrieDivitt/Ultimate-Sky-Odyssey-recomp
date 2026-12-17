@@ -1,4 +1,4 @@
-# Status, 2026-12-16
+# Status, 2026-12-17
 
 ## Tested by playing
 
@@ -10,6 +10,10 @@
 | Far land and scenery, no fog | Works |
 | New sea, birds, rain, sun behind land | Works |
 | Sharper textures (4x) | Works in both; you make the pack from your own disc |
+| Sun shadows of mountains and canyons | Works in both. Trees, buildings and aircraft do not cast them yet |
+| Lightning that lights up land, sea and sky | Works in both, softer in VR, with an off switch |
+| Landing guide on any runway | Works in both (F12) |
+| One open world in Free Flight | Works; the edge of the map still turns you back |
 | HOTAS (T.Flight Hotas X) | Works |
 
 Only one PC has been used so far. AMD and Intel graphics cards and other headsets are untested.
@@ -21,8 +25,8 @@ Only one PC has been used so far. AMD and Intel graphics cards and other headset
 
 ## Planned
 
-1. Sun shadows and better light on land ([GRAPHICS_PLAN.md](GRAPHICS_PLAN.md)).
-2. Lightning that lights up the land, sea and clouds, with a setting to soften or turn off the flashes ([GRAPHICS_PLAN.md](GRAPHICS_PLAN.md)).
+1. Sharper menus and mission briefings in the flat version. Being built.
+2. A much higher altitude limit in Free Flight ([ALTITUDE.md](ALTITUDE.md)).
 3. A settings menu ([PC_FEATURES.md](PC_FEATURES.md)).
 4. Smooth motion in the outside views in VR ([SMOOTH_OUTSIDE.md](SMOOTH_OUTSIDE.md)).
 5. Widescreen pause screen, an on-screen clock, lit windows at night, quality presets.

@@ -8,8 +8,8 @@
 #       -Build skyo_vland     run54: the main build plus the landing guide on the approach to any runway (F12 toggles it in flight) and the open world in Free Flight; both ON here (docs\LANDING_GUIDE.md, docs\OPEN_WORLD.md)
 #       -NoLanding / -NoOpenWorld   skyo_vland only: start with the landing guide / the open world OFF
 #       -Build skyo_vshadow   run55: the main build plus our own land and the sun shadows of the land (docs\SHADOWS.md Gate B), the landing guide and the open world; Shift+F10 = shadows on / off in flight
-#       -NoLightning          skyo_vlight only: the lightning light OFF (the game's own bolt and flash as they are); default reduced (strength 0.35); Shift+F8 = on / off in flight
-#       -NoShadows            skyo_vshadow only: start with the shadows OFF (our land stays; Shift+F10 turns them on)
+#       -NoLightning          the lightning light OFF (the game's own bolt and flash as they are); default reduced (strength 0.35); Shift+F8 = on / off in flight
+#       -NoShadows            start with the shadows OFF (our land stays; Shift+F10 turns them on)
 #       -Save <file>          another save card (default saves\skyo_owner.ps2)
 #       -NoHotas              main build: HOTAS input off for this run (sets SKYO_HOTAS=0; HOTAS is on by default since 2026-12-15, docs\MAIN_BUILD.md)
 #       -Pause                wait for Enter before closing the window on an error (used by "Play Sky Odyssey VR.cmd")
@@ -20,6 +20,7 @@ $proj = if (Test-Path -LiteralPath (Join-Path $root "external\ps2-native-recomp"
 $game = Join-Path $proj "external\ps2-native-recomp"
 if (($Build -like "*shadow*" -or $Build -like "*light*") -and (Test-Path -LiteralPath (Join-Path $proj "build\wt_shadow_pnr\build\native-$Build\ps2run.exe"))) { $game = Join-Path $proj "build\wt_shadow_pnr" }   # the shadow build lives in its own runtime copy (it needs the land tag patch the main one does not have)
 $out  = Join-Path $proj "build\vr_owner\$Run"
+$full = ($Build -eq "skyo_vr" -or $Build -like "*shadow*" -or $Build -like "*light*")   # builds with the landing guide, the open world, our own land and the sun shadows (the main build since run56)
 
 function Stop-WithMessage([string]$text) {
     Write-Host ""
@@ -60,15 +61,15 @@ if ($old) {
     }
 }
 if ($NoHotas -and -not $old) { $settings["SKYO_HOTAS"] = "0" }   # the main build has HOTAS on by default; -Build skyo_vf keeps its own settings
-if (($Build -like "*land*" -or ($Build -like "*shadow*" -or $Build -like "*light*")) -and -not $old) {   # the landing test build: both options on unless switched off
+if (($Build -like "*land*" -or $full) -and -not $old) {   # the landing test build: both options on unless switched off
     $settings["SKYO_LANDING_GUIDE"] = if ($NoLanding) { "0" } else { "any" }
     $settings["SKYO_OPEN_WORLD"] = if ($NoOpenWorld) { "0" } else { "1" }
 }
 $ringFile = Join-Path $proj "build\farland\farland_ring.bin"
-if (($Build -like "*shadow*" -or $Build -like "*light*") -and -not $old) {   # the shadow test build: our own land (the ring file) and the sun shadows ON
+if ($full -and -not $old) {   # the shadow test build: our own land (the ring file) and the sun shadows ON
     $settings["SKYO_VR_LAND_OWN"] = "1"
     $settings["SKYO_VR_SUN_SHADOWS"] = "1"
-    if ($Build -like "*light*") { $settings["SKYO_LIGHTNING"] = $(if ($NoLightning) { "0" } else { "reduced" }) }   # B58 lightning (docs\LIGHTNING.md): reduced by default; -NoLightning = off; Shift+F8 = on / off in flight
+    if ($Build -eq "skyo_vr" -or $Build -like "*light*") { $settings["SKYO_LIGHTNING"] = $(if ($NoLightning) { "0" } else { "reduced" }) }   # B58 lightning (docs\LIGHTNING.md): reduced by default; -NoLightning = off; Shift+F8 = on / off in flight
     $settings["SKYO_VR_FARLAND_FILE"] = $ringFile
     if ($NoShadows) { $settings["SKYO_VR_SHADOW_START"] = "0" }
 }
