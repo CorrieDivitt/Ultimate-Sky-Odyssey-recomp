@@ -4,6 +4,7 @@
 #pragma once
 #include <algorithm>
 #include <cmath>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -57,12 +58,12 @@ inline void make_path(const PathSpec &s, Path &o) {
     }
 }
 
-// ---- terrain: a 100 m raster of the highest surface point (build\farland\heightmap.bin from tools\farland\build_heightmap.py; derived from the owner's disc: never in git)
+// ---- terrain: a raster of the highest surface point of every triangle (25 m cells; the reader takes the cell size from the file, the first 100 m vertex version still loads) (build\farland\heightmap.bin from tools\farland\build_heightmap.py; derived from the owner's disc: never in git)
 struct Terrain {
     std::vector<std::int16_t> h;
     int cell = 100, w = 0, hh = 0;
     bool ok() const { return !h.empty(); }
-    bool load(const char *path) {
+    bool load(const char *path, const std::atomic<bool> *stop = nullptr) {   // stop: set when the program closes while this runs on the loader thread
         std::FILE *f = std::fopen(path, "rb");
         if (!f) return false;
         std::uint32_t hd[5] = {};
@@ -70,7 +71,14 @@ struct Terrain {
         if (good) {
             cell = static_cast<int>(hd[2]), w = static_cast<int>(hd[3]), hh = static_cast<int>(hd[4]);
             h.resize(static_cast<std::size_t>(w) * hh);
-            good = std::fread(h.data(), 2, h.size(), f) == h.size();
+            const std::size_t block = 4u << 20;   // 4 MB at a time, so that a close request is seen within a few ms
+            std::size_t done = 0;
+            while (good && done < h.size()) {
+                if (stop && stop->load()) { good = false; break; }
+                const std::size_t n = std::min(block, h.size() - done);
+                good = std::fread(h.data() + done, 2, n, f) == n;
+                done += n;
+            }
         }
         std::fclose(f);
         if (!good) h.clear();
