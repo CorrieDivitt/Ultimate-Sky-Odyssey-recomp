@@ -60,13 +60,22 @@ int main(int argc, char **argv) {
     }
     Terrain t;
     if (!t.load(argv[2])) { std::fprintf(stderr, "cannot read the heightmap %s\n", argv[2]); return 2; }
+    CaveMap cm;
+    {
+        std::string cp = argv[2];
+        cp = cp.substr(0, cp.find_last_of("/\\") + 1) + "cavemap.bin";
+        if (argc > 5) cp = argv[5];
+        if (cm.load(cp.c_str())) std::printf("cave layers: %zu tiles from %s\n", cm.tiles.size(), cp.c_str()); else std::printf("no cave layers (%s)\n", cp.c_str());
+    }
     std::vector<Runway> rw;
     read_runways(ram.data(), rw);
     std::printf("%zu records; plane 1600 m out on each end's axis, side offset %.0f m\n", rw.size(), side);
-    std::printf("%-6s %-9s %-9s %-6s %-8s %-4s %-4s %-5s %-6s %-8s %-8s %-6s\n", "id", "size", "up_m", "buried", "end", "bend", "dp", "tried", "safe", "margin", "minclr", "last_up");
-    int unsafe = 0, total = 0, blocked = 0;
+    std::printf("%-6s %-9s %-9s %-6s %-8s %-4s %-4s %-5s %-8s %-7s %-6s\n", "id", "size", "up_m", "buried", "end", "bend", "dp", "tried", "result", "plates", "last_up");
+    int shortened = 0, total = 0, blocked = 0;
     for (Runway &r : rw) {
         r.buried = is_buried(r, t);
+        double share = 0.0;
+        if (r.buried && cm.ok()) { share = cm.floor_share(r.corner, r.up()); r.cave = share >= 0.5; std::printf("record 0x%X is buried: floor at its height with a roof over %.0f%% of its area -> %s\n", r.id, share * 100.0, r.cave ? "a cave runway" : "not landable (left out)"); }
         for (int axis = 0; axis < r.naxes; ++axis) {
             for (int eps = 1; eps >= -1; eps -= 2) {
                 const double *a = r.ax[axis];
@@ -77,19 +86,28 @@ int main(int argc, char **argv) {
                 double score = 0;
                 const bool appr = approach_ok(r, axis, eps, pl, 1.0, &score);
                 PathChoice pc;
-                choose_path(r, axis, eps, pl, t, pc);
+                if (r.cave) choose_cave_path(r, axis, eps, cm, pc); else choose_path(r, axis, eps, pl, t, pc);
                 char size[32], end[16];
                 std::snprintf(size, sizeof size, "%.0fx%.0f", 2 * r.half[0], 2 * r.half[1]);
                 std::snprintf(end, sizeof end, "%c%d(%.0f)", axis ? 'n' : 'a', eps, std::atan2(eps * a[0], eps * a[1]) * 57.29578 + (std::atan2(eps * a[0], eps * a[1]) < 0 ? 360 : 0));
-                std::printf("0x%-4X %-9s %-9.0f %-6s %-8s %-4d %-4.1f %-5d %-6s %-8.1f %-8.1f %-6.0f%s\n", r.id, size, r.up(), r.buried ? "YES" : "", end, pc.bend, pc.dp, pc.tried, r.buried ? "skip" : pc.safe ? "ok" : pc.blocked ? "BLOCKED" : "partly", pc.margin, pc.minclr, -pc.path.pos[24][1] / 32768.0, appr ? "" : "  (approach test fails at this probe)");
-                if (argc > 4 && static_cast<std::uint32_t>(std::strtoul(argv[4], nullptr, 16)) == r.id && !pc.safe) {   // the profile of one record's unsafe paths: plate, distance, path height up, terrain up
+                std::printf("0x%-4X %-9s %-9.0f %-6s %-8s %-4d %-4.1f %-5d %-8s %-7d %-6.0f%s\n", r.id, size, r.up(), r.buried ? "YES" : "", end, pc.bend, pc.dp, pc.tried, (r.buried && !r.cave) ? "skip" : r.cave && !pc.blocked ? (pc.shortened ? "cave-sh" : "cave") : pc.blocked ? "NONE" : pc.shortened ? "short" : "clear", pc.n, pc.n > 0 ? -pc.path.pos[pc.n - 1][1] / 32768.0 : 0.0, appr ? "" : "  (approach test fails at this probe)");
+                if (pc.blocked && (!r.buried || r.cave)) {   // why: the first terrain along the way out that is 8 m or more above the runway (within 900 m beyond the end), and the highest within 900 m
+                    double first = -1, firsth = 0, hi = 0, hid = 0;
+                    for (double dd = 0; dd <= 900.0; dd += 25.0) {
+                        const double x = r.c[0] + eps * a[0] * (r.half[axis] + dd), z = r.c[2] + eps * a[1] * (r.half[axis] + dd), u = t.up_wide(x, z, 20.0) - r.up();
+                        if (first < 0 && u >= 8.0) first = dd, firsth = u;
+                        if (u > hi) hi = u, hid = dd;
+                    }
+                    if (r.cave) std::printf("   why none: the cave layers leave less than %d plates of open space (floor %.0f m, roof) before the rock\n", kMinPlates, r.up()); else if (first >= 0) std::printf("   why none: terrain %.0f m above the runway only %.0f m beyond its end; highest %.0f m at %.0f m\n", firsth, first, hi, hid); else std::printf("   why none: no terrain above the runway within 900 m; the raster/cap clearance (%.0f m at the worst point) fails over the first plates\n", -pc.margin);
+                }
+                if (argc > 4 && static_cast<std::uint32_t>(std::strtoul(argv[4], nullptr, 16)) == r.id && (pc.blocked || pc.shortened)) {   // the profile of one record's unsafe paths: plate, distance, path height up, terrain up
                     std::printf("   profile %s: plate n, path up m, terrain (wide) m\n", end);
                     for (int n = 0; n < kPlates; ++n) { const double x = pc.path.pos[n][0] / 32768.0, z = pc.path.pos[n][2] / 32768.0; std::printf("   %2d  up %6.0f  terrain %6.0f  (%.0f, %.0f)\n", n + 1, -pc.path.pos[n][1] / 32768.0, t.up_wide(x, z, 20.0), x, z); }
                 }
-                if (!r.buried) { ++total; if (!pc.safe) ++unsafe; if (pc.blocked) ++blocked; }
+                if (!r.buried || r.cave) { ++total; if (pc.blocked) ++blocked; else if (pc.shortened) ++shortened; }
             }
         }
     }
-    std::printf("%d ends checked (buried records skipped): %d clear, %d partly in the terrain (path shown, log says so), %d blocked (more than %.0f m of terrain in the way: no guide)\n", total, total - unsafe, unsafe - blocked, blocked, kBlocked);
+    std::printf("%d ends checked (buried records skipped): %d clear over all 25 plates, %d shortened (fewer plates, at least %d), %d none (no guide)\n", total, total - blocked - shortened, shortened, kMinPlates, blocked);
     return 0;
 }

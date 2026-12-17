@@ -150,6 +150,7 @@ struct Any {
     int axis = 0, eps = 1, kind = 0;      // kind 0 = our path, 1 = the trial's own path
     std::int64_t centre[3] = {};          // the runway's centre as last read (the plates follow it if it moves)
     Path path;
+    int nplates = kPlates;                // plates of this guide: 25, or fewer when only the first part of the path clears the terrain (B54 fix round)
     int revealed = 0;                     // plates made so far (one per game frame, like the trial)
     int invalid_ticks = 0, grounded_ticks = 0;
     std::uint32_t pend_id = 0; int pend_axis = 0, pend_eps = 0, pend_ticks = 0;
@@ -424,6 +425,33 @@ inline Terrain &terrain() {
     return t;
 }
 
+inline CaveMap &cavemap() {
+    static CaveMap c;
+    static bool tried = false;
+    if (!tried) {
+        tried = true;
+        std::vector<std::string> v;
+        if (const char *e = std::getenv("SKYO_LANDING_CAVEMAP")) v.push_back(e);
+        if (const char *e = std::getenv("SKYO_VR_FARLAND_FILE")) { std::string p = e; const std::size_t k = p.find_last_of("\\/"); if (k != std::string::npos) v.push_back(p.substr(0, k + 1) + "cavemap.bin"); }
+        v.push_back("build/farland/cavemap.bin"), v.push_back("../../build/farland/cavemap.bin"), v.push_back("cavemap.bin");
+        for (const std::string &p : v) if (c.load(p.c_str())) { std::fprintf(stderr, "[skyo-landing] cave layers: %s (%zu tiles of %d m cells): records under the land with a floor and a roof can get a cave path\n", p.c_str(), c.tiles.size(), c.cell); break; }
+        if (!c.ok()) std::fprintf(stderr, "[skyo-landing] no cave layers (build\\farland\\cavemap.bin; tools\\farland\\build_cavemap.py): records under the land get no guide\n");
+    }
+    return c;
+}
+// is a buried record a cave runway? (a floor at its height with a roof over it, over at least half of its area); decided once per record and place
+inline bool is_cave(const Runway &r) {
+    struct E { std::uint32_t id; long cx, cz; bool cave; };
+    static std::vector<E> cache;
+    const long cx = std::lround(r.c[0] / 20.0), cz = std::lround(r.c[2] / 20.0);
+    for (const E &e : cache) if (e.id == r.id && std::labs(e.cx - cx) <= 2 && std::labs(e.cz - cz) <= 2) return e.cave;
+    const CaveMap &cm = cavemap();
+    const double share = cm.ok() ? cm.floor_share(r.corner, r.up()) : 0.0;
+    cache.push_back({r.id, cx, cz, share >= 0.5});
+    std::fprintf(stderr, "[skyo-landing] runway 0x%X lies under the land: floor at its height with a roof over it on %.0f%% of its area -> %s\n", r.id, share * 100.0, share >= 0.5 ? "a cave runway (path checked against the cave layers)" : "not a landable surface, no guide");
+    return share >= 0.5;
+}
+
 // the guide for any runway (mode any): once per game frame
 inline void any_tick(std::uint8_t *ram, std::uint64_t frame) {
     State &s = S;
@@ -457,7 +485,7 @@ inline void any_tick(std::uint8_t *ram, std::uint64_t frame) {
     static std::vector<Runway> rw;
     Terrain &t = terrain();
     if (!read_runways(ram, rw)) return;
-    for (Runway &r : rw) r.buried = is_buried(r, t);
+    for (Runway &r : rw) { r.buried = is_buried(r, t); if (r.buried) r.cave = is_cave(r); }
     const bool airborne = pl.hag > 8.0 && !crash, high = pl.hag > 20.0;
     auto armed_of = [&](const Runway &r, double d3) -> bool & {
         for (Arm &x : a.arm) if (x.id == r.id) return x.armed;
@@ -469,7 +497,7 @@ inline void any_tick(std::uint8_t *ram, std::uint64_t frame) {
         std::fprintf(stderr, "[skyo-landing] flight starts: stage %u, aircraft %u, game mode %u, %zu runway records, %.0f m above ground: guide on the approach to any runway%s\n", stage, plane, gmode, rw.size(), pl.hag, t.ok() ? "" : " (no terrain check)");
         for (const Runway &r : rw) armed_of(r, dist3(r));
         std::string ids;   // the list as the game has it now (it differs by stage: a mission can add records, the carrier is id 0)
-        for (const Runway &r : rw) { char b[64]; std::snprintf(b, sizeof b, " %X@%X%s", r.id, r.rec, r.buried ? "(buried)" : ""); ids += b; }
+        for (const Runway &r : rw) { char b[64]; std::snprintf(b, sizeof b, " %X@%X%s", r.id, r.rec, r.cave ? "(cave)" : r.buried ? "(buried)" : ""); ids += b; }
         std::fprintf(stderr, "[skyo-landing] runway list (id@record address):%s\n", ids.c_str());
     }
     a.grounded_ticks = (pl.hag < 4.5 && !crash) ? a.grounded_ticks + 1 : 0;
@@ -497,7 +525,7 @@ inline void any_tick(std::uint8_t *ram, std::uint64_t frame) {
                 if (a.moved >= 5.0 && a.move_logs < 12) { ++a.move_logs, std::fprintf(stderr, "[skyo-landing] runway 0x%X moves (%.1f m since the last line): the plates follow it%s\n", a.id, a.moved, a.move_logs == 12 ? " (no more of these lines)" : ""); a.moved = 0; }
                 std::memcpy(a.centre, now, sizeof now);
             }
-            if (a.revealed < kPlates) {   // one plate per game frame, like the trial's helper object
+            if (a.revealed < a.nplates) {   // one plate per game frame, like the trial's helper object
                 const int n = a.revealed;
                 Plate &p = s.pl[n];
                 p = Plate();
@@ -519,14 +547,14 @@ inline void any_tick(std::uint8_t *ram, std::uint64_t frame) {
         }
     }
     if (s.live > 0) plates_update(ram, frozen);
-    if (!s.live && a.active && a.revealed >= kPlates) a.active = false;
+    if (!s.live && a.active && a.revealed >= a.nplates) a.active = false;
     // choosing: the best-aligned runway end the aircraft is approaching (only when there is no guide, or the guide has not fitted the aircraft's heading for 5 s and another end has been the best for 1 s; a new guide needs the same end to be the best for 20 frames)
     if (!a.active || a.invalid_ticks > 300) {
         Cand best;
         if (airborne) {
             for (int ri = 0; ri < static_cast<int>(rw.size()); ++ri) {
                 const Runway &r = rw[ri];
-                if (r.buried) continue;
+                if (r.buried && !r.cave) continue;
                 const double d3 = dist3(r);
                 if (d3 > kTrigger || !armed_of(r, d3)) continue;
                 for (int axis = 0; axis < r.naxes; ++axis) for (int eps = 1; eps >= -1; eps -= 2) {
@@ -547,21 +575,21 @@ inline void any_tick(std::uint8_t *ram, std::uint64_t frame) {
             const double want = stage == 4 ? 135.0 : 90.0;
             double dd = std::fmod(outyaw - want + 540.0, 360.0) - 180.0;
             const bool trial_curve = gmode == 0 && (stage == 4 || stage == 7) && r.id == goal_id && std::fabs(dd) < 15.0;   // the mission's own goal runway, approached over the trial's end: the trial's curve exactly
-            if (trial_curve) trial_path(r, static_cast<int>(stage), pc); else choose_path(r, best.axis, best.eps, pl, t, pc);
+            if (trial_curve) trial_path(r, static_cast<int>(stage), pc); else (r.cave ? choose_cave_path(r, best.axis, best.eps, cavemap(), pc) : choose_path(r, best.axis, best.eps, pl, t, pc));
             bool &ar = armed_of(r, best.d3);
             if (pc.blocked) {
-                std::fprintf(stderr, "[skyo-landing] NO guide for runway 0x%X end %c%d (way out heading %.0f): the terrain is in the way of every path tried (%d), %.0f m too low at the worst point; not armed again until the aircraft has been away\n", r.id, best.axis ? 'n' : 'a', best.eps, outyaw < 0 ? outyaw + 360 : outyaw, pc.tried, -pc.margin);
+                std::fprintf(stderr, "[skyo-landing] NO guide for runway 0x%X end %c%d (way out heading %.0f): no stretch of at least %d plates from the runway outward clears the %s (%d paths tried); not armed again until the aircraft has been away\n", r.id, best.axis ? 'n' : 'a', best.eps, outyaw < 0 ? outyaw + 360 : outyaw, kMinPlates, r.cave ? "cave's floor and roof" : "terrain", pc.tried);
                 ar = false, a.pend_ticks = 0;
             } else {
                 if (a.active) clear_plates("another runway end is better aligned with the aircraft's heading");
-                a.active = true, a.id = r.id, a.axis = best.axis, a.eps = best.eps, a.kind = pc.trial ? 1 : 0, a.path = pc.path, a.revealed = 0, a.invalid_ticks = 0, a.created = frame, a.pend_ticks = 0;
+                a.active = true, a.id = r.id, a.axis = best.axis, a.eps = best.eps, a.kind = pc.trial ? 1 : 0, a.path = pc.path, a.revealed = 0, a.nplates = pc.n, a.invalid_ticks = 0, a.created = frame, a.pend_ticks = 0;
                 runway_centre(ram, r.id, a.centre);
                 s.made = 0, s.live = 0;
                 std::fprintf(stderr, "[skyo-landing] guide starts: runway 0x%X end %c%d (way out heading %.0f), aircraft %.0f m (3-D) from its centre and %.0f m above it, %s: bend %s, climb %.1f degrees per plate, %s%s; first plate at (%.1f, %.1f, %.1f), last at (%.1f, %.1f, %.1f)\n", r.id, best.axis ? 'n' : 'a', best.eps, outyaw < 0 ? outyaw + 360 : outyaw,
                              best.d3, -(pl.p[1] - r.c[1]), pc.trial ? "the trial's own curve" : "our path", pc.trial ? "as the trial" : pc.bend > 0 ? "to the right of the way out" : pc.bend < 0 ? "to the left of the way out" : "none",
                              static_cast<double>(pc.dp), pc.trial ? "no terrain check for the trial's curve" : pc.terrain_checked ? (pc.safe ? "terrain clear" : "TERRAIN PARTLY IN THE WAY") : "terrain not checked",
-                             pc.terrain_checked && !pc.trial ? "" : "", pc.path.pos[0][0] / 32768.0, pc.path.pos[0][1] / 32768.0, pc.path.pos[0][2] / 32768.0, pc.path.pos[24][0] / 32768.0, pc.path.pos[24][1] / 32768.0, pc.path.pos[24][2] / 32768.0);
-                if (pc.terrain_checked && !pc.trial) std::fprintf(stderr, "[skyo-landing]   path check: lowest clearance beyond 150 m %.1f m, margin against the required %.1f m, %d of 12 tries%s\n", pc.minclr, pc.margin, pc.tried, pc.safe ? "" : " (none clears: the best is shown)");
+                             pc.terrain_checked && !pc.trial ? "" : "", pc.path.pos[0][0] / 32768.0, pc.path.pos[0][1] / 32768.0, pc.path.pos[0][2] / 32768.0, pc.path.pos[pc.n - 1][0] / 32768.0, pc.path.pos[pc.n - 1][1] / 32768.0, pc.path.pos[pc.n - 1][2] / 32768.0);
+                if (pc.terrain_checked && !pc.trial) std::fprintf(stderr, "[skyo-landing]   path check: %d of 25 plates (%s), %d paths tried; no plate is inside the %s%s\n", pc.n, pc.shortened ? "SHORTENED: the terrain or the cave roof is in the way beyond that" : "the whole path clears", pc.tried, r.cave ? "cave's floor or roof" : "terrain", pc.shortened ? " (the last plate is at the log's last position)" : "");
             }
         }
     }

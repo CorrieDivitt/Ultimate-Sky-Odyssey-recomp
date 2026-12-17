@@ -4,7 +4,9 @@ build/farland/heightmap.bin (also git-ignored, derived data: never commit it).
 
 usage: python tools/farland/build_heightmap.py [--far build/farland/farland.bin] [--out build/farland/heightmap.bin]
 
-Result: the HIGHEST surface point (metres above the game's zero level, so conservative for a flight-path check) in each CELL x CELL metre cell of the
+Version 2 (B54 fix round): the cell is 25 m (143 MB file, loaded once when the guide first needs it) and every TRIANGLE of the L0 mesh is sampled on a lattice (about 6 m apart) as well as its vertices, so a cell holds the real
+highest surface in it, not the highest vertex of a 100 m cell (that flagged cliff edges and canyon strips beside a runway). File version stays 1 (the reader takes the cell from the header).
+Older text: the HIGHEST surface point (metres above the game's zero level, so conservative for a flight-path check) in each CELL x CELL metre cell of the
 whole world (160 x 280 km), from every vertex of the full-detail (L0) land mesh of every chunk (4000 m chunks, chunk-local vertex coordinates, y negative = up),
 and a cell without a vertex takes the maximum of its neighbours (repeated 3 times at most). The landing code reads the cell of the point and of the plate's corners. No chunk = sea = 0.
 File (little endian): 'SKHM', u32 version 1, u32 cell metres, u32 width, u32 height, then width*height int16 (row z, column x; metres up, i.e. -y).
@@ -13,7 +15,8 @@ import argparse, os, struct, sys
 import numpy as np
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-CELL = 100
+CELL = 25
+LAT = 6   # barycentric lattice per triangle: (LAT+1)(LAT+2)/2 sample points; the mesh has ~26-40 m edges, so about 6 m apart
 W_KM, H_KM, CH = 160, 280, 4000
 
 
@@ -40,19 +43,26 @@ def main():
         if nv == 0: continue
         raw = np.frombuffer(m[vo:vo + nv * 28].tobytes(), dtype=np.uint8).reshape(nv, 28)
         xyz = raw[:, :12].copy().view("<f4").reshape(nv, 3)
-        ix = np.clip((xyz[:, 0] // CELL).astype(np.int64), 0, per - 1) + cx * per
-        iz = np.clip((xyz[:, 2] // CELL).astype(np.int64), 0, per - 1) + cz * per
-        up = np.round(-xyz[:, 1]).astype(np.int32)
-        ok = (ix < gw) & (iz < gh)
-        np.maximum.at(g, (iz[ok], ix[ok]), up[ok])
-        have[iz[ok], ix[ok]] = True
+        tri = np.frombuffer(m[io:io + ni * 4].tobytes(), dtype="<u4").reshape(-1, 3)
+        tri = tri[(tri < nv).all(axis=1)]
+        A, B, C = xyz[tri[:, 0]], xyz[tri[:, 1]], xyz[tri[:, 2]]
+        for la in range(LAT + 1):
+            for lb in range(LAT + 1 - la):
+                w0, w1, w2 = la / LAT, lb / LAT, 1 - la / LAT - lb / LAT
+                P = A * w0 + B * w1 + C * w2
+                ix = np.clip((P[:, 0] // CELL).astype(np.int64), 0, per - 1) + cx * per
+                iz = np.clip((P[:, 2] // CELL).astype(np.int64), 0, per - 1) + cz * per
+                up = np.ceil(-P[:, 1]).astype(np.int32)
+                ok = (ix < gw) & (iz < gh)
+                np.maximum.at(g, (iz[ok], ix[ok]), up[ok])
+                have[iz[ok], ix[ok]] = True
     g[~have] = -32768
     # fill cells without a vertex that lie inside a chunk: the maximum of the 8 neighbours, repeated twice; elsewhere (no chunk at all) = sea = 0
     chunk_has = np.zeros((70, 40), bool)
     for i in range(nch):
         cx, cz = struct.unpack_from("<HH", m, d0 + i * 104)
         chunk_has[cz, cx] = True
-    for _ in range(3):
+    for _ in range(2):
         p = np.pad(g, 1, constant_values=-32768)
         nb = np.max(np.stack([p[1 + dy:1 + dy + gh, 1 + dx:1 + dx + gw] for dy in (-1, 0, 1) for dx in (-1, 0, 1)]), axis=0)
         g = np.where(g == -32768, nb, g)
