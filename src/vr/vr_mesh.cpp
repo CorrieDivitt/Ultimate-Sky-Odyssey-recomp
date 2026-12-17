@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <mutex>
 #include <set>
 #include <string>
 #include <tuple>
@@ -327,6 +328,9 @@ bool panel_key(std::uint64_t attr, std::uint64_t tex0, std::uint64_t clamp, std:
     k.tfx = static_cast<std::uint8_t>((tex0 >> 35) & 3);
     k.tcc = static_cast<std::uint8_t>((tex0 >> 34) & 1);
     k.fge = 0;
+    // docs\MENUS.md (B60): the GS fog of non-flight fields (pause, Game Over, briefings: 3D prims with FGE on). SKYO_VR_MENU_FOG (default 1; 0 = as before: no fog on them). F travels in the low 8 mantissa bits of the clip w (world.vert)
+    static const bool mfog = !std::getenv("SKYO_VR_MENU_FOG") || std::getenv("SKYO_VR_MENU_FOG")[0] != '0';
+    if (flat && mfog && (attr & 0x20)) k.fge = 1;
     k.tex = tme ? tex : 0;
     k.ate = static_cast<std::uint8_t>(test & 1);
     k.atst = static_cast<std::uint8_t>((test >> 1) & 7);
@@ -601,6 +605,15 @@ void add_panel_prim(Mesh &out, const std::uint8_t *rec, bool flat, const FlareXf
             }
         }
     }
+    if (k.fge) {   // docs\MENUS.md (B60): fog colour and the vertices' F
+        k.fogcol = static_cast<std::uint32_t>(regs[12] & 0xFFFFFF);
+        for (int i = 0; i < nv; ++i) {
+            std::uint32_t b;
+            std::memcpy(&b, &pv[i].fog, 4);
+            b = (b & ~0xFFu) | (v[sprite ? nv - 1 : i].f & 0xFF);
+            std::memcpy(&pv[i].fog, &b, 4);
+        }
+    }
     if (!sprite && !lineish && !(attr & 8)) pv[0].rgba = pv[1].rgba = pv[2].rgba;
     if (!flat && sprite && !tme && (k.blend == 2 || k.blend == 3)) {   // the full-screen add / subtract sprite: a fade of the whole picture, not HUD
         const float w = std::fabs(pv[1].x - pv[0].x), h = std::fabs(pv[1].y - pv[0].y);
@@ -826,7 +839,30 @@ struct LtBoltAcc {
     float cut_y = 0.0f;
     DrawKey key;
     std::vector<float> pts;   // x, y, z of the (cut) bolt triangles' vertices
+    std::vector<float> uvs;   // B62: u, v of the same vertices (the bolt texture's coordinates)
+    std::uint64_t tex = 0;    // B62: the bolt sheet's texture hash
 };
+
+// B61: the glow follows the middle of the bolt ribbon's own vertices (SKYO_LIGHTNING_GLOW_FOLLOW, default 1; 0 = the straight strip as before B60). The older route through the bolt texture's bright line never worked and is gone.
+namespace {
+// B62 (FAULT 37): SKYO_LIGHTNING_GLOW_FOLLOW = 1 (default): the glow follows the bolt's VISIBLE line: the bolt sheet is a textured ribbon and the bright line wanders inside it, so the glow centre per height is the
+// brightness-weighted place of the sheet's own texture, sampled over every bolt triangle through its UVs (seen from the eye: perspective projection onto the glow's plane); 2 = the middle of the ribbon's vertices (B61);
+// 0 = the straight strip. The texture is read at run time (a copy of the few small textures that arrive while the lightning is on; nothing of it is stored on disk).
+int lt_follow_mode() { static const int m = [] { const char *e = std::getenv("SKYO_LIGHTNING_GLOW_FOLLOW"); return e && *e ? std::atoi(e) : 1; }(); return m; }
+struct LtTex { std::uint32_t w = 0, h = 0; std::vector<std::uint32_t> px; };
+std::mutex g_lt_tex_m;
+std::map<std::uint64_t, LtTex> g_lt_tex;
+}  // namespace
+void lt_texture_note(std::uint64_t hash, std::uint32_t w, std::uint32_t h, const std::uint32_t *rgba) {
+    static const bool want = [] { const char *e = std::getenv("SKYO_LIGHTNING"); return e && *e && std::strcmp(e, "0") != 0 && lt_follow_mode() == 1; }();
+    if (!want || !rgba || w < 4 || h < 4 || static_cast<std::uint64_t>(w) * h > 16384u) return;
+    std::lock_guard<std::mutex> l(g_lt_tex_m);
+    if (g_lt_tex.size() > 600 && !g_lt_tex.count(hash)) return;
+    LtTex &t = g_lt_tex[hash];
+    t.w = w, t.h = h, t.px.assign(rgba, rgba + static_cast<std::size_t>(w) * h);
+}
+namespace {
+}  // namespace
 static float lt_env_f(const char *n, float d) { const char *e = std::getenv(n); return e && *e ? static_cast<float>(std::atof(e)) : d; }
 static float lt_ss(float a, float b, float x) { float t = std::min(1.0f, std::max(0.0f, (x - a) / (b - a))); return t * t * (3.0f - 2.0f * t); }
 static void lt_build_glow(Mesh &out, const LtBoltAcc &B) {
@@ -854,7 +890,127 @@ static void lt_build_glow(Mesh &out, const LtBoltAcc &B) {
         const double a = p[0] * rt[0] + p[1] * rt[1] + p[2] * rt[2], b = p[0] * up[0] + p[1] * up[1] + p[2] * up[2];
         a0 = std::min(a0, a), a1 = std::max(a1, a), b0 = std::min(b0, b), b1 = std::max(b1, b);
     }
-    const float ac = static_cast<float>(0.5 * (a0 + a1)), bc = static_cast<float>(0.5 * (b0 + b1));
+    float ac = static_cast<float>(0.5 * (a0 + a1));
+    const float bc = static_cast<float>(0.5 * (b0 + b1));
+    // B61: the glow follows the middle of the bolt ribbon per height (the older route through the texture is gone)
+    constexpr int kPathN = 48;
+    float path_a[kPathN + 1];
+    bool follow = false;
+    if (!follow && B.vert && lt_follow_mode() != 0 && n > 12 && b1 - b0 > 1.0) {   // the bolt sheet of the game is a ribbon of many triangles that runs along the bolt's path (the texture's u runs across the ribbon, so no UV map is needed): the middle of its vertices per height is the path
+        double sa[kPathN + 1] = {}, sw[kPathN + 1] = {};
+        for (std::size_t i = 0; i < n; ++i) {
+            double p[3] = {B.pts[3 * i] - c0[0], B.pts[3 * i + 1] - c0[1], B.pts[3 * i + 2] - c0[2]};
+            const double a = p[0] * rt[0] + p[1] * rt[1] + p[2] * rt[2], b = p[0] * up[0] + p[1] * up[1] + p[2] * up[2];
+            const double t = (b - b0) / (b1 - b0) * kPathN;
+            for (int k = std::max(0, static_cast<int>(std::floor(t))); k <= std::min(kPathN, static_cast<int>(std::floor(t)) + 1); ++k) { const double w = std::max(0.0, 1.0 - std::fabs(t - k)); sa[k] += w * a, sw[k] += w; }
+        }
+        int have = 0;
+        for (int i = 0; i <= kPathN; ++i) { path_a[i] = sw[i] > 0.5 ? static_cast<float>(sa[i] / sw[i]) : std::nanf(""); have += sw[i] > 0.5; }
+        if (have >= 6) {
+            for (int i = 0; i <= kPathN; ++i) if (std::isnan(path_a[i])) { int d = 1; while (d <= kPathN) { if (i - d >= 0 && !std::isnan(path_a[i - d])) { path_a[i] = path_a[i - d]; break; } if (i + d <= kPathN && !std::isnan(path_a[i + d])) { path_a[i] = path_a[i + d]; break; } ++d; } }
+            float sm[kPathN + 1];
+            for (int i = 0; i <= kPathN; ++i) sm[i] = 0.25f * path_a[std::max(0, i - 1)] + 0.5f * path_a[i] + 0.25f * path_a[std::min(kPathN, i + 1)];
+            for (int i = 0; i <= kPathN; ++i) path_a[i] = sm[i];
+            follow = true;
+        }
+        static int glog = 0;
+        if (glog < 6) { ++glog; std::fprintf(stderr, "[skyo-lightning] glow path (field %llu): %s from the ribbon's own vertices (%zu, %d of %d height bins filled; centre offset from %.0f to %.0f m; SKYO_LIGHTNING_GLOW_FOLLOW=0 = the straight strip)\n", static_cast<unsigned long long>(out.field), follow ? "follows the bolt" : "not available, straight strip", n, have, kPathN + 1, follow ? static_cast<double>(*std::min_element(path_a, path_a + kPathN + 1)) : 0.0, follow ? static_cast<double>(*std::max_element(path_a, path_a + kPathN + 1)) : 0.0); }
+    }
+    // B62 (FAULT 37): the bolt's VISIBLE line. The bolt sheet is a ribbon of triangles whose texture holds a wandering bright line, so the middle of the ribbon is not the bolt. Every triangle is sampled through its own UVs;
+    // each sample weighs the texture's brightness (cubed: the line, not the haze) and is seen from the eye (perspective projection onto the glow's plane through c0), so a bolt that leans towards or away from us lands where it is drawn.
+    bool tfollow = false;
+    double tb0 = b0, tb1 = b1;
+    float path_t[kPathN + 1];
+    if (B.vert && lt_follow_mode() == 1 && B.uvs.size() == n * 2 && B.tex && n >= 3 && b1 - b0 > 1.0) {
+        LtTex tx;
+        { std::lock_guard<std::mutex> l(g_lt_tex_m); const auto it = g_lt_tex.find(B.tex); if (it != g_lt_tex.end()) tx = it->second; }
+        struct Smp { float a, b, w; };
+        std::vector<Smp> sm;
+        double nn[3];
+        crs(rt, up, nn);
+        nrm(nn);
+        const double cn = c0[0] * nn[0] + c0[1] * nn[1] + c0[2] * nn[2];
+        double wmax = 0, wsum = 0, asum = 0;
+        if (tx.w) {
+            constexpr int S = 24;
+            for (std::size_t t = 0; t + 2 < n; t += 3) {
+                for (int i = 0; i <= S; ++i) for (int j = 0; i + j <= S; ++j) {
+                    const double l1 = static_cast<double>(i) / S, l2 = static_cast<double>(j) / S, l0 = 1.0 - l1 - l2;
+                    const double u = l0 * B.uvs[2 * t] + l1 * B.uvs[2 * (t + 1)] + l2 * B.uvs[2 * (t + 2)], v = l0 * B.uvs[2 * t + 1] + l1 * B.uvs[2 * (t + 1) + 1] + l2 * B.uvs[2 * (t + 2) + 1];
+                    const int x = std::min(static_cast<int>(tx.w) - 1, std::max(0, static_cast<int>(u * tx.w))), y = std::min(static_cast<int>(tx.h) - 1, std::max(0, static_cast<int>(v * tx.h)));
+                    const std::uint32_t px = tx.px[static_cast<std::size_t>(y) * tx.w + x];
+                    const double lum = ((px & 255u) + ((px >> 8) & 255u) + ((px >> 16) & 255u)) / (3.0 * 255.0), al = std::min(1.0, ((px >> 24) & 255u) / 128.0), vis = lum * al, w = vis * vis * vis;   // the bolt's shape is in the texture's ALPHA (its colour is white all over); the game's blend is Cs * As + Cd
+                    if (w < 1e-4) continue;
+                    double Q[3];
+                    for (int c = 0; c < 3; ++c) Q[c] = l0 * B.pts[3 * t + c] + l1 * B.pts[3 * (t + 1) + c] + l2 * B.pts[3 * (t + 2) + c];
+                    const double qn = Q[0] * nn[0] + Q[1] * nn[1] + Q[2] * nn[2];
+                    if (std::fabs(qn) < 1e-3 || cn / qn < 0.05 || cn / qn > 20.0) continue;
+                    const double k = cn / qn, P[3] = {Q[0] * k - c0[0], Q[1] * k - c0[1], Q[2] * k - c0[2]};
+                    sm.push_back({static_cast<float>(P[0] * rt[0] + P[1] * rt[1] + P[2] * rt[2]), static_cast<float>(P[0] * up[0] + P[1] * up[1] + P[2] * up[2]), static_cast<float>(w)});
+                    wmax = std::max(wmax, w), wsum += w, asum += w * sm.back().a;
+                }
+            }
+        }
+        static int tlog = 0, tlog_n = 0;
+        static std::uint64_t tlog_tex = 0, tlog_field = 0;
+        tlog = (B.tex != tlog_tex || out.field > tlog_field + 60) && tlog_n < 40 ? 0 : 9;
+        if (!tlog) { tlog_tex = B.tex, tlog_field = out.field, ++tlog_n; }
+        if (sm.size() >= 40 && wsum > 0) {
+            double lo = 1e30, hi = -1e30;
+            for (const Smp &q : sm) if (q.w > 0.1 * wmax) lo = std::min<double>(lo, q.b), hi = std::max<double>(hi, q.b);
+            if (hi - lo > 1.0) {
+                tb0 = lo, tb1 = hi;
+                double sa[kPathN + 1] = {}, sw[kPathN + 1] = {}, wtot = 0;
+                for (const Smp &q : sm) {
+                    const double t = (q.b - tb0) / (tb1 - tb0) * kPathN;
+                    if (t < -0.5 || t > kPathN + 0.5) continue;
+                    for (int k = std::max(0, static_cast<int>(std::floor(t))); k <= std::min(kPathN, static_cast<int>(std::floor(t)) + 1); ++k) { const double w = q.w * std::max(0.0, 1.0 - std::fabs(t - k)); sa[k] += w * q.a, sw[k] += w; wtot += w; }
+                }
+                int have = 0;
+                const double thr = 0.004 * wtot / (kPathN + 1);
+                for (int i = 0; i <= kPathN; ++i) { path_t[i] = sw[i] > thr ? static_cast<float>(sa[i] / sw[i]) : std::nanf(""); have += sw[i] > thr; }
+                if (have >= 8) {
+                    for (int i = 0; i <= kPathN; ++i) if (std::isnan(path_t[i])) { int d = 1; while (d <= kPathN) { if (i - d >= 0 && !std::isnan(path_t[i - d])) { path_t[i] = path_t[i - d]; break; } if (i + d <= kPathN && !std::isnan(path_t[i + d])) { path_t[i] = path_t[i + d]; break; } ++d; } }
+                    float sm2[kPathN + 1];
+                    for (int i = 0; i <= kPathN; ++i) sm2[i] = 0.25f * path_t[std::max(0, i - 1)] + 0.5f * path_t[i] + 0.25f * path_t[std::min(kPathN, i + 1)];
+                    for (int i = 0; i <= kPathN; ++i) path_t[i] = sm2[i];
+                    tfollow = true;
+                }
+                if (tlog < 8) {
+                    ++tlog;
+                    // where the ribbon's middle and the visible line differ (m, at 5 heights of the visible line's extent), against the glow plane
+                    char cmp[200] = "";
+                    if (tfollow && follow) {
+                        int o = 0;
+                        for (int q = 0; q < 5; ++q) {
+                            const double bb = tb0 + (tb1 - tb0) * q / 4.0, tt = std::min<double>(kPathN, std::max(0.0, (bb - b0) / (b1 - b0) * kPathN));
+                            const int ii = std::min(kPathN - 1, static_cast<int>(tt));
+                            const double ribbon = path_a[ii] + (path_a[ii + 1] - path_a[ii]) * (tt - ii);
+                            o += std::snprintf(cmp + o, sizeof cmp - o, " %+.0f", path_t[q * kPathN / 4] - ribbon);
+                        }
+                    }
+                    std::fprintf(stderr, "[skyo-lightning] glow path (field %llu): VISIBLE LINE %s from the bolt texture %016llx (%ux%u), %zu samples, height %.0f to %.0f m of the ribbon's %.0f to %.0f, %d of %d bins, centre offset %.0f to %.0f m; visible line minus ribbon middle at 5 heights (m):%s (SKYO_LIGHTNING_GLOW_FOLLOW=2 = the ribbon middle, 0 = straight)\n",
+                                 static_cast<unsigned long long>(out.field), tfollow ? "used" : "NOT USED (too few bins)", static_cast<unsigned long long>(B.tex), tx.w, tx.h, sm.size(), tb0, tb1, b0, b1, have, kPathN + 1,
+                                 tfollow ? *std::min_element(path_t, path_t + kPathN + 1) : 0.0f, tfollow ? *std::max_element(path_t, path_t + kPathN + 1) : 0.0f, cmp);
+                }
+            }
+        } else if (tlog < 8) {
+            ++tlog;
+            std::fprintf(stderr, "[skyo-lightning] glow path (field %llu): visible line NOT FOUND (texture %016llx %s, %zu samples); the ribbon's middle is used (SKYO_LIGHTNING_GLOW_FOLLOW=2)\n", static_cast<unsigned long long>(out.field), static_cast<unsigned long long>(B.tex), tx.w ? "copy found" : "no copy", sm.size());
+        }
+        if (tfollow) ac = static_cast<float>(asum / wsum);
+    }
+    auto acf = [&](float b) -> float {   // the glow's horizontal centre at height b
+        if (tfollow) {
+            const float t = std::min(static_cast<float>(kPathN), std::max(0.0f, static_cast<float>((b - tb0) / (tb1 - tb0)) * kPathN));
+            const int i = std::min(kPathN - 1, static_cast<int>(t));
+            return path_t[i] + (path_t[i + 1] - path_t[i]) * (t - static_cast<float>(i));
+        }
+        if (!follow) return ac;
+        const float t = std::min(static_cast<float>(kPathN), std::max(0.0f, static_cast<float>((b - b0) / (b1 - b0)) * kPathN));
+        const int i = std::min(kPathN - 1, static_cast<int>(t));
+        return path_a[i] + (path_a[i + 1] - path_a[i]) * (t - static_cast<float>(i));
+    };
     auto at = [&](float a, float b, double *P) { for (int j = 0; j < 3; ++j) P[j] = c0[j] + rt[j] * a + up[j] * b; };
     const std::uint32_t rgb = 100u | 120u << 8 | 230u << 16;
     auto vx = [&](float a, float b, float al) {
@@ -887,16 +1043,17 @@ static void lt_build_glow(Mesh &out, const LtBoltAcc &B) {
         auto al = [&](int i, int j) { const float u = us[i]; return amp * prof(ss[j]) * lt_ss(0.0f, 0.06f, u) * (1.0f - lt_ss(0.82f, 1.0f, u)); };
         for (int i = 0; i + 1 < NU; ++i) for (int j = 0; j + 1 < NS; ++j) {
             const float bl = bot + (top - bot) * us[i], bh = bot + (top - bot) * us[i + 1];
-            const Vertex p00 = vx(ac + W * ss[j], bl, al(i, j)), p01 = vx(ac + W * ss[j + 1], bl, al(i, j + 1)), p10 = vx(ac + W * ss[j], bh, al(i + 1, j)), p11 = vx(ac + W * ss[j + 1], bh, al(i + 1, j + 1));
+            const float cl = acf(bl), ch = acf(bh);
+            const Vertex p00 = vx(cl + W * ss[j], bl, al(i, j)), p01 = vx(cl + W * ss[j + 1], bl, al(i, j + 1)), p10 = vx(ch + W * ss[j], bh, al(i + 1, j)), p11 = vx(ch + W * ss[j + 1], bh, al(i + 1, j + 1));
             o.push_back(p00), o.push_back(p01), o.push_back(p11), o.push_back(p00), o.push_back(p11), o.push_back(p10);
         }
     };
     const float amp = amp0 * std::min(1.0f, I * 1.5f);
     if (B.vert) {
-        const float bot = static_cast<float>(b0), top = static_cast<float>(b1);
+        const float bot = static_cast<float>(tfollow ? tb0 : b0), top = static_cast<float>(tfollow ? tb1 : b1);
         strip(wv, gw0, amp, bot, top);
         strip(wv, gw0 * 3.2f, amp * 0.28f, bot, top);
-        ellipse(wv, ac, bot, gw0 * 3.0f, gw0 * 1.2f, amp * 0.55f);   // a soft pool where it ends
+        ellipse(wv, acf(bot), bot, gw0 * 3.0f, gw0 * 1.2f, amp * 0.55f);   // a soft pool where it ends
     } else {
         const float ra = 0.5f * static_cast<float>(a1 - a0), rb = 0.5f * static_cast<float>(b1 - b0);
         ellipse(wv, ac, bc, ra * 0.85f, rb * 0.85f, amp * 0.75f);
@@ -1388,8 +1545,8 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
                     }
                 }
                 if (ltb.glow) {
-                    if (!ltb.have) ltb.have = true, ltb.key = k, ltb.vert = vv;
-                    if (vv == ltb.vert) for (int i = 0; i < nv; ++i) ltb.pts.push_back(out_v[i].x), ltb.pts.push_back(out_v[i].y), ltb.pts.push_back(out_v[i].z);
+                    if (!ltb.have) ltb.have = true, ltb.key = k, ltb.vert = vv, ltb.tex = tex;
+                    if (vv == ltb.vert) for (int i = 0; i < nv; ++i) ltb.pts.push_back(out_v[i].x), ltb.pts.push_back(out_v[i].y), ltb.pts.push_back(out_v[i].z), ltb.uvs.push_back(out_v[i].u), ltb.uvs.push_back(out_v[i].v);
                 }
             }
         }

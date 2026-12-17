@@ -248,6 +248,7 @@ public:
     }
     Source source() const { return src_; }
     bool leaving() const { return leaving_; }
+    int flight_run() const { return run_fl_; }   // B62: flight meshes in a row at the end of the builder's order
     std::uint64_t released_at() const { return released_at_; }
 private:
     int enter_n_, leave_n_, warm_, margin_;

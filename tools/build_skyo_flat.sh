@@ -21,7 +21,7 @@ if [ -z "${SKYO_OPENXR_DIR:-}" ]; then
 fi
 export VULKAN_SDK="${VULKAN_SDK:-C:\\VulkanSDK\\1.4.363.1}"
 # skyo_flat_land (docs/LANDING_GUIDE.md, docs/OPEN_WORLD.md): the same build flags as skyo_flat8 (the landing guide and the open world are run-time switches, SKYO_LANDING_GUIDE and SKYO_OPEN_WORLD); SKYO_FLAT_FLAGS_AS=<game name> gives any other game name the flags of that one
-FLAGS_GAME="$GAME"; { [ "$GAME" = skyo_flat_land ] || [ "$GAME" = skyo_flat_shadow ] || [ "$GAME" = skyo_flat_light ]; } && FLAGS_GAME=skyo_flat8; FLAGS_GAME="${SKYO_FLAT_FLAGS_AS:-$FLAGS_GAME}"; GAME_REAL="$GAME"; GAME="$FLAGS_GAME"
+FLAGS_GAME="$GAME"; { [ "$GAME" = skyo_flat_land ] || [ "$GAME" = skyo_flat_shadow ] || [ "$GAME" = skyo_flat_light ] || [ "$GAME" = skyo_flat_menu ] || [ "$GAME" = skyo_flat_fix ]; } && FLAGS_GAME=skyo_flat8; FLAGS_GAME="${SKYO_FLAT_FLAGS_AS:-$FLAGS_GAME}"; GAME_REAL="$GAME"; GAME="$FLAGS_GAME"
 # compile-time flag of the skyo_flat2 build (docs/FLAT_MODE.md): src/vr/vr_build_flags.h (not in git) says SKYO_FLAT2_BUILD 1 for that game name, 0 for every other; rewritten only when its content changes
 FLAGS_H="$ROOT/src/vr/vr_build_flags.h"; WANT="#define SKYO_NEXT_BUILD 0
 #define SKYO_HUD2_BUILD 0
@@ -46,5 +46,7 @@ if [ ! -d games/$GAME/vu1 ]; then
 fi
 [ -f games/$GAME/hotas.ini ] || cp "$ROOT/config/hotas.ini" games/$GAME/hotas.ini
 # the same code caves as the VR build: head-steering cave (it also carries the widened clip words) and the far cave (docs/FAR_BUILD.md)
+# SKYO_MINIMAP_PNACH=1: the minimap palette clamp (tools/pnr_patches/minimap_cave, docs/ALTITUDE.md): needs the runtime patch skyo_minimap_clamp.patch (kernel.cpp system call 0xE2)
+MM=(); [ "${SKYO_MINIMAP_PNACH:-0}" = 1 ] && MM=(--pnach "$ROOT/tools/pnr_patches/minimap_cave/SLUS-20134_CD213E68.pnach")
 bash scripts/port.sh "$GAME" games/$GAME/disc.iso --native-only --no-explore \
-  --pnach "$ROOT/tools/pnr_patches/steer_cave/SLUS-20134_CD213E68.pnach" --pnach "$ROOT/tools/pnr_patches/far_cave/SLUS-20134_CD213E68.pnach"
+  --pnach "$ROOT/tools/pnr_patches/steer_cave/SLUS-20134_CD213E68.pnach" --pnach "$ROOT/tools/pnr_patches/far_cave/SLUS-20134_CD213E68.pnach" "${MM[@]}"

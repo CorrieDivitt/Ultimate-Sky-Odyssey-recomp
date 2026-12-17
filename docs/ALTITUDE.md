@@ -66,3 +66,34 @@ It's a game code patch, so it needs a rebuild and would act in every mode; below
 
 ## Not checked
 Other aircraft in flight; a climb from 3.7 to 7.5 km without help; pictures, minimap, clouds and sound up high; VR; zones 13-15 wind; leaving Free Flight for a mission with the switch on.
+
+## Built (B61, branch `menus`, games skyo_flat_menu / skyo_vmenu)
+O = observed in a run, I = inferred, G = guess.
+
+**What it does**
+- `SKYO_FLIGHT_CEILING=<metres>` (`src\vr\vr_landing.h`, namespace `ceiling`, next to `openworld`; called at every vblank from `skyo_vr_vblank`). In game mode 4 (Free Flight) it writes the value to 0x281E08, in every other mode the game's own 3000.0.
+  Values of 3000 or less, 0 and "off" mean off. Log lines `[skyo-ceiling]`: the setting, every mode change (first 40), "Free Flight: 0x281E08 3000 -> 15000", "game mode 0: 0x281E08 15000 -> 3000 (the game's own)". Only what we raised is put back.
+  Why vblank and not the flight loop's camera build: the restore must not wait for the next flight tick. O: the mode changed 4 -> 0 and the word went back to 3000 in the same vblank (23967 in run a2).
+  Default in the two menu builds 15000 (launchers); `-NoHighFlight` = SKYO_FLIGHT_CEILING=0 = the game's limit.
+- **Minimap palette builder 0x1D4230, made safe.** The route is a game code patch plus a small runtime hook (the existing code caves have no room for a clamp; the function has no spare words):
+  `tools\pnr_patches\minimap_cave\SLUS-20134_CD213E68.pnach` turns the two nops at 0x1D424C / 0x1D4250 (straight line between `addiu v0,zero,1` and `div.s`) into `addiu v1,zero,0xE2 ; syscall`.
+  The runtime patch `tools\pnr_patches\skyo_minimap_clamp.patch` (kernel.cpp, inside SKYO_VR_BUILD; copy in `build\wt_shadow_pnr`) answers system call 0xE2 by limiting `f12` (= height + 50 at that point) to 2800.0, which is n = 256 words. `SKYO_MINIMAP_CLAMP=0` makes it do nothing.
+  Checked on the ELF (O): no jump, branch or data pointer goes to 0x1D424C / 0x1D4250 or into the function from outside except the one `jal` at 0x1D53D8; the two words are plain nops in a straight line, not delay slots; v1 is rewritten by the `mfc1 v1,f0` at 0x1D425C, and nothing else the syscall touches is live (it changes only f12).
+  I: below 2750 m f12 is at most 2800.0 and is not changed, so the result is the same. Above: the game wrote n words (n up to 1370 at 15 km); now n = 256, as at 2750 m, and the second fill and the 64-word copy run as they do for n = 256.
+  The difference from the unpatched code for n > 256 (G, not seen in a picture): the original filled all 256 table words with "below" and wrote the copy beyond the table; now entries 224-255 get the copy (palette words) too, as at exactly n = 256. Only ground between 2.4 and 2.75 km under a plane above 2.75 km could look different.
+  Build: `SKYO_MINIMAP_PNACH=1` in `tools\build_skyo_flat.sh` / `build_skyo_vr.sh` (set by `build\menus\build_flat.sh` / `build_vr.sh`). `skyo_flat_light`, `skyo_vlight` and the shadow builds do not have it (md5 of their ps2run.exe unchanged).
+  O: first use logged `[skyo-minimap] ... height + 50 = 3050.0 limited to 2800.0`; no crash in any run up to 14 km.
+
+**Tests (flat, 1280 x 720, hidden; Pulse jet (aircraft 2), full tank, day clock 12:00; scripts `build\menus\b61\a1.txt`, `a2.txt`)**
+| Check | Result |
+|---|---|
+| 3, 8, 14 km, placed (O) | Altimeter 9842 / 26247 / 45933 ft (= 3000 / 8000 / 14000 m). Sea, land, snow peak and sky draw at all three. Light clouds only at 3 km, none at 8 and 14 km (I: they are drawn at infinity). At 14 km the island is a flat tile with straight edges (far land, as expected from 14 km). The compass circle (the minimap) is drawn as at low height. Sun shadows: not visible in these pictures (the plane stalls over sea; not judged). Pictures: `build\menus\b61\a2_sheet_alt.png` |
+| VR, 8 km (O) | skyo_vmenu, both eyes, the same scene, altimeter 26247 ft: `a4_vr_eyes_8km.png` |
+| One unaided climb (O) | Placed at 2400 m, speed built up level, nose 8 degrees up, no help: engine 100 % through 3000 m and up to 5364 m (when the script ended), climbing +14.5 m/s at 4.4 km, +12.5 m/s at 5.4 km. With the game's own limit the engine is 0 from 2500 m (I62) |
+| Mission after Free Flight, same session (O, with a caveat) | At the end the mode word was set back to 0 (the replay's mission mode): `[skyo-ceiling] game mode 4 -> 0` and 0x281E08 15000 -> 3000 in the same vblank. The flight step then ran with 3000: at 3953 m the engine rpm was 0 with the throttle at 100 and the plane fell (sampler column "ceil" 3000). Caveat: it is the replayed mission's flight, put back to mode 0 by the script, not a mission started from the menus |
+| Slow / fast aircraft (NOT DONE) | The aircraft number can be changed in the recorded Select Aircraft screen (Swordfish = 1 seen in the sampler), but then the recorded flight crashes early and the test script's hand-over to Free Flight (`ff`: waits for the recorded flight's end bit 0x283FBC & 0x04000000) never comes; `ffnow` (forces it while the flight is alive, new test command) stopped the flight loop ("no flight tick for 30 s"). No second aircraft was flown above 3 km |
+| Ceiling switch off (NOT DONE in a run) | Launcher `-NoHighFlight` gives SKYO_FLIGHT_CEILING = 0 (CheckOnly); the code path for "off" is the log line `SKYO_FLIGHT_CEILING off` and no writes |
+
+**Not checked:** sound at height; wind zones 13-15; aircraft other than the Pulse jet; shadows in a moving plane above 3 km; whether the minimap picture itself changes above 2.75 km (the circle looked as before).
+
+**Fault 37 (lightning glow, B61 check, limited effort):** strike at field 4106 of the 15:09 recording, skyo_vmenu, VR left eye, same camera as the old picture (`build\light\b59\v1_red_4108.png`): old = a straight glow column beside the slanted bolt; now (glow follow on) the glow starts on the bolt at its foot and leans with it, but the top of the bolt still sticks out on the right of the glow's centre by a few tens of pixels (O; `build\menus\b61\c_fault37_vr.png`). Better, not exact: fault 37 stays open (G: the ribbon's vertex middle per height bin is smoothed over 3 bins and 31 of 49 bins are filled, so the top bins are copied from the last filled one). In flat the bolt is outside the chase camera's view in that field, so no flat picture shows it.

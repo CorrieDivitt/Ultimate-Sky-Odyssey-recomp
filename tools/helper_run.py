@@ -4,6 +4,8 @@ tools/play_skyo_vr.ps1 writes build/owner_playing.lock (process ids) while the o
 - waits until the owner has finished before it starts anything (at most --wait, default 4 h; exit 76 if still playing),
 - runs the command at low priority, muted and with a hidden window (PS2_MUTE=1, PS2_WINDOW_HIDDEN=1),
 - stops the command at once when the owner starts playing: exit 75 = run it again later, the result is not valid.
+A machine-wide lock of its own (a named mutex, Global\\SkyOdysseyHelperRun; info in build/helper_run.lock.txt): two helper runs or builds never overlap. A second one waits its turn
+(prints who holds it); a holder that crashed releases it by itself (the system frees the mutex, and the info is ignored once its pid is gone). The owner still comes first: nothing starts while he plays.
 --build: for compiling and other work without the game, the GPU or sound: idle priority. Also stopped (exit 75) when the owner starts playing: its disk load stalls drive F: and freezes their game (2026-12-16)."""
 import argparse, ctypes, os, subprocess, sys, time
 from ctypes import wintypes
@@ -26,6 +28,12 @@ K.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
 K.QueryInformationJobObject.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.c_void_p)
 K.SetInformationJobObject.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD)
 K.TerminateProcess.argtypes = (wintypes.HANDLE, wintypes.UINT)
+K.CreateMutexW.restype = wintypes.HANDLE
+K.CreateMutexW.argtypes = (ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR)
+K.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+K.ReleaseMutex.argtypes = (wintypes.HANDLE,)
+MUTEX_NAME = "Global\\SkyOdysseyHelperRun"
+INFO = os.path.join(os.path.dirname(LOCKS[-1]), "helper_run.lock.txt")
 
 class PidList(ctypes.Structure):
     _fields_ = [("assigned", wintypes.DWORD), ("count", wintypes.DWORD), ("ids", ctypes.c_size_t * 1024)]
@@ -71,12 +79,36 @@ def owner_playing():
         if any(image(p) in ("powershell.exe", "pwsh.exe", "ps2run.exe") for p in pids): return True   # a lock left by a crash is ignored
     return False
 
+def lock_info():
+    try:
+        with open(INFO) as f: pid, started, cmd = f.read().split("\n", 2)
+        if image(int(pid)): return "pid %s since %s: %s" % (pid, started, cmd.strip()[:200])   # info of a holder that is gone is ignored
+    except (OSError, ValueError): pass
+    return "unknown holder"
+
+def take_turn(wait):
+    """Waits for the machine-wide lock; returns its handle (kept until this process ends) or None when --wait ran out. 0 = got it, 0x80 = got it from a crashed holder."""
+    m = K.CreateMutexW(None, False, MUTEX_NAME)
+    if not m: raise ctypes.WinError(ctypes.get_last_error())
+    t0 = time.time(); told = 0
+    while True:
+        r = K.WaitForSingleObject(m, 1000)
+        if r in (0, 0x80): return m
+        if time.time() - told > 60:
+            print("[helper_run] another helper run is going: waiting my turn (%s)" % lock_info(), file=sys.stderr, flush=True); told = time.time()
+        if time.time() - t0 > wait: return None
+
 def main():
     a = argparse.ArgumentParser(); a.add_argument("--build", action="store_true"); a.add_argument("--timeout", type=float, default=0)
     a.add_argument("--wait", type=float, default=4 * 3600); a.add_argument("cmd", nargs=argparse.REMAINDER); o = a.parse_args()
     cmd = o.cmd[1:] if o.cmd[:1] == ["--"] else o.cmd
     if not cmd: a.error("no command")
     t0 = time.time(); told = False
+    turn = take_turn(o.wait)
+    if turn is None: return 76
+    try:
+        with open(INFO, "w") as f: f.write("%d\n%s\n%s\n" % (os.getpid(), time.strftime("%H:%M:%S"), " ".join(cmd)))
+    except OSError: pass
     while owner_playing():
         if not told: print("[helper_run] the owner is playing: waiting", file=sys.stderr, flush=True); told = True
         if time.time() - t0 > o.wait: return 76

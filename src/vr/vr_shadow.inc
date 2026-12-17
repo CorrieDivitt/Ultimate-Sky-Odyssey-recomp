@@ -286,13 +286,14 @@ void create_shadow() {
         dep[0].srcAccessMask = 0, dep[0].dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
         dep[1].srcSubpass = 0, dep[1].dstSubpass = VK_SUBPASS_EXTERNAL, dep[1].srcStageMask = VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT, dep[1].dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
         dep[1].srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, dep[1].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        // B62: both passes get the SAME dependencies: the maps' framebuffers are made with sh_rp_ and begun with sh_rp_load_, and the validation layer rejects two passes whose dependencies differ as not compatible (20 messages at the first flight field); the extra source stage and access are harmless on a pass that starts UNDEFINED
+        dep[0].srcStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT, dep[0].srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        dep[0].dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
         VkRenderPassCreateInfo ri{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
         ri.attachmentCount = 1, ri.pAttachments = &d, ri.subpassCount = 1, ri.pSubpasses = &sub, ri.dependencyCount = 2, ri.pDependencies = dep;
         vk_check(vkCreateRenderPass(dev_, &ri, nullptr, &sh_rp_), "vkCreateRenderPass(shadow)");
         // B57: the continuation of a map drawn in slices: loads the depth (it is in the read-only layout between slices)
         d.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, d.initialLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
-        dep[0].srcStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT, dep[0].srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-        dep[0].dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
         vk_check(vkCreateRenderPass(dev_, &ri, nullptr, &sh_rp_load_), "vkCreateRenderPass(shadow load)");
     }
     for (int k = 0; k < 3; ++k) sh_make_depth_image(nn[k], sh_map_[k]);

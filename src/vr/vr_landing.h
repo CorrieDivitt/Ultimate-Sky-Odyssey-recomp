@@ -407,6 +407,52 @@ inline void tick(std::uint8_t *ram, std::uint64_t frame) {
 }
 }  // namespace openworld
 
+// ---- SKYO_FLIGHT_CEILING=<metres> (docs\ALTITUDE.md): the engine is faded out with height by one float, C = 3000.0 at 0x281E08 (read only at 0x1550C0, the flight model's room test 0x1550A8).
+// In Free Flight (game mode word 4) C is set to the value, in every other mode it is the game's own 3000.0 again. Called at every vblank (skyo_vr_vblank), so a mission never gets the raised value:
+// the mode changes away from 4 (menus, loading) many vblanks before a mission's first flight step, and the write is undone at the first vblank that sees another mode.
+// The minimap palette builder 0x1D4230 is made safe above 2750 m by the pnach tools\pnr_patches\minimap_cave plus the runtime patch skyo_minimap_clamp.patch (SKYO_MINIMAP_CLAMP=0 switches the clamp off).
+namespace ceiling {
+constexpr std::uint32_t kC = 0x281E08;
+inline float value() {
+    static const float v = [] {
+        const char *e = std::getenv("SKYO_FLIGHT_CEILING");
+        float r = 0.0f;
+        if (e && *e && std::strcmp(e, "0") && std::strcmp(e, "off")) { r = static_cast<float>(std::atof(e)); if (!(r > 3000.0f)) r = 0.0f; if (r > 60000.0f) r = 60000.0f; }
+        if (r > 0.0f) std::fprintf(stderr, "[skyo-ceiling] SKYO_FLIGHT_CEILING %.0f m: in Free Flight (game mode 4) the engine fade-out height 0x281E08 is %.0f instead of the game's 3000; every other mode keeps 3000\n", r, r);
+        else std::fprintf(stderr, "[skyo-ceiling] SKYO_FLIGHT_CEILING off (the game's own 3000 m)\n");
+        return r;
+    }();
+    return v;
+}
+inline float rdc(const std::uint8_t *ram) { float x; std::memcpy(&x, ram + kC, 4); return x; }
+inline void tick(std::uint8_t *ram, std::uint64_t frame) {
+    const float v = value();
+    if (v <= 0.0f) return;
+    static bool raised = false;
+    static std::uint32_t last_mode = 0xFFFFFFFFu, flips = 0;
+    const std::uint32_t gmode = ld32(ram, kGameMode);
+    if (gmode != last_mode) {
+        if (flips < 40) { ++flips; std::fprintf(stderr, "[skyo-ceiling] vblank %llu: game mode %u -> %u (0x281E08 now %.0f)\n", static_cast<unsigned long long>(frame), last_mode, gmode, rdc(ram)); }
+        last_mode = gmode;
+    }
+    const float cur = rdc(ram);
+    if (gmode == 4) {
+        if (cur != v) {
+            if (!raised) std::fprintf(stderr, "[skyo-ceiling] vblank %llu: Free Flight: 0x281E08 %.0f -> %.0f\n", static_cast<unsigned long long>(frame), cur, v);
+            std::memcpy(ram + kC, &v, 4);
+        }
+        raised = true;
+    } else {
+        if (cur != 3000.0f && (raised || cur == v)) {   // only what we raised is put back
+            const float own = 3000.0f;
+            std::memcpy(ram + kC, &own, 4);
+            std::fprintf(stderr, "[skyo-ceiling] vblank %llu: game mode %u: 0x281E08 %.0f -> 3000 (the game's own)\n", static_cast<unsigned long long>(frame), gmode, cur);
+        }
+        raised = false;
+    }
+}
+}  // namespace ceiling
+
 inline float ldf(const std::uint8_t *r, std::uint32_t a) { float v; std::memcpy(&v, r + a, 4); return v; }
 // ---- the data files and the path search live on ONE low-priority background thread (started with the program when the guide or its key is on):
 // it reads heightmap.bin (143 MB) and cavemap.bin, then waits for jobs (the path of a new guide, the cave test of a record). The game thread never waits for it and takes no lock:

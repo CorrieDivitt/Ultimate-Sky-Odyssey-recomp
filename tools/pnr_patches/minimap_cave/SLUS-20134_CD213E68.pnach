@@ -1,0 +1,10 @@
+gametitle=Sky Odyssey (USA) (SLUS-20134)
+
+// Sky Odyssey VR, minimap palette clamp (docs\ALTITUDE.md). The minimap palette builder 0x1D4230 (one caller: jal at 0x1D53D8) turns the aircraft height
+// into a word count n = trunc((height + 50) / 10.9375) and writes n words from scratch memory 0x70001800, which has room for 256 (reached at 2750 m).
+// The two nops at 0x1D424C / 0x1D4250 (straight line between `addiu v0,zero,1` and the `div.s`; no branch or jump goes to them; checked on the ELF) become
+//   addiu v1,zero,0xE2 ; syscall
+// The runtime (tools\pnr_patches\skyo_minimap_clamp.patch, kernel.cpp) answers 0xE2 by limiting f12 (= height + 50 here) to 2800.0, i.e. n to 256, and returns
+// (SKYO_MINIMAP_CLAMP=0 = does nothing). v1 is rewritten by the `mfc1 v1,f0` at 0x1D425C; nothing else is touched. Below 2750 m f12 is not changed: same result as the game.
+patch=1,EE,001D424C,word,240300E2
+patch=1,EE,001D4250,word,0000000C

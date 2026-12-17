@@ -78,11 +78,11 @@ inline void worker(std::string path) {
         std::string c;
         is >> c;
         std::fprintf(stderr, "[skyo-test] > %s (tick %llu, frame %llu)\n", line.c_str(), static_cast<unsigned long long>(C.ticks.load()), static_cast<unsigned long long>(C.frame.load()));
-        if (c == "ff") {
+        if (c == "ff" || c == "ffnow") {   // ffnow (B61): the same, without waiting for the recorded flight to be over (the flight is alive; used to choose another aircraft in the recorded Select Aircraft screen)
             std::uint64_t n = 8400;
             is >> n;
             while (C.frame.load() < n) sleep_ms(20);
-            while (!(r32(0x283fbc) & 0x04000000u)) sleep_ms(5);
+            if (c == "ff") while (!(r32(0x283fbc) & 0x04000000u)) sleep_ms(5);
             const std::int64_t q = r64(0x283fa0);
             const auto t0 = std::chrono::steady_clock::now();
             for (;;) {
