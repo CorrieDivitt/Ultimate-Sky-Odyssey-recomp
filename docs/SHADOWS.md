@@ -360,3 +360,32 @@ Design decision for the coordinator: (1) keep the rule (no sun shadow on the lan
 - The land is a separate list with its own tag; shadows must treat the game's land as the caster while an odd chunk is in the ring (68 chunks), our L0 otherwise.
 - Contact heights hold with lift 0 (plane shadow at 0.20 m stays on the land).
 - Flat-mode stats: `print_far_stats` now runs in the flat build (stderr) and the far-land timestamp pair of the unused second eye is written empty.
+
+
+## Gate A, second round: odd triangles stay the game's, production rule (B55, 2026-12-17)
+Follows I56 (docs\FAR_TEX.md, end): texture index >= 328 are not tagged land, the game draws them from its see-through list. O = observed, I = inferred.
+
+### What changed
+- Ring file: the 'odd' group of each chunk (texture index >= 328, with its skirts) carries a flag (4th tint byte = 1, version 3). `farland_ring.bin` rebuilt (669.1 MB, same 48,487 odd triangles, `farland.bin` untouched). The ring draws our L0 WITHOUT that group; the game's own prims for them stay in the world list (they are not land-tagged). Far chunks (not in the ring) still draw the group in the chunk's mean colour (item 2, real textures, is NOT done: see below).
+- The rule 'the ring keeps the game's land while an odd chunk is in it' is removed. Source reasons left: textures off / no far land / file not version 3 / SRC=game / no flight field / textures not resident / light words zero.
+- `tools\build_skyo_vr.sh`: `skyo_vshadow` joins the `skyo_vland` conditions; new `SKYO_VR_PNR_DIR=<clone>` builds in a given runtime clone (the main clone has no land tag patch).
+
+### Depth limit 0x2834A0 (O, the line `[skyo-far] field N: 0x2834A0 = ...` every 600 fields, all runs)
+In flight it is 11,200 to 12,000 m (run51 11,600 to 12,000; dusk 11,600; rain 11,200); 2,000.00 m only in menus / loading (the ELF value). Not the 11,762 of the RAM dump exactly, but the same order. The ring's 9 chunks reach up to about 17 km from the aircraft (corner of the far chunk), so sheets in the far corner of a ring chunk can lie beyond the limit.
+Consequence (I, by construction): in the ring we draw nothing for odd groups and the game draws what it queues, so nothing is drawn twice, and what the game drops beyond the limit is also not drawn by us (same as the game's own picture). It is NOT shown by a picture at the limit: no recorded flight has a river or sheet there. Far chunks outside the ring draw the mean-colour group, so a sheet can change from the game's textured one (ring) to a mean-colour one (far) at the ring's edge (as before this change). Item 2 would fix that.
+
+### Numbers, production rule (no forced source), flat build, run51 + dusk + rain + scripted flight
+- Source: `land source (start) -> OURS: far textures resident` at field 3495 (run51), 3964 (dusk), 2955 (rain, flight); 0 changes after that. VR smoke: menu (GAME'S) to OURS at field 3490, 1 change, none after.
+- Tag against raw address: 0 mismatches (19.77 M DMAs). Fields with 0 tagged land while ring chunks are resident: 0 in run51, dusk, rain. In the scripted flight 436 fields (10375 to 10810): the 'Game Over' screen, black in both runs; the ring words stay stale there. The pictures are identical to the switch-off run.
+- Switch off against parent (smooth motion off, sea time fixed with SKYO_VR_SEA_SUBFIELD=0), run51, 16 of 16 fields: outside the sea (blue pixels dilated by 2, below the horizon) 12 fields have 0 differing pixels, 3 have 1 to 19 pixels at 1 level, and field 7000 (51 % sea at a grazing angle) has 1141 pixels, worst 18. Inside the sea mean 0.00 to 0.43, worst 21 (glitter; 5 of 16 fields were shown at a different present of the same field, t differs by 1). I: the rest is the sea animation (glitter), which is not exactly repeatable run to run; land and objects are byte-identical.
+- Production against switch off, run51, 16 fields (smooth off): mean 0.36 to 2.16, p99 3 to 15, worst 86. Field 13430 (worst 171 with the forced rule: the wall) is now mean 1.5, worst 72; the fence and the building are the game's and look the same (viewed). Border sequence 6691..6711: mean 0.17 to 0.22, no hole or double land (forced-rule run; the production rule differs only in the odd group). Parked aircraft 4400 / 4800: mean 0.52, worst 62, shadow and wheels as before (viewed).
+- Dusk 5 fields mean 0.02 to 0.49, worst 67; rain 5 fields 0.40 to 0.65, worst 42 (same as forced). The scripted flight (night, rain, coast and rock; free flight with the aircraft held in place): 17 fields mean 0.00 to 0.63, worst 33; its places (22,12), (21,13) hold 671 / 1264 odd triangles (rivers), at night, no difference larger than 33.
+- Smooth motion ON, run51, 16 fields: mean 0.5 to 7.3, worst 184. This is the noise floor of that setting (two runs of the same build differ by 0.8 to 6.5 mean at the same fields: B55 first round, par1 against par2), so it cannot judge the land. 4400 / 4800 (parked, nothing moves) are 0.52 as with smooth off.
+- Cost, far land GPU mean / whole eye pass (flat, one eye): run51 0.194 -> 0.314 / 0.554 -> 0.434 ms; dusk 0.225 -> 0.270 / 0.403 -> 0.409; rain 0.115 -> 0.210 / 0.375 -> 0.365. CPU record +0.014, +0.005, +0.011 ms. VR (offscreen, both eyes, run51 to field 7200): far land 0.498 -> 0.474, whole eye pass 1.106 -> 0.906 ms, CPU record 0.064 -> 0.077 ms. All under 0.3 ms / 0.2 ms.
+- VR smoke (`skyo_vshadow`, SKYO_VR=1 offscreen): both eyes dumped at fields 4400, 6300, 7000, mean difference to the switch-off run 0.36 / 0.37 / 0.59 (worst 149 on sea glitter), viewed at 7000 (both eyes, sea, cockpit, coast): the same. 0 validation messages.
+
+### Not done / not tested
+- Item 2 (far sheets with real textures, SKYO_VR_FAR_SHEETS): NOT started. It needs a new builder pass (chunk vertex alpha, the three light types 0x4x / 0x6x / 0x8x), the 17 textures from EFCIMAGE.CXG in the far texture set, the live UV scroll words (0x283FA0, 0x3671A0 + 16 k, 0x2836B8) carried to the renderer, a blended two-sided back-to-front pass after the opaque land. I judged it larger than two attempts of this task; it does not hold up the rest.
+- No daytime river, road or tunnel recording; the one flight with rivers in the ring is at night. A picture AT the depth limit: none.
+- Night / dusk with zero light words (`far_write_lights` fallback): not forced.
+- skyo_vshadow only offscreen, no headset; it was built in `build\wt_shadow_pnr` (flat patches present in that runtime, dormant without SKYO_FLAT), not in the main clone.
