@@ -765,6 +765,7 @@
                 if (fset_.dump_dir && mesh_ && ours) {
                     while (flat_next_dump_field_ < flat_dump_fields_.size() && mesh_->field >= flat_dump_fields_[flat_next_dump_field_]) ++flat_next_dump_field_, flat_want_full_ = true;
                 }
+                if (fset_.dump_dir && land_border_left_ > 0 && mesh_ && ours) --land_border_left_, flat_want_full_ = true;   // SKYO_VR_LAND_BORDER_DUMP
                 if (fset_.dump_dir && fset_.dump_every > 0 && present_no % static_cast<std::uint64_t>(fset_.dump_every) == 0) flat_want_full_ = true;
                 {   // SKYO_FLAT_DUMP_GS=a-b (test only): a full picture of EVERY present while the GS field is in a..b (the consecutive pictures around a hand-over); repeatable: a-b,c-d
                     static std::vector<std::pair<std::uint64_t, std::uint64_t>> rg2;
@@ -836,6 +837,7 @@
                      static_cast<double>(flat_new_mesh_) / s, static_cast<double>(flat_new_pnr_) / s, static_cast<unsigned long long>(g_flat.skip_fields.load()), static_cast<unsigned long long>(g_flat.draw_fields.load()), sc_ext_.width, sc_ext_.height,
                      eyes_[0].w, eyes_[0].h, fset_.validate ? (flat_dbg_errors_ ? " | VALIDATION MESSAGES SEEN" : " | validation clean") : "");
         print_smooth_stats();   // SKYO_VR_SMOOTH: per-interval line (frames, corrected, snaps and why)
+        print_far_stats();      // far land / far objects / SKYO_VR_LAND_OWN: counts, GPU timestamps (far land, whole eye pass), CPU record ms (stderr only)
         flat_dt_.clear(), flat_cpu_ms_.clear(), flat_fence_ms_.clear(), flat_acq_ms_.clear(), flat_pres_ms_.clear(), flat_feed_ms_.clear(), flat_rec_ms_.clear(), flat_sub_ms_.clear(), flat_coll_ms_.clear();
         flat_ours_ = flat_pnr_ = flat_new_mesh_ = flat_new_pnr_ = 0;
     }

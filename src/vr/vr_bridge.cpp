@@ -9,6 +9,7 @@
 #include "vr_smooth.h"
 #include "vr_next.h"
 #include "vr_mesh.h"
+#include "vr_landing.h"   // SKYO_LANDING_GUIDE (docs\LANDING_GUIDE.md)
 
 #include <algorithm>
 #include <cmath>
@@ -1645,6 +1646,7 @@ extern "C" int64_t skyo_vr_eye_hook(int phase, uint8_t *ram, uint32_t record, Sk
     if (!skyo_vr_enabled() || !ram) return 0;
     const bool hand = allmodes() && steer_enabled();   // all-views steering: the cave words stay 0 (the game's LookAt makes the exact unsteered matrices), the head angles are applied here after the build
     if (phase == 0) {
+        skyo::landing::tick(ram, g_frame);   // SKYO_LANDING_GUIDE: the guide's rules, once per game frame (nothing unless the switch is on)
         g_used_a = hand ? g_req_a : 0.0f, g_used_b = hand ? g_req_b : 0.0f;
         g_used_fwd = 0.0f, g_used_seatfwd = 0.0f, g_used_up = 0.0f, g_used_seatup = 0.0f;
         rig_offset_eye(ram, record, terrain, ctx);
@@ -2336,14 +2338,111 @@ void far_anim_vblank(std::uint64_t frame, std::uint8_t *ram, const std::int32_t 
     ps2::blk::Lock<std::mutex> l(g_anim_m, "g_anim_m");
     g_live.swap(live), g_live_frame = frame;
 }
-struct FarRec { std::uint64_t frame = ~0ull; double eye[3] = {}; bool own_ok = false; double apos[3] = {}; float att[9] = {}; std::int32_t wanted[9] = {}, resident[9] = {}; float light[28] = {}; std::uint8_t obj[9 * 0x400] = {}; };
+// ------------------------------------------------------------------------------------------------ lightning (docs\LIGHTNING.md, B58)
+// SKYO_LIGHTNING = 0 (default) | reduced | full (1 = full), SKYO_LIGHTNING_STRENGTH 0..1 (default 0.35 reduced, 1.0 full), SKYO_LIGHTNING_LOG=1 (the strike log alone, read only), SKYO_LIGHTNING_KEY (virtual-key code, default 0x77 = F8, with Shift; 0 = none).
+// Read only: each vblank the 512 slots of the effect pool 0x3C7440 (0x440 bytes each) are scanned for class 0x1D with bit 31 of the flags; a new slot, or a smaller age than last time, is a new strike.
+// The renderer gets one extra light (FarRec::lt, Mesh::far_lt): intensity 0..1 (envelope and strength applied here), the strike's x, z, the bolt's top y (-800) and bottom y (game y, down positive: the sea 0 or the land under it), vertical flag, age in fields.
+// Never more than one of our flashes per second, whatever the mode. Nothing is written to the game.
+struct LtState {
+    bool init = false;
+    int mode = 0, cfg_mode = 0;       // 0 off, 1 reduced, 2 full
+    float strength = 0.35f;
+    bool log = false;
+    int key = 0x77;
+    std::uint64_t delay = 1;   // SKYO_LIGHTNING_DELAY: fields from the pool scan to the first lit picture (the picture of a field shows what the pool had one field earlier: 1 puts the light with the bolt)
+    bool was[512] = {};
+    std::uint32_t last_age[512] = {};
+    bool cur_valid = false;
+    std::uint64_t start = 0, last_accept = 0;
+    bool have_accept = false;
+    double x = 0, z = 0, ytop = -800.0, ybot = 0.0;
+    bool vertical = true;
+    std::uint32_t strikes = 0, accepted = 0, limited = 0;
+    bool key_last = false;
+    float out[12] = {};
+    bool cut_valid = false;   // B59: a vertical bolt of the game is alive over land: the picture cuts it at the ground
+    std::uint64_t cut_until = 0;
+    double cut_y = 0.0;
+};
+LtState g_lt;
+void lt_init() {
+    g_lt.init = true;
+    const char *m = std::getenv("SKYO_LIGHTNING");
+    int mode = 0;
+    if (m && *m) { if (!std::strcmp(m, "reduced")) mode = 1; else if (!std::strcmp(m, "full") || !std::strcmp(m, "1")) mode = 2; }
+    g_lt.cfg_mode = g_lt.mode = mode;
+    const char *s = std::getenv("SKYO_LIGHTNING_STRENGTH");
+    g_lt.strength = s && *s ? std::min(1.0f, std::max(0.0f, static_cast<float>(std::atof(s)))) : (mode == 2 ? 1.0f : 0.35f);
+    const char *l = std::getenv("SKYO_LIGHTNING_LOG");
+    g_lt.log = (l && l[0] == '1') || mode != 0;
+    if (const char *k = std::getenv("SKYO_LIGHTNING_KEY")) g_lt.key = std::atoi(k);
+    if (const char *k = std::getenv("SKYO_LIGHTNING_DELAY")) g_lt.delay = static_cast<std::uint64_t>(std::max(0, std::atoi(k)));
+    std::fprintf(stderr, "[skyo-lightning] SKYO_LIGHTNING %s (0 | reduced | full; default 0), strength %.2f (SKYO_LIGHTNING_STRENGTH), strike log %s (SKYO_LIGHTNING_LOG), key Shift+%s (SKYO_LIGHTNING_KEY): lightning light on / off\n", mode == 0 ? "0 (off)" : mode == 1 ? "reduced" : "full", static_cast<double>(g_lt.strength), g_lt.log ? "ON" : "off", g_lt.key ? "key code set" : "none");
+}
+void lightning_vblank(std::uint64_t frame, std::uint8_t *ram) {
+    if (!g_lt.init) lt_init();
+    LtState &L = g_lt;
+    std::memset(L.out, 0, sizeof L.out);
+    if (!L.log && L.cfg_mode == 0) return;
+#if defined(_WIN32)
+    if (L.key && L.cfg_mode != 0) {
+        const bool d = (GetAsyncKeyState(0x10) & 0x8000) && (GetAsyncKeyState(L.key) & 0x8000);
+        if (d && !L.key_last) { L.mode = L.mode ? 0 : L.cfg_mode; L.cur_valid = false; std::fprintf(stderr, "[skyo-lightning] key Shift+F8: lightning light %s at vblank %llu\n", L.mode ? "ON" : "OFF", static_cast<unsigned long long>(frame)); }
+        L.key_last = d;
+    }
+#endif
+    if (L.mode == 1 && rd<std::uint32_t>(ram, 0x28432Cu) != 0u) L.out[7] = std::max(0.05f, L.strength);   // reduced: the game's own full-screen flash (0x28432C, sources C and D) is scaled by the strength (vr_mesh.cpp add_fade_draws); full / off leave it as it is
+    const std::uint32_t kPool = 0x3C7440u, kSlot = 0x440u;
+    double eye[3];
+    for (int i = 0; i < 3; ++i) eye[i] = static_cast<double>(rd<std::int64_t>(ram, 0x57A830u + 8u * i)) / 32768.0;
+    for (std::uint32_t i = 0; i < 512; ++i) {
+        const std::uint32_t b = kPool + i * kSlot;
+        const std::uint32_t fl = rd<std::uint32_t>(ram, b), cls = rd<std::uint32_t>(ram, b + 8);
+        if (!(fl & 0x80000000u) || cls != 0x1Du) { L.was[i] = false; continue; }
+        const std::uint32_t age = rd<std::uint32_t>(ram, b + 0x24);
+        const bool fresh = !L.was[i] || age < L.last_age[i];
+        L.was[i] = true, L.last_age[i] = age;
+        if (!fresh) continue;
+        const int var = rd<std::uint8_t>(ram, b + 0x2C), lng = rd<std::uint8_t>(ram, b + 0x2D);
+        const double x = static_cast<double>(rd<std::int64_t>(ram, b + 0x100)) / 32768.0, y = static_cast<double>(rd<std::int64_t>(ram, b + 0x108)) / 32768.0, z = static_cast<double>(rd<std::int64_t>(ram, b + 0x110)) / 32768.0;
+        const bool vert = var == 1 || var == 2;
+        double up = 0.0; bool tok = false;
+        if (vert && skyo::landing::detail::loader::ready()) { up = skyo::landing::detail::terrain().up_wide(x, z, 25.0), tok = true; }
+        ++L.strikes;
+        if (L.mode != 0 && vert) { L.cut_valid = tok && up > 2.0; L.cut_y = -up; L.cut_until = frame + (lng ? 68u : 12u); }   // B59: SKYO_LIGHTNING_CUT (vr_mesh.cpp) cuts the game's vertical bolt at the ground under it (only over land: more than 2 m above the sea)
+        const bool ok = L.mode != 0 && (!L.have_accept || frame - L.last_accept >= 60);
+        if (L.mode != 0 && !ok) ++L.limited;
+        if (L.log)
+            std::fprintf(stderr, "[skyo-lightning] vblank %llu: new bolt slot %u variant %d long %d (%s) at (%.0f, %.0f, %.0f) m age %u, %.0f m from the eye (dx %.0f dz %.0f), ground under it %.0f m (%s), game flash word 0x28432C %u n 0x283DB0 %u, storm setting 0x28434C %.1f -> %s\n",
+                         static_cast<unsigned long long>(frame), i, var, lng, vert ? "vertical" : "horizontal", x, y, z, age, std::sqrt((x - eye[0]) * (x - eye[0]) + (z - eye[2]) * (z - eye[2])), x - eye[0], z - eye[2], up, tok ? "heightmap" : "sea / no heightmap yet",
+                         rd<std::uint32_t>(ram, 0x28432Cu), rd<std::uint32_t>(ram, 0x283DB0u), static_cast<double>(rd<float>(ram, 0x28434Cu)), L.mode == 0 ? "light off" : ok ? "LIGHT STARTS" : "light skipped (less than 1 s after our last flash)");
+        if (ok) {
+            L.cur_valid = true, L.start = frame + L.delay, L.last_accept = frame, L.have_accept = true, ++L.accepted;
+            L.x = x, L.z = z, L.ytop = -800.0, L.ybot = -up, L.vertical = vert;
+        }
+    }
+    if (L.mode != 0 && L.cut_valid && frame < L.cut_until) L.out[8] = 1.0f, L.out[9] = static_cast<float>(L.cut_y);
+    if (L.mode == 0 || !L.cur_valid) return;
+    if (frame < L.start) return;
+    const double a = static_cast<double>(frame - L.start);
+    const double R = L.mode == 1 ? 3.0 : 1.0, F = 9.0;   // rise (fields; slower in reduced) and the fall: about 0.15 s
+    double env = std::min(1.0, (a + 1.0) / R);
+    if (a > R) env *= (1.0 - (a - R) / F) * (1.0 - (a - R) / F);
+    if (a >= R + F) env = 0.0;
+    if (L.mode == 2) env += 0.45 * std::max(0.0, 1.0 - std::fabs(a - (R + 5.0)) / 3.0);   // one weaker second pulse (full only)
+    if (a >= R + F + 4.0) { L.cur_valid = false; return; }
+    L.out[0] = static_cast<float>(std::min(1.0, env) * L.strength), L.out[1] = static_cast<float>(L.x), L.out[2] = static_cast<float>(L.z), L.out[3] = static_cast<float>(L.ytop), L.out[4] = static_cast<float>(L.ybot), L.out[5] = L.vertical ? 1.0f : 2.0f, L.out[6] = static_cast<float>(a);
+}
+struct FarRec { std::uint64_t frame = ~0ull; double eye[3] = {}; bool own_ok = false; double apos[3] = {}; float att[9] = {}; std::int32_t wanted[9] = {}, resident[9] = {}; float light[28] = {}; float lt[12] = {}; std::uint8_t obj[9 * 0x400] = {}; };
 std::mutex g_far_m;
 FarRec g_far_ring[8];
 std::uint64_t g_far_reuse = 0;
 void far_land_vblank(std::uint64_t frame, std::uint8_t *ram) {
+    lightning_vblank(frame, ram);
     if (!farland_requested()) return;
     FarRec r;
     r.frame = frame;
+    std::memcpy(r.lt, g_lt.out, sizeof r.lt);
     for (int i = 0; i < 3; ++i) r.eye[i] = static_cast<double>(rd<std::int64_t>(ram, 0x57A830u + 8u * i)) / 32768.0;
     if (smooth::available()) {   // SKYO_VR_SMOOTH_OUTSIDE: the own aircraft's pose, read at this vblank like the eye (docs\SMOOTH_OUTSIDE.md)
         bool ok = true;
@@ -2482,6 +2581,7 @@ extern "C" void skyo_vr_vblank(uint64_t frame, uint8_t *ram) {
     if (ram) unlock_planes_vblank(frame, ram);   // SKYO_UNLOCK_PLANES: independent of SKYO_VR
     if (!skyo_vr_enabled() || !ram) return;
     g_frame = frame;
+    { static const bool lg = (skyo::landing::mode(), true); (void)lg; }   // SKYO_LANDING_GUIDE: the switch state in the log at start
     if (skyovr::dash_enabled() || skyovr::vstick_enabled()) dash_vblank(frame, ram);
     {   // SKYO_VR_GAME_NEAR=<game m> (test, default unset = the game's 1.0; docs\SHOW_PLANE.md): the game's near-plane float 0x28349C (read by its projection setup
         // 0x1B5BCC / 0x1B5C64; the renderer takes A / B of the game's projection matrix, so the depth mapping follows)
@@ -2669,7 +2769,7 @@ extern "C" void skyo_vr_fill_steer(SkyoVrCamera *cam) {
         if (f.frame != ~0ull && (f.frame == cf || fp != &g_far_ring[cf & 7u])) {
             cam->far_valid = 1;
             if (f.own_ok && !cam->far_reused) cam->own_valid = 1, std::memcpy(cam->own_pos, f.apos, sizeof f.apos), std::memcpy(cam->own_att, f.att, sizeof f.att);
-            std::memcpy(cam->far_eye, f.eye, sizeof f.eye), std::memcpy(cam->far_wanted, f.wanted, sizeof f.wanted), std::memcpy(cam->far_resident, f.resident, sizeof f.resident), std::memcpy(cam->far_light, f.light, sizeof f.light), std::memcpy(cam->far_obj, f.obj, sizeof f.obj);
+            std::memcpy(cam->far_eye, f.eye, sizeof f.eye), std::memcpy(cam->far_wanted, f.wanted, sizeof f.wanted), std::memcpy(cam->far_resident, f.resident, sizeof f.resident), std::memcpy(cam->far_light, f.light, sizeof f.light), std::memcpy(cam->far_lt, f.lt, sizeof f.lt), std::memcpy(cam->far_obj, f.obj, sizeof f.obj);
         }
     }
     SteerRec r;
@@ -2712,6 +2812,8 @@ extern "C" void skyo_vr_fill_steer(SkyoVrCamera *cam) {
 extern "C" {
 
 int skyo_vr_smooth_available(void) { return skyovr::smooth::available() ? 1 : 0; }
+
+int skyo_vr_land_available(void) { const char *v = std::getenv("SKYO_VR_LAND_OWN"); return (v && v[0] == '1' && !v[1]) ? 1 : 0; }
 
 int skyo_vr_enabled(void) {
     static const int on = [] {

@@ -459,9 +459,11 @@
         u[80] = static_cast<float>(tsec), u[81] = 1.0f / 1100.0f, u[82] = 0.0016f, u[83] = (sea2_quality_ && sea2_bed_ok_ && sea2_foam_style_) ? 1.0f : 0.0f;   // misc.w: foam style 1
         std::memcpy(sea2_ubo_ptr_ + static_cast<std::size_t>(e) * kSea2Stride, u, sizeof u);
         if (sea2_qp_) vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, sea2_qp_, 2 * e);
-        vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, sea2_pipe_);
+        const bool sea_shd = sh_use_ && sh_sea_on_ && sea_sh_pipe_ != VK_NULL_HANDLE;   // SKYO_VR_SUN_SHADOWS: the water receives the land's shadows
+        vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, sea_shd ? sea_sh_pipe_ : sea2_pipe_);
         const std::uint32_t dyn_off = static_cast<std::uint32_t>(e * kSea2Stride);
-        vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, sea2_pl_, 0, 1, &sea2_set_, 1, &dyn_off);
+        vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, sea_shd ? sea_sh_pl_ : sea2_pl_, 0, 1, &sea2_set_, 1, &dyn_off);
+        if (sea_shd) vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, sea_sh_pl_, 1, 1, &sh_set_, 0, nullptr);
         vkCmdDraw(cmd_, 46 * 96 * 6, 1, 0, 0);
         if (sea2_qp_) vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, sea2_qp_, 2 * e + 1);
         // the state record_farland expects (what record_sea leaves behind)

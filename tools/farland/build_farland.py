@@ -22,7 +22,7 @@ File (little endian):
       3 x { u32 nverts, u32 nidx, u64 voff, u64 ioff }, u32 ngroups, u64 group offset
   vertex (28 B): f32 x, y, z (chunk local metres, y negative = up), f32 u, v, u8 r, g, b, a (B colour 0..255, 128 = 1.0; a = 128), s8 nx, ny, nz, 0 (/127)
   index: u32 (triangle list, per LOD, relative to the LOD's first vertex)
-  group (20 B, L0 only, in index order): u32 texture (0xFFFFFFFF = none), u32 wrap (bit0 clamp u, bit1 clamp v), u32 first index, u32 index count, u8 tint r, g, b, 0 (mean texture colour)
+  group (20 B, L0 only, in index order): u32 texture (0xFFFFFFFF = none), u32 wrap (bit0 clamp u, bit1 clamp v), u32 first index, u32 index count, u8 tint r, g, b, 0 (mean texture colour; version 3 file: the 4th byte is 1 on the group of the 'odd' triangles = texture index >= 328, I56)
 """
 import argparse, os, struct, sys, time
 import numpy as np
@@ -240,10 +240,11 @@ def cluster(vpos, vattr, tris, grid, ybias):
     t = t[np.sort(first)]
     return pos.astype(np.float32), att, t
 
-def add_skirts(vpos, tris, depth):
-    """downward flaps on edges used by one triangle whose both ends lie on the same chunk border. -> (vertex source index per new vertex, new triangles, owner triangle of each)"""
+def add_skirts(vpos, tris, depth, want_side=False):
+    """downward flaps on edges used by one triangle whose both ends lie on the same chunk border. -> (vertex source index per new vertex, new triangles, owner triangle of each)
+    want_side (the ring file, B55): also the chunk side of every new triangle, 0 x==0, 1 x==4000, 2 z==0, 3 z==4000 (the lowest border bit both ends share)"""
     z3 = np.zeros((0, 3), np.int64)
-    if len(tris) == 0: return np.zeros(0, np.int64), z3, np.zeros(0, np.int64)
+    if len(tris) == 0: return (np.zeros(0, np.int64), z3, np.zeros(0, np.int64)) + ((np.zeros(0, np.int64),) if want_side else ())
     e = np.concatenate([tris[:, [0, 1]], tris[:, [1, 2]], tris[:, [2, 0]]])
     own = np.concatenate([np.arange(len(tris))] * 3)
     es = np.sort(e, axis=1)
@@ -252,16 +253,19 @@ def add_skirts(vpos, tris, depth):
     u, inv, cnt = np.unique(k, return_inverse=True, return_counts=True)
     single = cnt[inv] == 1
     e = e[single]; own = own[single]
-    if len(e) == 0: return np.zeros(0, np.int64), z3, np.zeros(0, np.int64)
+    if len(e) == 0: return (np.zeros(0, np.int64), z3, np.zeros(0, np.int64)) + ((np.zeros(0, np.int64),) if want_side else ())
     bc = border_code(vpos)
     ok = (bc[e[:, 0]] & bc[e[:, 1]]) != 0
     e = e[ok]; own = own[ok]
-    if len(e) == 0: return np.zeros(0, np.int64), z3, np.zeros(0, np.int64)
+    if len(e) == 0: return (np.zeros(0, np.int64), z3, np.zeros(0, np.int64)) + ((np.zeros(0, np.int64),) if want_side else ())
+    common = bc[e[:, 0]] & bc[e[:, 1]]
+    side = np.where(common & 1, 0, np.where(common & 2, 1, np.where(common & 4, 2, 3)))
     used = np.unique(e)
     remap = np.full(nv, -1, np.int64); remap[used] = nv + np.arange(len(used))
     a, b = e[:, 0], e[:, 1]
     a2, b2 = remap[a], remap[b]
     sk = np.concatenate([np.stack([a, b, b2], 1), np.stack([a, b2, a2], 1)])
+    if want_side: return used, sk, np.concatenate([own, own]), np.concatenate([side, side])
     return used, sk, np.concatenate([own, own])
 
 # ---------------------------------------------------------------------------------------------- albedo map (top-down render of the textured L0 mesh)
@@ -354,9 +358,9 @@ def bake_albedo(pos, uvc, bcol, tex_id, wrapc, tint, texmem, texoff, texw, texh)
 
 # ---------------------------------------------------------------------------------------------- pass 2: one chunk
 G = {}
-def init_worker(flat_path, offs, ws, hs, means):
+def init_worker(flat_path, offs, ws, hs, means, split=False):
     G['mem'] = np.memmap(flat_path, dtype='<u4', mode='r')
-    G['off'] = offs; G['w'] = ws; G['h'] = hs; G['mean'] = means
+    G['off'] = offs; G['w'] = ws; G['h'] = hs; G['mean'] = means; G['split'] = split
 
 VDT = np.dtype([('p', '<f4', 3), ('uv', '<f4', 2), ('c', 'u1', 4), ('n', 'i1', 4)])
 assert VDT.itemsize == 28
@@ -403,7 +407,9 @@ def build_chunk(a):
     vuv = np.where(f_tx[:, None], Uv[f_ui], 0.0).astype(np.float32)
     tris = inv.reshape(-1, 3).astype(np.int64)
     # ---- L0 skirts + group order
-    used, sk, own = add_skirts(vpos, tris, SKIRT[0])
+    split = G.get('split', False)   # the ring file (version 3): in every group the real triangles first, then the skirt triangles by chunk side
+    if split: used, sk, own, sk_side = add_skirts(vpos, tris, SKIRT[0], True)
+    else: used, sk, own = add_skirts(vpos, tris, SKIRT[0])
     nv0 = len(vpos)
     if len(used):
         vpos0 = np.concatenate([vpos, vpos[used] + np.array([0, SKIRT[0], 0], np.float32)])
@@ -412,8 +418,10 @@ def build_chunk(a):
         vpos0, vnrm0, vcol0, vuv0 = vpos, vnrm, vcol, vuv
     alltris = np.concatenate([tris, sk]) if len(sk) else tris
     owner = np.concatenate([np.arange(T), own]) if len(sk) else np.arange(T)
-    order = np.argsort(gkey[owner], kind='stable')
-    alltris = alltris[order]; owner = owner[order]
+    kind = np.concatenate([np.zeros(T, np.int64), 1 + sk_side]) if (split and len(sk)) else np.zeros(len(owner), np.int64)   # 0 = a decoded triangle, 1..4 = a skirt on side 0..3
+    if split: order = np.lexsort((kind, gkey[owner]))
+    else: order = np.argsort(gkey[owner], kind='stable')
+    alltris = alltris[order]; owner = owner[order]; kind = kind[order]
     gk_sorted = gkey[owner]
     bounds = np.nonzero(np.concatenate([[True], gk_sorted[1:] != gk_sorted[:-1]]))[0]
     ends = np.concatenate([bounds[1:], [len(gk_sorted)]])
@@ -422,7 +430,11 @@ def build_chunk(a):
         o = owner[b0]
         tr = int(tid[o]) if textured[o] else NO_TEX
         tn = np.clip(np.floor(tint[o] + 0.5), 0, 255).astype(np.uint8)
-        groups.append(struct.pack('<IIII4B', tr, int(wrap[o, 0] | (wrap[o, 1] << 1)), int(b0) * 3, int(b1 - b0) * 3, int(tn[0]), int(tn[1]), int(tn[2]), 0))
+        if split:
+            kc = np.bincount(kind[b0:b1], minlength=5)
+            groups.append(struct.pack('<IIII4B5I', tr, int(wrap[o, 0] | (wrap[o, 1] << 1)), int(b0) * 3, int(b1 - b0) * 3, int(tn[0]), int(tn[1]), int(tn[2]), 1 if (not textured[o] and odd[o]) else 0, int(kc[0]) * 3, int(kc[1]) * 3, int(kc[2]) * 3, int(kc[3]) * 3, int(kc[4]) * 3))
+        else:
+            groups.append(struct.pack('<IIII4B', tr, int(wrap[o, 0] | (wrap[o, 1] << 1)), int(b0) * 3, int(b1 - b0) * 3, int(tn[0]), int(tn[1]), int(tn[2]), 0))
     levels = [(pack_vertices(vpos0, vuv0, vcol0, vnrm0), alltris.astype('<u4'))]
     # ---- L1 / L2: corner-level clustering (mean albedo = B x mean texture / 128, averaged normals), uv = chunk xz
     cpos = vpos[tris.reshape(-1)]; cn = vnrm[tris.reshape(-1)]
@@ -451,6 +463,8 @@ def main():
     ap.add_argument('--only', nargs='*')
     ap.add_argument('--jobs', type=int, default=12)
     ap.add_argument('--dump-albedo', default='')
+    ap.add_argument('--split-skirts', action='store_true', help='version 3 file (the ring file of docs/SHADOWS.md Gate A): L0 groups hold the decoded triangles first, then the skirts by chunk side; plus a table of the untextured / undecodable triangles per chunk')
+    ap.add_argument('--odd-tsv', default='', help='write x, z, triangles, odd triangles per chunk')
     a = ap.parse_args()
     f = open(a.mpd, 'rb'); tab = struct.unpack('<%dI' % (0x5800 // 4), f.read(0x5800))
     todo = []
@@ -495,18 +509,19 @@ def main():
             o.write(b); cur += w * h
     # ---- pass 2
     HDR = 32; TT = 16; DIR = 104
-    data_start = HDR + TT * ntex + DIR * n
+    ODDT = 4 * n if a.split_skirts else 0   # version 3: u32 odd-triangle count per chunk after the directory
+    data_start = HDR + TT * ntex + DIR * n + ODDT
     outf = open(a.out, 'wb')
     outf.write(b'\0' * data_start)
     tex_file_off = []
     for (w, h, b) in tex_list:
         tex_file_off.append(outf.tell()); outf.write(b)
-    ents = []
+    ents = []; odds = []
     tri_tot = [0, 0, 0]; vert_tot = [0, 0, 0]; odd_tot = 0; ntri_all = 0; ng_tot = 0
     def gen2():
         for k, (x, z, d) in enumerate(gen()):
             yield (x, z, d, per_chunk_ids[k])
-    with Pool(a.jobs, initializer=init_worker, initargs=(flat_path, offs, ws, hs, means)) as pool:
+    with Pool(a.jobs, initializer=init_worker, initargs=(flat_path, offs, ws, hs, means, a.split_skirts)) as pool:
         for k, r in enumerate(pool.imap(build_chunk, gen2(), chunksize=1)):
             x, z, ymin, ymax, levels, groups, alb, T, nodd, dt = r
             alb_off = outf.tell(); outf.write(alb.tobytes())
@@ -517,7 +532,7 @@ def main():
                 e.append((len(vb), ib.size, voff, ioff))
                 tri_tot[lv] += ib.size // 3; vert_tot[lv] += len(vb)
             goff = outf.tell(); outf.write(b''.join(groups))
-            ents.append((x, z, ymin, ymax, alb_off, e, len(groups), goff))
+            ents.append((x, z, ymin, ymax, alb_off, e, len(groups), goff)); odds.append((x, z, T, nodd))
             odd_tot += nodd; ntri_all += T; ng_tot += len(groups)
             if a.dump_albedo:
                 try:
@@ -526,12 +541,18 @@ def main():
                 except Exception as ex: print('dump failed', ex)
             if k % 50 == 0: print('%d/%d  %.0fs  last chunk (%d,%d) %d tris %.1fs' % (k, n, time.time() - t0, x, z, T, dt), flush=True)
     outf.seek(0)
-    outf.write(b'SKFL' + struct.pack('<IIIIIII', 2, n, ntex, ALB, 0, 0, 0))
+    outf.write(b'SKFL' + struct.pack('<IIIIIII', 3 if a.split_skirts else 2, n, ntex, ALB, 0, 0, 0))
     for i, (w, h, b) in enumerate(tex_list): outf.write(struct.pack('<HHIQ', w, h, 0, tex_file_off[i]))
     for x, z, ymin, ymax, alb_off, e, ng, goff in ents:
         outf.write(struct.pack('<HHffQ', x, z, ymin, ymax, alb_off))
         for nv, ni_, vo, io in e: outf.write(struct.pack('<IIQQ', nv, ni_, vo, io))
         outf.write(struct.pack('<IQ', ng, goff))
+    if a.split_skirts:
+        for x, z, T, nodd in odds: outf.write(struct.pack('<I', nodd))
+    if a.odd_tsv:
+        with open(a.odd_tsv, 'w') as ot:
+            ot.write('x\tz\ttriangles\todd\n')
+            for x, z, T, nodd in odds: ot.write('%d\t%d\t%d\t%d\n' % (x, z, T, nodd))
     outf.close()
     os.remove(flat_path)
     print('wrote %s: %d chunks, %d textures, %.1f MB; triangles L0/L1/L2 = %d / %d / %d, vertices %d / %d / %d, L0 draw groups %d, albedo %dx%d' % (a.out, n, ntex, os.path.getsize(a.out) / 1e6, *tri_tot, *vert_tot, ng_tot, ALB, ALB))

@@ -5,14 +5,21 @@
 #       -Build skyo_rg        any other build folder: started like the main build (built-in defaults)
 #       -Build skyo_next      the picture test build (docs\NEXT_BUILD.md): smooth motion, birds, see-through blending, rain and the new sea are ON by default; Home / End / L3 + D-pad down switch them live
 #       -Build skyo_next7     run53: the main build plus calm shore foam (SKYO_VR_SEA_FOAM_STYLE=1) and the minimap owner rule (SKYO_VR_MINIMAP_OWNER=1), both ON by default there (docs\NEW_SEA.md)
+#       -Build skyo_vland     run54: the main build plus the landing guide on the approach to any runway (F12 toggles it in flight) and the open world in Free Flight; both ON here (docs\LANDING_GUIDE.md, docs\OPEN_WORLD.md)
+#       -NoLanding / -NoOpenWorld   skyo_vland only: start with the landing guide / the open world OFF
+#       -Build skyo_vshadow   run55: the main build plus our own land and the sun shadows of the land (docs\SHADOWS.md Gate B), the landing guide and the open world; Shift+F10 = shadows on / off in flight
+#       -NoLightning          skyo_vlight only: the lightning light OFF (the game's own bolt and flash as they are); default reduced (strength 0.35); Shift+F8 = on / off in flight
+#       -NoShadows            skyo_vshadow only: start with the shadows OFF (our land stays; Shift+F10 turns them on)
 #       -Save <file>          another save card (default saves\skyo_owner.ps2)
 #       -NoHotas              main build: HOTAS input off for this run (sets SKYO_HOTAS=0; HOTAS is on by default since 2026-12-15, docs\MAIN_BUILD.md)
 #       -Pause                wait for Enter before closing the window on an error (used by "Play Sky Odyssey VR.cmd")
-param([string]$Run = ("run_" + (Get-Date -Format "yyyy-MM-dd_HH-mm")), [switch]$CheckOnly, [string]$Build = "skyo_vr", [string]$Save = "", [switch]$Pause, [switch]$NoHotas)
+param([string]$Run = ("run_" + (Get-Date -Format "yyyy-MM-dd_HH-mm")), [switch]$CheckOnly, [string]$Build = "skyo_vr", [string]$Save = "", [switch]$Pause, [switch]$NoHotas, [switch]$NoLanding, [switch]$NoOpenWorld, [switch]$NoShadows, [switch]$NoLightning)
 
 $root = Split-Path -Parent $PSScriptRoot
-$game = Join-Path $root "external\ps2-native-recomp"
-$out  = Join-Path $root "build\vr_owner\$Run"
+$proj = if (Test-Path -LiteralPath (Join-Path $root "external\ps2-native-recomp")) { $root } else { (Resolve-Path (Join-Path $root "..\..")).Path }   # a git worktree under <project>\build\: the runtime, data and saves live in the project
+$game = Join-Path $proj "external\ps2-native-recomp"
+if (($Build -like "*shadow*" -or $Build -like "*light*") -and (Test-Path -LiteralPath (Join-Path $proj "build\wt_shadow_pnr\build\native-$Build\ps2run.exe"))) { $game = Join-Path $proj "build\wt_shadow_pnr" }   # the shadow build lives in its own runtime copy (it needs the land tag patch the main one does not have)
+$out  = Join-Path $proj "build\vr_owner\$Run"
 
 function Stop-WithMessage([string]$text) {
     Write-Host ""
@@ -36,7 +43,7 @@ if ($old) {
         SKYO_VR_SKY_BAND       = "1"
         SKYO_VR_SKIP_GS3D      = "1"
         SKYO_UNLOCK_PLANES     = "all"
-        SKYO_VR_FARLAND_FILE   = (Join-Path $root "build\farland\farland.bin")
+        SKYO_VR_FARLAND_FILE   = (Join-Path $proj "build\farland\farland.bin")
         SKYO_VR_HUD_LAYOUT     = "sphere"
         SKYO_VR_FAROBJ         = "1"
         SKYO_RING_DIST         = "8000"
@@ -53,9 +60,21 @@ if ($old) {
     }
 }
 if ($NoHotas -and -not $old) { $settings["SKYO_HOTAS"] = "0" }   # the main build has HOTAS on by default; -Build skyo_vf keeps its own settings
+if (($Build -like "*land*" -or ($Build -like "*shadow*" -or $Build -like "*light*")) -and -not $old) {   # the landing test build: both options on unless switched off
+    $settings["SKYO_LANDING_GUIDE"] = if ($NoLanding) { "0" } else { "any" }
+    $settings["SKYO_OPEN_WORLD"] = if ($NoOpenWorld) { "0" } else { "1" }
+}
+$ringFile = Join-Path $proj "build\farland\farland_ring.bin"
+if (($Build -like "*shadow*" -or $Build -like "*light*") -and -not $old) {   # the shadow test build: our own land (the ring file) and the sun shadows ON
+    $settings["SKYO_VR_LAND_OWN"] = "1"
+    $settings["SKYO_VR_SUN_SHADOWS"] = "1"
+    if ($Build -like "*light*") { $settings["SKYO_LIGHTNING"] = $(if ($NoLightning) { "0" } else { "reduced" }) }   # B58 lightning (docs\LIGHTNING.md): reduced by default; -NoLightning = off; Shift+F8 = on / off in flight
+    $settings["SKYO_VR_FARLAND_FILE"] = $ringFile
+    if ($NoShadows) { $settings["SKYO_VR_SHADOW_START"] = "0" }
+}
 foreach ($k in $settings.Keys) { Set-Item ("Env:" + $k) $settings[$k] }
 
-$saveDefault = (Join-Path $root "saves\skyo_owner.ps2")
+$saveDefault = (Join-Path $proj "saves\skyo_owner.ps2")
 $savePath = if ($Save) { $Save } else { $saveDefault }
 $exeRel = "build\native-$Build\ps2run.exe"
 $files = @(
@@ -63,8 +82,9 @@ $files = @(
     @{ Path = (Join-Path $game "games\$Build\patched\SLUS_201.34"); What = "the patched game file (games\$Build\patched\SLUS_201.34)"; Fix = "Build it first: see docs\MAIN_BUILD.md." },
     @{ Path = (Join-Path $game "games\$Build\disc.iso");           What = "the disc image (games\$Build\disc.iso)";                  Fix = "It is a link to your Sky Odyssey disc image; the build step makes it." },
     @{ Path = (Join-Path $game "games\$Build\patches.txt");        What = "the patch list (games\$Build\patches.txt)";               Fix = "Build it first: see docs\MAIN_BUILD.md." },
-    @{ Path = (Join-Path $root "build\farland\farland.bin");       What = "the far-land data (build\farland\farland.bin)";           Fix = "Make it with: python tools\farland\build_farland.py" },
-    @{ Path = (Join-Path $root "build\farland\farobj.bin");        What = "the far-object data (build\farland\farobj.bin)";          Fix = "Make it with: python tools\farland\build_farobj.py" },
+    @{ Path = (Join-Path $proj "build\farland\farland.bin");       What = "the far-land data (build\farland\farland.bin)";           Fix = "Make it with: python tools\farland\build_farland.py" },
+    @{ Path = $(if (($Build -like "*shadow*" -or $Build -like "*light*")) { $ringFile } else { Join-Path $proj "build\farland\farland.bin" }); What = "the land data of this build (the ring file for the shadow build)"; Fix = "Make it with: python tools\farland\build_farland.py --split-skirts --out build\farland\farland_ring.bin" },
+    @{ Path = (Join-Path $proj "build\farland\farobj.bin");        What = "the far-object data (build\farland\farobj.bin)";          Fix = "Make it with: python tools\farland\build_farobj.py" },
     @{ Path = $savePath;                                           What = "the save card ($savePath)";                                Fix = "Copy your save card to that place." }
 )
 
@@ -85,7 +105,7 @@ if ($missing.Count -gt 0) {
 }
 
 # Tell background helpers to step aside (tools\helper_run.py stops its own runs when it sees this file), and give them a moment.
-$lock = Join-Path $root "build\owner_playing.lock"
+$lock = Join-Path $proj "build\owner_playing.lock"
 Set-Content -LiteralPath $lock -Value "$PID" -Encoding ascii
 for ($i = 0; $i -lt 20 -and (Get-Process ps2run -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Milliseconds 500 }
 
