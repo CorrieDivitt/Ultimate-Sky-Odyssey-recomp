@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <mutex>
 #include <set>
 #include <string>
 #include <tuple>
@@ -327,6 +328,9 @@ bool panel_key(std::uint64_t attr, std::uint64_t tex0, std::uint64_t clamp, std:
     k.tfx = static_cast<std::uint8_t>((tex0 >> 35) & 3);
     k.tcc = static_cast<std::uint8_t>((tex0 >> 34) & 1);
     k.fge = 0;
+    // docs\MENUS.md (B60): the GS fog of non-flight fields (pause, Game Over, briefings: 3D prims with FGE on). SKYO_VR_MENU_FOG (default 1; 0 = as before: no fog on them). F travels in the low 8 mantissa bits of the clip w (world.vert)
+    static const bool mfog = !std::getenv("SKYO_VR_MENU_FOG") || std::getenv("SKYO_VR_MENU_FOG")[0] != '0';
+    if (flat && mfog && (attr & 0x20)) k.fge = 1;
     k.tex = tme ? tex : 0;
     k.ate = static_cast<std::uint8_t>(test & 1);
     k.atst = static_cast<std::uint8_t>((test >> 1) & 7);
@@ -601,6 +605,15 @@ void add_panel_prim(Mesh &out, const std::uint8_t *rec, bool flat, const FlareXf
             }
         }
     }
+    if (k.fge) {   // docs\MENUS.md (B60): fog colour and the vertices' F
+        k.fogcol = static_cast<std::uint32_t>(regs[12] & 0xFFFFFF);
+        for (int i = 0; i < nv; ++i) {
+            std::uint32_t b;
+            std::memcpy(&b, &pv[i].fog, 4);
+            b = (b & ~0xFFu) | (v[sprite ? nv - 1 : i].f & 0xFF);
+            std::memcpy(&pv[i].fog, &b, 4);
+        }
+    }
     if (!sprite && !lineish && !(attr & 8)) pv[0].rgba = pv[1].rgba = pv[2].rgba;
     if (!flat && sprite && !tme && (k.blend == 2 || k.blend == 3)) {   // the full-screen add / subtract sprite: a fade of the whole picture, not HUD
         const float w = std::fabs(pv[1].x - pv[0].x), h = std::fabs(pv[1].y - pv[0].y);
@@ -826,7 +839,34 @@ struct LtBoltAcc {
     float cut_y = 0.0f;
     DrawKey key;
     std::vector<float> pts;   // x, y, z of the (cut) bolt triangles' vertices
+    std::vector<float> uvs;   // B60 (FAULT 37): u, v of the same vertices (the bolt texture's coordinates, 0..1)
+    std::uint64_t tex = 0;    // B60: the bolt sheet's texture hash
 };
+
+// B60 (FAULT 37, docs\LIGHTNING.md): the bright line of the bolt texture, per row (centre of the brightness-times-alpha, squared, as a fraction of the width), worked out when the small texture arrives (textures of at most 32768 texels; the bolt sheets
+// are 16 KB or less on the GS). The vertical glow strip follows it, so that it lies along the bolt's own path and not in a straight column beside a slanted bolt. SKYO_LIGHTNING_GLOW_FOLLOW (default 1; 0 = the straight strip as before B60). Nothing is stored when it is off.
+namespace {
+struct TexProf { std::uint32_t w = 0, h = 0; std::vector<float> cx, wt; };
+std::mutex g_tp_m;
+std::map<std::uint64_t, TexProf> g_tp;
+bool lt_follow_on() { static const bool on = !std::getenv("SKYO_LIGHTNING_GLOW_FOLLOW") || std::getenv("SKYO_LIGHTNING_GLOW_FOLLOW")[0] != '0'; return on; }
+}  // namespace
+void tex_profile_note(std::uint64_t hash, std::uint32_t w, std::uint32_t h, const std::uint32_t *rgba) {
+    if (!lt_follow_on() || !rgba || w < 4 || h < 8 || static_cast<std::uint64_t>(w) * h > 32768u) return;
+    TexProf t;
+    t.w = w, t.h = h, t.cx.assign(h, 0.0f), t.wt.assign(h, 0.0f);
+    for (std::uint32_t y = 0; y < h; ++y) {
+        double sw = 0, sx = 0;
+        for (std::uint32_t x = 0; x < w; ++x) {
+            const std::uint32_t p = rgba[static_cast<std::size_t>(y) * w + x];
+            const double lum = ((p & 255u) + ((p >> 8) & 255u) + ((p >> 16) & 255u)) / (3.0 * 255.0), al = std::min(1.0, ((p >> 24) & 255u) / 128.0), v = lum * al, wg = v * v;
+            sw += wg, sx += wg * (x + 0.5);
+        }
+        if (sw > 1e-9) t.cx[y] = static_cast<float>(sx / sw / w), t.wt[y] = static_cast<float>(sw);
+    }
+    std::lock_guard<std::mutex> l(g_tp_m);
+    g_tp[hash] = std::move(t);
+}
 static float lt_env_f(const char *n, float d) { const char *e = std::getenv(n); return e && *e ? static_cast<float>(std::atof(e)) : d; }
 static float lt_ss(float a, float b, float x) { float t = std::min(1.0f, std::max(0.0f, (x - a) / (b - a))); return t * t * (3.0f - 2.0f * t); }
 static void lt_build_glow(Mesh &out, const LtBoltAcc &B) {
@@ -855,6 +895,72 @@ static void lt_build_glow(Mesh &out, const LtBoltAcc &B) {
         a0 = std::min(a0, a), a1 = std::max(a1, a), b0 = std::min(b0, b), b1 = std::max(b1, b);
     }
     const float ac = static_cast<float>(0.5 * (a0 + a1)), bc = static_cast<float>(0.5 * (b0 + b1));
+    // B60 (FAULT 37): the bolt's own path: per height b, the horizontal place a of the texture's bright line (affine map of the sheet's UVs to (a, b), then the texture's bright line of that row)
+    constexpr int kPathN = 48;
+    float path_a[kPathN + 1];
+    bool follow = false;
+    if (B.vert && lt_follow_on() && B.uvs.size() == n * 2 && b1 - b0 > 1.0) {
+        TexProf tp;
+        { std::lock_guard<std::mutex> l(g_tp_m); const auto it = g_tp.find(B.tex); if (it != g_tp.end()) tp = it->second; }
+        if (tp.h) {
+            double ab[3][3] = {}, rb[2][3] = {};   // normal equations of u, v = c0 + c1 a + c2 b
+            for (std::size_t i = 0; i < n; ++i) {
+                double p[3] = {B.pts[3 * i] - c0[0], B.pts[3 * i + 1] - c0[1], B.pts[3 * i + 2] - c0[2]};
+                const double f[3] = {1.0, p[0] * rt[0] + p[1] * rt[1] + p[2] * rt[2], p[0] * up[0] + p[1] * up[1] + p[2] * up[2]};
+                for (int r = 0; r < 3; ++r) { for (int c = 0; c < 3; ++c) ab[r][c] += f[r] * f[c]; rb[0][r] += f[r] * B.uvs[2 * i], rb[1][r] += f[r] * B.uvs[2 * i + 1]; }
+            }
+            auto det3 = [](double m[3][3]) { return m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]); };
+            const double D = det3(ab);
+            double cu[3] = {}, cv[3] = {};
+            if (std::fabs(D) > 1e-9) {
+                for (int k = 0; k < 3; ++k) {
+                    double mu[3][3], mv[3][3];
+                    for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c) mu[r][c] = mv[r][c] = ab[r][c];
+                    for (int r = 0; r < 3; ++r) mu[r][k] = rb[0][r], mv[r][k] = rb[1][r];
+                    cu[k] = det3(mu) / D, cv[k] = det3(mv) / D;
+                }
+                double res = 0;   // the map must be a good fit (a flat sheet): UV residual
+                for (std::size_t i = 0; i < n; ++i) {
+                    double p[3] = {B.pts[3 * i] - c0[0], B.pts[3 * i + 1] - c0[1], B.pts[3 * i + 2] - c0[2]};
+                    const double a = p[0] * rt[0] + p[1] * rt[1] + p[2] * rt[2], b = p[0] * up[0] + p[1] * up[1] + p[2] * up[2];
+                    res = std::max(res, std::max(std::fabs(cu[0] + cu[1] * a + cu[2] * b - B.uvs[2 * i]), std::fabs(cv[0] + cv[1] * a + cv[2] * b - B.uvs[2 * i + 1])));
+                }
+                if (std::fabs(cu[1]) > 1e-7 && std::fabs(cv[2]) > 1e-7 && res < 0.05) {
+                    int have = 0;
+                    for (int i = 0; i <= kPathN; ++i) {
+                        const double b = b0 + (b1 - b0) * i / kPathN;
+                        const double v = cv[0] + cv[1] * ac + cv[2] * b, rowf = std::min<double>(tp.h - 1, std::max(0.0, v * tp.h - 0.5));
+                        double sw = 0, sx = 0;
+                        for (int r = static_cast<int>(rowf) - 1; r <= static_cast<int>(rowf) + 2; ++r) {
+                            if (r < 0 || r >= static_cast<int>(tp.h)) continue;
+                            const double t = 1.0 - std::min(1.0, std::fabs(r - rowf) / 1.5);
+                            sw += t * tp.wt[r], sx += t * tp.wt[r] * tp.cx[r];
+                        }
+                        path_a[i] = std::nanf("");
+                        if (sw > 1e-6) {
+                            const double u = sx / sw;
+                            path_a[i] = static_cast<float>((u - cu[0] - cu[2] * b) / cu[1]), ++have;
+                        }
+                    }
+                    if (have >= 4) {   // holes: the nearest valid one; then a light smoothing; kept inside the sheet's own width
+                        for (int i = 0; i <= kPathN; ++i) if (std::isnan(path_a[i])) { int d = 1; while (d <= kPathN) { if (i - d >= 0 && !std::isnan(path_a[i - d])) { path_a[i] = path_a[i - d]; break; } if (i + d <= kPathN && !std::isnan(path_a[i + d])) { path_a[i] = path_a[i + d]; break; } ++d; } }
+                        float sm[kPathN + 1];
+                        for (int i = 0; i <= kPathN; ++i) sm[i] = 0.25f * path_a[std::max(0, i - 1)] + 0.5f * path_a[i] + 0.25f * path_a[std::min(kPathN, i + 1)];
+                        for (int i = 0; i <= kPathN; ++i) path_a[i] = std::min(static_cast<float>(a1), std::max(static_cast<float>(a0), sm[i]));
+                        follow = true;
+                    }
+                }
+            }
+        }
+        static int plog = 0;
+        if (plog < 6) { ++plog; std::fprintf(stderr, "[skyo-lightning] glow path (field %llu): %s (texture %016llx %s; SKYO_LIGHTNING_GLOW_FOLLOW=0 = the straight strip)%s\n", static_cast<unsigned long long>(out.field), follow ? "follows the bolt's bright line" : "not available, straight strip", static_cast<unsigned long long>(B.tex), tp.h ? "found" : "not found", follow ? "" : ""); }
+    }
+    auto acf = [&](float b) -> float {   // the glow's horizontal centre at height b
+        if (!follow) return ac;
+        const float t = std::min(static_cast<float>(kPathN), std::max(0.0f, static_cast<float>((b - b0) / (b1 - b0)) * kPathN));
+        const int i = std::min(kPathN - 1, static_cast<int>(t));
+        return path_a[i] + (path_a[i + 1] - path_a[i]) * (t - static_cast<float>(i));
+    };
     auto at = [&](float a, float b, double *P) { for (int j = 0; j < 3; ++j) P[j] = c0[j] + rt[j] * a + up[j] * b; };
     const std::uint32_t rgb = 100u | 120u << 8 | 230u << 16;
     auto vx = [&](float a, float b, float al) {
@@ -887,7 +993,8 @@ static void lt_build_glow(Mesh &out, const LtBoltAcc &B) {
         auto al = [&](int i, int j) { const float u = us[i]; return amp * prof(ss[j]) * lt_ss(0.0f, 0.06f, u) * (1.0f - lt_ss(0.82f, 1.0f, u)); };
         for (int i = 0; i + 1 < NU; ++i) for (int j = 0; j + 1 < NS; ++j) {
             const float bl = bot + (top - bot) * us[i], bh = bot + (top - bot) * us[i + 1];
-            const Vertex p00 = vx(ac + W * ss[j], bl, al(i, j)), p01 = vx(ac + W * ss[j + 1], bl, al(i, j + 1)), p10 = vx(ac + W * ss[j], bh, al(i + 1, j)), p11 = vx(ac + W * ss[j + 1], bh, al(i + 1, j + 1));
+            const float cl = acf(bl), ch = acf(bh);
+            const Vertex p00 = vx(cl + W * ss[j], bl, al(i, j)), p01 = vx(cl + W * ss[j + 1], bl, al(i, j + 1)), p10 = vx(ch + W * ss[j], bh, al(i + 1, j)), p11 = vx(ch + W * ss[j + 1], bh, al(i + 1, j + 1));
             o.push_back(p00), o.push_back(p01), o.push_back(p11), o.push_back(p00), o.push_back(p11), o.push_back(p10);
         }
     };
@@ -896,7 +1003,7 @@ static void lt_build_glow(Mesh &out, const LtBoltAcc &B) {
         const float bot = static_cast<float>(b0), top = static_cast<float>(b1);
         strip(wv, gw0, amp, bot, top);
         strip(wv, gw0 * 3.2f, amp * 0.28f, bot, top);
-        ellipse(wv, ac, bot, gw0 * 3.0f, gw0 * 1.2f, amp * 0.55f);   // a soft pool where it ends
+        ellipse(wv, acf(bot), bot, gw0 * 3.0f, gw0 * 1.2f, amp * 0.55f);   // a soft pool where it ends
     } else {
         const float ra = 0.5f * static_cast<float>(a1 - a0), rb = 0.5f * static_cast<float>(b1 - b0);
         ellipse(wv, ac, bc, ra * 0.85f, rb * 0.85f, amp * 0.75f);
@@ -1388,8 +1495,8 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
                     }
                 }
                 if (ltb.glow) {
-                    if (!ltb.have) ltb.have = true, ltb.key = k, ltb.vert = vv;
-                    if (vv == ltb.vert) for (int i = 0; i < nv; ++i) ltb.pts.push_back(out_v[i].x), ltb.pts.push_back(out_v[i].y), ltb.pts.push_back(out_v[i].z);
+                    if (!ltb.have) ltb.have = true, ltb.key = k, ltb.vert = vv, ltb.tex = tex;
+                    if (vv == ltb.vert) for (int i = 0; i < nv; ++i) ltb.pts.push_back(out_v[i].x), ltb.pts.push_back(out_v[i].y), ltb.pts.push_back(out_v[i].z), ltb.uvs.push_back(out_v[i].u), ltb.uvs.push_back(out_v[i].v);
                 }
             }
         }

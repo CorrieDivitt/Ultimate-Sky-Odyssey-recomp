@@ -19,7 +19,7 @@ void main() {
     } else if (pc.q.z > 0.5) {   // slice step 3: the HUD panel / flat picture: x, y in game field pixels (640 x 224), z = GS depth 0..1, in_fog = clip w = 1/Q so that S, T, Q interpolate as in the GS
         const float w = in_fog;
         gl_Position = vec4((in_pos.x / 320.0 - 1.0) * w, (in_pos.y / 112.0 - 1.0) * w, in_pos.z * w, w);
-        fog = 1.0;
+        fog = float(floatBitsToUint(in_fog) & 255u) / 255.0;   // docs\MENUS.md (B60): the GS fog F of a menu-field prim (only prims with FGE set it; the fragment shader ignores it otherwise)
     } else {
         gl_Position = pc.vp * vec4(in_pos, 1.0);
         fog = in_fog;

@@ -1,0 +1,89 @@
+# Menus and briefings in the flat version: GS picture or our own? (I61, 2026-12-17)
+
+Question: can flat show its non-flight screens with our own renderer instead of the runtime's 1280x896 GS picture, without losing anything?
+Short answer: **yes on every screen reached, after one small fix (fog), and with movies kept on the GS picture.** Some screens were not reached (list below).
+
+## How it was measured
+- One game run recorded every GS primitive of a field and the GS picture of the same field (picture = GS frame f+1 to f+3, best match).
+  The real `vr_mesh` / `vr_render` code (copy of wt_light 074b8a2) then drew that field offline at 2560x1792. The result was averaged down to 1280x896 and compared.
+- "Flat areas" = mean difference (0-255) away from edges. "Big" = share of those pixels more than 16 levels apart.
+- Remaining differences on "equal" screens: sharper edges, and ours 0.1 to 1.9 levels brighter (guess: rounding in the GS).
+- 12 hidden game runs; two were stopped early. Live check with a copy of the `skyo_vlight` exe (has the scissor fix): briefing field 2840 differs on 0.3 % of pixels, against 26.8 % without the fix.
+- The fog fix was only tried offline, never in a running game.
+
+## Screens
+
+| Screen | Drawn as | Result | Flat areas / big |
+|---|---|---|---|
+| Intro movie and logos | 172,800 points per field | **MISSING in ours (black): keep the GS picture** | - |
+| NOW LOADING | 2D | equal | 0.3 / 0 % |
+| Title sky and logo, Press START, fades | 2D | equal | 0.6-1.4 |
+| NEW / LOAD GAME | 2D | equal | 0.1 |
+| Load list, confirm, complete | 2D | equal | 1.5 / 0.4 % |
+| Mode choice, return-to-title question | 2D | equal | 0.2-0.5 |
+| Adventure / stage main menu | 2D | equal | 1.2 / 1.7 % (thin grid lines) |
+| Options (main page) | 2D | equal | 0.1 |
+| Select aircraft | 3D + 2D | equal | 0.7-1.1 |
+| Customize (wing, tail, engine) | 3D + 2D + lines | same content, **lines look different**: the GS picture breaks the grid and wires into dashes, ours are whole | 2.1 / 5.4 % |
+| Mission map, mission title band | 2D | equal | 0.7-3.6 / up to 2.2 % (map detail) |
+| Mission start menu | 2D | equal | 0.7 |
+| Mission briefing, checkpoint-ring explanation | 3D land and plane + 2D | equal, **needs the scissor fix** (c273f33) | 1.1 / 0.3 % |
+| Target: stage map, rules briefing | 2D / 3D | equal | 0.2-0.9 |
+| Weather chart, flight question | 2D | equal | 0.8 |
+| Sky Canvas stage choice | 2D | equal | 1.1 |
+| Training menu, lesson list, lesson briefing | 2D / 3D | equal | 0.6-1.2 |
+| Hangar menu, Special graphics, Aircraft | 2D / 3D | equal | 0.1-0.8 |
+| Save: place, name, saving, complete; save replay? | 2D | equal | 1.2 |
+| NEXT/RETRY/REPLAY/EXIT after a flight | 2D | equal | 0.02 |
+| Pause (map or plain, with YES/NO) | 3D + HUD + 2D | **fog missing on the world behind** (big 5.4 %). Equal with the trial fix; needs the scissor fix too | fixed: 0.7-2.3 / 0.4 % |
+| Game Over fading into its menu | 3D + fade | **fog missing**; equal with the trial fix | fixed: 0.9 / 0 % |
+| Replay after Game Over, attract demo | flight | not menus. They carry 4 "previous frame" primitives per field (radial blur); ours lacks that blur (checked on the demo only) | - |
+| Mission Clear results | flight field | already ours in flat; not judged here | - |
+
+Text, drawing order, depth and the menu fades showed no difference in the fields viewed. The half-line interlace offset gave no visible shift.
+Ours sits about half a game pixel (2 of 2560) left of the GS picture in most screens tested, so switching source mid-screen could show a tiny sideways step.
+
+**Not seen:** Items, View Replay list and loading a replay, Free Flight menu, controller and sound option pages, Acrobatic Points and Background pages,
+Sky Canvas rules and results, NEW GAME name and control type, aircraft award, memory-card errors, staff roll / ending, other movies, Game Over in caves or at night.
+
+## The fog fault
+Non-flight fields contain primitives with GS fog on, but `vr_mesh.cpp:329` sets `k.fge = 0` and `world.vert:22` sets `fog = 1.0` for the panel.
+Trial (in `build\inv61\src\vr`, `SKYO_VR_MENU_FOG=1`, off by default): pass the vertex F value and FOGCOL through. VR menus have the same fault.
+
+## Sides, top and bottom
+Colours are the mean of the outer pixels, red/green/blue.
+
+| Screens | Left edge | Right edge | Empty (black) inside the 4:3 picture |
+|---|---|---|---|
+| Mode choice, NEW/LOAD, questions, retry menus, Target map | black | black | wide on all four sides |
+| Hangar menu, Hangar Aircraft, Options, Select aircraft | black apart from the title bar | same; Select aircraft has a grey plane drawing (29,28,34) | bottom 32 px on Options and Aircraft |
+| Adventure, mission, Training menus | dark red bars (21-25,1,1) | nearly black, 5-16 | none |
+| Customize | dark green grid (7,20,1) | (2,8,0) | none |
+| Map | parchment (134,115,89) | blue band (10,11,38) | zoomed out: top 112, bottom 108 px |
+| Briefings | land: brown (64,53,42) or green (29,53,4) | same family | black sky at the top |
+| Loading | blue (0,0,47) | black | right about 119 px |
+| Weather chart | black, white frame lines touch the edge | same | none |
+| Title | blue (62,95,173) | (56,90,173) | none |
+| Sky Canvas / Load and save / Special graphics | (168,116,57) / (43,34,21) / (35,86,142) | (197,156,110) / (90,78,64) / (131,153,178) | none |
+| Pause | dark grey (37,38,40) | (35,37,39) | none |
+
+### Options for the owner (mock-up: `build\inv61\sheets\sides_options.png`)
+- **A. Plain black** (as now). Invisible on the black screens; a hard cut on title, map, briefing, photo screens.
+- **B. Edge colour carried outwards, fading to black.** Best on loading, red/green/purple bars, zoomed-out map, briefings, pause.
+  Shows streaks on title, Sky Canvas, load/save and the weather chart's white lines.
+- **C. Soft dark blurred copy of the picture.** Best on title, Sky Canvas, load/save, Special graphics.
+  Leaves faint blobs beside Select aircraft and Customize, and a visible step at the picture's edge.
+- Suggestion: B everywhere, with C on the few full-photo screens. If one rule is wanted for all, B.
+
+## Build outline
+1. **Switches:** `SKYO_FLAT_MENU3D` (0 = today's GS picture, 1 = ours; off until tested), `SKYO_VR_MENU_FOG`, `SKYO_FLAT_SIDES` (0 black, 1 edge, 2 blur).
+2. **Where:** `loop_flat()` in `vr_flat_render.inc` (667 `ours_ready`, 695 `ours`) gets a third source, "our menu panel". `feed()` (`vr_render.cpp:1346`) drops non-flight meshes in flat; let them in only with the switch on.
+3. **Exceptions, per field, decided from the data rather than a screen list.** Use the GS picture when any of these is true:
+   points over the 4000 limit (`vr_mesh.cpp:576`, the movie), any previous-frame primitive, any unsupported primitive, visible primitives on another buffer, or textures still uploading (`todo_` not empty; the first field after a jump was wrong offline for this reason).
+   Ask for several good fields before switching to ours, go back at once on a bad one, hold the last picture on empty fields.
+   Keep the GS drawing everything outside flight so the fallback always exists. This also covers the screens not seen, as far as their faults are of these kinds.
+4. **Sharpness:** draw at the height of the 4:3 box in the window. The panel pass has no smoothing today; use 2x size (simple) or add a multisampled pass. 2D art keeps the game's own textures and filter.
+5. **Cost:** measured live at 2560x1792: 0.10-0.12 ms GPU and 0.03 ms CPU per menu picture (no smoothing). The GS picture's cost stays.
+6. **Risk to flight:** low if the flight gate and the GS skip rules are untouched (not tested). Watch pause and un-pause, where the picture changes between wide and 4:3.
+
+Files: `build\inv61\` (trial source, scripts, labelled sheets in `sheets\`; local only, not in git).

@@ -78,6 +78,7 @@
     float flat_margin_now_ = -1.0f, flat_margin_v_now_ = -1.0f;
     bool flat_ring_on_ = !std::getenv("SKYO_FLAT_DUMP_RING") || std::getenv("SKYO_FLAT_DUMP_RING")[0] != '0';   // SKYO_FLAT_DUMP_RING=0: no copy of every frame (no pictures around the hand-overs), only the asked fields: much faster
     VkDebugUtilsMessengerEXT flat_dbg_ = VK_NULL_HANDLE;
+#include "vr_flat_menu.inc"   // docs\MENUS.md (B60): sharp menus (SKYO_FLAT_MENU3D) and the side areas (SKYO_FLAT_SIDES)
 
     static VKAPI_ATTR VkBool32 VKAPI_CALL flat_debug_cb(VkDebugUtilsMessageSeverityFlagBitsEXT sev, VkDebugUtilsMessageTypeFlagsEXT, const VkDebugUtilsMessengerCallbackDataEXT *d, void *user) {
         Renderer *r = static_cast<Renderer *>(user);
@@ -459,7 +460,7 @@
 
     void flat_write_ppm(const std::vector<std::uint8_t> &bgra, std::uint32_t w, std::uint32_t h, const char *what, const FlatMeta &m) {
         char name[600];
-        std::snprintf(name, sizeof name, "%s/%s_p%06llu_%s_f%llu_t%u.ppm", fset_.dump_dir, what, static_cast<unsigned long long>(m.present), m.src ? "ours" : "pnr", static_cast<unsigned long long>(m.field), m.tag);
+        std::snprintf(name, sizeof name, "%s/%s_p%06llu_%s_f%llu_t%u.ppm", fset_.dump_dir, what, static_cast<unsigned long long>(m.present), m.src == 2 ? "menu" : m.src ? "ours" : "pnr", static_cast<unsigned long long>(m.field), m.tag);
         if (std::FILE *f = std::fopen(name, "wb")) {
             std::fprintf(f, "P6\n%u %u\n255\n", w, h);
             std::vector<std::uint8_t> row(static_cast<std::size_t>(w) * 3);
@@ -555,6 +556,8 @@
         if (m && m->field != flat_last_gate_field_) {
             flat_last_gate_field_ = m->field;
             gate_->mesh(m->field, m->flight_known, m->flight);
+            menu_newest_menu_ = m->flight_known && !m->flight && m->hud;   // B60: the newest non-flight mesh is the menu picture's candidate
+            if (menu_newest_menu_) menu_cand_ = m;
             const bool fl = m->flight_known && m->flight;
             if (flat_prev_flight_ && m->flight_known && !fl) flat_first_nf_ = m->field;   // the pause or the end begins here (the flag is known late: see the roll-back below)
             if (fl) flat_prev_flight_ = true, flat_rolled_ = false;
@@ -601,6 +604,7 @@
         flat_stat_t_ = Clock::now();
         flat_next_ = Clock::now();
         std::uint64_t last_fovlog = 0;
+        flat_menu_init();
         while (!g.stop.load()) {
             const auto t_loop = Clock::now();
             if (!fset_.vsync && fset_.limit_hz > 1.0) {
@@ -659,6 +663,7 @@
                 if (g_flat.pic.take(pnr_seq_, v)) {
                     pnr_seq_ = v.seq, pnr_tag_ = v.tag, pnr_have_ = true;
                     flat_pnr_upload(v);
+                    flat_sides_from_pnr(v);   // B60: the picture's own edge, for the side areas
                     g_flat.pic.release();
                     ++flat_new_pnr_;
                 }
@@ -693,6 +698,8 @@
                 }
             }
             const bool ours = go.show == flat::Gate::kOurs && mesh_;
+            flat_sides_poll();
+            const bool menu_show = flat_menu_step(go.show == flat::Gate::kOurs);   // B60: ours = our own menu picture (SKYO_FLAT_MENU3D)
 
             // ---- the picture
             const flat::Rect full{0, 0, static_cast<int>(sc_ext_.width), static_cast<int>(sc_ext_.height)};
@@ -743,6 +750,10 @@
                 flat_barrier(sc_img_[idx], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
                 flat_blit(eyes_[0].images[0], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, eyes_[0].w, eyes_[0].h, sc_img_[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, full);
                 ++flat_ours_;
+            } else if (menu_show || flat_sides_on(flat::fit_rect(static_cast<int>(eyes_[0].w), static_cast<int>(eyes_[0].h), 4.0 / 3.0), static_cast<int>(eyes_[0].w))) {   // B60: our menu picture and / or the side areas
+                flat_record_menu_target(menu_show, idx);
+                if (menu_show) ++menu_shown_; else ++menu_gs_shown_;
+                ++flat_pnr_;
             } else {
                 flat_barrier(sc_img_[idx], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
                 VkClearColorValue black{};
@@ -758,7 +769,7 @@
             }
             // ---- test output: a thumbnail of what is presented, a full copy when a dump is wanted
             const std::uint64_t present_no = flat_presents_;
-            flat_meta_ = FlatMeta{present_no, mesh_ ? mesh_->field : 0, ours ? 1 : 0, pnr_tag_};
+            flat_meta_ = FlatMeta{present_no, menu_show ? menu_pic_field_ : (mesh_ ? mesh_->field : 0), ours ? 1 : menu_show ? 2 : 0, pnr_tag_};
             if (flat_rb_ptr_) {
                 const bool ring_on = flat_ring_on_;
                 bool full_copy = false;
@@ -836,6 +847,9 @@
                      static_cast<double>(flat_dt_.v.size()) / s, flat_dt_.mean(), flat_dt_.pct(0.5), flat_dt_.pct(0.99), flat_dt_.max(), flat_cpu_ms_.mean(), flat_cpu_ms_.max(), flat_fence_ms_.mean(), flat_acq_ms_.mean(), flat_pres_ms_.mean(), flat_feed_ms_.mean(), flat_feed_ms_.max(), flat_rec_ms_.mean(), flat_rec_ms_.max(), flat_sub_ms_.mean(), flat_coll_ms_.mean(), static_cast<unsigned long long>(flat_ours_), static_cast<unsigned long long>(flat_pnr_),
                      static_cast<double>(flat_new_mesh_) / s, static_cast<double>(flat_new_pnr_) / s, static_cast<unsigned long long>(g_flat.skip_fields.load()), static_cast<unsigned long long>(g_flat.draw_fields.load()), sc_ext_.width, sc_ext_.height,
                      eyes_[0].w, eyes_[0].h, fset_.validate ? (flat_dbg_errors_ ? " | VALIDATION MESSAGES SEEN" : " | validation clean") : "");
+        if (menu3d_ || sides_ != 0) std::fprintf(stderr, "[skyo-flat] menus: our picture shown %llu presents, GS picture %llu | %llu menu pictures drawn (CPU record ms mean %.2f max %.2f, panel GPU ms mean %.3f max %.3f, 2560x1792 + mips) | source switches so far %llu | now %s, verdict %d (%s), good run %d | sides %s (auto: %s)\n",
+                     static_cast<unsigned long long>(menu_shown_), static_cast<unsigned long long>(menu_gs_shown_), static_cast<unsigned long long>(menu_pics_), menu_rec_ms_.mean(), menu_rec_ms_.max(), panel_gpu_ms_.mean(), panel_gpu_ms_.max(), static_cast<unsigned long long>(menu_switches_), menu_ours_ ? "ours" : "GS", menu_verdict_, menu_reason_, menu_run_, sides_name(sides_), side_mode_ == 2 ? "blur" : "edge");
+        menu_rec_ms_.clear(), panel_gpu_ms_.clear(), menu_shown_ = menu_gs_shown_ = menu_pics_ = 0;
         print_smooth_stats();   // SKYO_VR_SMOOTH: per-interval line (frames, corrected, snaps and why)
         print_far_stats();      // far land / far objects / SKYO_VR_LAND_OWN: counts, GPU timestamps (far land, whole eye pass), CPU record ms (stderr only)
         flat_dt_.clear(), flat_cpu_ms_.clear(), flat_fence_ms_.clear(), flat_acq_ms_.clear(), flat_pres_ms_.clear(), flat_feed_ms_.clear(), flat_rec_ms_.clear(), flat_sub_ms_.clear(), flat_coll_ms_.clear();
