@@ -8,16 +8,17 @@
 #       -Build skyo_vland     run54: the main build plus the landing guide on the approach to any runway (F12 toggles it in flight) and the open world in Free Flight; both ON here (docs\LANDING_GUIDE.md, docs\OPEN_WORLD.md)
 #       -NoLanding / -NoOpenWorld   skyo_vland only: start with the landing guide / the open world OFF
 #       -Build skyo_vshadow   run55: the main build plus our own land and the sun shadows of the land (docs\SHADOWS.md Gate B), the landing guide and the open world; Shift+F10 = shadows on / off in flight
+#       -NoLightning          skyo_vlight only: the lightning light OFF (the game's own bolt and flash as they are); default reduced (strength 0.35); Shift+F8 = on / off in flight
 #       -NoShadows            skyo_vshadow only: start with the shadows OFF (our land stays; Shift+F10 turns them on)
 #       -Save <file>          another save card (default saves\skyo_owner.ps2)
 #       -NoHotas              main build: HOTAS input off for this run (sets SKYO_HOTAS=0; HOTAS is on by default since 2026-12-15, docs\MAIN_BUILD.md)
 #       -Pause                wait for Enter before closing the window on an error (used by "Play Sky Odyssey VR.cmd")
-param([string]$Run = ("run_" + (Get-Date -Format "yyyy-MM-dd_HH-mm")), [switch]$CheckOnly, [string]$Build = "skyo_vr", [string]$Save = "", [switch]$Pause, [switch]$NoHotas, [switch]$NoLanding, [switch]$NoOpenWorld, [switch]$NoShadows)
+param([string]$Run = ("run_" + (Get-Date -Format "yyyy-MM-dd_HH-mm")), [switch]$CheckOnly, [string]$Build = "skyo_vr", [string]$Save = "", [switch]$Pause, [switch]$NoHotas, [switch]$NoLanding, [switch]$NoOpenWorld, [switch]$NoShadows, [switch]$NoLightning)
 
 $root = Split-Path -Parent $PSScriptRoot
 $proj = if (Test-Path -LiteralPath (Join-Path $root "external\ps2-native-recomp")) { $root } else { (Resolve-Path (Join-Path $root "..\..")).Path }   # a git worktree under <project>\build\: the runtime, data and saves live in the project
 $game = Join-Path $proj "external\ps2-native-recomp"
-if ($Build -like "*shadow*" -and (Test-Path -LiteralPath (Join-Path $proj "build\wt_shadow_pnr\build\native-$Build\ps2run.exe"))) { $game = Join-Path $proj "build\wt_shadow_pnr" }   # the shadow build lives in its own runtime copy (it needs the land tag patch the main one does not have)
+if (($Build -like "*shadow*" -or $Build -like "*light*") -and (Test-Path -LiteralPath (Join-Path $proj "build\wt_shadow_pnr\build\native-$Build\ps2run.exe"))) { $game = Join-Path $proj "build\wt_shadow_pnr" }   # the shadow build lives in its own runtime copy (it needs the land tag patch the main one does not have)
 $out  = Join-Path $proj "build\vr_owner\$Run"
 
 function Stop-WithMessage([string]$text) {
@@ -59,14 +60,15 @@ if ($old) {
     }
 }
 if ($NoHotas -and -not $old) { $settings["SKYO_HOTAS"] = "0" }   # the main build has HOTAS on by default; -Build skyo_vf keeps its own settings
-if (($Build -like "*land*" -or $Build -like "*shadow*") -and -not $old) {   # the landing test build: both options on unless switched off
+if (($Build -like "*land*" -or ($Build -like "*shadow*" -or $Build -like "*light*")) -and -not $old) {   # the landing test build: both options on unless switched off
     $settings["SKYO_LANDING_GUIDE"] = if ($NoLanding) { "0" } else { "any" }
     $settings["SKYO_OPEN_WORLD"] = if ($NoOpenWorld) { "0" } else { "1" }
 }
 $ringFile = Join-Path $proj "build\farland\farland_ring.bin"
-if ($Build -like "*shadow*" -and -not $old) {   # the shadow test build: our own land (the ring file) and the sun shadows ON
+if (($Build -like "*shadow*" -or $Build -like "*light*") -and -not $old) {   # the shadow test build: our own land (the ring file) and the sun shadows ON
     $settings["SKYO_VR_LAND_OWN"] = "1"
     $settings["SKYO_VR_SUN_SHADOWS"] = "1"
+    if ($Build -like "*light*") { $settings["SKYO_LIGHTNING"] = $(if ($NoLightning) { "0" } else { "reduced" }) }   # B58 lightning (docs\LIGHTNING.md): reduced by default; -NoLightning = off; Shift+F8 = on / off in flight
     $settings["SKYO_VR_FARLAND_FILE"] = $ringFile
     if ($NoShadows) { $settings["SKYO_VR_SHADOW_START"] = "0" }
 }
@@ -81,7 +83,7 @@ $files = @(
     @{ Path = (Join-Path $game "games\$Build\disc.iso");           What = "the disc image (games\$Build\disc.iso)";                  Fix = "It is a link to your Sky Odyssey disc image; the build step makes it." },
     @{ Path = (Join-Path $game "games\$Build\patches.txt");        What = "the patch list (games\$Build\patches.txt)";               Fix = "Build it first: see docs\MAIN_BUILD.md." },
     @{ Path = (Join-Path $proj "build\farland\farland.bin");       What = "the far-land data (build\farland\farland.bin)";           Fix = "Make it with: python tools\farland\build_farland.py" },
-    @{ Path = $(if ($Build -like "*shadow*") { $ringFile } else { Join-Path $proj "build\farland\farland.bin" }); What = "the land data of this build (the ring file for the shadow build)"; Fix = "Make it with: python tools\farland\build_farland.py --split-skirts --out build\farland\farland_ring.bin" },
+    @{ Path = $(if (($Build -like "*shadow*" -or $Build -like "*light*")) { $ringFile } else { Join-Path $proj "build\farland\farland.bin" }); What = "the land data of this build (the ring file for the shadow build)"; Fix = "Make it with: python tools\farland\build_farland.py --split-skirts --out build\farland\farland_ring.bin" },
     @{ Path = (Join-Path $proj "build\farland\farobj.bin");        What = "the far-object data (build\farland\farobj.bin)";          Fix = "Make it with: python tools\farland\build_farobj.py" },
     @{ Path = $savePath;                                           What = "the save card ($savePath)";                                Fix = "Copy your save card to that place." }
 )

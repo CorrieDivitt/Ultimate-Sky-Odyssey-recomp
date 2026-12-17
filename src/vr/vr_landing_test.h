@@ -118,6 +118,12 @@ inline void worker(std::string path) {
             is >> a >> v;
             const int n = C.setf_n.load();
             if (n < 8) { C.setf_addr[n] = static_cast<std::uint32_t>(std::strtoul(a.c_str(), nullptr, 16)), C.setf_val[n] = static_cast<float>(v), C.setf_n = n + 1; }
+        } else if (c == "setw") {   // B58: `setw <hex address> <value>`: a 32-bit word written ONCE (a float value when it has a decimal point), at this point of the script (the game's flash word 0x28432C)
+            std::string a2, v;
+            is >> a2 >> v;
+            const std::uint32_t ad = static_cast<std::uint32_t>(std::strtoul(a2.c_str(), nullptr, 16));
+            if (v.find('.') != std::string::npos) { const float fv = static_cast<float>(std::atof(v.c_str())); std::uint32_t w; std::memcpy(&w, &fv, 4); w32(ad, w); }
+            else w32(ad, static_cast<std::uint32_t>(std::strtoul(v.c_str(), nullptr, 0)));
         } else if (c == "cam") {
             int n = 1;
             is >> n;

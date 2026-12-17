@@ -34,8 +34,10 @@ void main() {
     const uint f = pc.p.x;
     vec3 c = col.rgb * 255.0;
     float a = col.a * 255.0;
+    vec3 alb = vec3(0.5);
     if ((f & 1u) != 0u) {
         vec4 t = texture(sampler2D(tex, smp), uv) * 255.0;
+        alb = t.rgb / 128.0;
         if (((f >> 23) & 1u) != 0u) t.a *= 128.0 / 255.0;   // texture pack (BC7): the pack stores alpha as round(PS2 alpha * 255 / 128)
         const uint tfx = (f >> 1) & 3u;
         const bool tcc = ((f >> 3) & 1u) != 0u;
@@ -61,10 +63,13 @@ void main() {
         if (dot(nf, -rel) < 0.0) nf = -nf;   // towards the game's eye
         const float s0 = dot(SH.lc0.rgb, vec3(0.3333)) * max(0.0, dot(nf, SH.ld0.xyz));
         const float tot = s0 + dot(SH.lc1.rgb, vec3(0.3333)) * max(0.0, dot(nf, SH.ld1.xyz)) + dot(SH.lc2.rgb, vec3(0.3333)) * max(0.0, dot(nf, SH.ld2.xyz)) + dot(SH.lam.rgb, vec3(0.3333));
-        float shl, shk; vec3 shw;
-        sh_eval(rel, dot(nf, SH.sun.xyz) < 0.0 ? -nf : nf, shl, shk, shw);
-        c *= 1.0 - shk * (1.0 - shl) * (s0 / max(tot, 1e-4));
-        if (SH.p2.w > 0.5) c = sh_debug(c, shl, shk * (s0 / max(tot, 1e-4)), shw);
+        if (((f >> 24) & 1u) == 0u) {   // bit 24 (B58): a translucent prim that only the lightning reaches: no sun ratio
+            float shl, shk; vec3 shw;
+            sh_eval(rel, dot(nf, SH.sun.xyz) < 0.0 ? -nf : nf, shl, shk, shw);
+            c *= 1.0 - shk * (1.0 - shl) * (s0 / max(tot, 1e-4));
+            if (SH.p2.w > 0.5) c = sh_debug(c, shl, shk * (s0 / max(tot, 1e-4)), shw);
+        }
+        c += alb * lt_light(rel) * 255.0;   // B58: the lightning
     }
     c = min(c, vec3(255.0));
     a = min(a, 255.0);

@@ -28,8 +28,10 @@ void main() {
     float shl, shk; vec3 shw;
     sh_eval(rel, sh_facet_sun(rel), shl, shk, shw);
     c = max(c - shk * (1.0 - shl) * col0 * 255.0, vec3(0.0));   // the first light's share is taken out where the sun is blocked
+    vec3 alb = vec3(0.5);
     if (pc.tint.a > 0.5) {
         vec4 t = texture(sampler2D(tex, smp), uv) * 255.0;
+        alb = pc.q.z > 0.0 ? t.rgb * pc.q.z / 128.0 : t.rgb / 128.0;
         if (pc.q.z <= 0.0) t.a *= pc.tint.g;   // texture pack (BC7): tint.g = 128 / 255 (the pack stores alpha as round(PS2 alpha * 255 / 128)); 1 for the RGBA8 textures
         if (pc.q.z > 0.0) c = c * t.rgb * pc.q.z / 128.0;   // albedo map (stored albedo / scale)
         else {
@@ -49,7 +51,9 @@ void main() {
         }
     } else {
         c = c * pc.tint.rgb;
+        alb = pc.tint.rgb;
     }
+    c += alb * lt_light(rel) * 255.0;   // B58: the lightning
     if (SH.p2.w > 0.5) { c = sh_debug(c, shl, shk, shw); if (int(SH.p2.w + 0.5) == 2 && dot(col0, vec3(1.0)) < 0.03) c = vec3(70.0, 70.0, 150.0); }   // view 2: blue = this face gets no sun from the game's light anyway
     c = min(c, vec3(255.0));
     a = min(a, 255.0);

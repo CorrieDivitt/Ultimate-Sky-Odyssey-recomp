@@ -24,6 +24,8 @@ layout(set = SH_SET, binding = 0, std140) uniform ShU {
     vec4 lc2;
     vec4 lam;
     vec4 p4;       // x: share of the sun in the light of a horizontal surface (sea body), y: 1 = the strength from the blocked taps of the disc (SKYO_VR_SHADOW_EDGE), z: 1 = light per pixel, w: edge band (B57, SKYO_VR_SHADOW_EDGE_BAND)
+    vec4 lt0;      // B58 lightning: x, y: the strike's x and z relative to the eye (m), z: the bolt's top y, w: its bottom y (absolute game y, down positive)
+    vec4 lt1;      // x: intensity 0..1 (0 = no light), y: falloff radius (m), z: gain, w: 1 = vertical bolt (a line), 2 = horizontal (a point at the top)
 } SH;
 layout(set = SH_SET, binding = 1) uniform texture2D shm0;
 layout(set = SH_SET, binding = 2) uniform texture2D shm1;
@@ -147,4 +149,14 @@ vec3 sh_facet_sun(vec3 rel) {
     const float l = length(n);
     n = l > 1e-12 ? n / l : vec3(0.0, -1.0, 0.0);
     return dot(n, SH.sun.xyz) < 0.0 ? -n : n;
+}
+
+// B58 (docs\LIGHTNING.md): the light of the lightning at an eye-relative point: the bolt's colour (80, 100, 200) / 255 times intensity, gain and a fall-off with the distance to the bolt (vertical: the nearest point of the line)
+vec3 lt_light(vec3 rel) {
+    if (SH.lt1.x <= 0.0) return vec3(0.0);
+    const float ay = rel.y + SH.p3.w;
+    const float qy = SH.lt1.w < 1.5 ? clamp(ay, SH.lt0.z, SH.lt0.w) : SH.lt0.z;
+    const vec3 d = vec3(rel.x - SH.lt0.x, ay - qy, rel.z - SH.lt0.y);
+    const float q = length(d) / SH.lt1.y;
+    return vec3(0.3137, 0.3922, 0.7843) * (SH.lt1.x * SH.lt1.z / (1.0 + q * q));
 }

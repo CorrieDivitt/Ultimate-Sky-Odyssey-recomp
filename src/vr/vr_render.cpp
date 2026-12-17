@@ -1425,7 +1425,9 @@ private:
             const DrawKey &k = d.key;
             if (sm_only_own_ && !d.own) continue;   // SKYO_VR_SMOOTH_TEST: pictures of the own aircraft alone
             if (vp_own) std::memcpy(pc.vp, (d.own == 3 && vp_sh ? *vp_sh : d.own == 4 && vp_tr ? *vp_tr : d.own ? *vp_own : vp).m, sizeof pc.vp);
-            const bool shd = shadow_ok && sh_use_ && sh_world_on_ && !sky && k.blend == 0 && k.color_write && !k.alpha_mode && !k.sky && d.own != 3 && d.own != 4 && (sh_.own || !d.own);   // opaque prims of the game's own: the sun's share is taken out by the ratio
+            const bool shd_sun = shadow_ok && sh_use_ && sh_world_on_ && !sky && k.blend == 0 && k.color_write && !k.alpha_mode && !k.sky && d.own != 3 && d.own != 4 && (sh_.own || !d.own);   // opaque prims of the game's own: the sun's share is taken out by the ratio
+            const bool shd_lt = !shd_sun && shadow_ok && sh_use_ && sh_lt_frame_ && sh_world_on_ && !sky && k.blend == 1 && k.color_write && !k.alpha_mode && !k.sky && d.own != 3 && d.own != 4;   // B58: translucent prims (clouds, rain, haze) get the lightning but no sun ratio
+            const bool shd = shd_sun || shd_lt;
             const std::uint32_t pk = k.blend | ((sky && !flare_depth_ ? 0u : k.depth_test) << 3) | ((sky ? 0u : k.depth_write) << 4) | (std::uint32_t(k.color_write) << 5) | (a2c_draw(k, sky) ? 1u << 13 : 0u) | (shd ? 1u << 14 : 0u);
             if (pk != cur_pipe) {
                 vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_for(pk));
@@ -1452,7 +1454,7 @@ private:
             }
             if (need_sh) { vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, world_sh_layout_, 2, 1, &sh_set_, 0, nullptr); need_sh = false; }
             pc.p[0] = std::uint32_t(k.tme) | std::uint32_t(k.tfx) << 1 | std::uint32_t(k.tcc) << 3 | std::uint32_t(k.fge) << 4 | std::uint32_t(k.ate) << 5 | std::uint32_t(k.atst) << 6 |
-                      std::uint32_t(k.aref) << 9 | std::uint32_t(k.alpha_mode) << 17 | (a2c_draw(k, sky) ? 1u << 19 : 0u) | (tpk ? 1u << 23 : 0u);
+                      std::uint32_t(k.aref) << 9 | std::uint32_t(k.alpha_mode) << 17 | (a2c_draw(k, sky) ? 1u << 19 : 0u) | (tpk ? 1u << 23 : 0u) | (shd_lt ? 1u << 24 : 0u);
             pc.p[1] = k.fogcol;
             pc.p[2] = tus != 1.0f ? texpack::float_bits(tus) : 0u, pc.p[3] = tvs != 1.0f ? texpack::float_bits(tvs) : 0u;
             pc.q[1] = static_cast<float>(k.alpha_fix) / 128.0f;

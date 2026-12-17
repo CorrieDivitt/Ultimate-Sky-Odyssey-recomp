@@ -140,6 +140,20 @@ void main() {
         const float fo = clamp((line * mix(0.3, 1.0, fopen) + stripe * fopen) * (1.0 - enc) * u.deep.w, 0.0, 1.0);
         col = mix(col, vec3(0.75, 0.78, 0.8) * (0.3 + 0.7 * u.shal.w) * (0.5 + 0.5 * dot(u.sunc.rgb, vec3(0.33))), fo * 0.7);
     }
+    if (SH.lt1.x > 0.0) {   // B58 lightning: the water body lit by the bolt, and the bolt's reflection as a streak towards it (the reflected ray against the bolt's direction and top)
+        const vec3 rel = vec3(lp.x, lp.y - SH.p3.w, lp.z);
+        const vec3 Lt = lt_light(rel);
+        col += body * Lt * 2.0;
+        const vec2 hs = vec2(SH.lt0.x - rel.x, SH.lt0.y - rel.z);
+        const float hd = max(length(hs), 1.0);
+        const float rl = max(length(r.xz), 1e-4);
+        const float al = clamp(dot(r.xz / rl, hs / hd), -1.0, 1.0);
+        const float ang = acos(al);
+        const float wdt = 0.03 + 3.0 * sqrt(var);
+        const float tanr = r.y / rl, tant = max(-SH.lt0.z, 1.0) / hd;
+        const float streak = exp(-(ang * ang) / (wdt * wdt)) * (1.0 - smoothstep(0.6 * tant, tant, tanr)) * (0.25 + fr) * (SH.lt1.x * SH.lt1.z / (1.0 + (hd / 1500.0) * (hd / 1500.0)));
+        col += vec3(0.3137, 0.3922, 0.7843) * streak * 1.5;
+    }
     col = max(col, vec3(0.0));
     col = mix(col, vec3(0.8) + 0.2 * (1.0 - exp(-(col - 0.8) / 0.2)), greaterThan(col, vec3(0.8)));   // soft knee above 0.8
     if (SH.p2.w > 0.5) col = sh_debug(col * 255.0, shl, shk, shw) / 255.0;

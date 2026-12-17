@@ -57,7 +57,48 @@ std::vector<std::uint64_t> sh_toggle_at_;
 bool sh_key_last_ = false;
 const char *sh_reason_ = "";
 VkDeviceSize sh_bytes_ = 0;
-static constexpr int kShUboFloats = 120;
+static constexpr int kShUboFloats = 128;
+// B58 lightning (docs\LIGHTNING.md): rides on the shadow pipelines (their shaders carry the eye-relative position); with the sun shadows off or faded out it runs them with strength 0 and no maps, only while a flash is on
+bool sh_lt_cfg_ = false, sh_lt_frame_ = false, sh_lay_done_ = false, sh_lt_logged_ = false;
+float sh_lt_R_ = 900.0f, sh_lt_gain_ = 1.3f;
+std::uint32_t sh_lt_frames_ = 0;
+bool sh_lt_active(const Mesh &ms) const { return sh_lt_cfg_ && ms.far_valid && ms.far_lt[0] > 0.0f; }
+void sh_fill_lt(float *u, const Mesh &ms) {
+    u[120] = static_cast<float>(ms.far_lt[1] - ms.far_eye[0]), u[121] = static_cast<float>(ms.far_lt[2] - ms.far_eye[2]), u[122] = ms.far_lt[3], u[123] = ms.far_lt[4];
+    u[124] = ms.far_lt[0], u[125] = sh_lt_R_, u[126] = sh_lt_gain_, u[127] = ms.far_lt[5];
+}
+void sh_fill_game(float *u, const Mesh &ms) {   // the game's prims: mesh -> eye-relative world (columns), and the game's lights (the same as the main path)
+    const float sc = ms.far_scale;
+    const double sg[3] = {1.0, -1.0, -1.0};
+    for (int k = 0; k < 3; ++k) for (int j = 0; j < 3; ++j) u[76 + 4 * k + j] = static_cast<float>(ms.far_m[j * 3 + k] * sg[k] / sc);
+    for (int k = 0; k < 3; ++k) {
+        u[88 + 4 * k + 0] = ms.far_light[k], u[88 + 4 * k + 1] = ms.far_light[4 + k], u[88 + 4 * k + 2] = ms.far_light[8 + k];
+        for (int j = 0; j < 3; ++j) u[100 + 4 * k + j] = ms.far_light[12 + 4 * k + j];
+    }
+    for (int j = 0; j < 3; ++j) u[112 + j] = ms.far_light[24 + j];
+}
+void sh_lt_only(const Mesh &ms) {   // a flash while the sun shadows give nothing this picture: the shadow pipelines with strength 0 and no map read
+    if (!sh_lt_active(ms)) return;
+    float *u = sh_ubo_ptr_;
+    std::memset(u, 0, kShUboFloats * 4);
+    sh_fill_game(u, ms);
+    u[56 + 1] = -1.0f, u[59] = 0.5f, u[75] = static_cast<float>(ms.far_eye[1]);   // sun (up), never read with no maps
+    u[72] = 0.0f;                                                                   // map mask 0: nothing is sampled
+    sh_fill_lt(u, ms);
+    sh_use_ = sh_lt_frame_ = true;
+    sh_world_on_ = sh_.obj, sh_sea_on_ = sh_.sea && sea_sh_pipe_ != VK_NULL_HANDLE, sh_farobj_on_ = sh_.farobj;
+    ++sh_lt_frames_;
+}
+void sh_init_layouts() {   // once: the three depth images start in the layout the descriptors say (their content is never read before a map is drawn)
+    sh_lay_done_ = true;
+    VkImageMemoryBarrier b[3] = {};
+    for (int k = 0; k < 3; ++k) {
+        b[k].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, b[k].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, b[k].newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+        b[k].srcQueueFamilyIndex = b[k].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, b[k].image = sh_map_[k].img, b[k].subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+        b[k].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    }
+    vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 3, b);
+}
 bool sh_map_used(int k) const { return k < (sh_.maps >= 2 ? 3 : 1) && !(sh_.maps == 2 && k == 1); }
 
 static double sh_dot(const double *a, const double *b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
@@ -191,7 +232,13 @@ void sh_make_depth_image(std::uint32_t n, ShMap &m) {
 
 void create_shadow() {
     sh_.req = env("SKYO_VR_SUN_SHADOWS") && std::strcmp(env("SKYO_VR_SUN_SHADOWS"), "1") == 0;
-    if (!sh_.req) return;
+    sh_lt_cfg_ = env("SKYO_LIGHTNING") && std::strcmp(env("SKYO_LIGHTNING"), "0") != 0;   // B58: the lightning light needs these pipelines too (SKYO_LIGHTNING 0 = off, nothing below changes)
+    sh_lt_R_ = static_cast<float>(env_num("SKYO_LIGHTNING_RADIUS", 900.0)), sh_lt_gain_ = static_cast<float>(env_num("SKYO_LIGHTNING_GAIN", 1.3));
+    if (!sh_.req && !sh_lt_cfg_) return;
+    if (!sh_.req) {   // lightning without sun shadows: the shadow machinery starts with the shadows turned off (sh_live_ false), as with SKYO_VR_SHADOW_START=0
+        sh_.req = true;
+        std::fprintf(stderr, "[skyo-lightning] SKYO_VR_SUN_SHADOWS is not 1: the lightning light runs on the shadow pipelines with the shadows OFF\n");
+    }
     if (!land_own_requested() || !far_ready_ || far_ver_ != 3) {
         std::fprintf(stderr, "[skyo-shadow] SKYO_VR_SUN_SHADOWS=1 but %s: shadows OFF\n", !land_own_requested() ? "SKYO_VR_LAND_OWN is not 1 (the shadows need our own land)" : !far_ready_ ? "there is no far land" : "the farland file is not version 3 (the ring file)");
         sh_.req = false;
@@ -212,6 +259,7 @@ void create_shadow() {
     if (const char *t = env("SKYO_VR_SHADOW_SUN")) { double a = 0, e = 30; if (std::sscanf(t, "%lf,%lf", &a, &e) == 2) sh_.test_sun = true, sh_.test_az = a, sh_.test_el = e; }
     sh_.roof_lo = static_cast<float>(env_num("SKYO_VR_SHADOW_ROOF_LO", 8.0)), sh_.roof_hi = static_cast<float>(env_num("SKYO_VR_SHADOW_ROOF_HI", 40.0));
     sh_live_ = env_num("SKYO_VR_SHADOW_START", 1) != 0;
+    if (!(env("SKYO_VR_SUN_SHADOWS") && std::strcmp(env("SKYO_VR_SUN_SHADOWS"), "1") == 0)) sh_live_ = false;
     if (const char *t = env("SKYO_VR_SHADOW_KEY_TEST")) { for (const char *q = t; *q;) { char *e = nullptr; const unsigned long long v = std::strtoull(q, &e, 10); if (e == q) break; sh_toggle_at_.push_back(v); q = *e ? e + 1 : e; } std::fprintf(stderr, "[skyo-shadow] SKYO_VR_SHADOW_KEY_TEST: %zu scripted toggles (TEST ONLY)\n", sh_toggle_at_.size()); }
     sh_.edge = static_cast<int>(env_num("SKYO_VR_SHADOW_EDGE", 1)), sh_.alt = static_cast<int>(env_num("SKYO_VR_SHADOW_ALT", 0));
     sh_.edge_band = static_cast<float>(env_num("SKYO_VR_SHADOW_EDGE_BAND", 0.1)), sh_.slices = std::max(1, static_cast<int>(env_num("SKYO_VR_SHADOW_SLICES", 6)));
@@ -352,6 +400,7 @@ void create_shadow() {
     if (a2c_on_) pipeline_for(8u | 16u | 32u | (1u << 12) | (1u << 13) | (1u << 14));
     for (std::uint32_t dt = 0; dt < 2; ++dt)
         for (std::uint32_t dw = 0; dw < 2; ++dw) {
+            if (sh_lt_cfg_) pipeline_for(1u | dt << 3 | dw << 4 | 1u << 5 | 1u << 14);   // B58: translucent prims (clouds, rain) get the lightning too
             pipeline_for(dt << 3 | dw << 4 | 1u << 5 | 1u << 14);
             if (a2c_on_) pipeline_for(dt << 3 | dw << 4 | 1u << 5 | 1u << 13 | 1u << 14);
         }
@@ -561,9 +610,10 @@ void sh_redraw(const Mesh &ms, const double sun[3], const char *why, int kmask =
 
 // per picture (both eyes), before the eye passes: the keys, the sun, the centre and the maps, and the frame's uniform data
 void shadow_frame() {
-    sh_use_ = sh_world_on_ = sh_sea_on_ = sh_farobj_on_ = false;
+    sh_use_ = sh_world_on_ = sh_sea_on_ = sh_farobj_on_ = sh_lt_frame_ = false;
     if (!sh_ready_ || !mesh_ || stale_) return;
     const Mesh &ms = *mesh_;
+    if (sh_lt_cfg_ && !sh_lay_done_) sh_init_layouts();
     if (!sh_toggle_at_.empty() && ms.field != sh_toggle_last_) {   // TEST ONLY (SKYO_VR_SHADOW_KEY_TEST="field,field,..."): the same toggle as the key, at the first picture at or after each field
         sh_toggle_last_ = ms.field;
         while (!sh_toggle_at_.empty() && ms.field >= sh_toggle_at_.front()) { sh_toggle_at_.erase(sh_toggle_at_.begin()); sh_toggle(ms, "SKYO_VR_SHADOW_KEY_TEST (the key's action)"); }
@@ -579,7 +629,11 @@ void shadow_frame() {
     }
     if (ms.field == sh_last_field_ && !sh_force_) { /* same field again (display frame between fields): the same state, but the uniform data is rewritten below */ }
     const bool flight = ms.far_valid && !(ms.hud && !ms.flight);
-    if (!flight || !land_use_own_) { sh_stage_ = -1; return; }   // (a first drawing in slices starts again after a menu)   // menus, hangar, cuts, or the game's land as the source: the game's picture
+    if (sh_lt_cfg_ && ms.far_lt[0] > 0.0f) {   // B58: one line per picture of a flash (the first 60)
+        static int n = 0;
+        if (n < 60) { ++n; std::fprintf(stderr, "[skyo-lightning] render field %llu: intensity %.3f age %.0f fields, bolt at dx %.0f dz %.0f, y %.0f..%.0f, far_valid %d flight %d land own %d shadows live %d\n", static_cast<unsigned long long>(ms.field), static_cast<double>(ms.far_lt[0]), static_cast<double>(ms.far_lt[6]), ms.far_lt[1] - ms.far_eye[0], ms.far_lt[2] - ms.far_eye[2], static_cast<double>(ms.far_lt[3]), static_cast<double>(ms.far_lt[4]), ms.far_valid ? 1 : 0, flight ? 1 : 0, land_use_own_ ? 1 : 0, sh_live_ ? 1 : 0); }
+    }
+    if (!flight || !land_use_own_) { sh_stage_ = -1; return; }   // (no lightning light here either: it needs our land)   // (a first drawing in slices starts again after a menu)   // menus, hangar, cuts, or the game's land as the source: the game's picture
     // the centre of the maps (and so the picture's land levels): moves after redraw_m of travel
     const double E[3] = {ms.far_eye[0], ms.far_eye[1], ms.far_eye[2]};
     bool c_moved = false;
@@ -593,13 +647,13 @@ void shadow_frame() {
         float *fl = const_cast<float *>(ms.far_light);
         fl[0] = static_cast<float>(std::cos(e) * std::cos(a)), fl[4] = static_cast<float>(-std::sin(e)), fl[8] = static_cast<float>(std::cos(e) * std::sin(a));
     }
-    if (!sh_live_) { sh_fade_t0_valid_ = false; return; }
-    if (!sh_light_known(ms)) return;   // the light words read as zero: night / not yet known: the game's picture
+    if (!sh_live_) { sh_fade_t0_valid_ = false; sh_lt_only(ms); return; }
+    if (!sh_light_known(ms)) { sh_lt_only(ms); return; }   // the light words read as zero: night / not yet known: the game's picture
     double sun[3], el_true = 0.0;
     sh_sun_dir(ms, sun, &el_true);
     const double fade = std::min(1.0, std::max(0.0, el_true / std::max(0.1, static_cast<double>(sh_.full_el))));
     double fade_s = fade * fade * (3.0 - 2.0 * fade);
-    if (fade_s <= 0.002) return;       // sun at or under the horizon: no shadow strength left
+    if (fade_s <= 0.002) { sh_lt_only(ms); return; }       // sun at or under the horizon: no shadow strength left
     if (sh_maps_valid_ && sh_fade_t0_valid_) { const double ft = std::min(1.0, ms_between(sh_fade_t0_, Clock::now()) / 1000.0); fade_s *= ft * ft * (3.0 - 2.0 * ft); }   // fade in over about 1 s after the first drawing or a toggle on
     // redraw?
     const char *why = nullptr;
@@ -618,6 +672,7 @@ void shadow_frame() {
         const bool done = sh_stage_slice(ms, sun, why);
         sh_last_field_ = ms.field;
         (void)done;   // the picture of the last slice has no shadow data yet either: the fade starts from the next one
+        sh_lt_only(ms);
         return;
     }
     if (why) { sh_redraw(ms, sun, why); sh_force_ = false; }
@@ -661,6 +716,7 @@ void shadow_frame() {
         u[117] = (b & 1) ? 1.0f : 0.0f, u[71] = (b & 2) ? 2.0f : 0.0f, u[61] = (b & 4) ? u[60] : u[61];
         std::fprintf(stderr, "[skyo-shadow] alt field %llu bits %u | previous frame GPU ms: far land %.3f eye pass %.3f\n", static_cast<unsigned long long>(ms.field), b, far_gpu_ms_.v.empty() ? -1.0 : far_gpu_ms_.v.back(), eyes_gpu_ms_.v.empty() ? -1.0 : eyes_gpu_ms_.v.back());
     }
+    if (sh_lt_active(ms)) { sh_fill_lt(u, ms); sh_lt_frame_ = true; ++sh_lt_frames_; }
     sh_use_ = true;
     sh_world_on_ = sh_.obj, sh_sea_on_ = sh_.sea && sea_sh_pipe_ != VK_NULL_HANDLE, sh_farobj_on_ = sh_.farobj;
     ++sh_frames_on_;

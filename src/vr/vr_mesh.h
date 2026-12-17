@@ -189,6 +189,7 @@ struct Mesh {
     };
     SeaLayer sea[3];
     double sea_y = 0;              // world y of the sea plane (median over both layers)
+    float far_lt[8] = {};       // docs\LIGHTNING.md (B58): the lightning light of this field: intensity 0..1, x, z, bolt top y, bottom y (game y), 1 vertical / 2 horizontal, age in fields
     float far_light[28] = {};   // docs\FAR_TEX.md: L rows q0..q2, C0..C2, ambient (float4 each), read at the same vblank
     float seat_fwd_m = 0;                // metres (mesh scale applied): the seat part of eye_fwd_m (B11)
     float eye_up_m = 0, seat_up_m = 0;   // metres (mesh scale applied): B12, the eye move along the camera up axis (+ = up), total and the seat part

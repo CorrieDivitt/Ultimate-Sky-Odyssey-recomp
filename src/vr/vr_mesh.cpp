@@ -744,7 +744,8 @@ void settle_popup(Mesh &out) {
 // the game's fade (full-screen additive / subtractive sprite with a non-zero alpha) as NDC triangles: drawn over the world in each eye and over the panel
 void add_fade_draws(Mesh &out) {
     for (int sub = 0; sub < 2; ++sub) {
-        const float *a = sub ? out.fade_sub : out.fade_add;
+        const float cap = !sub && out.far_lt[7] > 0.0f ? out.far_lt[7] : 1.0f;   // B58: SKYO_LIGHTNING=reduced scales the game's own full-screen flash
+        const float a[3] = {(sub ? out.fade_sub : out.fade_add)[0] * cap, (sub ? out.fade_sub : out.fade_add)[1] * cap, (sub ? out.fade_sub : out.fade_add)[2] * cap};
         if (a[0] <= 0.0f && a[1] <= 0.0f && a[2] <= 0.0f) continue;
         DrawKey k;
         k.blend = sub ? 3 : 2, k.alpha_mode = 1, k.alpha_fix = 128, k.depth_test = k.depth_write = 0;
@@ -851,7 +852,7 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
         out.far_valid = true, out.far_scale = scale;
         for (int i = 0; i < 3; ++i) out.far_eye[i] = cam->far_eye[i];
         for (int r = 0; r < 3; ++r) for (int k = 0; k < 3; ++k) out.far_m[r * 3 + k] = cam->view[r * 4 + k];
-        std::memcpy(out.far_obj, cam->far_obj, sizeof out.far_obj), std::memcpy(out.far_wanted, cam->far_wanted, sizeof out.far_wanted), std::memcpy(out.far_resident, cam->far_resident, sizeof out.far_resident), std::memcpy(out.far_light, cam->far_light, sizeof out.far_light);
+        std::memcpy(out.far_obj, cam->far_obj, sizeof out.far_obj), std::memcpy(out.far_wanted, cam->far_wanted, sizeof out.far_wanted), std::memcpy(out.far_resident, cam->far_resident, sizeof out.far_resident), std::memcpy(out.far_light, cam->far_light, sizeof out.far_light), std::memcpy(out.far_lt, cam->far_lt, sizeof out.far_lt);
     }
 
     {   // slice step 2: the steering of this field and the area the game drew around its (steered) forward axis
@@ -1290,6 +1291,26 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
         }
         list.back().count += nv;
         out.verts.insert(out.verts.end(), out_v, out_v + nv);
+        {   // B58 (docs\LIGHTNING.md item 4, SKYO_LIGHTNING_GLOW, default 1; only while our lightning light is on for this field): a soft glow round the game's own bolt sheet: two fainter, enlarged copies of each bolt triangle (TBP 0x2B58 and 0x2B8C = the vertical variants 1 and 2; the horizontal variants 3 to 5 got a grid pattern where the enlarged copies overlap and have no glow, additive), scaled about the triangle's centre; the game's own triangle is not touched
+            static const bool glow = [] { const char *e = std::getenv("SKYO_LIGHTNING_GLOW"); return !(e && e[0] == '0'); }();
+            const std::uint32_t tb = static_cast<std::uint32_t>(tex0 & 0x3FFF);
+            if (glow && !sky && nv == 3 && tme && out.far_valid && out.far_lt[0] > 0.0f && (tb == 0x2B58u || tb == 0x2B8Cu) && (alpha & 0xFF) == 0x48) {
+                const float cx = (out_v[0].x + out_v[1].x + out_v[2].x) / 3.0f, cy = (out_v[0].y + out_v[1].y + out_v[2].y) / 3.0f, cz = (out_v[0].z + out_v[1].z + out_v[2].z) / 3.0f;
+                const float gain = std::min(1.0f, out.far_lt[0] * 1.5f);
+                for (int pass = 0; pass < 2; ++pass) {
+                    const float f = pass ? 3.4f : 1.9f, al = (pass ? 0.06f : 0.13f) * gain;
+                    Vertex g[3];
+                    for (int i = 0; i < 3; ++i) {
+                        g[i] = out_v[i];
+                        g[i].x = cx + (out_v[i].x - cx) * f, g[i].y = cy + (out_v[i].y - cy) * f, g[i].z = cz + (out_v[i].z - cz) * f;
+                        const std::uint32_t a8 = static_cast<std::uint32_t>(static_cast<float>(out_v[i].rgba >> 24) * al + 0.5f);
+                        g[i].rgba = (out_v[i].rgba & 0x00FFFFFFu) | (a8 << 24);
+                    }
+                    list.back().count += 3;
+                    out.verts.insert(out.verts.end(), g, g + 3);
+                }
+            }
+        }
         ++out.st.prims;
         if (nsat) ++out.st.near_kept;
         if (sky) ++out.st.sky_prims;
