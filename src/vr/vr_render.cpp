@@ -1409,13 +1409,15 @@ private:
     bool a2c_draw(const DrawKey &k, bool sky) const { return a2c_on_ && !sky && k.ate && k.tme && !k.blend && k.color_write && !k.alpha_mode && (k.atst == 5 || k.atst == 6); }
 
     // vp_own (SKYO_VR_SMOOTH): the matrix of the draws classified as the own aircraft (no correction D); null = the same as vp
-    void record_list(const std::vector<Draw> &list, bool sky, const Mat4 &vp, const Mat4 *vp_own = nullptr, const Mat4 *vp_sh = nullptr, const Mat4 *vp_tr = nullptr) {   // vp_sh: class 3 (the shadow), vp_tr: class 4 (the wing-tip trails), SKYO_VR_SMOOTH_OUTSIDE
+    void record_list(const std::vector<Draw> &list, bool sky, const Mat4 &vp, const Mat4 *vp_own = nullptr, const Mat4 *vp_sh = nullptr, const Mat4 *vp_tr = nullptr, std::size_t i0 = 0, std::size_t i1 = static_cast<std::size_t>(-1)) {   // i0 / i1: draw indices i0 .. i1-1 (SKYO_VR_LAND_OWN: the world list around the game's land)   // vp_sh: class 3 (the shadow), vp_tr: class 4 (the wing-tip trails), SKYO_VR_SMOOTH_OUTSIDE
         std::uint32_t cur_pipe = ~0u, cur_smp = ~0u;
         VkDescriptorSet cur_set = VK_NULL_HANDLE;
         PushConstants pc{};
         std::memcpy(pc.vp, vp.m, sizeof pc.vp);
         pc.q[0] = srgb_ ? 1.0f : 0.0f;
-        for (const Draw &d : list) {
+        const std::size_t iend = std::min(i1, list.size());
+        for (std::size_t di = i0; di < iend; ++di) {
+            const Draw &d = list[di];
             const DrawKey &k = d.key;
             if (sm_only_own_ && !d.own) continue;   // SKYO_VR_SMOOTH_TEST: pictures of the own aircraft alone
             if (vp_own) std::memcpy(pc.vp, (d.own == 3 && vp_sh ? *vp_sh : d.own == 4 && vp_tr ? *vp_tr : d.own ? *vp_own : vp).m, sizeof pc.vp);
@@ -1460,6 +1462,7 @@ private:
         if (far_qp_) { vkCmdResetQueryPool(cmd_, far_qp_, 0, 6); vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, far_qp_, 4); far_ts_pending_ = true; }
         sun_prepare();   // SKYO_VR_SUN_OCCLUDE / SKYO_VR_FLARE_SIZE / SKYO_VR_FLARE_STRENGTH (nothing when all are at their off values)
         if (sun_use_ && sun_ts_) { vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, sun_ts_, 0); sun_ts_pending_ = true; }
+        if (mesh_ && !stale_) { land_ring_watch(*mesh_); land_decide(*mesh_); }   // SKYO_VR_LAND_OWN: ONE land source for both eyes of this frame
         const float clear_rgb = static_cast<float>(env_num("SKYO_VR_CLEAR", 0.03));
         for (int e = 0; e < eye_n_; ++e) {   // eye_n_ = 1 in the flat build
             VkClearValue cv[2] = {};
@@ -1488,11 +1491,19 @@ private:
                     if (far_qp_) vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, far_qp_, 2 * e + 1);
                     vkCmdBindVertexBuffers(cmd_, 0, 1, &vb_, &zero);
                 }
-                if (view_own) { const Mat4 vpo = mul(proj[e], (*view_own)[e]); const Mat4 vps = view_sh ? mul(proj[e], (*view_sh)[e]) : vpo, vpt = view_tr ? mul(proj[e], (*view_tr)[e]) : vpo; record_list(mesh_->world, false, mul(proj[e], view[e]), &vpo, &vps, &vpt); }   // SKYO_VR_SMOOTH: the own aircraft keeps the uncorrected view (outside views: its own pose; the shadow: its horizontal move)
-                else record_list(mesh_->world, false, mul(proj[e], view[e]));
+                {   // the world list; SKYO_VR_LAND_OWN with the game as the land source: the game's land (its own list) goes in at the place it had
+                    const bool game_land_here = !mesh_->land_game.empty() && !land_use_own_;
+                    const std::size_t la = game_land_here ? std::min<std::size_t>(mesh_->land_at, mesh_->world.size()) : 0, wn = mesh_->world.size();
+                    auto world_part = [&](std::size_t i0, std::size_t i1) {
+                        if (view_own) { const Mat4 vpo = mul(proj[e], (*view_own)[e]); const Mat4 vps = view_sh ? mul(proj[e], (*view_sh)[e]) : vpo, vpt = view_tr ? mul(proj[e], (*view_tr)[e]) : vpo; record_list(mesh_->world, false, mul(proj[e], view[e]), &vpo, &vps, &vpt, i0, i1); }   // SKYO_VR_SMOOTH: the own aircraft keeps the uncorrected view (outside views: its own pose; the shadow: its horizontal move)
+                        else record_list(mesh_->world, false, mul(proj[e], view[e]), nullptr, nullptr, nullptr, i0, i1);
+                    };
+                    if (!game_land_here) world_part(0, wn);
+                    else { world_part(0, la); record_list(mesh_->land_game, false, mul(proj[e], view[e])); world_part(la, wn); }
+                }
                 if (wash_replaced_) record_wash_late();   // B16: the whole glitter wash in place of the game's own prims
                 else if (!mesh_->wash_game.empty() && !sm_only_own_) record_list(mesh_->wash_game, false, mul(proj[e], view[e]));   // the game's own wash prims (held back by the mesh), as the game drew them
-                if (far_ready_ && far_ring_) {   // SKYO_VR_FARLAND_RING=1 (test): our L0 over the game's own chunks, for the comparison pictures
+                if (far_ready_ && far_ring_ && !land_use_own_) {   // SKYO_VR_FARLAND_RING=1 (test): our L0 over the game's own chunks, for the comparison pictures
                     record_farland(proj[e], view[e], true);
                     vkCmdBindVertexBuffers(cmd_, 0, 1, &vb_, &zero);
                 }
@@ -1547,6 +1558,7 @@ private:
                 vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &d);
             }
         }
+        if (far_qp_ && eye_n_ < 2) { vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, far_qp_, 2); vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, far_qp_, 3); }   // the flat build draws one eye: the second eye's pair is written empty, or the results are never ready
         if (far_qp_) vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, far_qp_, 5);
         if (sun_use_ && sun_ts_) vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, sun_ts_, 1);
         if (dump) {
@@ -1786,12 +1798,14 @@ private:
     struct FarVertex { float x, y, z, u, v; std::uint32_t rgba, nrm; };
     static_assert(sizeof(FarVertex) == 28, "far vertex");
     struct FarLod { std::uint32_t nidx = 0, first = 0; std::int32_t voff = 0; };
-    struct FarGroup { std::uint32_t tex, wrap, first, count; std::uint8_t tint[4]; };
-    struct FarChunk { int x = 0, z = 0; float ymin = 0, ymax = 0; std::uint64_t alb_off = 0; FarLod lod[3]; std::uint32_t grp0 = 0, ngrp = 0; std::uint64_t vo0 = 0, io0 = 0; std::uint32_t nv0 = 0, ni0 = 0; /* L0 file offsets / counts: the sea bed map (vr_sea.inc) */ };
+    struct FarGroup { std::uint32_t tex, wrap, first, count; std::uint8_t tint[4]; std::uint32_t real = 0, side[4] = {0, 0, 0, 0}; /* version 3 file (the ring file, SKYO_VR_LAND_OWN): count = real + side[0..3] index counts, in that order in the index list; real = 0 in a version 2 file */ };
+    struct FarChunk { int x = 0, z = 0; float ymin = 0, ymax = 0; std::uint64_t alb_off = 0; FarLod lod[3]; std::uint32_t grp0 = 0, ngrp = 0; std::uint64_t vo0 = 0, io0 = 0; std::uint32_t nv0 = 0, ni0 = 0; /* L0 file offsets / counts: the sea bed map (vr_sea.inc) */ std::uint32_t odd = 0; /* version 3: triangles drawn untextured (op 0x6f / undecodable texture index) */ };
     struct FarTex { std::uint16_t w = 0, h = 0; std::uint64_t off = 0; GpuTex gpu; bool queued = false; };
     static constexpr std::uint32_t kFarNoTex = 0xFFFFFFFFu;
     std::vector<FarChunk> far_chunks_;
     std::vector<FarGroup> far_groups_;
+    int far_ver_ = 2;                       // the farland file's version (3 = the ring file with skirts split off, tools\farland\build_farland.py --split-skirts)
+    std::vector<std::int32_t> far_by_xz_;   // chunk (x, z) -> index in far_chunks_ (z * 40 + x), -1 = none
     std::vector<FarTex> far_tex_;
     std::vector<GpuTex> far_alb_;
     std::vector<std::uint8_t> far_alb_queued_;
@@ -1833,13 +1847,19 @@ private:
     std::string far_file_path() {
         std::vector<std::string> c;
         if (const char *p = env("SKYO_VR_FARLAND_FILE")) return p;
-        c = {"build/farland/farland.bin", "../../build/farland/farland.bin", "farland.bin"};
+        std::vector<const char *> names = {"farland.bin"};
+        if (land_own_requested()) names.insert(names.begin(), "farland_ring.bin");   // SKYO_VR_LAND_OWN needs the version 3 file (skirts split off); the switch off never looks for it
         char exe[MAX_PATH] = {};
+        std::string dir0;
         if (GetModuleFileNameA(nullptr, exe, MAX_PATH)) {
             std::string e = exe;
             for (char &ch : e) if (ch == '\\') ch = '/';
-            std::string dir = e.substr(0, e.rfind('/') == std::string::npos ? 0 : e.rfind('/'));
-            c.push_back(dir + "/farland.bin"), c.push_back(dir + "/../../../../build/farland/farland.bin"), c.push_back(dir + "/../../../../../build/farland/farland.bin");
+            dir0 = e.substr(0, e.rfind('/') == std::string::npos ? 0 : e.rfind('/'));
+        }
+        for (const char *nm : names) {
+            const std::string n = nm;
+            c.push_back("build/farland/" + n), c.push_back("../../build/farland/" + n), c.push_back(n);
+            if (!dir0.empty()) c.push_back(dir0 + "/" + n), c.push_back(dir0 + "/../../../../build/farland/" + n), c.push_back(dir0 + "/../../../../../build/farland/" + n);
         }
         for (const std::string &p : c) if (std::FILE *f = std::fopen(p.c_str(), "rb")) { std::fclose(f); return p; }
         return c.empty() ? std::string() : c[0];
@@ -1911,15 +1931,16 @@ private:
         far_file_ = std::fopen(path.c_str(), "rb");
         if (!far_file_) { std::fprintf(stderr, "[skyo-far] FARLAND: file %s not found (SKYO_VR_FARLAND_FILE; build it with tools\\farland\\build_farland.py): far land OFF\n", path.c_str()); return; }
         std::uint8_t hdr[32] = {};
-        if (std::fread(hdr, 1, 32, far_file_) != 32 || std::memcmp(hdr, "SKFL", 4) || rd32(hdr + 4) != 2 || !rd32(hdr + 8)) {
-            std::fprintf(stderr, "[skyo-far] FARLAND: %s is not a version 2 farland file (rebuild it with tools\\farland\\build_farland.py): far land OFF\n", path.c_str());
+        if (std::fread(hdr, 1, 32, far_file_) != 32 || std::memcmp(hdr, "SKFL", 4) || (rd32(hdr + 4) != 2 && rd32(hdr + 4) != 3) || !rd32(hdr + 8)) {
+            std::fprintf(stderr, "[skyo-far] FARLAND: %s is not a version 2 / 3 farland file (rebuild it with tools\\farland\\build_farland.py): far land OFF\n", path.c_str());
             std::fclose(far_file_), far_file_ = nullptr;
             return;
         }
         const std::uint32_t n = rd32(hdr + 8), ntex = rd32(hdr + 12);
+        far_ver_ = static_cast<int>(rd32(hdr + 4));
         far_alb_res_ = rd32(hdr + 16);
-        std::vector<std::uint8_t> tt(16ull * ntex), dir(104ull * n);
-        if (std::fread(tt.data(), 1, tt.size(), far_file_) != tt.size() || std::fread(dir.data(), 1, dir.size(), far_file_) != dir.size()) {
+        std::vector<std::uint8_t> tt(16ull * ntex), dir(104ull * n), oddt(far_ver_ == 3 ? 4ull * n : 0ull);
+        if (std::fread(tt.data(), 1, tt.size(), far_file_) != tt.size() || std::fread(dir.data(), 1, dir.size(), far_file_) != dir.size() || (far_ver_ == 3 && std::fread(oddt.data(), 1, oddt.size(), far_file_) != oddt.size())) {
             std::fprintf(stderr, "[skyo-far] FARLAND: %s is truncated: far land OFF\n", path.c_str());
             std::fclose(far_file_), far_file_ = nullptr;
             return;
@@ -2006,7 +2027,9 @@ private:
                 vcur += static_cast<std::int32_t>(nv), icur += ni;
             }
             c.grp0 = static_cast<std::uint32_t>(far_groups_.size()), c.ngrp = rd32(e + 92);
-            std::vector<std::uint8_t> gb(20ull * c.ngrp);
+            if (far_ver_ == 3) c.odd = rd32(oddt.data() + 4ull * i);
+            const std::uint32_t gsz = far_ver_ == 3 ? 40u : 20u;
+            std::vector<std::uint8_t> gb(static_cast<std::size_t>(gsz) * c.ngrp);
 #ifdef _WIN32
             _fseeki64(far_file_, static_cast<__int64>(rd64(e + 96)), SEEK_SET);
 #else
@@ -2015,13 +2038,18 @@ private:
             if (c.ngrp && std::fread(gb.data(), 1, gb.size(), far_file_) != gb.size()) std::fprintf(stderr, "[skyo-far] FARLAND: short read of the draw groups\n");
             for (std::uint32_t k = 0; k < c.ngrp; ++k) {
                 FarGroup g2;
-                g2.tex = rd32(gb.data() + 20 * k), g2.wrap = rd32(gb.data() + 20 * k + 4), g2.first = rd32(gb.data() + 20 * k + 8), g2.count = rd32(gb.data() + 20 * k + 12);
-                std::memcpy(g2.tint, gb.data() + 20 * k + 16, 4);
+                const std::uint8_t *gp = gb.data() + static_cast<std::size_t>(gsz) * k;
+                g2.tex = rd32(gp), g2.wrap = rd32(gp + 4), g2.first = rd32(gp + 8), g2.count = rd32(gp + 12);
+                std::memcpy(g2.tint, gp + 16, 4);
+                if (far_ver_ == 3) { g2.real = rd32(gp + 20); for (int sd = 0; sd < 4; ++sd) g2.side[sd] = rd32(gp + 24 + 4 * sd); }
                 far_groups_.push_back(g2);
             }
         }
         flush();
         vkFreeCommandBuffers(dev_, pool_, 1, &ucmd);
+        far_by_xz_.assign(40 * 70, -1);
+        for (std::uint32_t i = 0; i < n; ++i) if (far_chunks_[i].x < 40 && far_chunks_[i].z < 70) far_by_xz_[far_chunks_[i].z * 40 + far_chunks_[i].x] = static_cast<std::int32_t>(i);
+        land_init(path, n);
         far_ready_ = true;
         g_farland_active.store(true);
         std::fprintf(stderr, "[skyo-far] FARLAND ON (SKYO_VR_FARLAND=0 off): file %s, %u chunks, %llu triangles at full detail (%llu with the coarser levels), %u textures, %zu L0 draw groups | LOD by chunk-centre distance: L0 < %.0f m, L1 < %.0f m, else L2 (SKYO_VR_FARLAND_L0 / _L1) | skips chunks the game draws itself | edge fog OFF (FOG_EDGE replaced by the far land)\n",
@@ -3086,18 +3114,20 @@ private:
         vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, far_layout_, 2, 1, &far_ubo_set_, 0, nullptr);
         struct FarPC { float vp[16]; float q[4]; float tint[4]; } fpc{};
         fpc.q[0] = srgb_ ? 1.0f : 0.0f;
+        std::uint32_t nring_own = 0;
         std::uint32_t nch = 0, ntri = 0, nring = 0, ncull = 0, lodn[3] = {}, ndraw = 0, gtex = 0, gtint = 0, gmap = 0, gflat = 0, miss_tex = 0, miss_alb = 0;
         for (std::size_t ci = 0; ci < far_chunks_.size(); ++ci) {
             const FarChunk &c = far_chunks_[ci];
             const bool in_ring = game_draws[c.z * 40 + c.x];
-            if (in_ring && !far_ring_) { ++nring; continue; }
+            const bool ring_own = in_ring && land_use_own_ && !overlay;   // SKYO_VR_LAND_OWN: our L0 is the land of the game's ring chunks this frame
+            if (in_ring && !far_ring_ && !ring_own) { ++nring; continue; }
             if (overlay && !in_ring) continue;
-            if (far_ring_ && !overlay && in_ring) continue;   // RING test: the ring chunks are only drawn by the overlay pass
+            if (far_ring_ && !overlay && in_ring && !ring_own) continue;   // RING test: the ring chunks are only drawn by the overlay pass
             const double tx = c.x * 4000.0 - ms.far_eye[0], ty = -ms.far_eye[1], tz = c.z * 4000.0 - ms.far_eye[2];
             const double cy = 0.5 * (c.ymin + c.ymax);
             const double cx2 = tx + 2000.0, cz2 = tz + 2000.0, cy2 = ty + cy;
             const double dist = std::sqrt(cx2 * cx2 + cy2 * cy2 + cz2 * cz2);
-            const int lv = in_ring ? far_ring_lod_ : dist < far_l0_ ? 0 : dist < far_l1_ ? 1 : 2;
+            const int lv = ring_own ? 0 : in_ring ? far_ring_lod_ : dist < far_l0_ ? 0 : dist < far_l1_ ? 1 : 2;
             const FarLod &Lo = c.lod[lv];
             if (!Lo.nidx) continue;
             // mesh-from-chunk
@@ -3134,6 +3164,11 @@ private:
             if (lv == 0) {
                 fpc.q[2] = 0.0f;
                 std::uint32_t drawn_idx = 0;
+                bool keep_side[4] = {true, true, true, true};   // SKYO_VR_LAND_OWN: the 12 m flaps on a chunk side that faces another ring chunk are not drawn (the land goes on there); outward sides keep theirs
+                if (ring_own) {
+                    const int nbx[4] = {c.x - 1, c.x + 1, c.x, c.x}, nbz[4] = {c.z, c.z, c.z - 1, c.z + 1};
+                    for (int sd = 0; sd < 4; ++sd) keep_side[sd] = !(nbx[sd] >= 0 && nbx[sd] < 40 && nbz[sd] >= 0 && nbz[sd] < 70 && game_draws[nbz[sd] * 40 + nbx[sd]]);
+                }
                 for (std::uint32_t gi = 0; gi < c.ngrp; ++gi) {
                     const FarGroup &G = far_groups_[c.grp0 + gi];
                     VkDescriptorSet set = white_.set;
@@ -3156,8 +3191,20 @@ private:
                     }
                     bind(pk_alpha & dmask, set, smp);
                     vkCmdPushConstants(cmd_, far_layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof fpc, &fpc);
-                    vkCmdDrawIndexed(cmd_, G.count, 1, Lo.first + G.first, Lo.voff, 0);
-                    ++ndraw, drawn_idx += G.count;
+                    if (!ring_own) {
+                        vkCmdDrawIndexed(cmd_, G.count, 1, Lo.first + G.first, Lo.voff, 0);
+                        ++ndraw, drawn_idx += G.count;
+                    } else {   // the group's index list is [decoded triangles][skirts side 0][1][2][3] (version 3 file): consecutive kept parts are one draw
+                        const std::uint32_t len[5] = {G.real, G.side[0], G.side[1], G.side[2], G.side[3]};
+                        const bool keep[5] = {true, keep_side[0], keep_side[1], keep_side[2], keep_side[3]};
+                        std::uint32_t off = 0, run0 = 0, runn = 0;
+                        for (int sg = 0; sg < 5; ++sg) {
+                            if (keep[sg]) { if (!runn) run0 = off; runn += len[sg]; }
+                            else { land_skirt_dropped_ += len[sg] / 3; if (runn) { vkCmdDrawIndexed(cmd_, runn, 1, Lo.first + G.first + run0, Lo.voff, 0); ++ndraw, drawn_idx += runn; runn = 0; } }
+                            off += len[sg];
+                        }
+                        if (runn) { vkCmdDrawIndexed(cmd_, runn, 1, Lo.first + G.first + run0, Lo.voff, 0); ++ndraw, drawn_idx += runn; }
+                    }
                 }
                 ntri += drawn_idx / 3;
             } else {
@@ -3183,7 +3230,9 @@ private:
                 ++ndraw, ntri += Lo.nidx / 3;
             }
             ++nch, ++lodn[lv];
+            nring_own += ring_own ? 1u : 0u;
         }
+        land_ring_drawn_ = nring_own;
         record_farobj(proj, view, pl, game_draws, overlay);   // SKYO_VR_FAROBJ (docs\OBJECT_POPIN.md O6): the host-drawn scenery objects, after the terrain
         if (overlay) { far_stat_ring_drawn_ = nch; return; }
         far_stat_chunks_ = nch, far_stat_tris_ = ntri, far_stat_skipped_ring_ = nring, far_stat_culled_ = ncull;
@@ -3191,9 +3240,105 @@ private:
         for (int l = 0; l < 3; ++l) far_stat_lod_[l] = lodn[l];
         far_ms_.add(ms_between(t0, Clock::now()));
     }
+    // ------------------------------------------------------------------------------------------------ SKYO_VR_LAND_OWN (docs\SHADOWS.md Gate A)
+    // Our L0 (the version 3 file: skirts split off) replaces the game's land in its 3x3 ring chunks. ONE source for the whole ring and both eyes per frame: ours only when every far texture is resident (latched), the file is version 3,
+    // the game's camera words are valid, no ring chunk holds triangles we cannot texture (op 0x6f / undecodable index) and the light words were read; otherwise the game's land prims (Mesh::land_game, drawn at their place in the
+    // world list). Every change of source is logged with the reason. Nothing here runs with the switch off.
+    bool land_req_ = false, land_ever_own_ = false, land_file_ok_ = false, land_tex_latched_ = false, land_tag_seen_ = false, land_use_own_ = false;
+    int land_force_ = -1;          // SKYO_VR_LAND_SRC=game / own: test override
+    int land_src_ = -1;            // -1 = none yet, 0 = the game's, 1 = ours
+    std::uint64_t land_last_field_ = ~0ull;
+    std::uint32_t land_changes_ = 0, land_changes_nonmenu_ = 0, land_flight_own_ = 0, land_flight_game_ = 0, land_zero_tag_ = 0, land_tagged_fields_ = 0, land_interleaved_fields_ = 0, land_ring_drawn_ = 0, land_ring_max_ = 0;
+    std::uint64_t land_skirt_dropped_ = 0;
+    std::string land_why_last_; int land_why_n_ = 0;
+    void land_init(const std::string &path, std::uint32_t n) {
+        land_req_ = land_own_requested();
+        if (!land_req_) return;
+        const char *f = env("SKYO_VR_LAND_SRC");
+        land_force_ = f ? (std::strcmp(f, "game") == 0 ? 0 : std::strcmp(f, "own") == 0 ? 1 : -1) : -1;
+        land_file_ok_ = far_ver_ == 3;
+        std::uint32_t nodd = 0; std::uint64_t todd = 0;
+        for (const FarChunk &c : far_chunks_) if (c.odd) ++nodd, todd += c.odd / 1;
+        std::fprintf(stderr, "[skyo-land] SKYO_VR_LAND_OWN ON (default 0): the game's land prims (runtime tag bit 1) are kept in their own list; our L0 is drawn in the game's ring chunks when the source rule allows | farland file %s version %d (%s) | %u of %u chunks hold %llu untextured / undecodable triangles (the ring keeps the game's land while one is in it) | source override SKYO_VR_LAND_SRC=%s\n",
+                     path.c_str(), far_ver_, land_file_ok_ ? "ok" : "NOT version 3: our land is never used (build it: python tools\\farland\\build_farland.py --split-skirts --out build\\farland\\farland_ring.bin)", nodd, n, static_cast<unsigned long long>(todd), land_force_ == 0 ? "game" : land_force_ == 1 ? "own" : "-");
+    }
+    // test aid (SKYO_VR_LAND_BORDER_DUMP=<n>, works with the switch off): when the set of chunks the game draws itself changes (a chunk border was crossed), the next n presented flat pictures are dumped (needs SKYO_FLAT_DUMP), at most SKYO_VR_LAND_BORDER_MAX (4) times
+    std::uint64_t land_ring_hash_ = 0, land_ring_field_ = ~0ull;
+    int land_border_left_ = 0, land_border_events_ = 0;
+    void land_ring_watch(const Mesh &ms) {
+        static const int n = static_cast<int>(env_num("SKYO_VR_LAND_BORDER_DUMP", 0.0)), mx = static_cast<int>(env_num("SKYO_VR_LAND_BORDER_MAX", 4.0));
+        static const bool lg = env("SKYO_VR_LAND_LOG") != nullptr;
+        if ((!n && !lg) || ms.field == land_ring_field_ || !ms.far_valid) return;
+        land_ring_field_ = ms.field;
+        std::uint64_t h = 1469598103934665603ull;
+        int k = 0; char buf[200] = ""; int off = 0;
+        for (int i = 0; i < 9; ++i) {
+            const std::int32_t w = ms.far_wanted[i];
+            if (w >= 0 && w == ms.far_resident[i]) { h = (h ^ static_cast<std::uint32_t>(w)) * 1099511628211ull; ++k; off += std::snprintf(buf + off, sizeof buf - off, "(%d,%d)", w & 255, (w >> 8) & 255); }
+        }
+        if (h != land_ring_hash_) {
+            if (lg) std::fprintf(stderr, "[skyo-land] field %llu: the game's ring now holds %d chunks %s (wanted centre word %d, resident %d)\n", static_cast<unsigned long long>(ms.field), k, buf, ms.far_wanted[4], ms.far_resident[4]);
+            if (land_ring_hash_ && n > 0 && land_border_events_ < mx) ++land_border_events_, land_border_left_ = n;
+            land_ring_hash_ = h;
+        }
+    }
+    void land_decide(const Mesh &ms) {
+        if (!land_req_) { land_use_own_ = false; return; }
+        bool own = false;
+        char why[200] = "";
+        bool menu = false;   // a reason that comes with menus / cuts, not with flight
+        const bool flight_field = ms.far_valid && !(ms.hud && !ms.flight);
+        std::int32_t ring_cx[9], ring_cz[9]; int nring = 0;
+        for (int i = 0; i < 9; ++i) {
+            const std::int32_t w = ms.far_wanted[i];
+            if (w >= 0 && w == ms.far_resident[i]) { const int x = w & 255, z = (w >> 8) & 255; if (x < 40 && z < 70) ring_cx[nring] = x, ring_cz[nring] = z, ++nring; }
+        }
+        if (!far_tex_on_) std::snprintf(why, sizeof why, "far land textures are off");
+        else if (!far_ready_ || !land_file_ok_) std::snprintf(why, sizeof why, "%s", !far_ready_ ? "no far land" : "the farland file is not version 3");
+        else if (land_force_ == 0) std::snprintf(why, sizeof why, "SKYO_VR_LAND_SRC=game");
+        else if (!flight_field) std::snprintf(why, sizeof why, "no flight field (menu, hangar, cut: no game camera)"), menu = true;
+        else {
+            if (!land_tex_latched_ && far_tex_resident_ >= far_tex_.size()) land_tex_latched_ = true;
+            bool lz = true;
+            for (int i = 12; i < 28; ++i) if (ms.far_light[i] != 0.0f) lz = false;
+            int bad = -1;
+            for (int i = 0; i < nring && bad < 0; ++i) { const int ci = far_by_xz_[ring_cz[i] * 40 + ring_cx[i]]; if (ci >= 0 && far_chunks_[ci].odd) bad = i; }
+            if (!land_tex_latched_) std::snprintf(why, sizeof why, "far textures still loading (%u of %zu resident)", far_tex_resident_, far_tex_.size());
+            else if (bad >= 0) std::snprintf(why, sizeof why, "ring chunk (%d,%d) holds %u untextured / undecodable triangles", ring_cx[bad], ring_cz[bad], far_chunks_[far_by_xz_[ring_cz[bad] * 40 + ring_cx[bad]]].odd);
+            else if (lz) std::snprintf(why, sizeof why, "the game's light words read as zero");
+            else own = true, std::snprintf(why, sizeof why, "far textures resident, ring chunks decodable");
+        }
+        if (land_force_ == 1 && flight_field && land_file_ok_ && far_ready_ && land_tex_latched_) own = true;
+        const int src = own ? 1 : 0;
+        if (src == land_src_ && land_why_last_ != why && land_why_n_ < 60) { ++land_why_n_; land_why_last_ = why; std::fprintf(stderr, "[skyo-land] field %llu: source stays %s, reason now: %s\n", static_cast<unsigned long long>(ms.field), src ? "OURS" : "GAME'S", why); }
+        if (src != land_src_) {
+            const bool first = land_src_ < 0;
+            std::fprintf(stderr, "[skyo-land] field %llu: land source %s -> %s: %s%s\n", static_cast<unsigned long long>(ms.field), land_src_ < 0 ? "(start)" : land_src_ ? "OURS" : "GAME'S", src ? "OURS" : "GAME'S", why, first ? "" : (menu ? " [menu / cut]" : ""));
+            if (!first) { ++land_changes_; if (land_ever_own_ && !menu) ++land_changes_nonmenu_; }
+            land_src_ = src; land_why_last_ = why;
+            if (src) land_ever_own_ = true;
+        }
+        land_use_own_ = own;
+        if (ms.field != land_last_field_) {
+            land_last_field_ = ms.field;
+            if (flight_field) {
+                ++(own ? land_flight_own_ : land_flight_game_);
+                if (!ms.land_game.empty()) ++land_tagged_fields_, land_tag_seen_ = true;
+                else if (nring > 0 && own) { ++land_zero_tag_; if (land_zero_tag_ <= 10) std::fprintf(stderr, "[skyo-land] field %llu: NO tagged land prims while %d ring chunks are resident (source ours)\n", static_cast<unsigned long long>(ms.field), nring); }
+                if (ms.st.land_interleaved) ++land_interleaved_fields_;
+            }
+            land_ring_max_ = std::max<std::uint32_t>(land_ring_max_, static_cast<std::uint32_t>(nring));
+        }
+    }
+    void print_land_stats() {
+        if (!land_req_) return;
+        std::fprintf(stderr, "[skyo-land]   so far: flight fields with our land %u / the game's %u | source changes %u (outside menus and cuts, after our land was first used: %u) | flight fields with tagged land %u, with ring chunks resident but 0 tagged land prims (ours) %u, with land interleaved in the world list %u | ring chunks drawn by us last frame %u (most resident %u) | skirt triangles left out inside the ring (all frames) %llu | source now %s\n",
+                     land_flight_own_, land_flight_game_, land_changes_, land_changes_nonmenu_, land_tagged_fields_, land_zero_tag_, land_interleaved_fields_, land_ring_drawn_, land_ring_max_, static_cast<unsigned long long>(land_skirt_dropped_), land_use_own_ ? "OURS" : "the game's");
+    }
     void print_far_stats() {
         if (!far_ready_) return;
         print_farobj_stats();
+        print_land_stats();
         std::fprintf(stderr, "[skyo-far]   far land per eye: %u chunks drawn (L0 %u, L1 %u, L2 %u), %u triangles in %u draw calls; skipped %u in the game's ring (%u ring chunks painted over the game's by the RING test), %u outside the view | record ms mean %.3f max %.3f (both eyes)\n", far_stat_chunks_, far_stat_lod_[0],
                      far_stat_lod_[1], far_stat_lod_[2], far_stat_tris_, far_stat_draws_, far_stat_skipped_ring_, far_stat_ring_drawn_, far_stat_culled_, far_ms_.mean() * 1.0, far_ms_.max());
         std::fprintf(stderr, "[skyo-far]   far land textures: TEX %s: %u groups drawn textured, %u untextured/tinted, %u flat-coloured (TEX off), %u skipped (texture not resident yet); MAP %s: %u chunks with albedo map, %u skipped (map not resident yet); LIGHT %s | resident %u of %zu textures (%.0f MB), %u of %zu albedo maps (%.0f MB), far buffers %.0f MB\n",

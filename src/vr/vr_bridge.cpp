@@ -2716,6 +2716,8 @@ extern "C" {
 
 int skyo_vr_smooth_available(void) { return skyovr::smooth::available() ? 1 : 0; }
 
+int skyo_vr_land_available(void) { const char *v = std::getenv("SKYO_VR_LAND_OWN"); return (v && v[0] == '1' && !v[1]) ? 1 : 0; }
+
 int skyo_vr_enabled(void) {
     static const int on = [] {
         const char *v = std::getenv("SKYO_VR");

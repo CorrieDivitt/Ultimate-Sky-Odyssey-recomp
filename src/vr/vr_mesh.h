@@ -20,6 +20,7 @@ extern std::atomic<float> g_fog_k, g_fog_near;
 bool fog_edge();                                    // false while the far land is drawn (it replaces the edge fog)
 // SKYO_VR_FARLAND (docs\FAR_LAND.md): far terrain drawn by our renderer from build\farland\farland.bin. requested = the switch (default 1 in the skyo_vf defaults); active = requested and the file loaded
 bool farland_requested();
+bool land_own_requested();  // SKYO_VR_LAND_OWN=1 (docs\SHADOWS.md Gate A, default 0): the game's land prims (tagged by the runtime, bit 1 of record byte 124) are kept in Mesh::land_game and the renderer draws our own L0 in the game's 3x3 ring when it can
 bool farobj_requested();   // SKYO_VR_FAROBJ=1: host-drawn far objects (docs\OBJECT_POPIN.md O6)
 bool farobj_diag();        // SKYO_VR_FAROBJ_DIAG=1: the hand-over diagnostic log
 extern std::atomic<bool> g_farland_active;
@@ -114,6 +115,7 @@ struct MeshStats {
     std::uint32_t banner_prims = 0;  // B16: level-start banner prims kept apart from the gauges
     std::uint32_t own_prims = 0;     // SKYO_VR_SMOOTH: prims classified as the own aircraft (kept out of the correction D)
     std::uint32_t attached_prims = 0, shadow_prims = 0, trail_prims = 0;   // SKYO_VR_SMOOTH_OUTSIDE: see-through prims within 12 m of the aircraft: follow its pose (class 2) / its horizontal move (shadow, class 3)
+    std::uint32_t land_prims = 0, land_recs = 0, land_interleaved = 0;   // SKYO_VR_LAND_OWN: prims kept in Mesh::land_game / records the runtime tagged as land (any path) / times a land prim followed a world prim after the first land prim
     std::uint32_t flare_prims = 0;   // B15: lens-flare prims drawn in the eyes (not on the panel)
 };
 
@@ -147,6 +149,8 @@ struct Mesh {
     // Panel draws: `verts` entries in game field pixels (x 0..640, y 0..224 as the GS drew them, raw vertex minus the XYOFFSET rounded to whole lines), z = GS depth / 2^24, `fog` = clip w (1/Q)
     std::vector<Draw> panel;
     std::uint8_t prev_owner = 255;   // B22: owner of the previous panel prim (build-time state)
+    std::vector<Draw> land_game;   // SKYO_VR_LAND_OWN: the game's own land prims (tag bit 1), in the game's order; drawn at world index land_at when the renderer's land source is the game's (nothing otherwise)
+    std::uint32_t land_at = 0;     // world.size() when the first land prim came: the game's land goes between world[0..land_at) and world[land_at..)
     std::vector<Draw> wash_game;   // B16: the game's own glitter-wash prims (planar TBP 0x1A40), apart from `world` (SKYO_VR_WASH_FULL=0: in `world` as before)
     std::vector<Draw> banner;  // B16: the level-start text banner ("Take Off", wide textured strips of the HUD atlas, up to 866 field px wide while it wipes in): its own draw list on the panel; the sphere layout clips it to its tile (SKYO_VR_BANNER_TILE=0: in `panel` as before)
     std::vector<Draw> popup;   // B18: 2D pop-ups of the flight HUD that lie in no gauge tile (SKYO_VR_POPUP_TILE=0: in `panel` as before); drawn into the panel image like `panel`, shown by the sphere layout as one extra tile

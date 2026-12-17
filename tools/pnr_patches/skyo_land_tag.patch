@@ -1,0 +1,125 @@
+diff --git a/runtime/src/dmac.cpp b/runtime/src/dmac.cpp
+index 83f127e..4924795 100644
+--- a/runtime/src/dmac.cpp
++++ b/runtime/src/dmac.cpp
+@@ -20,7 +20,7 @@
+ #include <cstring>
+ #include <vector>
+ 
+-namespace ps2::gs::skyo_tap { extern const bool g_own_on; void own_dma(std::uint32_t qwc); }   // SKYO_VR_SMOOTH own-aircraft tag (gs.cpp)
++namespace ps2::gs::skyo_tap { extern const bool g_own_on, g_land_on; void own_dma(std::uint32_t qwc); void land_gif_dma(); }   // SKYO_VR_SMOOTH own-aircraft tag (gs.cpp)
+ 
+ namespace ps2::dmac {
+ 
+@@ -551,7 +551,8 @@ void start(int ch) {
+     c.paused = false;
+     c.tag_end = c.qwc && chain_ends_after_current(c);
+     ++g_starts[ch];
+-    if (ch == 1 && gs::skyo_tap::g_own_on) [[unlikely]] gs::skyo_tap::own_dma(c.qwc);   // SKYO_VR_SMOOTH
++    if (ch == 1 && (gs::skyo_tap::g_own_on || gs::skyo_tap::g_land_on)) [[unlikely]] gs::skyo_tap::own_dma(c.qwc);   // SKYO_VR_SMOOTH, SKYO_VR_LAND_OWN
++    else if (ch == 2 && gs::skyo_tap::g_land_on) [[unlikely]] gs::skyo_tap::land_gif_dma();   // SKYO_VR_LAND_OWN: a GIF DMA is another drawing path
+     static const bool trace = std::getenv("PS2_TRACE_DMA") != nullptr;
+     if (trace) std::fprintf(stderr, "[dma] ch%d chcr 0x%08X madr 0x%08X qwc %u tadr 0x%08X thread %d%s ctrl 0x%X rbsr 0x%X rbor 0x%X pcr 0x%X enable 0x%X\n", ch, c.chcr, c.madr, c.qwc, c.tadr,
+                             kernel::current_thread(), kernel::in_handler() ? " (handler)" : "", g_ctrl, g_rbsr, g_rbor, g_pcr, g_enable);
+diff --git a/runtime/src/gs/gs.cpp b/runtime/src/gs/gs.cpp
+index 6d23e12..6be333a 100644
+--- a/runtime/src/gs/gs.cpp
++++ b/runtime/src/gs/gs.cpp
+@@ -1291,9 +1291,41 @@ static void own_ra_log(std::uint32_t ra, std::uint32_t own, bool kept) {
+     if (seen.insert(key).second && seen.size() < 4000)
+         std::fprintf(stderr, "[skyo-own-ra] 15-qw DMA ra %X: s0 actor %X, s3 actor %X -> %s%s\n", ra, a16, a19, kept ? "tag kept" : (own ? "tag OWN" : "tag cleared"), kept && g_own_range && !(ra == 0x1BD6E8u || ra == 0x1BC6F4u || ra == 0x1BEC04u || ra == 0x1BD548u) ? " (range rule)" : "");
+ }
++// SKYO_VR_LAND_OWN (docs\SHADOWS.md Gate A, tools\pnr_patches\skyo_land_tag.patch): bit 1 of the same record word (+124) = the prim is the game's land: the VIF1 DMA that carries it started from the terrain code (return address
++// 0x1DA148..0x1DC900). Own and land are separate bits: a post carries a value and a mask (arg0 / arg1 low byte), so neither writer wipes the other. The land bit is set or cleared at EVERY VIF1 DMA start (whatever its length:
++// own_dma's early return for qwc != 15 is only for the own bit) and cleared at every GIF DMA start; posted only on a change. SKYO_LAND_TAG_CHECK=1 (debug): every VIF1 DMA also posts its raw return-address test, and prim() compares it with the
++// production bit (counts in the [skyo-landtag] line).
++#ifdef SKYO_VR_BUILD
++extern const bool g_land_on = skyo_vr_land_available() != 0;
++#else
++extern const bool g_land_on = false;
++#endif
++static const bool g_land_chk = g_land_on && [] { const char *v = skyo_getenv("SKYO_LAND_TAG_CHECK"); return v && *v && !(v[0] == '0' && !v[1]); }();
++static std::uint32_t g_land_state = 0;                 // emulation thread: the land bit last posted
++static std::uint32_t g_land_raw = 0;                   // drawing thread (check mode): the raw test of the last VIF1 DMA seen in order
++static std::uint64_t g_lchk_dma = 0, g_lchk_dma_land = 0;                    // emulation thread
++static std::uint64_t g_lchk_prims = 0, g_lchk_land = 0, g_lchk_bad = 0, g_lchk_bad_land_only = 0, g_lchk_fields = 0;   // drawing thread
++void tag_apply(std::uint32_t value, std::uint32_t arg1) {   // drawing thread: the posted value under its mask (arg1 low byte; 0 = the old whole-word post); bit 9 of arg1 = a raw test follows in bit 8 (check mode)
++    const std::uint32_t m = (arg1 & 0xFFu) ? (arg1 & 0xFFu) : ((arg1 & 0x200u) ? 0u : 0xFFFFFFFFu);
++    g_own_cur = (g_own_cur & ~m) | (value & m);
++    if (arg1 & 0x200u) g_land_raw = (arg1 >> 8) & 1u;
++}
++static void tag_post(std::uint32_t value, std::uint32_t mask, std::uint32_t raw_bits) {
++    if (queue::active()) queue::post(queue::kOwn, value, mask | raw_bits, nullptr, 0);
++    else tag_apply(value, mask | raw_bits);
++}
++static void land_set(std::uint32_t land, std::uint32_t raw) {
++    if (land != g_land_state) { g_land_state = land; tag_post(land << 1, 2u, 0); }
++    if (g_land_chk) tag_post(0, 0, 0x200u | (raw << 8));
++}
+ void own_dma(std::uint32_t qwc) {
+-    if (qwc != 15) return;
+     const std::uint32_t ra = ps2::g_cpu.r[31].w[0];
++    if (g_land_on) {
++        const std::uint32_t raw = (ra >= 0x1DA148u && ra < 0x1DC900u) ? 1u : 0u;
++        ++g_lchk_dma, g_lchk_dma_land += raw;
++        land_set(raw, raw);
++    }
++    if (!g_own_on || qwc != 15) return;
+     std::uint32_t own = 0;
+     if (ra == 0x1B9298u) {
+         std::uint32_t rec = ps2::g_cpu.r[16].w[0], actor = 0;
+@@ -1305,8 +1337,21 @@ void own_dma(std::uint32_t qwc) {
+         return;   // a model batch that happens to be 15 quadwords long: the entry goes on
+     }
+     if (g_own_ra_log) own_ra_log(ra, own, false);
+-    if (queue::active()) queue::post(queue::kOwn, own, 0, nullptr, 0);
+-    else g_own_cur = own;
++    tag_post(own, 1u, 0);
++}
++void land_gif_dma() { if (g_land_on) land_set(0, 0); }   // a GIF DMA (path 3) is another drawing path: not land
++// drawing thread, once per prim record (check mode only): the production bit against the raw test of the last VIF1 DMA
++static void land_check_prim() {
++    if (!g_land_chk) return;
++    const std::uint32_t bit = (g_own_cur >> 1) & 1u;
++    ++g_lchk_prims, g_lchk_land += bit;
++    if (bit != g_land_raw) { ++g_lchk_bad; if (bit) ++g_lchk_bad_land_only; }
++}
++void land_check_print(std::uint64_t field) {
++    if (!g_land_chk) return;
++    if (g_lchk_fields++ % 300 == 0)
++        std::fprintf(stderr, "[skyo-landtag] field %llu: prims %llu, tagged land %llu, MISMATCH production tag vs raw return address %llu (of them tagged but raw not land %llu) | VIF1 DMAs %llu, from the terrain code %llu\n", static_cast<unsigned long long>(field),
++                     static_cast<unsigned long long>(g_lchk_prims), static_cast<unsigned long long>(g_lchk_land), static_cast<unsigned long long>(g_lchk_bad), static_cast<unsigned long long>(g_lchk_bad_land_only), static_cast<unsigned long long>(g_lchk_dma), static_cast<unsigned long long>(g_lchk_dma_land));
+ }
+ std::unordered_map<std::uint64_t, std::uint64_t> g_cache;   // (texture key) -> content hash
+ std::unordered_set<std::uint64_t> g_written;
+@@ -1781,6 +1826,7 @@ void vr_field_end(std::uint64_t field) {
+         std::memcpy(rec + 112, &tex, 8);
+         std::memcpy(rec + 120, &g_seq, 4);
+         std::memcpy(rec + 124, &g_own_cur, 4);   // SKYO_VR_SMOOTH
++        land_check_prim();
+         ++g_seq;
+         for (int i = 0; i < needed && i < 3; ++i) {
+             const Vertex &v = s.queue[i];
+@@ -1836,6 +1882,7 @@ void vr_field_end(std::uint64_t field) {
+     std::memcpy(rec + 112, &tex, 8);
+     std::memcpy(rec + 120, &g_seq, 4);
+     std::memcpy(rec + 124, &g_own_cur, 4);   // SKYO_VR_SMOOTH
++    land_check_prim();
+     ++g_seq;
+     for (int i = 0; i < needed && i < 3; ++i) {
+         const Vertex &v = s.queue[i];
+@@ -3175,12 +3222,13 @@ Rendered render_pending(const std::function<void(const DisplayRegs &)> &on_prese
+         }
+         switch (h.type) {
+         case queue::kGif: gif::render(static_cast<int>(h.arg0), payload, h.arg1); break;
+-        case queue::kOwn: skyo_tap::g_own_cur = h.arg0; break;   // SKYO_VR_SMOOTH
++        case queue::kOwn: skyo_tap::tag_apply(h.arg0, h.arg1); break;   // SKYO_VR_SMOOTH / SKYO_VR_LAND_OWN: value and mask
+         case queue::kGifReset: gif::render_reset(); break;
+         case queue::kReset: render_reset(); break;
+         case queue::kSoftReset: soft_reset(); break;
+         case queue::kVblank:
+             trace::frame_start(h.arg0);
++            skyo_tap::land_check_print(h.arg0);   // SKYO_LAND_TAG_CHECK
+ #ifdef PS2_GPU
+             if (gpu_on()) gpu::flush();
+ #endif

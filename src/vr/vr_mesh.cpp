@@ -28,6 +28,10 @@ bool farland_requested() {
     static const bool on = [] { const char *v = std::getenv("SKYO_VR_FARLAND"); return v && *v && !(v[0] == '0' && v[1] == 0); }();
     return on;
 }
+bool land_own_requested() {
+    static const bool on = [] { const char *v = std::getenv("SKYO_VR_LAND_OWN"); return v && v[0] == '1' && !v[1]; }();
+    return on;
+}
 bool farobj_requested() {
     static const bool on = [] { const char *v = std::getenv("SKYO_VR_FAROBJ"); return v && *v && !(v[0] == '0' && v[1] == 0); }();
     return on;
@@ -816,6 +820,7 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
     out.banner.clear();
     out.popup.clear();
     out.wash_game.clear();
+    out.land_game.clear(); out.land_at = 0;
     out.world.clear();
     out.st = MeshStats{};
     out.st.recs = count;
@@ -941,6 +946,8 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
     out.sea2_dropped_on = sea2_drop;
     std::uint32_t sea2_dropped = 0;
     std::uint32_t rain_n_field = 0;   // SKYO_VR_RAIN_LOG: rain ribbons of this field
+    const bool land_on = land_own_requested();   // SKYO_VR_LAND_OWN: the runtime's land tag (record byte 124 bit 1) routes the game's land prims into out.land_game
+    bool land_open = false, world_after_land = false;
     std::uint32_t obj1a40 = 0;   // SKYO_VR_FAROBJ_DIAG: textured triangles of the shared object texture slot (TBP 0x1A40)
     for (std::uint32_t r = 0; r < count; ++r) {
         const std::uint8_t *rec = records + static_cast<std::size_t>(r) * SKYO_VR_REC_BYTES;
@@ -949,6 +956,8 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
         if (magic != 0x31504B53u) continue;
         const int path = rec[4], need = rec[5];
         if (rec[6]) { ++out.st.feedback; continue; }
+        const bool land_tag = land_on && (rec[124] & 2u) != 0;
+        out.st.land_recs += land_tag ? 1u : 0u;
         std::uint64_t regs[13];
         std::memcpy(regs, rec + 8, sizeof regs);
         const std::uint64_t attr = regs[0], tex0 = regs[2], clamp = regs[3], tex1 = regs[4], alpha = regs[5], test = regs[6], frame = regs[7], zbuf = regs[8], fogcol = regs[12];
@@ -1265,7 +1274,13 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
             audit.add(own == 2 ? 2 : own ? 1 : 0, static_cast<std::uint32_t>(tex0 & 0x3FFF), static_cast<std::uint32_t>(alpha & 0xFF), static_cast<int>(k.blend), tme ? 1 : 0, static_cast<unsigned long long>(k.tex), dmax, out.field);
         }
         own_h = (own_h ^ (own ? static_cast<std::uint64_t>(out.st.prims + 1) : 0ull)) * 1099511628211ull;
-        std::vector<Draw> &list = sky ? out.sky : (is_wash && wash_full()) ? out.wash_game : out.world;   // B16: the game's wash lattice apart (the renderer draws it itself over the whole plane, or as the fallback)
+        const bool land = land_tag && !sky && !is_wash;   // SKYO_VR_LAND_OWN
+        if (land) {
+            if (!land_open) { land_open = true; out.land_at = static_cast<std::uint32_t>(out.world.size()); }
+            else if (world_after_land) ++out.st.land_interleaved, world_after_land = false;
+            ++out.st.land_prims;
+        } else if (land_open && !sky && !(is_wash && wash_full())) world_after_land = true;
+        std::vector<Draw> &list = sky ? out.sky : (is_wash && wash_full()) ? out.wash_game : land ? out.land_game : out.world;   // B16: the game's wash lattice apart (the renderer draws it itself over the whole plane, or as the fallback); SKYO_VR_LAND_OWN: the game's land apart
         if (list.empty() || !(list.back().key == k) || list.back().own != own || list.back().first + list.back().count != out.verts.size()) {
             Draw d;
             d.key = k;
@@ -1278,6 +1293,15 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
         ++out.st.prims;
         if (nsat) ++out.st.near_kept;
         if (sky) ++out.st.sky_prims;
+    }
+    {   // SKYO_VR_LAND_LOG=1 (debug, works with the switch off too): one line per field with the number of prims and a hash of all vertices in order: the same with SKYO_VR_LAND_OWN on and off = no prim dropped or changed by the land list
+        static const bool lg = [] { const char *v = std::getenv("SKYO_VR_LAND_LOG"); return v && v[0] == '1'; }();
+        if (lg && out.far_valid) {
+            std::uint64_t h = 1469598103934665603ull;
+            const std::uint8_t *vb = reinterpret_cast<const std::uint8_t *>(out.verts.data());
+            for (std::size_t i = 0, n = out.verts.size() * sizeof(Vertex); i < n; ++i) h = (h ^ vb[i]) * 1099511628211ull;
+            std::fprintf(stderr, "[skyo-landf] field %llu prims %u verts %zu hash %016llx | land prims %u (tagged records %u) world draws %zu land draws %zu land_at %u interleaved %u\n", static_cast<unsigned long long>(out.field), out.st.prims, out.verts.size(), static_cast<unsigned long long>(h), out.st.land_prims, out.st.land_recs, out.world.size(), out.land_game.size(), out.land_at, out.st.land_interleaved);
+        }
     }
     if (aud) { audit.commit(out.st.own_prims > 0); if (++audit.meshes % audit.every == 0) audit.print("running"); }
     if (rain_n_field) { static const bool lg = std::getenv("SKYO_VR_RAIN_LOG") != nullptr; static std::uint64_t last = 0; if (lg && out.field >= last + 100) { last = out.field; std::fprintf(stderr, "[skyo-rain] field %llu: %u ribbons, camera mode %d%s\n", static_cast<unsigned long long>(out.field), rain_n_field, out.mode_valid ? out.mode : -1, out.mode_valid && out.mode == 2 ? " (first person)" : ""); } }
