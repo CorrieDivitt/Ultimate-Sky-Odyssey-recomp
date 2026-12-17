@@ -23,6 +23,10 @@ struct ShMap {
 ShMap sh_map_[3];
 struct ShFrame { double w[3] = {0, -1, 0}, u[3] = {1, 0, 0}, v[3] = {0, 0, 1}, ah[3] = {1, 0, 0}, el = 1.0; };
 ShFrame sh_fr_;                              // the light frame the maps were drawn with
+bool sh_fade_t0_valid_ = false;
+Clock::time_point sh_fade_t0_{};
+int sh_stage_ = 0;   // the first drawing of the maps: one map per frame (0..2), so no flight frame carries all three
+double sh_stage_sun_[3] = {0, -1, 0};
 bool sh_ready_ = false, sh_live_ = true, sh_use_ = false, sh_world_on_ = false, sh_sea_on_ = false, sh_farobj_on_ = false, sh_force_ = false, sh_maps_valid_ = false, sh_C_valid_ = false, sh_active_logged_ = false;
 double sh_C_[3] = {0, 0, 0}, sh_maps_C_[3] = {1e30, 0, 0};
 double sh_maps_sun_[3] = {0, -1, 0};         // the (clamped) sun direction of the last map draw
@@ -366,7 +370,7 @@ double sh_dist_c(const FarChunk &c) const {   // the picture's distance rule wit
 int sh_level_c(const FarChunk &c) const { const double d = sh_dist_c(c); return d < far_l0_ ? 0 : d < far_l1_ ? 1 : 2; }
 
 // draws the three maps from the land at the levels of the centre C
-void sh_redraw(const Mesh &ms, const double sun[3], const char *why) {
+void sh_redraw(const Mesh &ms, const double sun[3], const char *why, int kmask = 7) {
     const auto t0 = Clock::now();
     sh_fr_ = sh_make_frame(sun);
     if (sh_qp_) { vkCmdResetQueryPool(cmd_, sh_qp_, 0, 2); vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, sh_qp_, 0); }
@@ -376,6 +380,7 @@ void sh_redraw(const Mesh &ms, const double sun[3], const char *why) {
     for (int k = 0; k < nmaps; ++k) {
         ShMap &m = sh_map_[k];
         if (sh_.maps == 2 && k == 1) continue;
+        if (!(kmask >> k & 1)) continue;
         sh_geometry(k, sh_fr_, m);
         m.chunks = 0, m.draws = 0, m.tris = 0;
         VkClearValue cv{};
@@ -430,7 +435,8 @@ void sh_redraw(const Mesh &ms, const double sun[3], const char *why) {
         tot_draws += m.draws, tot_tris += m.tris;
     }
     if (sh_qp_) { vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, sh_qp_, 1); sh_ts_pending_ = true; }
-    sh_maps_valid_ = true;
+    if (kmask != 7 && kmask != 4) { /* partial draw of the first staging: not valid yet */ }
+    else { if (!sh_maps_valid_) sh_fade_t0_ = Clock::now(), sh_fade_t0_valid_ = true; sh_maps_valid_ = true; }   // the 1 s fade in starts with the FIRST complete set only, never at a later redraw
     for (int i = 0; i < 3; ++i) sh_maps_C_[i] = sh_C_[i], sh_maps_sun_[i] = sun[i];
     ++sh_redraws_;
     const double cpu = ms_between(t0, Clock::now());
@@ -450,7 +456,7 @@ void shadow_frame() {
     if (sh_.key) {   // Shift + F10 / Ctrl + Shift + F10 / Ctrl + Alt + Shift + F10, edge triggered
         const int which = sh_key_down(1) ? 1 : sh_key_down(3) ? 2 : sh_key_down(7) ? 3 : 0;
         if (which && !sh_key_last_) {
-            if (which == 1) { sh_live_ = !sh_live_; std::fprintf(stderr, "[skyo-shadow] key Shift+F10: sun shadows %s at field %llu\n", sh_live_ ? "ON" : "OFF", static_cast<unsigned long long>(ms.field)); }
+            if (which == 1) { sh_live_ = !sh_live_; sh_fade_t0_ = Clock::now(), sh_fade_t0_valid_ = true; std::fprintf(stderr, "[skyo-shadow] key Shift+F10: sun shadows %s at field %llu\n", sh_live_ ? "ON" : "OFF", static_cast<unsigned long long>(ms.field)); }
             else if (which == 2) { sh_dbg_ = (sh_dbg_ + 1) % 4; std::fprintf(stderr, "[skyo-shadow] key Ctrl+Shift+F10: debug view %u (0 off, 1 maps tinted, 2 shadow factor, 3 roof) at field %llu\n", sh_dbg_, static_cast<unsigned long long>(ms.field)); }
             else { sh_force_ = true; std::fprintf(stderr, "[skyo-shadow] key Ctrl+Alt+Shift+F10: forced redraw at field %llu\n", static_cast<unsigned long long>(ms.field)); }
         }
@@ -467,17 +473,23 @@ void shadow_frame() {
         const double dx = E[0] - sh_C_[0], dz = E[2] - sh_C_[2];
         if (std::sqrt(dx * dx + dz * dz) >= sh_.redraw_m) { for (int i = 0; i < 3; ++i) sh_C_[i] = E[i]; c_moved = true; }
     }
-    if (!sh_live_) return;
+    if (sh_.test_sun && sh_light_known(ms)) {   // TEST ONLY (SKYO_VR_SHADOW_SUN): the game's first light itself is turned to the test sun, so the picture's lighting and the shadow agree (also with the shadows off)
+        const double r = 3.14159265358979 / 180.0, e = sh_.test_el * r, a = sh_.test_az * r;
+        float *fl = const_cast<float *>(ms.far_light);
+        fl[0] = static_cast<float>(std::cos(e) * std::cos(a)), fl[4] = static_cast<float>(-std::sin(e)), fl[8] = static_cast<float>(std::cos(e) * std::sin(a));
+    }
+    if (!sh_live_) { sh_fade_t0_valid_ = false; return; }
     if (!sh_light_known(ms)) return;   // the light words read as zero: night / not yet known: the game's picture
     double sun[3], el_true = 0.0;
     sh_sun_dir(ms, sun, &el_true);
     const double fade = std::min(1.0, std::max(0.0, el_true / std::max(0.1, static_cast<double>(sh_.full_el))));
-    const double fade_s = fade * fade * (3.0 - 2.0 * fade);
+    double fade_s = fade * fade * (3.0 - 2.0 * fade);
     if (fade_s <= 0.002) return;       // sun at or under the horizon: no shadow strength left
+    if (sh_maps_valid_ && sh_fade_t0_valid_) { const double ft = std::min(1.0, ms_between(sh_fade_t0_, Clock::now()) / 1000.0); fade_s *= ft * ft * (3.0 - 2.0 * ft); }   // fade in over about 1 s after the first drawing or a toggle on
     // redraw?
     const char *why = nullptr;
     char wb[96];
-    if (!sh_maps_valid_) why = "first";
+    if (!sh_maps_valid_) why = "first (staged: one map per frame)";
     else if (sh_force_) why = "forced";
     else if (sh_maps_C_[0] != sh_C_[0] || sh_maps_C_[1] != sh_C_[1] || sh_maps_C_[2] != sh_C_[2]) { std::snprintf(wb, sizeof wb, "centre moved %.0f m", std::sqrt((sh_C_[0] - sh_maps_C_[0]) * (sh_C_[0] - sh_maps_C_[0]) + (sh_C_[2] - sh_maps_C_[2]) * (sh_C_[2] - sh_maps_C_[2]))); why = wb; }
     else {
@@ -487,6 +499,13 @@ void shadow_frame() {
         else if (sh_.force_every > 0 && ms.field != sh_last_field_ && ms.field % static_cast<std::uint64_t>(sh_.force_every) == 0) why = "test cadence";
     }
     (void)c_moved;
+    if (why && !sh_maps_valid_ && !sh_force_) {   // the first drawing: map 0, 1, 2 in three frames; no shadows until all are there, then a fade in over about 1 s
+        if (sh_stage_ == 0) for (int i = 0; i < 3; ++i) sh_stage_sun_[i] = sun[i];
+        sh_redraw(ms, sh_stage_sun_, why, 1 << sh_stage_);
+        if (++sh_stage_ >= 3) sh_stage_ = 0;
+        sh_last_field_ = ms.field;
+        return;
+    }
     if (why) { sh_redraw(ms, sun, why); sh_force_ = false; }
     sh_last_field_ = ms.field;
     // this frame's uniform data

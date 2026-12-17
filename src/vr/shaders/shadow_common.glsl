@@ -37,6 +37,8 @@ vec3 sh_ndc(int k, vec3 rel) {
 }
 // receiver bias: the receiver is moved towards the sun along the light ray by the depth a plane like its own changes over factor texels of the map (slope scaled), plus a few metres.
 // (A move along the normal by the same length gave only sin(elevation) of it in depth: at 9 degrees the open ground shadowed itself.)
+#define SH_STRETCH_MAX 5.0
+#define SH_RADIUS 1.6
 float sh_bias(int k, vec3 n) {
     const float slope = (abs(dot(n, SH.ax.xyz)) * SH.tx[k].x + abs(dot(n, SH.ay.xyz)) * SH.tx[k].y) / max(dot(n, SH.sun.xyz), 0.05);
     return SH.p0.w * slope + SH.tx[k].w;
@@ -51,17 +53,29 @@ float sh_raw(int k, vec2 uv) {
     if (k == 1) return textureLod(sampler2D(shm1, shraw), uv, 0.0).r;
     return textureLod(sampler2D(shm2, shraw), uv, 0.0).r;
 }
-// lit share of map k at rel, the receiver moved along n (the flat face normal, towards the sun); 3 x 3 taps of the bilinear compare
+// lit share of map k at rel, the receiver moved towards the sun by the slope bias. 16 taps of the bilinear compare on a Vogel disc that is stretched along the light frame's v axis
+// by 1 / (n . sun) (clamped): at a low sun one map texel covers many metres of ground along that axis, which gave a saw-tooth edge. The disc is turned smoothly by the map position,
+// so the pattern is fixed to the world (the same for both eyes, no swimming).
 float sh_lit_map(int k, vec3 rel, vec3 n) {
     const float off = sh_bias(k, n);
     vec3 q = sh_ndc(k, rel + SH.sun.xyz * off);
     q.z = min(q.z, 1.0);
     const vec2 uv = q.xy * 0.5 + 0.5;
-    const float t = SH.tx[k].z * SH.p0.z;
+    const float stretch = clamp(1.0 / max(dot(n, SH.sun.xyz), 0.001), 1.0, SH_STRETCH_MAX);
+    const vec2 t = vec2(SH.tx[k].z) * SH.p0.z * vec2(1.0, stretch) * SH_RADIUS;
+    const vec2 tex = uv / SH.tx[k].z;   // map texels
+    const float rot = 6.2831853 * fract(dot(tex, vec2(0.137, 0.211)));   // the turn of the disc changes smoothly with the map position (a whole turn is the same pattern): no tiles
+    // receiver-plane depth: a tap moved across the map by (du, dv) metres lands on the receiver's plane, whose depth changes by (n.u du + n.v dv) / (n.w range)
+    const float rng = 1.0 / length(SH.rz[k].xyz);
+    const float nw = max(dot(n, SH.sun.xyz), 0.05);
+    const vec2 gz = vec2(dot(n, SH.ax.xyz), dot(n, SH.ay.xyz)) * (SH.tx[k].xy * (1.0 / SH.tx[k].z)) / (nw * rng);
     float a = 0.0;
-    for (int j = -1; j <= 1; ++j)
-        for (int i = -1; i <= 1; ++i) a += sh_cmp(k, vec3(uv + vec2(float(i), float(j)) * t, q.z));
-    return a * (1.0 / 9.0);
+    for (int i = 0; i < 16; ++i) {
+        const float r = sqrt((float(i) + 0.5) * (1.0 / 16.0)), ang = float(i) * 2.399963 + rot;
+        const vec2 o = vec2(cos(ang), sin(ang)) * r * t;
+        a += sh_cmp(k, vec3(uv + o, q.z + dot(gz, o)));
+    }
+    return a * (1.0 / 16.0);
 }
 // blocker's height above the receiver along the vertical (m) from the nearest raw depth of map k: small = a roof or an overhang, large = a far mountain
 float sh_rise(int k, vec3 rel, vec3 n) {

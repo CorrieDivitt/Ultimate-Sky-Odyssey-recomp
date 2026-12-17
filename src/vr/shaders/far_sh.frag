@@ -50,7 +50,7 @@ void main() {
     } else {
         c = c * pc.tint.rgb;
     }
-    if (SH.p2.w > 0.5) c = sh_debug(c, shl, shk, shw);
+    if (SH.p2.w > 0.5) { c = sh_debug(c, shl, shk, shw); if (int(SH.p2.w + 0.5) == 2 && dot(col0, vec3(1.0)) < 0.03) c = vec3(70.0, 70.0, 150.0); }   // view 2: blue = this face gets no sun from the game's light anyway
     c = min(c, vec3(255.0));
     a = min(a, 255.0);
     vec3 o = clamp(c / 255.0, 0.0, 1.0);

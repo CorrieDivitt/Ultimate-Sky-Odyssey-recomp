@@ -3122,7 +3122,7 @@ private:
         else if (sea_on_ && !overlay) { record_sea(ms, proj, view, pc); vkCmdBindVertexBuffers(cmd_, 0, 1, &far_vb_, &zero); }   // record_sea binds sea_vb_: put the far vertex buffer back (FAR_INVISIBLE.md)
         // the far land's own pipeline layout (sets 0 / 1 as the world's, set 2 = the lights)
         const bool shf = sh_use_ && !overlay;   // SKYO_VR_SUN_SHADOWS: the far land (and the far objects) with the shadow shaders and layout
-        const bool sh_lv = sh_ready_ && sh_C_valid_ && land_use_own_ && !overlay;   // the land levels from the maps' centre (the maps are drawn with the same levels)
+        const bool sh_lv = sh_ready_ && sh_live_ && sh_C_valid_ && land_use_own_ && !overlay;   // the land levels from the maps' centre (the maps are drawn with the same levels)
         const VkPipelineLayout fl = shf ? far_sh_layout_ : far_layout_;
         const std::uint32_t pk_alpha = 1u | 8u | 16u | 32u | (1u << 12) | (shf ? 1u << 14 : 0u), pk_opaque = 8u | 16u | 32u | (1u << 12) | (shf ? 1u << 14 : 0u);
         const std::uint32_t dmask = ~0u;
