@@ -118,6 +118,11 @@ bool hud_clip() {
     static const bool on = [] { const char *v = std::getenv("SKYO_VR_HUD_CLIP"); return v && v[0] == '1' && v[1] == 0; }();
     return on;
 }
+// B59 (SKYO_VR_MENU_CLIP, default 1, 0 = as before): the GS scissor of the prims of menu fields (mission briefing text, the round map, ...) is applied too, not only in flight (I60)
+bool menu_clip() {
+    static const bool on = [] { const char *v = std::getenv("SKYO_VR_MENU_CLIP"); return !(v && v[0] == '0' && v[1] == 0); }();
+    return on;
+}
 bool hud_mission() {
     static const bool on = [] { const char *v = std::getenv("SKYO_VR_HUD_MISSION"); return v && v[0] == '1' && v[1] == 0; }();
     return on;
@@ -668,7 +673,7 @@ void add_panel_prim(Mesh &out, const std::uint8_t *rec, bool flat, const FlareXf
     std::memcpy(pi.q, q, sizeof(Vertex) * n);
     pi.x0 = pi.x1 = pv[0].x, pi.y0 = pi.y1 = pv[0].y;
     for (int i = 1; i < nv; ++i) pi.x0 = std::fmin(pi.x0, pv[i].x), pi.x1 = std::fmax(pi.x1, pv[i].x), pi.y0 = std::fmin(pi.y0, pv[i].y), pi.y1 = std::fmax(pi.y1, pv[i].y);
-    if (!flat && hud_clip()) {   // HUD2 (SKYO_VR_HUD_CLIP): the GS SCISSOR of the prim (window coordinates after the offset = the panel's field px). SCAX0 bits 0-10, SCAX1 16-26, SCAY0 32-42, SCAY1 48-58, all inclusive.
+    if (flat ? menu_clip() : hud_clip()) {   // HUD2 (SKYO_VR_HUD_CLIP): the GS SCISSOR of the prim (window coordinates after the offset = the panel's field px). SCAX0 bits 0-10, SCAX1 16-26, SCAY0 32-42, SCAY1 48-58, all inclusive.
         const std::uint64_t scr = regs[10];
         const unsigned sx0 = scr & 0x7FF, sx1 = (scr >> 16) & 0x7FF, sy0 = (scr >> 32) & 0x7FF, sy1 = (scr >> 48) & 0x7FF;
         if (sx1 >= sx0 && sy1 >= sy0) {

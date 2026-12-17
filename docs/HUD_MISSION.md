@@ -17,6 +17,8 @@ Defaults come from `src\vr\vr_bridge.cpp` (`kHud2Defaults`, line `... (default n
 - Picture: field 4800, panel image, clip off / on beside the original frame: `build\hud2\clip_panel_4800.png` (the orange bar in the middle picture is gone in the right one, which matches the original). Panel images differ only there (630 px); fields 6220 and 8730 byte-identical.
 - Fix: `Draw::sc` (field px) per panel draw, `vkCmdSetScissor` per draw (`panel_draw` in `vr_render.cpp`), x2 / x4 (x4 / x8) at scale 2. A prim with no pixel inside its scissor is dropped when the mesh is built, so it can not own, log or fill a tile. Flat (menu) fields are not clipped. The B22 compass margins were kept (not needed any more for the pointer; I did not take them back).
 - Log: `[skyo-hud] HUD_CLIP: field N: 28 panel prims carry a GS scissor smaller than the field; 2 of them have no pixel inside it and are dropped`.
+- B59 (I60): menu fields (mission briefing, round map, title, pause, results) were NOT clipped before; the briefing text ran out of its box and the map spilled. Now the same scissor applies to them: `SKYO_VR_MENU_CLIP` (default 1, 0 = as before; the minimap-owner rule stays flight-only). Offline trial: `build\inv60\trial_scissor.png`.
+- Check in skyo_vlight (hidden, B59): see `docs\LIGHTNING.md` section B59 (menu clip item) for the pictures and what was looked at.
 
 ## 2-4. New tiles (picture rectangles in the 960x672 HUD picture; yaw / pitch / scale are defaults; `[mission]`, `[checkpoint]`, `[other]` in `skyo_vr_hud.ini` move, resize or switch them off (`on = 0`); the owner's file is only read, never written; the ini needs no change)
 | tile | content | rect | yaw / pitch / scale | shown when |
