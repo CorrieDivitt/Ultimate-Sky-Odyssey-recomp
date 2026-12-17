@@ -29,26 +29,19 @@ python tools\iso_extract.py "gamefiles\Sky Odyssey (USA).iso" extracted\disc ext
 
 ## 3. The recompiler, with our patches
 
-We use [ps2-native-recomp](https://github.com/exoteric33/ps2-native-recomp) at one fixed commit. The flat version has its own copy, because it needs extra patches. From here on, use Git Bash, starting in the project folder.
+We use [ps2-native-recomp](https://github.com/exoteric33/ps2-native-recomp) at one fixed commit, with eight patches. One copy serves both the VR and the flat version. From here on, use Git Bash, starting in the project folder.
 
-Checked on 2026-12-16 (again after `skyo_flat8`, on a local clone of b33a00b with CRLF line endings): on a fresh copy, both lists below apply without errors, in this order.
+Checked on 2026-12-17: on a clean copy of that commit, the patches apply without errors in this order, and the result is the source our builds use. A whole build from zero on another PC has not been tried.
 
 ```bash
 BASE=b33a00b495a58476b037090f9ff30070fd18a61c
 P="$PWD/tools/pnr_patches"
-
-# VR
 git clone https://github.com/exoteric33/ps2-native-recomp.git external/ps2-native-recomp
 ( cd external/ps2-native-recomp && git checkout $BASE &&
-  for p in skyo_trial_and_tap skyo_hitch skyo_f9 skyo_own_range; do git apply "$P/$p.patch"; done )
-
-# flat screen
-git clone https://github.com/exoteric33/ps2-native-recomp.git build/wt_flat_pnr
-( cd build/wt_flat_pnr && git checkout $BASE &&
-  for p in skyo_trial_and_tap skyo_flat skyo_hitch skyo_f9 skyo_flat6 skyo_own_range skyo_flat8; do git apply "$P/$p.patch"; done )
+  for p in skyo_trial_and_tap skyo_flat skyo_hitch skyo_f9 skyo_flat6 skyo_own_range skyo_flat8 skyo_land_tag; do git apply "$P/$p.patch"; done )
 ```
 
-Then run `scripts/setup.sh --native-only` with `bash` inside each copy you use.
+Then run `scripts/setup.sh --native-only` with `bash` inside that copy.
 
 ## 4. OpenXR
 
@@ -78,21 +71,26 @@ In the project folder:
 
 ```powershell
 python tools\farland\build_farland.py
+python tools\farland\build_farland.py --split-skirts --out build\farland\farland_ring.bin
 python tools\farland\build_farobj.py
+python tools\farland\build_heightmap.py
 ```
 
-They write `build\farland\farland.bin` and `farobj.bin` from your extracted disc files.
+They write the far land, the land with sun shadows, the scenery and the terrain heights for the landing guide to `build\farland`, from your extracted disc files. The landing guide in caves needs one more file, which is made from a memory dump; without it, cave runways have no guide ([LANDING_GUIDE.md](LANDING_GUIDE.md)).
 
 ## 7. Build
 
 In Git Bash, in the project folder:
 
 ```bash
+# shadow shaders, once (and again after changing them)
+python src/vr/build_shadow_shaders.py
+
 # VR
 bash tools/build_skyo_vr.sh
 
 # flat screen
-SKYO_FLAT_PNR="$PWD/build/wt_flat_pnr" SKYO_FLAT_GAME=skyo_flat8 \
+SKYO_FLAT_GAME=skyo_flat_light \
   SKYO_FLAT_SEED="$PWD/external/ps2-native-recomp/games/skyo_aot" bash tools/build_skyo_flat.sh
 ```
 
@@ -111,7 +109,7 @@ VR: double-click `Play Sky Odyssey VR.cmd`.
 Flat screen:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File tools\play_skyo_flat.ps1 -Build skyo_flat8
+powershell -ExecutionPolicy Bypass -File tools\play_skyo_flat.ps1
 ```
 
 Each start writes its logs to a folder under `build`.
@@ -130,5 +128,8 @@ The packs are made from your own disc with an AI upscaler. This needs a graphics
 | F7 | Hide the windshield and frame (VR, first person) |
 | F10 | Sharper textures on or off |
 | F11 | Full screen (flat) |
+| F12 | Landing guide on or off |
+| Shift+F8 | Lightning light on or off |
+| Shift+F10 | Sun shadows on or off |
 | Home, End | New sea, birds and rain together; new sea alone |
 | Page Up, Page Down, Insert, Delete | The day and night clock ([GAME_CLOCK.md](GAME_CLOCK.md)) |
