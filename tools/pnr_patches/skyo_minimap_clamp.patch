@@ -1,0 +1,27 @@
+diff --git a/runtime/src/kernel.cpp b/runtime/src/kernel.cpp
+index ebee903..550fe41 100644
+--- a/runtime/src/kernel.cpp
++++ b/runtime/src/kernel.cpp
+@@ -1147,6 +1147,22 @@ void handle_syscall(Cpu &c, std::uint32_t pc) {
+ #ifdef SKYO_VR_BUILD
+     // Sky Odyssey VR: the camera cave at 0x1F9CD0 (tools\pnr_patches\steer_cave) calls 0xE0 before and 0xE1 after the flight loop's camera build 0x1B5718
+     // (src\vr\vr_bridge.cpp skyo_vr_eye_hook). Both return at once unless SKYO_VR is on; 0xE1 leaves v0 alone.
++    // Sky Odyssey, docs\ALTITUDE.md: the minimap palette clamp. The pnach tools\pnr_patches\minimap_cave puts `li v1,0xE2 ; syscall` into the palette builder 0x1D4230
++    // right after `f12 = height + 50`; f12 is limited to 2800.0 (256 palette words: the table has room for no more). SKYO_MINIMAP_CLAMP=0: does nothing.
++    if (n == 0xE2u) {
++        static const bool on = [] { const char *e = std::getenv("SKYO_MINIMAP_CLAMP"); return !(e && e[0] == '0' && !e[1]); }();
++        if (on) {
++            float x;
++            std::memcpy(&x, &c.f[12], 4);
++            if (!(x <= 2800.0f)) {   // also NaN
++                static std::atomic<unsigned> hits{0};
++                if (hits.fetch_add(1) == 0) std::fprintf(stderr, "[skyo-minimap] palette builder 0x1D4230: height + 50 = %.1f limited to 2800.0 (256 palette words; first time, later ones are not printed)\n", x);
++                x = 2800.0f;
++                std::memcpy(&c.f[12], &x, 4);
++            }
++        }
++        return;
++    }
+     if (n == 0xE0u || n == 0xE1u) {
+         if (skyo_vr_enabled()) {
+             const std::int64_t r = skyo_vr_eye_hook(static_cast<int>(n - 0xE0u), g_ram, c.r[4].w[0], skyo_terrain_query, &c);

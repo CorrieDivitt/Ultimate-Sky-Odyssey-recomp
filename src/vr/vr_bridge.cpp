@@ -2581,6 +2581,7 @@ extern "C" void skyo_vr_vblank(uint64_t frame, uint8_t *ram) {
     if (ram) unlock_planes_vblank(frame, ram);   // SKYO_UNLOCK_PLANES: independent of SKYO_VR
     if (!skyo_vr_enabled() || !ram) return;
     g_frame = frame;
+    skyo::landing::detail::ceiling::tick(ram, frame);   // SKYO_FLIGHT_CEILING (docs\ALTITUDE.md): nothing unless the switch is set
     { static const bool lg = (skyo::landing::mode(), true); (void)lg; }   // SKYO_LANDING_GUIDE: the switch state in the log at start
     if (skyovr::dash_enabled() || skyovr::vstick_enabled()) dash_vblank(frame, ram);
     {   // SKYO_VR_GAME_NEAR=<game m> (test, default unset = the game's 1.0; docs\SHOW_PLANE.md): the game's near-plane float 0x28349C (read by its projection setup
@@ -2883,7 +2884,6 @@ void skyo_vr_texture(uint64_t hash, uint32_t w, uint32_t h, const uint32_t *rgba
     const int s = g.state.load();
     if (s == kFailed || s == kOff) return;
     PendingTexture t;
-    skyovr::tex_profile_note(hash, w, h, rgba);   // B60 (FAULT 37): the bolt textures' bright line
     t.hash = hash, t.w = w, t.h = h;
     t.px.assign(rgba, rgba + static_cast<std::size_t>(w) * h);
     ps2::blk::Lock<std::mutex> l(g.m, "g.m");

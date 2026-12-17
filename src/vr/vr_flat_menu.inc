@@ -252,6 +252,39 @@
     int flat_sides_style() const { return sides_ == 3 ? side_mode_ : sides_; }   // 1 edge, 2 blur, 0 black
     bool flat_sides_on(const flat::Rect &box, int W) const { return sides_ != 0 && side_init_ && side_thumb_valid_ && box.x > 2 && box.x + box.w < W - 1; }
 
+    // B61: the picture for the blur style: the 80 x 56 thumbnail blurred hard (3 box passes, radius 7 cells across, 3 rows down: letters and boxes of the menus are gone), except right at the picture's own
+    // edge (the first cells of each side), where it takes the picture's edge column (lightly smoothed down the rows) so that the picture and its sides meet without a step.
+    void flat_sides_blur(std::uint8_t *dst) const {
+        static float a[kTH][kTW][3], b[kTH][kTW][3];
+        for (int y = 0; y < kTH; ++y) for (int x = 0; x < kTW; ++x) for (int c = 0; c < 3; ++c) a[y][x][c] = side_thumb_[(static_cast<std::size_t>(y) * kTW + x) * 4 + c];
+        auto pass = [&](bool horiz, int r) {
+            const int n = horiz ? kTW : kTH, m = horiz ? kTH : kTW;
+            for (int l = 0; l < m; ++l)
+                for (int c = 0; c < 3; ++c) {
+                    auto at = [&](int i) -> float & { i = std::max(0, std::min(n - 1, i)); return horiz ? a[l][i][c] : a[i][l][c]; };
+                    float acc = 0;
+                    for (int i = -r; i <= r; ++i) acc += at(i);
+                    for (int i = 0; i < n; ++i) {
+                        (horiz ? b[l][i][c] : b[i][l][c]) = acc / (2 * r + 1);
+                        acc += at(i + r + 1) - at(i - r);
+                    }
+                }
+            std::memcpy(a, b, sizeof a);
+        };
+        float edge[kTH][kTW][3];   // the sharp-ish edge: the thumbnail itself, smoothed 1 row each way
+        for (int y = 0; y < kTH; ++y) for (int x = 0; x < kTW; ++x) for (int c = 0; c < 3; ++c) {
+            const float v0 = side_thumb_[(static_cast<std::size_t>(std::max(0, y - 1)) * kTW + x) * 4 + c], v1 = side_thumb_[(static_cast<std::size_t>(y) * kTW + x) * 4 + c], v2 = side_thumb_[(static_cast<std::size_t>(std::min(kTH - 1, y + 1)) * kTW + x) * 4 + c];
+            edge[y][x][c] = 0.25f * v0 + 0.5f * v1 + 0.25f * v2;
+        }
+        for (int k = 0; k < 3; ++k) pass(true, 7), pass(false, 3);
+        for (int y = 0; y < kTH; ++y)
+            for (int x = 0; x < kTW; ++x) {
+                const float d = static_cast<float>(std::min(x, kTW - 1 - x)), t = std::min(1.0f, d / 5.0f), w = t * t * (3.0f - 2.0f * t);
+                for (int c = 0; c < 3; ++c) dst[(static_cast<std::size_t>(y) * kTW + x) * 4 + c] = static_cast<std::uint8_t>(std::clamp(edge[y][x][c] * (1.0f - w) + a[y][x][c] * w + 0.5f, 0.0f, 255.0f));
+                dst[(static_cast<std::size_t>(y) * kTW + x) * 4 + 3] = 255;
+            }
+    }
+
     void flat_sides_prepare() {   // outside any render pass: the buffers, the blur picture's upload
         if (!sides_vb_) make_buffer(sizeof(Vertex) * 1024, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, sides_vb_, sides_vb_mem_, reinterpret_cast<void **>(&sides_vb_ptr_));
         if (!blur_img_) {
@@ -264,7 +297,7 @@
             vkUpdateDescriptorSets(dev_, 1, &w, 0, nullptr);
         }
         if (side_blur_dirty_ && flat_sides_style() == 2) {
-            std::memcpy(blur_stage_ptr_, side_thumb_, kTW * kTH * 4);
+            flat_sides_blur(blur_stage_ptr_);
             flat_barrier(blur_img_, blur_layout_ready_ ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, blur_layout_ready_ ? VK_ACCESS_SHADER_READ_BIT : 0, VK_ACCESS_TRANSFER_WRITE_BIT,
                          blur_layout_ready_ ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
             VkBufferImageCopy rg{};
@@ -291,7 +324,7 @@
         const float bx0 = static_cast<float>(box.x), bx1 = static_cast<float>(box.x + box.w), Wf = static_cast<float>(W), Hf = static_cast<float>(H), top = static_cast<float>(box.y), bh = static_cast<float>(box.h);
         const float fade[3] = {1.0f, 0.55f, 0.0f};
         for (int s = 0; s < 2; ++s) {
-            const float xin = s ? bx1 : bx0, xout = s ? Wf : 0.0f;
+            const float xin = s ? bx1 - 2.0f : bx0 + 2.0f, xout = s ? Wf : 0.0f;   // B61: 2 px under the picture's edge (the half-pixel shift of our picture left a dark seam column)
             const float xs[3] = {xin, xin + (xout - xin) * 0.5f, xout};
             for (int j = 0; j < kBands; ++j) {   // edge: band j between the rows j and j+1; the colours sit on the rows (the mean of the two bands around) so that the bands blend into each other
                 float c0[3], c1[3];
@@ -308,7 +341,7 @@
         sides_nv_edge_ = n;
         const float kb[3] = {1.0f, 0.55f, 0.32f};
         for (int s = 0; s < 2; ++s) {
-            const float xin = s ? bx1 : bx0, xout = s ? Wf : 0.0f;
+            const float xin = s ? bx1 - 2.0f : bx0 + 2.0f, xout = s ? Wf : 0.0f;   // B61: 2 px under the picture's edge (the half-pixel shift of our picture left a dark seam column)
             const float xs[3] = {xin, xin + (xout - xin) * 0.25f, xout};
             float us[3];
             for (int i = 0; i < 3; ++i) us[i] = s ? 1.0f - (xs[i] - bx1) / static_cast<float>(box.w) : (bx0 - xs[i]) / static_cast<float>(box.w);   // mirrored: u runs back into the picture

@@ -9,12 +9,13 @@
 #       -NoLanding / -NoOpenWorld   skyo_vland only: start with the landing guide / the open world OFF
 #       -Build skyo_vshadow   run55: the main build plus our own land and the sun shadows of the land (docs\SHADOWS.md Gate B), the landing guide and the open world; Shift+F10 = shadows on / off in flight
 #       -NoLightning          the lightning light OFF (the game's own bolt and flash as they are); default reduced (strength 0.35); Shift+F8 = on / off in flight
+#       -NoHighFlight         skyo_vmenu: Free Flight with the game's own height limit (the engine fades out from 2000 to 3000 m); default: SKYO_FLIGHT_CEILING=15000 (docs\ALTITUDE.md)
 #       -NoSharpMenus         skyo_vmenu: no GS fog on the pause / Game Over / briefing pictures (SKYO_VR_MENU_FOG=0), as before B60
 #       -NoShadows            start with the shadows OFF (our land stays; Shift+F10 turns them on)
 #       -Save <file>          another save card (default saves\skyo_owner.ps2)
 #       -NoHotas              main build: HOTAS input off for this run (sets SKYO_HOTAS=0; HOTAS is on by default since 2026-12-15, docs\MAIN_BUILD.md)
 #       -Pause                wait for Enter before closing the window on an error (used by "Play Sky Odyssey VR.cmd")
-param([string]$Run = ("run_" + (Get-Date -Format "yyyy-MM-dd_HH-mm")), [switch]$CheckOnly, [string]$Build = "skyo_vr", [string]$Save = "", [switch]$Pause, [switch]$NoHotas, [switch]$NoLanding, [switch]$NoOpenWorld, [switch]$NoShadows, [switch]$NoLightning, [switch]$NoSharpMenus)
+param([string]$Run = ("run_" + (Get-Date -Format "yyyy-MM-dd_HH-mm")), [switch]$CheckOnly, [string]$Build = "skyo_vr", [string]$Save = "", [switch]$Pause, [switch]$NoHotas, [switch]$NoLanding, [switch]$NoOpenWorld, [switch]$NoShadows, [switch]$NoLightning, [switch]$NoSharpMenus, [switch]$NoHighFlight)
 
 $root = Split-Path -Parent $PSScriptRoot
 $proj = if (Test-Path -LiteralPath (Join-Path $root "external\ps2-native-recomp")) { $root } else { (Resolve-Path (Join-Path $root "..\..")).Path }   # a git worktree under <project>\build\: the runtime, data and saves live in the project
@@ -70,11 +71,12 @@ $ringFile = Join-Path $proj "build\farland\farland_ring.bin"
 if ($full -and -not $old) {   # the shadow test build: our own land (the ring file) and the sun shadows ON
     $settings["SKYO_VR_LAND_OWN"] = "1"
     $settings["SKYO_VR_SUN_SHADOWS"] = "1"
-    if ($Build -eq "skyo_vr" -or $Build -like "*light*") { $settings["SKYO_LIGHTNING"] = $(if ($NoLightning) { "0" } else { "reduced" }) }   # B58 lightning (docs\LIGHTNING.md): reduced by default; -NoLightning = off; Shift+F8 = on / off in flight
+    if ($Build -eq "skyo_vr" -or $Build -like "*light*" -or $Build -like "*menu*") { $settings["SKYO_LIGHTNING"] = $(if ($NoLightning) { "0" } else { "reduced" }) }   # B58 lightning (docs\LIGHTNING.md): reduced by default; -NoLightning = off; Shift+F8 = on / off in flight
     $settings["SKYO_VR_FARLAND_FILE"] = $ringFile
     if ($NoShadows) { $settings["SKYO_VR_SHADOW_START"] = "0" }
 }
 if ($NoSharpMenus) { $settings["SKYO_VR_MENU_FOG"] = "0" }   # docs\MENUS.md
+if ($Build -like "*menu*" -and -not $old) { $settings["SKYO_FLIGHT_CEILING"] = $(if ($NoHighFlight) { "0" } else { "15000" }) }   # docs\ALTITUDE.md: Free Flight without the 3000 m engine fade-out; -NoHighFlight = the game's own limit
 foreach ($k in $settings.Keys) { Set-Item ("Env:" + $k) $settings[$k] }
 
 $saveDefault = (Join-Path $proj "saves\skyo_owner.ps2")

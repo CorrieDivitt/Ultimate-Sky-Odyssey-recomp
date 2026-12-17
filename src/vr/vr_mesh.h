@@ -206,7 +206,6 @@ inline bool hud_enabled() {
 }
 
 // B60 (FAULT 37): called by the bridge for every texture that arrives: the bright line per row of the small ones (the lightning bolt sheets), for the glow's path (vr_mesh.cpp)
-void tex_profile_note(std::uint64_t hash, std::uint32_t w, std::uint32_t h, const std::uint32_t *rgba);
 // scale: metres per game unit. Logs each unsupported GS state once (stderr, "[skyo-vr] unsupported ...").
 void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCamera *cam, float scale, Mesh &out);
 
