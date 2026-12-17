@@ -28,6 +28,8 @@
     std::uint32_t sea2_bg_ = 0xFFD2AA96u;
     sea::BedMap sea2_bed_;
     bool sea2_bed_ok_ = false;
+    int sea2_foam_style_ = 0;          // SKYO_VR_SEA_FOAM_STYLE: 0 = the old foam (exactly as before), 1 = calm shore foam from the open-water map (docs\NEW_SEA.md "Shore foam style")
+    std::vector<std::uint8_t> sea2_bed_open_;   // style 1: per bed texel, how much deep water lies within SKYO_VR_SEA_OPEN_RADIUS (1000 m): fraction / 0.5 as 0..255
     std::uint64_t sea2_tf_field_ = ~0ull;   // time: the field of the mesh we last saw, when we first saw it, and the measured field interval (ms)
     Clock::time_point sea2_tf_when_{};
     double sea2_field_ms_ = 1000.0 / 59.94;
@@ -126,9 +128,54 @@
         std::size_t land = 0, shallow = 0, open = 0;
         for (std::uint8_t v : sea2_bed_.px) (v == 0 ? land : v == 255 ? open : shallow)++;
         sea2_bed_ok_ = true;
+        if (sea2_foam_style_) sea2_build_open();
+        if (const char *dump = std::getenv("SKYO_VR_SEA_BED_DUMP")) {   // test aid only (docs\NEW_SEA.md): the bed map as a binary PGM, the origin in a comment line
+            if (std::FILE *f = std::fopen(dump, "wb")) {
+                std::fprintf(f, "P5\n# x0 %.1f z0 %.1f cell %.3f\n%d %d\n255\n", static_cast<double>(sea2_bed_.x0), static_cast<double>(sea2_bed_.z0), static_cast<double>(sea2_bed_.cell), sea2_bed_.w, sea2_bed_.h);
+                std::fwrite(sea2_bed_.px.data(), 1, sea2_bed_.px.size(), f);
+                std::fclose(f);
+                std::fprintf(stderr, "[skyo-sea] bed map written to %s (SKYO_VR_SEA_BED_DUMP, test aid)\n", dump);
+            }
+        }
         std::fprintf(stderr, "[skyo-sea] sea bed map: %d x %d cells of %.0f m (world x %d..%d, z %d..%d chunks), %zu chunks with ground below the sea, %llu triangles rasterised in %.0f ms; texels: %.1f %% land, %.1f %% water over a bed, %.1f %% deep / no ground (the map is read from the far land file, nothing is stored)\n",
                      sea2_bed_.w, sea2_bed_.h, static_cast<double>(cell), x0, x1, z0, z1, used, static_cast<unsigned long long>(tris), ms_between(t0, Clock::now()),
                      100.0 * land / sea2_bed_.px.size(), 100.0 * shallow / sea2_bed_.px.size(), 100.0 * open / sea2_bed_.px.size());
+    }
+
+    // Style 1 of the shore foam: where is the water open? For every bed texel the share of DEEP water (no ground, or ground deeper than 8 m) in a box of +-SKYO_VR_SEA_OPEN_RADIUS metres (default 1000), stored as share / 0.5 in 0..255.
+    // An open-sea coast reads about 255, a lagoon of a kilometre 100 .. 150, a pond or a river under 30, wide shallows and caves 0. The shader keeps foam to the first kind. Two running-sum passes, about 100 ms.
+    void sea2_build_open() {
+        const auto t0 = Clock::now();
+        const int w = sea2_bed_.w, h = sea2_bed_.h;
+        const int r = std::max(1, static_cast<int>(env_num("SKYO_VR_SEA_OPEN_RADIUS", 1000.0) / sea2_bed_.cell + 0.5));
+        const std::vector<std::uint8_t> &px = sea2_bed_.px;
+        std::vector<std::uint16_t> hs(static_cast<std::size_t>(w) * h);
+        for (int j = 0; j < h; ++j) {   // horizontal: deep texels in [i-r, i+r]
+            const std::uint8_t *row = px.data() + static_cast<std::size_t>(j) * w;
+            std::uint16_t *o = hs.data() + static_cast<std::size_t>(j) * w;
+            int acc = 0;
+            auto deep = [&](int i) { return (i >= 0 && i < w) ? (row[i] >= 34 ? 1 : 0) : 1; };   // beyond the map: open sea
+            for (int i = -r; i <= r; ++i) acc += deep(i);
+            for (int i = 0; i < w; ++i) {
+                o[i] = static_cast<std::uint16_t>(acc);
+                acc += deep(i + r + 1) - deep(i - r);
+            }
+        }
+        sea2_bed_open_.assign(static_cast<std::size_t>(w) * h, 0);
+        std::vector<int> col(static_cast<std::size_t>(w), 0);
+        auto hrow = [&](int j) { return j >= 0 && j < h ? hs.data() + static_cast<std::size_t>(j) * w : nullptr; };
+        for (int j = -r; j <= r; ++j) { const std::uint16_t *q = hrow(j); for (int i = 0; i < w; ++i) col[i] += q ? q[i] : 2 * r + 1; }
+        const float area = static_cast<float>((2 * r + 1) * (2 * r + 1));
+        for (int j = 0; j < h; ++j) {
+            std::uint8_t *o = sea2_bed_open_.data() + static_cast<std::size_t>(j) * w;
+            for (int i = 0; i < w; ++i) o[i] = static_cast<std::uint8_t>(std::min(255.0f, std::floor(255.0f * (col[i] / area) / 0.5f + 0.5f)));
+            const std::uint16_t *add = hrow(j + r + 1), *sub = hrow(j - r);
+            for (int i = 0; i < w; ++i) col[i] += (add ? add[i] : 2 * r + 1) - (sub ? sub[i] : 2 * r + 1);
+        }
+        std::size_t hi = 0, mid = 0, lo = 0;
+        for (std::size_t k = 0; k < sea2_bed_open_.size(); k += 7) { const std::uint8_t g = sea2_bed_open_[k]; (g >= 128 ? hi : g >= 32 ? mid : lo)++; }
+        const double tot = static_cast<double>(hi + mid + lo);
+        std::fprintf(stderr, "[skyo-sea] open-water map (SKYO_VR_SEA_FOAM_STYLE=1): box of +-%d cells = %.0f m, built in %.0f ms; texels with open water around: %.1f %% high (open sea), %.1f %% middle (lagoons), %.1f %% low (enclosed, shallow, land)\n", r, static_cast<double>(r * sea2_bed_.cell), ms_between(t0, Clock::now()), 100.0 * hi / tot, 100.0 * mid / tot, 100.0 * lo / tot);
     }
 
     void create_sea2() {
@@ -142,6 +189,7 @@
         const char *q = env("SKYO_VR_SEA_QUALITY");
         sea2_quality_ = (q && (!std::strcmp(q, "low") || !std::strcmp(q, "0"))) ? 0 : 1;
         sea2_wave_ = static_cast<float>(env_num("SKYO_VR_SEA_WAVE", 1.0));
+        sea2_foam_style_ = env_num("SKYO_VR_SEA_FOAM_STYLE", 0.0) != 0.0 ? 1 : 0;
         sea2_subfield_ = env_num("SKYO_VR_SEA_SUBFIELD", 1.0) != 0.0;
         const auto t0 = Clock::now();
         sea2_vs_ = shader(k_sea_vert_spv, sizeof k_sea_vert_spv);
@@ -173,8 +221,11 @@
         sea2_build_bed();
         {
             const std::uint32_t bw = sea2_bed_ok_ ? static_cast<std::uint32_t>(sea2_bed_.w) : 1u, bh = sea2_bed_ok_ ? static_cast<std::uint32_t>(sea2_bed_.h) : 1u;
-            sea2_image(bw, bh, 1, 1, VK_FORMAT_R8_UNORM, sea2_bimg_, sea2_bmem_, sea2_bview_);
-            if (sea2_bed_ok_) std::memcpy(staging_ptr_, sea2_bed_.px.data(), sea2_bed_.px.size());
+            const bool two = sea2_bed_ok_ && sea2_foam_style_ && sea2_bed_open_.size() == sea2_bed_.px.size() && sea2_bed_.px.size() * 2 <= 56u * 1000u * 1000u;   // style 1: R = bed depth code, G = open-water share
+            if (sea2_foam_style_ && sea2_bed_ok_ && !two) sea2_foam_style_ = 0;   // (too large for the staging buffer: the old foam)
+            sea2_image(bw, bh, 1, 1, two ? VK_FORMAT_R8G8_UNORM : VK_FORMAT_R8_UNORM, sea2_bimg_, sea2_bmem_, sea2_bview_);
+            if (two) { for (std::size_t k = 0; k < sea2_bed_.px.size(); ++k) staging_ptr_[2 * k] = sea2_bed_.px[k], staging_ptr_[2 * k + 1] = sea2_bed_open_[k]; sea2_bed_open_.clear(); sea2_bed_open_.shrink_to_fit(); }
+            else if (sea2_bed_ok_) std::memcpy(staging_ptr_, sea2_bed_.px.data(), sea2_bed_.px.size());
             else staging_ptr_[0] = 255;
             VkBufferImageCopy r{};
             r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, r.imageExtent = {bw, bh, 1};
@@ -367,6 +418,10 @@
         float deep[3];
         for (int k = 0; k < 3; ++k) deep[k] = lin(std::min(255.0f, mean[k] * static_cast<float>((vc >> (8 * k)) & 255) / 128.0f)) * gain;
         const float sh_mul[3] = {2.4f, 2.8f, 1.9f};
+        if (e == 0) if (const char *pl = std::getenv("SKYO_VR_SEA_POS_LOG")) {   // test aid only: the eye's world position every N fields, for finding places in a replay
+            const unsigned long long n = std::strtoull(pl, nullptr, 10);
+            if (n && ms.field % n == 0) std::fprintf(stderr, "[sea-pos] field %llu x %.1f y %.1f z %.1f\n", static_cast<unsigned long long>(ms.field), ms.far_eye[0], ms.far_eye[1], ms.far_eye[2]);
+        }
         if (e == 0) {   // one time for both eyes
             sea2_tsec_ = sea2_time_s(ms);
             if (sm_active_ && sea2_subfield_) sea2_tsec_ = sm_phi_ / 59.94;   // SKYO_VR_SMOOTH: the time of the world that is drawn (the sampled field, fractional, from the smoothing clock): the waves run with the corrected camera
@@ -401,7 +456,7 @@
             u[76] = static_cast<float>(sea2_bed_.x0 - ms.far_eye[0]), u[77] = static_cast<float>(sea2_bed_.z0 - ms.far_eye[2]);
             u[78] = 1.0f / (static_cast<float>(sea2_bed_.w) * sea2_bed_.cell), u[79] = 1.0f / (static_cast<float>(sea2_bed_.h) * sea2_bed_.cell);
         }
-        u[80] = static_cast<float>(tsec), u[81] = 1.0f / 1100.0f, u[82] = 0.0016f;
+        u[80] = static_cast<float>(tsec), u[81] = 1.0f / 1100.0f, u[82] = 0.0016f, u[83] = (sea2_quality_ && sea2_bed_ok_ && sea2_foam_style_) ? 1.0f : 0.0f;   // misc.w: foam style 1
         std::memcpy(sea2_ubo_ptr_ + static_cast<std::size_t>(e) * kSea2Stride, u, sizeof u);
         if (sea2_qp_) vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, sea2_qp_, 2 * e);
         vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, sea2_pipe_);

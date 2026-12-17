@@ -1,0 +1,183 @@
+--- a/host/window.cpp
++++ b/host/window.cpp
+@@ -1250,9 +1250,100 @@
+ 
+ // --- the quick menu ---
+ 
+-void toggle_fullscreen() {
+-    const bool full = SDL_GetWindowFlags(g_window) & SDL_WINDOW_FULLSCREEN;
+-    SDL_SetWindowFullscreen(g_window, full ? 0 : SDL_WINDOW_FULLSCREEN_DESKTOP);
++// F11 (docs\FLAT_MODE.md fault 26). Two modes: a window with a title bar that fits the monitor's work area, and borderless full screen over the whole monitor (taskbar included).
++// The first try is SDL's own desktop full screen; if SDL says no, or the window is not the monitor's size afterwards, the borderless window is made by hand (no border, monitor rectangle, on top).
++// A window that was asked for larger than the work area (a "window" as big as the monitor) starts in full screen; the first F11 then gives a window of 75 % of the work area, the next goes back.
++bool g_full_by_hand = false;      // the borderless window was made by hand (SDL's full screen did not take)
++bool g_saved_ok = false;          // a window rectangle (client area) of the normal window was kept when full screen began
++int g_saved_x = 0, g_saved_y = 0, g_saved_w = 0, g_saved_h = 0;
++
++bool window_is_full() { return g_full_by_hand || (SDL_GetWindowFlags(g_window) & SDL_WINDOW_FULLSCREEN) != 0; }
++
++void log_window_state(const char *what) {
++    const int di = std::max(0, SDL_GetWindowDisplayIndex(g_window));
++    SDL_Rect mon{0, 0, 0, 0}, wa{0, 0, 0, 0};
++    SDL_GetDisplayBounds(di, &mon);
++    SDL_GetDisplayUsableBounds(di, &wa);
++    int x = 0, y = 0, w = 0, h = 0, pw = 0, ph = 0, bt = 0, bl = 0, bb = 0, br = 0;
++    SDL_GetWindowPosition(g_window, &x, &y);
++    SDL_GetWindowSize(g_window, &w, &h);
++    SDL_GetWindowSizeInPixels(g_window, &pw, &ph);
++    const int have_borders = SDL_GetWindowBordersSize(g_window, &bt, &bl, &bb, &br);
++    const Uint32 fl = SDL_GetWindowFlags(g_window);
++    std::fprintf(stderr, "[window] %s: monitor %dx%d at %d,%d; work area %dx%d at %d,%d; window %dx%d (%dx%d pixels) at %d,%d, borders top %d left %d bottom %d right %d%s; mode: %s%s%s\n", what, mon.w, mon.h, mon.x, mon.y, wa.w, wa.h, wa.x, wa.y, w, h, pw, ph, x, y,
++                 bt, bl, bb, br, have_borders == 0 ? "" : " (unknown)", window_is_full() ? "BORDERLESS FULL SCREEN" : "window with title bar", g_full_by_hand ? " (made by hand)" : (fl & SDL_WINDOW_FULLSCREEN) ? " (SDL desktop full screen)" : "",
++                 (fl & SDL_WINDOW_SHOWN) ? ", shown" : ", hidden");
++}
++
++// does a window of this client size (plus a title bar and frame, about 47 x 16 pixels) fit the work area of the display the window starts on?
++bool window_size_fits_work_area(int cw, int ch) {
++    SDL_Rect wa{0, 0, 0, 0};
++    if (SDL_GetDisplayUsableBounds(0, &wa) != 0 || wa.w <= 0 || wa.h <= 0) return true;
++    return cw + 16 <= wa.w && ch + 47 <= wa.h;
++}
++
++void window_to_75_percent(bool bordered_now) {
++    const int di = std::max(0, SDL_GetWindowDisplayIndex(g_window));
++    SDL_Rect wa{0, 0, 0, 0};
++    SDL_GetDisplayUsableBounds(di, &wa);
++    if (wa.w <= 0 || wa.h <= 0) return;
++    int bt = 31, bl = 8, bb = 8, br = 8;
++    if (bordered_now) SDL_GetWindowBordersSize(g_window, &bt, &bl, &bb, &br);
++    const int ow = wa.w * 3 / 4, oh = wa.h * 3 / 4;   // the outer window: the work area's shape, a quarter smaller each way
++    const int cw = std::max(320, ow - bl - br), ch = std::max(240, oh - bt - bb);
++    SDL_SetWindowSize(g_window, cw, ch);
++    SDL_SetWindowPosition(g_window, wa.x + (wa.w - cw - bl - br) / 2 + bl, wa.y + (wa.h - ch - bt - bb) / 2 + bt);
++}
++
++void toggle_fullscreen(const char *why = "F11") {
++    const bool full = window_is_full();
++    log_window_state((std::string(why) + ": before the toggle (to " + (full ? "a window" : "full screen") + ")").c_str());
++    if (!full) {
++        int x = 0, y = 0, w = 0, h = 0;
++        if (SDL_GetWindowFlags(g_window) & SDL_WINDOW_MAXIMIZED) SDL_RestoreWindow(g_window);
++        SDL_GetWindowPosition(g_window, &x, &y);
++        SDL_GetWindowSize(g_window, &w, &h);
++        g_saved_ok = w > 0 && h > 0, g_saved_x = x, g_saved_y = y, g_saved_w = w, g_saved_h = h;
++        const int r = SDL_SetWindowFullscreen(g_window, SDL_WINDOW_FULLSCREEN_DESKTOP);
++        SDL_PumpEvents();
++        SDL_Rect mon{0, 0, 0, 0};
++        SDL_GetDisplayBounds(std::max(0, SDL_GetWindowDisplayIndex(g_window)), &mon);
++        int nw = 0, nh = 0;
++        SDL_GetWindowSize(g_window, &nw, &nh);
++        const bool ok = r == 0 && (SDL_GetWindowFlags(g_window) & SDL_WINDOW_FULLSCREEN) && nw == mon.w && nh == mon.h;
++        if (!ok) {
++            std::fprintf(stderr, "[window] %s: SDL's desktop full screen did not take (SDL_SetWindowFullscreen returned %d, %s, window %dx%d, monitor %dx%d): making the borderless window by hand\n", why, r, r != 0 ? SDL_GetError() : "no error", nw, nh, mon.w, mon.h);
++            SDL_SetWindowFullscreen(g_window, 0);
++            SDL_SetWindowBordered(g_window, SDL_FALSE);
++            SDL_SetWindowPosition(g_window, mon.x, mon.y);
++            SDL_SetWindowSize(g_window, mon.w, mon.h);
++            SDL_SetWindowAlwaysOnTop(g_window, SDL_TRUE);
++            g_full_by_hand = true;
++        }
++    } else {
++        if (g_full_by_hand) {
++            SDL_SetWindowAlwaysOnTop(g_window, SDL_FALSE);
++            SDL_SetWindowBordered(g_window, SDL_TRUE);
++            g_full_by_hand = false;
++        } else {
++            SDL_SetWindowFullscreen(g_window, 0);
++        }
++        SDL_PumpEvents();
++        SDL_Rect wa{0, 0, 0, 0};
++        SDL_GetDisplayUsableBounds(std::max(0, SDL_GetWindowDisplayIndex(g_window)), &wa);
++        int bt = 31, bl = 8, bb = 8, br = 8;
++        SDL_GetWindowBordersSize(g_window, &bt, &bl, &bb, &br);
++        const bool saved_fits = g_saved_ok && g_saved_w + bl + br <= wa.w && g_saved_h + bt + bb <= wa.h && g_saved_x - bl >= wa.x && g_saved_y - bt >= wa.y && g_saved_x + g_saved_w + br <= wa.x + wa.w && g_saved_y + g_saved_h + bb <= wa.y + wa.h;
++        if (saved_fits) {
++            SDL_SetWindowSize(g_window, g_saved_w, g_saved_h);
++            SDL_SetWindowPosition(g_window, g_saved_x, g_saved_y);
++        } else {
++            window_to_75_percent(true);   // no earlier window, or it did not fit the work area: 75 % of it, centred
++        }
++        SDL_RestoreWindow(g_window);
++    }
++    SDL_PumpEvents();
++    log_window_state((std::string(why) + ": after the toggle").c_str());
+ }
+ 
+ void window_pixels(int &w, int &h) {
+@@ -1284,7 +1375,7 @@
+         v.sharp_next = g_sharp_next;
+         v.sharp_locked = g_sharp_locked;
+         v.overscan = g_overscan;
+-        v.fullscreen = SDL_GetWindowFlags(g_window) & SDL_WINDOW_FULLSCREEN;
++        v.fullscreen = window_is_full();
+         if (g_menu.on_keys_page()) {
+             for (int a = 0; a < keymap::kChangeableCount; ++a) v.key_rows.push_back({keymap::action_label(a), keymap::keys_text(g_keys, a)});
+             v.key_note = g_key_note;
+@@ -1721,12 +1812,18 @@
+             std::sscanf(a.c_str() + 5, "%dx%d", &w, &h);
+             if (w > 0 && h > 0) SDL_SetWindowSize(g_window, w, h);
+         } else if (a == "full") {
+-            toggle_fullscreen();
++            toggle_fullscreen("test");
++        } else if (a == "key:F11") {   // a synthetic F11 key press through the event queue: the same path as the real key (menu_event, then the toggle)
++            SDL_Event ke{};
++            ke.type = SDL_KEYDOWN, ke.key.state = SDL_PRESSED, ke.key.keysym.scancode = SDL_SCANCODE_F11, ke.key.keysym.sym = SDLK_F11;
++            SDL_PushEvent(&ke);
++        } else if (a == "log") {
++            log_window_state("test");
+         }
+         int ww = 0, wh = 0;
+         SDL_GetWindowSizeInPixels(g_window, &ww, &wh);
+         const Uint32 fl = SDL_GetWindowFlags(g_window);
+-        std::fprintf(stderr, "[test-window] %s: window now %dx%d, %s, %s, %s\n", a.c_str(), ww, wh, (fl & SDL_WINDOW_FULLSCREEN) ? "borderless full screen" : "windowed", (fl & SDL_WINDOW_SHOWN) ? "SHOWN" : "hidden", (fl & SDL_WINDOW_INPUT_FOCUS) ? "HAS FOCUS" : "no focus");
++        std::fprintf(stderr, "[test-window] %s: window now %dx%d, %s, %s, %s\n", a.c_str(), ww, wh, window_is_full() ? "borderless full screen" : "windowed", (fl & SDL_WINDOW_SHOWN) ? "SHOWN" : "hidden", (fl & SDL_WINDOW_INPUT_FOCUS) ? "HAS FOCUS" : "no focus");
+     }
+ }
+ 
+@@ -1745,6 +1842,8 @@
+             ps2::halt("window closed");
+             close_menu("the window was closed");  // a game that waits for the menu must go on to see the halt
+         }
++        if (e.type == SDL_KEYDOWN && e.key.keysym.scancode == SDL_SCANCODE_F11)
++            std::fprintf(stderr, "[window] key F11 received (repeat %d, window has keyboard focus %d, quick menu %s)\n", e.key.repeat ? 1 : 0, (SDL_GetWindowFlags(g_window) & SDL_WINDOW_INPUT_FOCUS) ? 1 : 0, g_menu.is_open() ? "open: it takes the key" : "closed");
+         if (menu_event(e)) continue;
+         if (e.type == SDL_KEYDOWN && e.key.keysym.scancode == SDL_SCANCODE_F11 && !e.key.repeat) toggle_fullscreen();
+         // F1 the quick menu (menu_event), F5 quick save, F8 quick load, F9 "something is wrong here" (the game's own buttons: keys.ini,
+@@ -1765,6 +1864,7 @@
+         if (e.type == SDL_WINDOWEVENT && (e.window.event == SDL_WINDOWEVENT_SIZE_CHANGED || e.window.event == SDL_WINDOWEVENT_EXPOSED) && g_overlay_on)
+             menu_paint();  // the panel for the new size
+         if (e.type == SDL_WINDOWEVENT && (e.window.event == SDL_WINDOWEVENT_FOCUS_GAINED || e.window.event == SDL_WINDOWEVENT_FOCUS_LOST)) {
++            std::fprintf(stderr, "[window] keyboard focus %s\n", e.window.event == SDL_WINDOWEVENT_FOCUS_GAINED ? "gained" : "lost");
+             if (e.window.event == SDL_WINDOWEVENT_FOCUS_GAINED) {
+                 g_focus_gained_ticks = SDL_GetTicks();
+                 reload_keys_if_changed();
+@@ -2350,7 +2450,11 @@
+     if (!g_sharp_locked && g_keys.sharp_2d >= 0) ps2::os::set_env("PS2_SHARP_2D", std::to_string(g_keys.sharp_2d));
+     g_sharp_now = ps2::os::env("PS2_SHARP_2D").empty() ? 1 : std::clamp(std::atoi(ps2::os::env("PS2_SHARP_2D").c_str()), 0, 2);
+     g_sharp_next = g_sharp_locked ? g_sharp_now : (g_keys.sharp_2d >= 0 ? g_keys.sharp_2d : g_sharp_now);
+-    Uint32 flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI | (fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0u);
++    int start_w = ps2::g_options.widescreen ? 1280 : 960, start_h = 720;
++    if (ps2::skyo_flat_on()) ps2::skyo_flat_start_size(start_w, start_h);   // SKYO_FLAT: the flat build's window size (SKYO_FLAT_W / SKYO_FLAT_H, default 1600 x 900)
++    const bool start_too_big = ps2::skyo_flat_on() && !fullscreen && !window_size_fits_work_area(start_w, start_h);   // a "window" as big as the monitor: start borderless full screen (docs\FLAT_MODE.md fault 26)
++    if (start_too_big) std::fprintf(stderr, "[window] the requested window %dx%d does not fit the work area: starting in borderless full screen (the first F11 gives a window of 75 %% of the work area)\n", start_w, start_h);
++    Uint32 flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI | (fullscreen || start_too_big ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0u);
+ #ifdef __APPLE__
+     if (!std::getenv("PS2_SDL_RENDERER")) flags |= SDL_WINDOW_METAL;
+ #endif
+@@ -2359,8 +2463,6 @@
+     // PS2_WINDOW_HIDDEN=1: the window is created hidden and is never shown or raised (helper test runs must not take the owner's focus)
+     const bool hidden = ps2::os::env("PS2_WINDOW_HIDDEN") == "1";
+     if (hidden) flags |= SDL_WINDOW_HIDDEN;
+-    int start_w = ps2::g_options.widescreen ? 1280 : 960, start_h = 720;
+-    if (ps2::skyo_flat_on()) ps2::skyo_flat_start_size(start_w, start_h);   // SKYO_FLAT: the flat build's window size (SKYO_FLAT_W / SKYO_FLAT_H, default 1600 x 900)
+     g_window = SDL_CreateWindow(initial_title.c_str(), SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, start_w, start_h, flags);
+     if (!g_window) {
+         std::fprintf(stderr, "SDL: %s\n", SDL_GetError());
+@@ -2384,6 +2486,7 @@
+     SDL_ShowWindow(g_window);
+     SDL_RaiseWindow(g_window);
+     }
++    if (ps2::skyo_flat_on()) log_window_state(start_too_big ? "start (too big for the work area, so full screen)" : fullscreen ? "start (full screen asked)" : "start");
+ #ifdef _WIN32
+     SDL_SysWMinfo wm_info;
+     SDL_VERSION(&wm_info.version);
