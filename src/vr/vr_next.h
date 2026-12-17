@@ -48,3 +48,9 @@
 #define SKYO_FLAT6_BUILD 0
 #endif
 #define SKYO_FLAT6_BUILD_ON (SKYO_FLAT6_BUILD != 0)
+// SKYO_SEA2_BUILD (docs\NEW_SEA.md "Shore foam style", docs\MINIMAP_MARKER.md): 1 only for the game names skyo_next7 and skyo_flat8: the calm shore foam (SKYO_VR_SEA_FOAM_STYLE=1) and the minimap prims' owner rule
+// (SKYO_VR_MINIMAP_OWNER=1) are ON by default there; every other build leaves both at 0 (as before).
+#ifndef SKYO_SEA2_BUILD
+#define SKYO_SEA2_BUILD 0
+#endif
+#define SKYO_SEA2_BUILD_ON (SKYO_SEA2_BUILD != 0)

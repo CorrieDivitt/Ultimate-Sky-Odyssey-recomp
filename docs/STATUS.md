@@ -16,19 +16,18 @@ Only one PC has been used so far. AMD and Intel graphics cards and other headset
 
 ## Known faults
 
-- **Foam on shallow water:** the white water along the shore is too busy up close. Where the water is shallow everywhere, such as inside caves, it covers the whole surface and looks like static. Being fixed.
-- **F11 (full screen) does nothing in the flat version.** Being looked at. The launcher's `-Fullscreen` option starts the game in full screen.
-- **Minimap (flat):** a tiny orange speck can show beside the map for a moment ([MINIMAP_MARKER.md](MINIMAP_MARKER.md)).
+- **Foam along the shore:** calmer since the latest builds, and no longer like static in caves, but the shoreline still needs work. Set aside for now ([NEW_SEA.md](NEW_SEA.md)).
 - **Saving in the flat version** can pause the picture for about 0.6 seconds.
 
 ## Planned
 
 1. Sun shadows and better light on land ([GRAPHICS_PLAN.md](GRAPHICS_PLAN.md)).
-2. A settings menu ([PC_FEATURES.md](PC_FEATURES.md)).
-3. Smooth motion in the outside views in VR ([SMOOTH_OUTSIDE.md](SMOOTH_OUTSIDE.md)).
-4. Widescreen pause screen, an on-screen clock, lit windows at night, quality presets.
-5. A setup that builds the game from a player's disc without any command line.
-6. Later: the headsets' own hardware (Steam Frame without a PC, Quest 3).
+2. Lightning that lights up the land, sea and clouds, with a setting to soften or turn off the flashes ([GRAPHICS_PLAN.md](GRAPHICS_PLAN.md)).
+3. A settings menu ([PC_FEATURES.md](PC_FEATURES.md)).
+4. Smooth motion in the outside views in VR ([SMOOTH_OUTSIDE.md](SMOOTH_OUTSIDE.md)).
+5. Widescreen pause screen, an on-screen clock, lit windows at night, quality presets.
+6. A setup that builds the game from a player's disc without any command line.
+7. Later: the headsets' own hardware (Steam Frame without a PC, Quest 3).
 
 ## Good places to help
 

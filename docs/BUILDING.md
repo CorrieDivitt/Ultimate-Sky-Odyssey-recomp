@@ -31,7 +31,7 @@ python tools\iso_extract.py "gamefiles\Sky Odyssey (USA).iso" extracted\disc ext
 
 We use [ps2-native-recomp](https://github.com/exoteric33/ps2-native-recomp) at one fixed commit. The flat version has its own copy, because it needs extra patches. From here on, use Git Bash, starting in the project folder.
 
-Checked on 2026-12-16: on a fresh copy, both lists below apply without errors, in this order.
+Checked on 2026-12-16 (again after `skyo_flat8`, on a local clone of b33a00b with CRLF line endings): on a fresh copy, both lists below apply without errors, in this order.
 
 ```bash
 BASE=b33a00b495a58476b037090f9ff30070fd18a61c
@@ -45,7 +45,7 @@ git clone https://github.com/exoteric33/ps2-native-recomp.git external/ps2-nativ
 # flat screen
 git clone https://github.com/exoteric33/ps2-native-recomp.git build/wt_flat_pnr
 ( cd build/wt_flat_pnr && git checkout $BASE &&
-  for p in skyo_trial_and_tap skyo_flat skyo_hitch skyo_f9 skyo_flat6 skyo_own_range; do git apply "$P/$p.patch"; done )
+  for p in skyo_trial_and_tap skyo_flat skyo_hitch skyo_f9 skyo_flat6 skyo_own_range skyo_flat8; do git apply "$P/$p.patch"; done )
 ```
 
 Then run `scripts/setup.sh --native-only` with `bash` inside each copy you use.
@@ -92,7 +92,7 @@ In Git Bash, in the project folder:
 bash tools/build_skyo_vr.sh
 
 # flat screen
-SKYO_FLAT_PNR="$PWD/build/wt_flat_pnr" SKYO_FLAT_GAME=skyo_flat7 \
+SKYO_FLAT_PNR="$PWD/build/wt_flat_pnr" SKYO_FLAT_GAME=skyo_flat8 \
   SKYO_FLAT_SEED="$PWD/external/ps2-native-recomp/games/skyo_aot" bash tools/build_skyo_flat.sh
 ```
 
@@ -111,7 +111,7 @@ VR: double-click `Play Sky Odyssey VR.cmd`.
 Flat screen:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File tools\play_skyo_flat.ps1 -Build skyo_flat7
+powershell -ExecutionPolicy Bypass -File tools\play_skyo_flat.ps1 -Build skyo_flat8
 ```
 
 Each start writes its logs to a folder under `build`.

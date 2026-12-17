@@ -73,6 +73,7 @@ const char *flat_value(const char *name) {
 const DefEnv kNextDefaults[] = {{"SKYO_VR_SMOOTH", "1"}, {"SKYO_VR_FLAT_KEEP_3D", "1"}, {"SKYO_VR_GAMMA_BLEND", "1"}, {"SKYO_VR_RAIN", "1"}, {"SKYO_VR_SEA", "1"}};
 // The skyo_next2 build only (docs\HUD_MISSION.md; compile-time flag SKYO_HUD2_BUILD): the HUD clip at the game's scissor, the mission / checkpoint / catch-all tiles, a 2x panel image.
 const DefEnv kHud2Defaults[] = {{"SKYO_VR_HUD_CLIP", "1"}, {"SKYO_VR_HUD_MISSION", "1"}, {"SKYO_VR_HUD_PANEL_SCALE", "2"}};
+const DefEnv kSea2Defaults[] = {{"SKYO_VR_SEA_FOAM_STYLE", "1"}, {"SKYO_VR_MINIMAP_OWNER", "1"}};   // SKYO_SEA2_BUILD only (docs\NEW_SEA.md, docs\MINIMAP_MARKER.md)
 // The skyo_next3 build only (docs\HITCH.md; compile-time flag SKYO_HITCH_BUILD): the block timer, the log writer thread, the disc image in memory (runtime: ps2/blocklog.hpp, disc_ram.cpp).
 const DefEnv kHitchDefaults[] = {{"SKYO_BLOCK_LOG", "1"}, {"SKYO_ASYNC_LOG", "1"}, {"SKYO_DISC_RAM", "1"}};
 void put_env(const char *n, const char *v) {
@@ -128,6 +129,12 @@ __attribute__((constructor(101))) void apply_default_env() {
         const bool set = cur && *cur;
         if (!set) put_env(d.name, d.value);
         line += std::string(" ") + d.name + "=" + (set ? cur : d.value) + (set ? "(env)" : "(default next2)");
+    }
+    if (SKYO_SEA2_BUILD_ON) for (const DefEnv &d : kSea2Defaults) {   // skyo_next7 / skyo_flat8: the calm shore foam and the minimap owner rule (0 = the old behaviour)
+        const char *cur = std::getenv(d.name);
+        const bool set = cur && *cur;
+        if (!set) put_env(d.name, d.value);
+        line += std::string(" ") + d.name + "=" + (set ? cur : d.value) + (set ? "(env)" : "(default sea2)");
     }
     if (flat && SKYO_FLAT6_BUILD_ON && !(std::getenv("SKYO_FLAT_EE_HOLD") && *std::getenv("SKYO_FLAT_EE_HOLD"))) {   // skyo_flat6: the stick camera's terrain queries do not use the game's time (runtime system.cpp; 0 = they do)
         put_env("SKYO_FLAT_EE_HOLD", "1");

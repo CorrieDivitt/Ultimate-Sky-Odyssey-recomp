@@ -108,6 +108,7 @@ struct MeshStats {
     std::uint32_t popup_prims = 0;   // B18: panel prims in no gauge tile, in the central message zone (the points / trick pop-ups): drawn whole as the 'popup' tile
     std::uint32_t owned_prims = 0, owner_split = 0;   // B22: panel prims given an owner tile / of those, prims that also overlapped another tile's rectangle (their piece used to show in that tile too)
     std::uint32_t clip_dropped = 0;  // HUD2: of those, prims with no pixel inside the scissor (dropped: the GS draws nothing)
+    std::uint32_t minimap_owned = 0;  // SKYO_VR_MINIMAP_OWNER: prims with the minimap's scissor given to the compass tile
     std::uint32_t clip_prims = 0;    // HUD2: panel prims whose GS scissor is smaller than the field (cut by SKYO_VR_HUD_CLIP)
     std::uint32_t mission_prims = 0, checkpoint_prims = 0, other_prims = 0, trick_prims = 0;   // HUD2: prims given to the mission / checkpoint / other tiles, and gathered as one trick-letter group
     std::uint32_t banner_prims = 0;  // B16: level-start banner prims kept apart from the gauges

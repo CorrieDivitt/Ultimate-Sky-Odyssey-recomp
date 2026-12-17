@@ -4,14 +4,16 @@
 #       -Width 2560 -Height 1080   the window's size at start (default 1600 x 900; any size after that: drag the edge, F11 = borderless full screen)
 #       -Windowed             start in a window (this is the default; the switch is only here to say it)
 #       -Fullscreen           start in borderless full screen
+#                             (a -Width / -Height that does not fit the monitor's work area also starts in borderless full screen; F11 then gives a window of 75 % of the work area, the next F11 goes back to full screen)
 #       -Save <file>          another save card (default saves\skyo_owner.ps2: the same card as the VR build)
 #       -Pnr <folder>         the runtime folder (default external\ps2-native-recomp); -Data <folder> the project folder that holds saves\ and build\farland\ (default: this project)
 #       -Pause                wait for Enter before closing the window on an error
 #       -Landing <mode>       the trial's landing guide (25 pulsing yellow to red-orange plates in the air before the goal runway; docs\LANDING_GUIDE.md): trial = stage 4 and 7 with aircraft 0 to 2 (the trial's rules), anyplane = stages 4 and 7 with any aircraft; default off. Needs a build that has it (skyo_flat_land)
 #       -Build <name>         the game build (default skyo_flat; skyo_flat2 = flat plus the new HUD and the new picture work; skyo_flat3 = flat2 plus smooth motion in all views, docs\FLAT_MODE.md, SMOOTH_OUTSIDE.md; skyo_tex = flat3 plus the 4x texture packs from build\texpack, F10 = packs on / off, docs\TEXPACK.md section 8; skyo_flat5 = skyo_flat4b (stick camera, wide clip margin, clock keys) plus the sun fix, the texture packs (F10) and the hitch work: block timer, log writer thread, disc image in memory; docs\FLAT_MODE.md; skyo_flat6 = skyo_flat5 plus a stick camera whose ground queries cost no game time, no lost fields or flicker with the camera pulled back and low over the sea, docs\FLAT_MODE.md fault 23)
+#       skyo_flat8 (default) = skyo_flat7 plus: calm shore foam (SKYO_VR_SEA_FOAM_STYLE), the minimap owner rule (SKYO_VR_MINIMAP_OWNER), F11 that always switches window / full screen (docs\FLAT_MODE.md fault 26)
 # Other settings are SKYO_FLAT_* variables (FOV, resolution scale, MSAA, vsync, limiter, HUD safe width): see docs\FLAT_MODE.md. This script clears every SKYO_*/PS2_* variable first.
 param([string]$Run = ("flat_" + (Get-Date -Format "yyyy-MM-dd_HH-mm")), [switch]$CheckOnly, [int]$Width = 0, [int]$Height = 0, [switch]$Windowed, [switch]$Fullscreen,
-      [string]$Save = "", [string]$Pnr = "", [string]$Data = "", [switch]$Pause, [string]$Build = "skyo_flat7", [string]$Landing = "")
+      [string]$Save = "", [string]$Pnr = "", [string]$Data = "", [switch]$Pause, [string]$Build = "skyo_flat8", [string]$Landing = "")
 
 $root = Split-Path -Parent $PSScriptRoot
 if ($Data) { $data = $Data }

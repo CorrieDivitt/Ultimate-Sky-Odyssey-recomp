@@ -4686,6 +4686,16 @@ private:
             }
         }
         std::size_t next_at = 0;
+        // SKYO_VR_DUMP_BURST=<field>,<count> (test aid, docs\NEW_SEA.md): from the first mesh at or beyond <field>, every NEW mesh (up to <count>) is dumped as a crop of the left eye (SKYO_VR_DUMP_CROP=x0,y0,x1,y1; default all) named burst_<field>.ppm: consecutive fields for a flicker measure
+        std::uint64_t burst_start = ~0ull, burst_count = 0, burst_n = 0;
+        int burst_box[4] = {0, 0, 1 << 30, 1 << 30};
+        if (const char *b = env("SKYO_VR_DUMP_BURST")) { unsigned long long a = 0, c = 0; if (std::sscanf(b, "%llu,%llu", &a, &c) == 2) burst_start = a, burst_count = c; }
+        if (const char *b = env("SKYO_VR_DUMP_CROP")) std::sscanf(b, "%d,%d,%d,%d", &burst_box[0], &burst_box[1], &burst_box[2], &burst_box[3]);
+        bool burst_now = false;
+        const bool burst_freeze = env("SKYO_VR_DUMP_BURST_FREEZE") && std::atoi(env("SKYO_VR_DUMP_BURST_FREEZE")) != 0;   // SKYO_VR_DUMP_BURST_FREEZE=1: after the first burst frame the SAME mesh is drawn again for every further frame, only the new sea's time moves on by one field each (flicker / crawl of the sea with the camera still)
+        std::uint64_t burst_t_field = 0;
+        float burst_step[3] = {0, 0, 0};   // SKYO_VR_DUMP_BURST_STEP=dx,dy,dz: with the freeze, the head moves by this much (m) per burst frame: a controlled fly-over of a still world
+        if (const char *b = env("SKYO_VR_DUMP_BURST_STEP")) std::sscanf(b, "%f,%f,%f", &burst_step[0], &burst_step[1], &burst_step[2]);
         sm_dpred_ms_ = env_num("SKYO_VR_SMOOTH_DPRED_MS", 8.0);
         const double off_hz = env_num("SKYO_VR_OFF_HZ", fake.kind ? 120.0 : 33.0);
         const double min_ms = 1000.0 / std::max(1.0, off_hz);
@@ -4710,8 +4720,10 @@ private:
                 if (g.latest) mesh_field = g.latest->field;
                 if (g.latest && g.latest.get() != mesh_.get() && !dump_dir_.empty()) {
                     if (next_dump_ < dump_fields_.size() && mesh_field >= dump_fields_[next_dump_]) want_dump = true;
+                    else if (burst_n < burst_count && mesh_field >= burst_start) want_dump = true, burst_now = true;
                     else if (every && mesh_field / every != last_every && mesh_field >= every) want_dump = true;
                 }
+                if (burst_freeze && burst_n > 0 && burst_n < burst_count && mesh_ && !dump_dir_.empty()) mesh_field = mesh_->field, want_dump = true, burst_now = true;
             }
             if (!want_dump && last_frame != Clock::time_point{} && ms_between(last_frame, t0) < min_ms) {
                 std::this_thread::yield();   // (sleep_for rounds up to the 15.6 ms timer tick on Windows)
@@ -4747,10 +4759,14 @@ private:
             }
             begin_cmd();
             bool changed = false;
-            feed(changed);
+            if (!(burst_freeze && burst_n > 0 && burst_n < burst_count)) feed(changed);
+            if (burst_freeze && burst_now && mesh_) {
+                if (burst_n == 0) burst_t_field = mesh_->field;
+                sea2_force_t_ = (static_cast<double>(burst_t_field) + static_cast<double>(burst_n)) / 59.94;
+            }
             update_stale(changed);
             if (hud_.on && mesh_ && mesh_->hud && (changed || !panel_ready_)) {   // (a dump frame is always a changed frame: the panel of the dumped field is read back)
-                const bool panel_dump = changed && !dump_dir_.empty() && want_dump;
+                const bool panel_dump = changed && !dump_dir_.empty() && want_dump && !burst_now;
                 record_panel(panel_dump);
                 panel_dump_now = panel_dump;
             }
@@ -4764,7 +4780,8 @@ private:
             bool time_dump = false;
             if (dump_time && !dump_dir_.empty()) time_dump = true, ++next_at;
             const bool want_cov = cov_every && mesh_ && mesh_->has_bg && !stale_ && (frame_no % cov_every) == 0;
-            const Mat4 head = mul(translation(px, py, pz), mul(rot_y(cur_yaw * d2r), rot_x(cur_pitch * d2r)));
+            const float bk = (burst_freeze && burst_n > 0) ? static_cast<float>(burst_n) : 0.0f;
+            const Mat4 head = mul(translation(px + burst_step[0] * bk, py + burst_step[1] * bk, pz + burst_step[2] * bk), mul(rot_y(cur_yaw * d2r), rot_x(cur_pitch * d2r)));
             const Mat4 a4 = anchor4();
             smooth_frame(static_cast<double>(now_ns()) + sm_dpred_ms_ * 1e6);   // SKYO_VR_SMOOTH (offscreen: the display time is now + SKYO_VR_SMOOTH_DPRED_MS)
             cockpit_frame_begin();
@@ -4799,7 +4816,24 @@ private:
                 const double f = 0.5 * (clear_fraction(0, mesh_->bg_rgba) + clear_fraction(1, mesh_->bg_rgba));
                 cov_sum_ += f, cov_max_ = std::max(cov_max_, f), ++cov_n_;
             }
-            if (want_dump) write_ppm(mesh_->field, "eyes");
+            if (want_dump && burst_now) {
+                ++burst_n, burst_now = false;
+                if (burst_freeze && burst_n >= burst_count) sea2_force_t_ = -1.0;
+                const std::uint32_t w = eyes_[0].w, h = eyes_[0].h;
+                const std::uint32_t x0 = static_cast<std::uint32_t>(std::max(0, burst_box[0])), y0 = static_cast<std::uint32_t>(std::max(0, burst_box[1])), x1 = std::min<std::uint32_t>(w, static_cast<std::uint32_t>(burst_box[2])), y1 = std::min<std::uint32_t>(h, static_cast<std::uint32_t>(burst_box[3]));
+                char name[512];
+                std::snprintf(name, sizeof name, "%s/burst_%llu.ppm", dump_dir_.c_str(), static_cast<unsigned long long>(burst_freeze ? burst_t_field + burst_n - 1 : mesh_->field));
+                if (x1 > x0 && y1 > y0)
+                    if (std::FILE *f = std::fopen(name, "wb")) {
+                        std::fprintf(f, "P6\n%u %u\n255\n", x1 - x0, y1 - y0);
+                        std::vector<std::uint8_t> row(static_cast<std::size_t>(x1 - x0) * 3);
+                        for (std::uint32_t y = y0; y < y1; ++y) {
+                            for (std::uint32_t x = x0; x < x1; ++x) { const std::uint8_t *p = readback_ptr_ + (static_cast<std::size_t>(y) * w + x) * 4; std::uint8_t *o = &row[(x - x0) * 3]; o[0] = p[0], o[1] = p[1], o[2] = p[2]; }
+                            std::fwrite(row.data(), 1, row.size(), f);
+                        }
+                        std::fclose(f);
+                    }
+            } else if (want_dump) write_ppm(mesh_->field, "eyes");
             if (panel_dump_now) write_panel_ppm(mesh_->field), panel_dump_now = false;
             if (time_dump) {
                 char tag[64];

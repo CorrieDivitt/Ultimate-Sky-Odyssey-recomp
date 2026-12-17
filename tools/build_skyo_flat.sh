@@ -25,13 +25,14 @@ FLAGS_GAME="$GAME"; [ "$GAME" = skyo_flat_land ] && FLAGS_GAME=skyo_flat7; FLAGS
 # compile-time flag of the skyo_flat2 build (docs/FLAT_MODE.md): src/vr/vr_build_flags.h (not in git) says SKYO_FLAT2_BUILD 1 for that game name, 0 for every other; rewritten only when its content changes
 FLAGS_H="$ROOT/src/vr/vr_build_flags.h"; WANT="#define SKYO_NEXT_BUILD 0
 #define SKYO_HUD2_BUILD 0
-#define SKYO_FLAT2_BUILD $([ "$GAME" = skyo_flat2 ] || [ "$GAME" = skyo_flat3 ] || [ "$GAME" = skyo_tex ] || [ "$GAME" = skyo_flat4 ] || [ "$GAME" = skyo_flat4b ] || [ "$GAME" = skyo_flat5 ] || [ "$GAME" = skyo_flat6 ] || [ "$GAME" = skyo_flat7 ] || [ "$GAME" = skyo_sun ] && echo 1 || echo 0)
-#define SKYO_FLAT3_BUILD $([ "$GAME" = skyo_flat3 ] || [ "$GAME" = skyo_tex ] || [ "$GAME" = skyo_flat4 ] || [ "$GAME" = skyo_flat4b ] || [ "$GAME" = skyo_flat5 ] || [ "$GAME" = skyo_flat6 ] || [ "$GAME" = skyo_flat7 ] || [ "$GAME" = skyo_sun ] && echo 1 || echo 0)
-#define SKYO_FLAT4_BUILD $([ "$GAME" = skyo_flat4 ] || [ "$GAME" = skyo_flat4b ] || [ "$GAME" = skyo_flat5 ] || [ "$GAME" = skyo_flat6 ] || [ "$GAME" = skyo_flat7 ] || [ "$GAME" = skyo_sun ] && echo 1 || echo 0)
-#define SKYO_SUN_BUILD $([ "$GAME" = skyo_flat5 ] || [ "$GAME" = skyo_flat6 ] || [ "$GAME" = skyo_flat7 ] || [ "$GAME" = skyo_sun ] && echo 1 || echo 0)
-#define SKYO_TEX_BUILD $([ "$GAME" = skyo_flat5 ] || [ "$GAME" = skyo_flat6 ] || [ "$GAME" = skyo_flat7 ] || [ "$GAME" = skyo_tex ] && echo 1 || echo 0)
-#define SKYO_HITCH_BUILD $([ "$GAME" = skyo_flat5 ] || [ "$GAME" = skyo_flat6 ] || [ "$GAME" = skyo_flat7 ] && echo 1 || echo 0)
-#define SKYO_FLAT6_BUILD $([ "$GAME" = skyo_flat6 ] || [ "$GAME" = skyo_flat7 ] && echo 1 || echo 0)"
+#define SKYO_FLAT2_BUILD $([ "$GAME" = skyo_flat2 ] || [ "$GAME" = skyo_flat3 ] || [ "$GAME" = skyo_tex ] || [ "$GAME" = skyo_flat4 ] || [ "$GAME" = skyo_flat4b ] || [ "$GAME" = skyo_flat5 ] || [ "$GAME" = skyo_flat6 ] || [ "$GAME" = skyo_flat7 ] || [ "$GAME" = skyo_flat8 ] || [ "$GAME" = skyo_sun ] && echo 1 || echo 0)
+#define SKYO_FLAT3_BUILD $([ "$GAME" = skyo_flat3 ] || [ "$GAME" = skyo_tex ] || [ "$GAME" = skyo_flat4 ] || [ "$GAME" = skyo_flat4b ] || [ "$GAME" = skyo_flat5 ] || [ "$GAME" = skyo_flat6 ] || [ "$GAME" = skyo_flat7 ] || [ "$GAME" = skyo_flat8 ] || [ "$GAME" = skyo_sun ] && echo 1 || echo 0)
+#define SKYO_FLAT4_BUILD $([ "$GAME" = skyo_flat4 ] || [ "$GAME" = skyo_flat4b ] || [ "$GAME" = skyo_flat5 ] || [ "$GAME" = skyo_flat6 ] || [ "$GAME" = skyo_flat7 ] || [ "$GAME" = skyo_flat8 ] || [ "$GAME" = skyo_sun ] && echo 1 || echo 0)
+#define SKYO_SUN_BUILD $([ "$GAME" = skyo_flat5 ] || [ "$GAME" = skyo_flat6 ] || [ "$GAME" = skyo_flat7 ] || [ "$GAME" = skyo_flat8 ] || [ "$GAME" = skyo_sun ] && echo 1 || echo 0)
+#define SKYO_TEX_BUILD $([ "$GAME" = skyo_flat5 ] || [ "$GAME" = skyo_flat6 ] || [ "$GAME" = skyo_flat7 ] || [ "$GAME" = skyo_flat8 ] || [ "$GAME" = skyo_tex ] && echo 1 || echo 0)
+#define SKYO_HITCH_BUILD $([ "$GAME" = skyo_flat5 ] || [ "$GAME" = skyo_flat6 ] || [ "$GAME" = skyo_flat7 ] || [ "$GAME" = skyo_flat8 ] && echo 1 || echo 0)
+#define SKYO_FLAT6_BUILD $([ "$GAME" = skyo_flat6 ] || [ "$GAME" = skyo_flat7 ] || [ "$GAME" = skyo_flat8 ] && echo 1 || echo 0)
+#define SKYO_SEA2_BUILD $([ "$GAME" = skyo_flat8 ] && echo 1 || echo 0)"
 [ "$(cat "$FLAGS_H" 2>/dev/null)" = "$WANT" ] || printf '%s\n' "$WANT" > "$FLAGS_H"
 GAME="$GAME_REAL"
 cd "$PNR"
