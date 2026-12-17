@@ -37,6 +37,7 @@
 #include <sstream>
 #include <sys/stat.h>
 #include <map>
+#include <tuple>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -4957,6 +4958,8 @@ private:
             for (std::uint32_t i = 0; i < d.count; ++i) { double p[3]; sm_unsteer(*ma, ma->verts[d.first + i], p); std::int64_t c[3]; cell_key(p, c); cells.insert({hk(c), {p[0], p[1], p[2]}}); }
         std::size_t prims = 0, fixed = 0, own = 0, tp = 0;
         double fixed_far = 0;
+        struct Mism { std::size_t n = 0; double c[3] = {0, 0, 0}; };
+        std::map<std::tuple<int, int, int, unsigned long long>, Mism> mism;
         for (const Draw &d : mb->world)
             for (std::uint32_t i = 0; i + 2 < d.count + 0u; i += 3) {
                 ++prims;
@@ -4979,10 +4982,19 @@ private:
                 }
                 const bool is_own = d.own != 0;
                 fixed += all, own += is_own, tp += all && is_own;
+                if (all != is_own) {   // SKYO_VR_OWN_AUDIT: which draws disagree with the camera-fixed test (fixed but not classified / classified but not fixed), by (texture hash, blend, class)
+                    double p3[3] = {0, 0, 0};
+                    for (int k = 0; k < 3; ++k) { double q[3]; sm_unsteer(*mb, mb->verts[d.first + i + k], q); for (int j = 0; j < 3; ++j) p3[j] += q[j] / 3.0; }
+                    auto &m = mism[std::make_tuple(all ? 1 : 0, static_cast<int>(d.own), static_cast<int>(d.key.blend), static_cast<unsigned long long>(d.key.tex))];
+                    ++m.n, m.c[0] += p3[0], m.c[1] += p3[1], m.c[2] += p3[2];
+                }
                 if (all) { double p[3]; sm_unsteer(*mb, mb->verts[d.first + i], p); fixed_far = std::max(fixed_far, std::sqrt(p[0] * p[0] + p[1] * p[1] + p[2] * p[2])); }
             }
         std::fprintf(stderr, "[skyo-smooth-test] field %llu CLASSIFIER: world prims in mesh B %zu | fixed in the un-steered camera frame between the two fields (= attached to the aircraft) %zu (farthest %.1f m from the eye) | classified own %zu | both %zu | fixed but not classified %zu | classified but not fixed %zu\n",
                      static_cast<unsigned long long>(A), prims, fixed, fixed_far, own, tp, fixed - tp, own - tp);
+        for (const auto &kv : mism)
+            std::fprintf(stderr, "[skyo-smooth-test] field %llu MISMATCH %s: draw class %d blend %d tex %016llx: %zu prims, mean centre (game metres from the eye, un-steered) %.2f %.2f %.2f\n", static_cast<unsigned long long>(A), std::get<0>(kv.first) ? "FIXED but not classified" : "classified but NOT fixed",
+                         std::get<1>(kv.first), std::get<2>(kv.first), std::get<3>(kv.first), kv.second.n, kv.second.c[0] / kv.second.n, kv.second.c[1] / kv.second.n, kv.second.c[2] / kv.second.n);
         mesh_ = keep;
         if (mesh_) { begin_cmd(); upload_mesh_vb(); end_submit(); vk_check(vkQueueWaitIdle(queue_), "vkQueueWaitIdle"); }
     }
