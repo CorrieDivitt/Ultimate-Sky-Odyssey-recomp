@@ -35,6 +35,16 @@
     Percentiles flat_dt_, flat_cpu_ms_, flat_fence_ms_, flat_acq_ms_, flat_pres_ms_, flat_feed_ms_, flat_rec_ms_, flat_sub_ms_, flat_coll_ms_;
     std::uint64_t flat_presents_ = 0, flat_ours_ = 0, flat_pnr_ = 0, flat_new_mesh_ = 0, flat_new_pnr_ = 0, flat_resizes_ = 0, flat_last_mesh_field_ = ~0ull;
     std::uint64_t flat_dbg_errors_ = 0;
+    bool flat_val_layer_ = false;   // B62: the validation layer really is in this instance (the shutdown line says so: 0 messages mean nothing with the layer off)
+    // B62 (docs\MENUS.md): hold the last good picture (it is still in eyes_[0].images[0]) when a present would show a flight field without its world (a flight mesh with no sky / world / land draws),
+    // or PNR's picture of a flight that has begun but whose picture of ours is not ready yet (the GS picture has its 3D skipped in flat: HUD on black). At most SKYO_FLAT_HOLD_MAX presents in a row.
+    int flat_hold_max_ = -1, flat_hold_ms_ = 300, flat_hold_n_ = 0, flat_hold_cat_ = -1, flat_hold_events_ = 0;
+    std::uint64_t flat_hold_total_ = 0, flat_hold_start_ = 0, flat_hold_longest_ = 0;
+    bool flat_hold_ok_ = false;   // the last present was drawn through eyes_[0].images[0] (our flight or menu picture), so it can be shown again
+    int flat_prescat_ = -1;
+    Clock::time_point flat_hold_t0_{};
+    double flat_hold_longest_ms_ = 0;
+    bool flat_hold_block_ = false;   // a hold ran into its limit: no new hold until the picture is fine again
     int flat_src_prev_ = -1;
     void *flat_timer_ = nullptr;
     // test output (SKYO_FLAT_DUMP, SKYO_FLAT_TRACE): a small thumbnail of every presented picture, and full pictures around each hand-over
@@ -114,6 +124,7 @@
                 if (ne) vkEnumerateInstanceExtensionProperties(nullptr, &ne, ep.data());
                 for (const auto &e : ep) if (!std::strcmp(e.extensionName, VK_EXT_DEBUG_UTILS_EXTENSION_NAME)) dbg = true;
                 if (dbg) exts.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+                flat_val_layer_ = !layers.empty();
                 std::fprintf(stderr, "[skyo-flat] validation requested (SKYO_FLAT_VALIDATE=1): layer %s, debug messenger %s\n", layers.empty() ? "NOT AVAILABLE" : "on", dbg ? "on" : "NOT AVAILABLE");
             }
         }
@@ -703,7 +714,45 @@
 
             // ---- the picture
             const flat::Rect full{0, 0, static_cast<int>(sc_ext_.width), static_cast<int>(sc_ext_.height)};
-            if (ours) {
+            if (flat_hold_max_ < 0) { const char *e = std::getenv("SKYO_FLAT_HOLD_MAX"); flat_hold_max_ = e ? std::max(0, std::atoi(e)) : 60; if (const char *m = std::getenv("SKYO_FLAT_HOLD_MS")) flat_hold_ms_ = std::max(0, std::atoi(m)); std::fprintf(stderr, "[skyo-flat] hold of the last good picture (B62): at most %d ms and %d presents in a row (SKYO_FLAT_HOLD_MS, SKYO_FLAT_HOLD_MAX; 0 = off)\n", flat_hold_ms_, flat_hold_max_); }
+            bool hold = false;
+            {
+                const bool has3d = mesh_ && (!mesh_->world.empty() || !mesh_->sky.empty() || !mesh_->land_game.empty());
+                const bool bare_ours = ours && !has3d;   // our picture of a flight mesh the game drew without any world: HUD on black
+                const bool early_pnr = go.show == flat::Gate::kPnr && !menu_show && gate_->flight_run() > 0 && mesh_ && mesh_->flight && mesh_->flight_known;   // the game is in flight, ours not ready: PNR's picture has no 3D here
+                const int cat = bare_ours ? 1 : early_pnr ? 2 : 0;
+                const double held_ms = flat_hold_n_ > 0 ? ms_between(flat_hold_t0_, Clock::now()) : 0.0;
+                const bool over = flat_hold_n_ >= flat_hold_max_ || held_ms >= flat_hold_ms_;
+                if (!cat) flat_hold_block_ = false;
+                if (cat && flat_hold_ok_ && !over && !flat_hold_block_) {
+                    hold = true;
+                    if (flat_hold_n_ == 0) flat_hold_start_ = flat_presents_, flat_hold_t0_ = Clock::now();
+                    ++flat_hold_n_, ++flat_hold_total_, flat_hold_cat_ = cat;
+                } else if (flat_hold_n_ > 0) {
+                    flat_hold_longest_ = std::max<std::uint64_t>(flat_hold_longest_, static_cast<std::uint64_t>(flat_hold_n_)), flat_hold_longest_ms_ = std::max(flat_hold_longest_ms_, held_ms);
+                    if (++flat_hold_events_ <= 60)
+                        std::fprintf(stderr, "[skyo-flat] hold ended: %d presents, %.0f ms (%s), presents %llu..%llu, now %s | mesh field %llu GS field %llu, ours ready %d, 3D in mesh %d%s\n", flat_hold_n_, held_ms, flat_hold_cat_ == 1 ? "flight field without a world" : "flight begun, our picture not ready",
+                                     static_cast<unsigned long long>(flat_hold_start_), static_cast<unsigned long long>(flat_presents_ - 1), ours ? "ours" : menu_show ? "menu" : "PNR", static_cast<unsigned long long>(mesh_ ? mesh_->field : 0), static_cast<unsigned long long>(g_flat.asked_field.load()), ours_ready ? 1 : 0, has3d ? 1 : 0,
+                                     cat ? " | STOPPED BY THE LIMIT" : "");
+                    if (cat) flat_hold_block_ = true;
+                    flat_hold_n_ = 0;
+                }
+                if (std::getenv("SKYO_FLAT_PRES_LOG")) {   // test: one line each time the kind of picture changes
+                    const int pc = hold ? 10 + cat : ours ? (has3d ? 20 : 21) : menu_show ? 30 : 40;
+                    if (pc != flat_prescat_) {
+                        flat_prescat_ = pc;
+                        std::fprintf(stderr, "[skyo-flat] present %llu: %s | mesh field %llu flight %d known %d hud %d verts %zu world %zu sky %zu land %zu todo %zu fade %zu | gate %s skyskip %d | GS field %llu PNR tag %u\n", static_cast<unsigned long long>(flat_presents_),
+                                     hold ? (cat == 1 ? "HELD (no world)" : "HELD (ours not ready)") : ours ? (has3d ? "ours" : "ours WITHOUT WORLD") : menu_show ? "menu" : "PNR picture",
+                                     static_cast<unsigned long long>(mesh_ ? mesh_->field : 0), mesh_ ? mesh_->flight : 0, mesh_ ? mesh_->flight_known : 0, mesh_ ? mesh_->hud : 0, mesh_ ? mesh_->verts.size() : 0, mesh_ ? mesh_->world.size() : 0, mesh_ ? mesh_->sky.size() : 0,
+                                     mesh_ ? mesh_->land_game.size() : 0, todo_.size(), mesh_ ? mesh_->fade.size() : 0, go.show == flat::Gate::kOurs ? "ours" : "PNR", go.skip_want ? 1 : 0, static_cast<unsigned long long>(g_flat.asked_field.load()), pnr_tag_);
+                    }
+                }
+            }
+            if (hold) {
+                flat_barrier(sc_img_[idx], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+                flat_blit(eyes_[0].images[0], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, eyes_[0].w, eyes_[0].h, sc_img_[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, full);
+                ++flat_pnr_;
+            } else if (ours) {
                 if (hud_.on && mesh_->hud && (flat_panel_field_ != mesh_->field || !panel_ready_)) {
                     record_panel(false);
                     flat_panel_field_ = mesh_->field;
@@ -750,10 +799,12 @@
                 flat_barrier(sc_img_[idx], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
                 flat_blit(eyes_[0].images[0], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, eyes_[0].w, eyes_[0].h, sc_img_[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, full);
                 ++flat_ours_;
+                flat_hold_ok_ = true;
             } else if (menu_show || flat_sides_on(flat::fit_rect(static_cast<int>(eyes_[0].w), static_cast<int>(eyes_[0].h), 4.0 / 3.0), static_cast<int>(eyes_[0].w))) {   // B60: our menu picture and / or the side areas
                 flat_record_menu_target(menu_show, idx);
                 if (menu_show) ++menu_shown_; else ++menu_gs_shown_;
                 ++flat_pnr_;
+                flat_hold_ok_ = true;
             } else {
                 flat_barrier(sc_img_[idx], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
                 VkClearColorValue black{};
@@ -766,10 +817,11 @@
                     flat_blit(pnr_img_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, pnr_w_, pnr_h_, sc_img_[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, flat::fit_rect(full.w, full.h, 4.0 / 3.0));
                 }
                 ++flat_pnr_;
+                flat_hold_ok_ = false;
             }
             // ---- test output: a thumbnail of what is presented, a full copy when a dump is wanted
             const std::uint64_t present_no = flat_presents_;
-            flat_meta_ = FlatMeta{present_no, menu_show ? menu_pic_field_ : (mesh_ ? mesh_->field : 0), ours ? 1 : menu_show ? 2 : 0, pnr_tag_};
+            flat_meta_ = FlatMeta{present_no, menu_show ? menu_pic_field_ : (mesh_ ? mesh_->field : 0), hold ? 4 : ours ? 1 : menu_show ? 2 : 0, pnr_tag_};
             if (flat_rb_ptr_) {
                 const bool ring_on = flat_ring_on_;
                 bool full_copy = false;
@@ -864,5 +916,6 @@
         if (acq_sem_) vkDestroySemaphore(dev_, acq_sem_, nullptr), acq_sem_ = VK_NULL_HANDLE;
         if (sc_) vkDestroySwapchainKHR(dev_, sc_, nullptr), sc_ = VK_NULL_HANDLE;
         if (surf_) vkDestroySurfaceKHR(inst_, surf_, nullptr), surf_ = VK_NULL_HANDLE;
-        std::fprintf(stderr, "[skyo-flat] shutdown: swapchain and surface destroyed, %llu presents, validation messages %llu\n", static_cast<unsigned long long>(flat_presents_), static_cast<unsigned long long>(flat_dbg_errors_));
+        std::fprintf(stderr, "[skyo-flat] holds (B62): %llu presents held in %d events, longest %llu presents / %.0f ms (limits %d ms, %d presents)\n", static_cast<unsigned long long>(flat_hold_total_), flat_hold_events_, static_cast<unsigned long long>(flat_hold_longest_), flat_hold_longest_ms_, flat_hold_ms_, flat_hold_max_);
+        std::fprintf(stderr, "[skyo-flat] shutdown: swapchain and surface destroyed, %llu presents, validation layer %s, validation messages %llu%s\n", static_cast<unsigned long long>(flat_presents_), flat_val_layer_ ? "ON" : "OFF", static_cast<unsigned long long>(flat_dbg_errors_), flat_val_layer_ ? "" : " (not counted: the layer was off)");
     }

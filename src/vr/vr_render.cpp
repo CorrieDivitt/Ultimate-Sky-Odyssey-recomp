@@ -223,7 +223,7 @@ public:
         std::fprintf(stderr, "[skyo-vr] renderer ready: %s, eye image %ux%u, format %d (%s), MSAA %ux, Vulkan device %s\n", offscreen_ ? "offscreen" : "headset", eyes_[0].w, eyes_[0].h,
                      int(format_), srgb_ ? "sRGB, shader converts to linear" : "not sRGB, colours written as they are", unsigned(samples_), gpu_name_.c_str());
         if (flat_) loop_flat();
-        else if (offscreen_) loop_offscreen();
+        else if (offscreen_) { loop_offscreen(); if (flat_val_layer_) std::fprintf(stderr, "[skyo-vr] offscreen shutdown: validation layer ON, validation messages %llu\n", static_cast<unsigned long long>(flat_dbg_errors_)); }
         else loop_xr();
         return true;
     }
@@ -575,7 +575,30 @@ private:
         app.apiVersion = VK_API_VERSION_1_1;
         VkInstanceCreateInfo ci{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
         ci.pApplicationInfo = &app;
+        // B62: SKYO_VR_VALIDATE=1 = the Khronos validation layer for the offscreen VR run too (same messages and counter as the flat build's SKYO_FLAT_VALIDATE; off by default)
+        std::vector<const char *> vlayers, vexts;
+        { const char *v = env("SKYO_VR_VALIDATE");
+          if (v && v[0] == '1') {
+              std::uint32_t ln = 0; vkEnumerateInstanceLayerProperties(&ln, nullptr); std::vector<VkLayerProperties> lp(ln); if (ln) vkEnumerateInstanceLayerProperties(&ln, lp.data());
+              for (const auto &l : lp) if (!std::strcmp(l.layerName, "VK_LAYER_KHRONOS_validation")) vlayers.push_back("VK_LAYER_KHRONOS_validation");
+              std::uint32_t en = 0; vkEnumerateInstanceExtensionProperties(nullptr, &en, nullptr); std::vector<VkExtensionProperties> ep(en); if (en) vkEnumerateInstanceExtensionProperties(nullptr, &en, ep.data());
+              bool du = false; for (const auto &e : ep) if (!std::strcmp(e.extensionName, VK_EXT_DEBUG_UTILS_EXTENSION_NAME)) du = true;
+              if (du && !vlayers.empty()) vexts.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+              else vlayers.clear();
+              flat_val_layer_ = !vlayers.empty();
+              std::fprintf(stderr, "[skyo-vr] validation requested (SKYO_VR_VALIDATE=1, offscreen): layer %s\n", flat_val_layer_ ? "on" : "NOT AVAILABLE");
+          } }
+        ci.enabledLayerCount = static_cast<std::uint32_t>(vlayers.size()), ci.ppEnabledLayerNames = vlayers.data();
+        ci.enabledExtensionCount = static_cast<std::uint32_t>(vexts.size()), ci.ppEnabledExtensionNames = vexts.data();
         vk_check(vkCreateInstance(&ci, nullptr, &inst_), "vkCreateInstance");
+        if (flat_val_layer_) {
+            auto mk = reinterpret_cast<PFN_vkCreateDebugUtilsMessengerEXT>(vkGetInstanceProcAddr(inst_, "vkCreateDebugUtilsMessengerEXT"));
+            VkDebugUtilsMessengerCreateInfoEXT mi{VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT};
+            mi.messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT;
+            mi.messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT;
+            mi.pfnUserCallback = flat_debug_cb, mi.pUserData = this;
+            if (mk) mk(inst_, &mi, nullptr, &flat_dbg_);
+        }
         std::uint32_t n = 0;
         vkEnumeratePhysicalDevices(inst_, &n, nullptr);
         std::vector<VkPhysicalDevice> g(n);

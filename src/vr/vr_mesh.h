@@ -60,6 +60,7 @@ float fog_far_m();                                   // SKYO_FAR if > 0 else 200
 extern std::atomic<float> g_fog_start, g_fog_end;   // metres; 0 until fog_edge_defaults() has run
 void fog_edge_defaults(float *start, float *end);    // env or 0.6 / 0.97 x far
 void fog_edge_init();                                // stores the defaults into g_fog_start / g_fog_end (idempotent)
+void lt_texture_note(std::uint64_t hash, std::uint32_t w, std::uint32_t h, const std::uint32_t *rgba);   // B62 (FAULT 37): a copy of the small textures, for the lightning glow's path
 
 // Stage-style axes: +x right, +y up, -z forward (OpenXR), in metres. The game camera is at the origin looking down -z.
 struct Vertex {

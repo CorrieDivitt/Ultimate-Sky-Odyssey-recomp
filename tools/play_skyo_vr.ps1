@@ -20,9 +20,9 @@ param([string]$Run = ("run_" + (Get-Date -Format "yyyy-MM-dd_HH-mm")), [switch]$
 $root = Split-Path -Parent $PSScriptRoot
 $proj = if (Test-Path -LiteralPath (Join-Path $root "external\ps2-native-recomp")) { $root } else { (Resolve-Path (Join-Path $root "..\..")).Path }   # a git worktree under <project>\build\: the runtime, data and saves live in the project
 $game = Join-Path $proj "external\ps2-native-recomp"
-if (($Build -like "*shadow*" -or $Build -like "*light*" -or $Build -like "*menu*") -and (Test-Path -LiteralPath (Join-Path $proj "build\wt_shadow_pnr\build\native-$Build\ps2run.exe"))) { $game = Join-Path $proj "build\wt_shadow_pnr" }   # the shadow build lives in its own runtime copy (it needs the land tag patch the main one does not have)
+if (($Build -like "*shadow*" -or $Build -like "*light*" -or ($Build -like "*menu*" -or $Build -like "*fix*")) -and (Test-Path -LiteralPath (Join-Path $proj "build\wt_shadow_pnr\build\native-$Build\ps2run.exe"))) { $game = Join-Path $proj "build\wt_shadow_pnr" }   # the shadow build lives in its own runtime copy (it needs the land tag patch the main one does not have)
 $out  = Join-Path $proj "build\vr_owner\$Run"
-$full = ($Build -eq "skyo_vr" -or $Build -like "*shadow*" -or $Build -like "*light*" -or $Build -like "*menu*")   # builds with the landing guide, the open world, our own land and the sun shadows (the main build since run56)
+$full = ($Build -eq "skyo_vr" -or $Build -like "*shadow*" -or $Build -like "*light*" -or ($Build -like "*menu*" -or $Build -like "*fix*"))   # builds with the landing guide, the open world, our own land and the sun shadows (the main build since run56)
 
 function Stop-WithMessage([string]$text) {
     Write-Host ""
@@ -71,12 +71,12 @@ $ringFile = Join-Path $proj "build\farland\farland_ring.bin"
 if ($full -and -not $old) {   # the shadow test build: our own land (the ring file) and the sun shadows ON
     $settings["SKYO_VR_LAND_OWN"] = "1"
     $settings["SKYO_VR_SUN_SHADOWS"] = "1"
-    if ($Build -eq "skyo_vr" -or $Build -like "*light*" -or $Build -like "*menu*") { $settings["SKYO_LIGHTNING"] = $(if ($NoLightning) { "0" } else { "reduced" }) }   # B58 lightning (docs\LIGHTNING.md): reduced by default; -NoLightning = off; Shift+F8 = on / off in flight
+    if ($Build -eq "skyo_vr" -or $Build -like "*light*" -or ($Build -like "*menu*" -or $Build -like "*fix*")) { $settings["SKYO_LIGHTNING"] = $(if ($NoLightning) { "0" } else { "reduced" }) }   # B58 lightning (docs\LIGHTNING.md): reduced by default; -NoLightning = off; Shift+F8 = on / off in flight
     $settings["SKYO_VR_FARLAND_FILE"] = $ringFile
     if ($NoShadows) { $settings["SKYO_VR_SHADOW_START"] = "0" }
 }
 if ($NoSharpMenus) { $settings["SKYO_VR_MENU_FOG"] = "0" }   # docs\MENUS.md
-if ($Build -like "*menu*" -and -not $old) { $settings["SKYO_FLIGHT_CEILING"] = $(if ($NoHighFlight) { "0" } else { "15000" }) }   # docs\ALTITUDE.md: Free Flight without the 3000 m engine fade-out; -NoHighFlight = the game's own limit
+if (($Build -like "*menu*" -or $Build -like "*fix*") -and -not $old) { $settings["SKYO_FLIGHT_CEILING"] = $(if ($NoHighFlight) { "0" } else { "15000" }) }   # docs\ALTITUDE.md: Free Flight without the 3000 m engine fade-out; -NoHighFlight = the game's own limit
 foreach ($k in $settings.Keys) { Set-Item ("Env:" + $k) $settings[$k] }
 
 $saveDefault = (Join-Path $proj "saves\skyo_owner.ps2")
@@ -88,7 +88,7 @@ $files = @(
     @{ Path = (Join-Path $game "games\$Build\disc.iso");           What = "the disc image (games\$Build\disc.iso)";                  Fix = "It is a link to your Sky Odyssey disc image; the build step makes it." },
     @{ Path = (Join-Path $game "games\$Build\patches.txt");        What = "the patch list (games\$Build\patches.txt)";               Fix = "Build it first: see docs\MAIN_BUILD.md." },
     @{ Path = (Join-Path $proj "build\farland\farland.bin");       What = "the far-land data (build\farland\farland.bin)";           Fix = "Make it with: python tools\farland\build_farland.py" },
-    @{ Path = $(if (($Build -like "*shadow*" -or $Build -like "*light*" -or $Build -like "*menu*")) { $ringFile } else { Join-Path $proj "build\farland\farland.bin" }); What = "the land data of this build (the ring file for the shadow build)"; Fix = "Make it with: python tools\farland\build_farland.py --split-skirts --out build\farland\farland_ring.bin" },
+    @{ Path = $(if (($Build -like "*shadow*" -or $Build -like "*light*" -or ($Build -like "*menu*" -or $Build -like "*fix*"))) { $ringFile } else { Join-Path $proj "build\farland\farland.bin" }); What = "the land data of this build (the ring file for the shadow build)"; Fix = "Make it with: python tools\farland\build_farland.py --split-skirts --out build\farland\farland_ring.bin" },
     @{ Path = (Join-Path $proj "build\farland\farobj.bin");        What = "the far-object data (build\farland\farobj.bin)";          Fix = "Make it with: python tools\farland\build_farobj.py" },
     @{ Path = $savePath;                                           What = "the save card ($savePath)";                                Fix = "Copy your save card to that place." }
 )

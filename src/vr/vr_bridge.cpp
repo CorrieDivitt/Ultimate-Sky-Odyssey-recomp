@@ -2884,6 +2884,7 @@ void skyo_vr_texture(uint64_t hash, uint32_t w, uint32_t h, const uint32_t *rgba
     const int s = g.state.load();
     if (s == kFailed || s == kOff) return;
     PendingTexture t;
+    skyovr::lt_texture_note(hash, w, h, rgba);   // B62 (FAULT 37): the bolt texture's bright line (a run-time copy of small textures, only with the lightning on)
     t.hash = hash, t.w = w, t.h = h;
     t.px.assign(rgba, rgba + static_cast<std::size_t>(w) * h);
     ps2::blk::Lock<std::mutex> l(g.m, "g.m");
