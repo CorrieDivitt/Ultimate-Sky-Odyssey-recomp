@@ -4,6 +4,7 @@
 #pragma once
 #include <algorithm>
 #include <cmath>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -57,12 +58,12 @@ inline void make_path(const PathSpec &s, Path &o) {
     }
 }
 
-// ---- terrain: a 100 m raster of the highest surface point (build\farland\heightmap.bin from tools\farland\build_heightmap.py; derived from the owner's disc: never in git)
+// ---- terrain: a raster of the highest surface point of every triangle (25 m cells; the reader takes the cell size from the file, the first 100 m vertex version still loads) (build\farland\heightmap.bin from tools\farland\build_heightmap.py; derived from the owner's disc: never in git)
 struct Terrain {
     std::vector<std::int16_t> h;
     int cell = 100, w = 0, hh = 0;
     bool ok() const { return !h.empty(); }
-    bool load(const char *path) {
+    bool load(const char *path, const std::atomic<bool> *stop = nullptr) {   // stop: set when the program closes while this runs on the loader thread
         std::FILE *f = std::fopen(path, "rb");
         if (!f) return false;
         std::uint32_t hd[5] = {};
@@ -70,7 +71,14 @@ struct Terrain {
         if (good) {
             cell = static_cast<int>(hd[2]), w = static_cast<int>(hd[3]), hh = static_cast<int>(hd[4]);
             h.resize(static_cast<std::size_t>(w) * hh);
-            good = std::fread(h.data(), 2, h.size(), f) == h.size();
+            const std::size_t block = 4u << 20;   // 4 MB at a time, so that a close request is seen within a few ms
+            std::size_t done = 0;
+            while (good && done < h.size()) {
+                if (stop && stop->load()) { good = false; break; }
+                const std::size_t n = std::min(block, h.size() - done);
+                good = std::fread(h.data() + done, 2, n, f) == n;
+                done += n;
+            }
         }
         std::fclose(f);
         if (!good) h.clear();
@@ -92,6 +100,61 @@ struct Terrain {
     }
 };
 
+// ---- cave layers: floor and roof of the cells around the records that lie under the land (build\farland\cavemap.bin from tools\farland\build_cavemap.py; derived from the disc: never in git)
+struct CaveMap {
+    struct Tile { int x0 = 0, z0 = 0, w = 0, h = 0; std::vector<std::int16_t> floor, roof; };
+    std::vector<Tile> tiles;
+    int cell = 25;
+    bool ok() const { return !tiles.empty(); }
+    bool load(const char *path) {
+        tiles.clear();
+        std::FILE *f = std::fopen(path, "rb");
+        if (!f) return false;
+        std::uint32_t hd[4] = {};
+        bool good = std::fread(hd, 4, 4, f) == 4 && hd[0] == 0x56434B53u && hd[1] == 1 && hd[2] >= 5 && hd[3] < 64;
+        for (std::uint32_t i = 0; good && i < hd[3]; ++i) {
+            std::int32_t th[4] = {};
+            good = std::fread(th, 4, 4, f) == 4 && th[2] > 0 && th[3] > 0 && th[2] < 2000 && th[3] < 2000;
+            if (!good) break;
+            Tile t;
+            t.x0 = th[0], t.z0 = th[1], t.w = th[2], t.h = th[3];
+            t.floor.resize(static_cast<std::size_t>(t.w) * t.h), t.roof.resize(t.floor.size());
+            good = std::fread(t.floor.data(), 2, t.floor.size(), f) == t.floor.size() && std::fread(t.roof.data(), 2, t.roof.size(), f) == t.roof.size();
+            if (good) tiles.push_back(std::move(t));
+        }
+        std::fclose(f);
+        if (!good) tiles.clear();
+        else cell = static_cast<int>(hd[2]);
+        return good;
+    }
+    // floor (highest surface of the lowest layer) and roof (lowest surface above its first gap, 32767 = none) of the cell of (x, z); false = no tile or no surface sampled there
+    bool query(double x, double z, double &floor, double &roof) const {
+        const int ix = static_cast<int>(std::floor(x / cell)), iz = static_cast<int>(std::floor(z / cell));
+        for (const Tile &t : tiles) {
+            const int cx = ix - t.x0, cz = iz - t.z0;
+            if (cx < 0 || cz < 0 || cx >= t.w || cz >= t.h) continue;
+            const std::size_t k = static_cast<std::size_t>(cz) * t.w + cx;
+            if (t.floor[k] == -32768) return false;
+            floor = t.floor[k], roof = t.roof[k] == 32767 ? 1e9 : t.roof[k];
+            return true;
+        }
+        return false;
+    }
+    // how much of the record's own area is a floor at the record's height with a roof more than 40 m above (a cave hall), 0 to 1; 25 m steps over the rectangle
+    double floor_share(const double corner[4][2], double up) const {
+        int n = 0, good = 0;
+        const double e1[2] = {corner[1][0] - corner[0][0], corner[1][1] - corner[0][1]}, e2[2] = {corner[3][0] - corner[0][0], corner[3][1] - corner[0][1]};
+        const int a = std::max(2, static_cast<int>(std::hypot(e1[0], e1[1]) / 25.0)), b = std::max(2, static_cast<int>(std::hypot(e2[0], e2[1]) / 25.0));
+        for (int i = 0; i < a; ++i) for (int j = 0; j < b; ++j) {
+            const double u = (i + 0.5) / a, v = (j + 0.5) / b, x = corner[0][0] + e1[0] * u + e2[0] * v, z = corner[0][1] + e1[1] * u + e2[1] * v;
+            double fl, rf;
+            ++n;
+            if (query(x, z, fl, rf) && std::fabs(fl - up) <= 6.0 && rf - fl > 40.0) ++good;
+        }
+        return n ? static_cast<double>(good) / n : 0.0;
+    }
+};
+
 // ---- runways: the game's list (a ring of nodes from 0x28BDC0: +0 next, +8 record; record: id at +0, four corners x / z as int64 at +8 / +0x10, +0x18 / +0x20, +0x28 / +0x30, +0x38 / +0x40, height at +0x48; 1/32768 m, y down)
 inline std::uint32_t rd32(const std::uint8_t *r, std::uint32_t a) { std::uint32_t v; std::memcpy(&v, r + a, 4); return v; }
 inline std::int64_t rd64(const std::uint8_t *r, std::uint32_t a) { std::int64_t v; std::memcpy(&v, r + a, 8); return v; }
@@ -104,6 +167,7 @@ struct Runway {
     double half[2] = {};         // half extent along each axis
     int naxes = 1;
     bool buried = false;         // the terrain over the record is far above it: not a landable surface
+    bool cave = false;           // buried, but the cave layers show a floor at its height under a roof: a cave runway (checked against the cave layers, not the terrain raster)
     double up() const { return -c[1]; }
 };
 inline bool read_runways(const std::uint8_t *ram, std::vector<Runway> &out) {
@@ -189,7 +253,13 @@ struct PathChoice {
     double minclr = 0.0;        // lowest clearance beyond 150 m from the start, metres
     bool terrain_checked = false, safe = true, blocked = false, trial = false;   // safe: clears everywhere; blocked: the best of the 12 tries has terrain more than kBlocked metres in the way (no guide is made)
     int tried = 0;
+    int n = kPlates;            // plates shown: 25 when the whole path clears; fewer (kMinPlates at least) when only its first part does (B54 fix round)
+    bool shortened = false;
 };
+#ifndef SKYO_LANDING_MIN_PLATES
+#define SKYO_LANDING_MIN_PLATES 6
+#endif
+constexpr int kMinPlates = SKYO_LANDING_MIN_PLATES;
 constexpr double kBlocked = 100.0;
 constexpr double kBendStep = 0.6;   // yaw per plate (the trial's stage 4 value): 25 plates turn 15 degrees
 // the clearance the path must have over the terrain at distance d along it: nothing over the runway's first 150 m (the path starts on the runway), then 1 m growing to 12 m
@@ -211,6 +281,26 @@ inline void check_path(const Path &p, const std::int64_t start[3], const Terrain
         d += len;
         q[0] = e[0], q[1] = e[1], q[2] = e[2];
     }
+}
+// how many plates from the runway outward clear the terrain (every sample of the path up to that plate has clearance >= the required one): the whole path clears when it returns kPlates
+inline double required_clearance_short(double d) { return d < 150.0 ? -4.0 : std::min(8.0, 0.5 + 0.02 * (d - 150.0)); }   // the shortened path: a plate is never inside terrain, 0.5 m rising to 8 m
+inline int clear_prefix(const Path &p, const std::int64_t start[3], const Terrain &t, double *margin_at_n = nullptr) {
+    double d = 0, worst = 1e9;
+    double q[3] = {start[0] / 32768.0, start[1] / 32768.0, start[2] / 32768.0};
+    for (int n = 0; n < kPlates; ++n) {
+        const double e[3] = {p.pos[n][0] / 32768.0, p.pos[n][1] / 32768.0, p.pos[n][2] / 32768.0};
+        const double len = std::sqrt((e[0] - q[0]) * (e[0] - q[0]) + (e[1] - q[1]) * (e[1] - q[1]) + (e[2] - q[2]) * (e[2] - q[2]));
+        const int steps = std::max(1, static_cast<int>(len / 15.0));
+        for (int i = 1; i <= steps; ++i) {
+            const double f = static_cast<double>(i) / steps, x = q[0] + (e[0] - q[0]) * f, y = q[1] + (e[1] - q[1]) * f, z = q[2] + (e[2] - q[2]) * f, dd = d + len * f;
+            worst = std::min(worst, -y - t.up_wide(x, z, 20.0) - required_clearance_short(dd));
+            if (worst < 0.0) { if (margin_at_n) *margin_at_n = worst; return n; }
+        }
+        d += len;
+        q[0] = e[0], q[1] = e[1], q[2] = e[2];
+    }
+    if (margin_at_n) *margin_at_n = worst;
+    return kPlates;
 }
 // choose the path for end eps of axis `axis` of runway r when the aircraft is at pl: the bend that clears the terrain and fits the side the aircraft comes from best; if none clears, a steeper climb
 inline void choose_path(const Runway &r, int axis, int eps, const Plane &pl, const Terrain &t, PathChoice &out) {
@@ -241,8 +331,87 @@ inline void choose_path(const Runway &r, int axis, int eps, const Plane &pl, con
             if (c.margin >= 0.0) { best = c; best.tried = tried; best.safe = true; out = best; return; }
         }
     }
-    best.tried = tried, best.safe = false, best.blocked = best.margin < -kBlocked;
+    best.tried = tried;
+    if (t.ok()) {   // nothing clears over its whole length: SHORTEN before steepening. The longest clear stretch from the runway outward, over a wider choice of bends (tighter or looser, degrees of yaw per plate) and the climbs,
+        // scored length - 3 per climb step - 0.4 per 0.3 degree of bend - 1.5 when it bends away from the side the aircraft comes from; at least kMinPlates plates, else no guide
+        const double bends[] = {0.0, 0.3, -0.3, 0.6, -0.6, 1.0, -1.0, 1.5, -1.5, 2.2, -2.2, 3.0, -3.0};
+        PathChoice sb;
+        double sbscore = -1e9;
+        int n2 = 0;
+        for (int di = 0; di < 4; ++di) {
+            for (double bd : bends) {
+                PathChoice c;
+                c.bend = bd > 0 ? 1 : bd < 0 ? -1 : 0, c.dp = dps[di];
+                c.spec.yaw0 = static_cast<float>(std::atan2(ox, oz) * 57.29577951308232);
+                c.spec.dp = dps[di], c.spec.dy = static_cast<float>(bd), c.spec.first_vz = 0.0f;
+                c.spec.start[0] = static_cast<std::int64_t>((r.c[0] + ox * d0) * 32768.0), c.spec.start[1] = static_cast<std::int64_t>(r.c[1] * 32768.0), c.spec.start[2] = static_cast<std::int64_t>((r.c[2] + oz * d0) * 32768.0);
+                make_path(c.spec, c.path);
+                c.terrain_checked = true;
+                ++n2;
+                const int L = clear_prefix(c.path, c.spec.start, t);
+                const double sc = L - 3.0 * di - 0.4 * std::fabs(bd) / 0.3 - ((bd != 0.0 && c.bend != want) ? 1.5 : 0.0);
+                if (L >= kMinPlates && sc > sbscore + 1e-9) {
+                    sbscore = sc;
+                    sb = c, sb.n = L, sb.shortened = L < kPlates, sb.safe = true, sb.blocked = false;
+                    double m = 0;
+                    PathChoice tmp = c;
+                    check_path(tmp.path, tmp.spec.start, t, m, sb.minclr);
+                    sb.margin = 0.0;
+                }
+            }
+        }
+        if (sbscore > -1e8) { sb.tried = tried + n2; out = sb; return; }
+        best.tried = tried + n2;
+    }
+    best.safe = false, best.blocked = true, best.n = 0;
     out = best;
+}
+// a cave runway: the longest straight-ish stretch from the runway outward that stays between floor + clearance and roof - 8 m over the cave layers (a plate is 40 m wide: the point and 20 m to each side)
+inline double cave_margin_at(const CaveMap &cm, double x, double y_up, double z, double d) {
+    double lo = 1e18, hi = 1e18;   // clearances above the floor and below the roof, worst of the five points
+    static const double off[5][2] = {{0, 0}, {20, 0}, {-20, 0}, {0, 20}, {0, -20}};
+    for (const auto &o : off) {
+        double f, r;
+        if (!cm.query(x + o[0], z + o[1], f, r)) return -1e9;
+        lo = std::min(lo, y_up - f), hi = std::min(hi, r - y_up);
+    }
+    return std::min(lo - (d < 150.0 ? -4.0 : 1.0), hi - 8.0);
+}
+inline void choose_cave_path(const Runway &r, int axis, int eps, const CaveMap &cm, PathChoice &out) {
+    const double *a = r.ax[axis];
+    const double ox = eps * a[0], oz = eps * a[1];
+    const double d0 = std::max(r.half[axis] - 196.0, 0.0);
+    const float dps[3] = {0.8f, 1.1f, 1.5f};
+    const double bends[] = {0.0, 0.3, -0.3, 0.6, -0.6, 1.0, -1.0};
+    double bestscore = -1e9;
+    int tried = 0;
+    out = PathChoice();
+    out.blocked = true, out.n = 0;
+    for (int di = 0; di < 3; ++di) for (double bd : bends) {
+        PathChoice c;
+        c.bend = bd > 0 ? 1 : bd < 0 ? -1 : 0, c.dp = dps[di];
+        c.spec.yaw0 = static_cast<float>(std::atan2(ox, oz) * 57.29577951308232);
+        c.spec.dp = dps[di], c.spec.dy = static_cast<float>(bd), c.spec.first_vz = 0.0f;
+        c.spec.start[0] = static_cast<std::int64_t>((r.c[0] + ox * d0) * 32768.0), c.spec.start[1] = static_cast<std::int64_t>(r.c[1] * 32768.0), c.spec.start[2] = static_cast<std::int64_t>((r.c[2] + oz * d0) * 32768.0);
+        make_path(c.spec, c.path);
+        ++tried;
+        int L = 0;
+        double d = 0, q[3] = {c.spec.start[0] / 32768.0, c.spec.start[1] / 32768.0, c.spec.start[2] / 32768.0}, worst = 1e9;
+        for (int n = 0; n < kPlates && worst >= 0.0; ++n) {
+            const double e[3] = {c.path.pos[n][0] / 32768.0, c.path.pos[n][1] / 32768.0, c.path.pos[n][2] / 32768.0};
+            const double len = std::sqrt((e[0] - q[0]) * (e[0] - q[0]) + (e[1] - q[1]) * (e[1] - q[1]) + (e[2] - q[2]) * (e[2] - q[2]));
+            const int steps = std::max(1, static_cast<int>(len / 15.0));
+            for (int i = 1; i <= steps; ++i) {
+                const double f = static_cast<double>(i) / steps;
+                worst = std::min(worst, cave_margin_at(cm, q[0] + (e[0] - q[0]) * f, -(q[1] + (e[1] - q[1]) * f), q[2] + (e[2] - q[2]) * f, d + len * f));
+            }
+            if (worst >= 0.0) L = n + 1;
+            d += len, q[0] = e[0], q[1] = e[1], q[2] = e[2];
+        }
+        const double sc = L - 3.0 * di - 0.4 * std::fabs(bd) / 0.3;
+        if (L >= kMinPlates && sc > bestscore + 1e-9) { bestscore = sc; out = c; out.n = L, out.shortened = L < kPlates, out.safe = true, out.blocked = false, out.terrain_checked = true; }
+    }
+    out.tried = tried;
 }
 // the trial's own path (stage 4: heading 135, +0.8 / +0.6; stage 7: heading 90, +0.6 / +0.9) from the goal runway's centre
 inline void trial_path(const Runway &r, int stage, PathChoice &out) {

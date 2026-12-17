@@ -14,6 +14,7 @@
 // renderer draws the 25 plates (vr_landing_render.inc) with the trial's geometry, colours and blending.
 #pragma once
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -21,6 +22,7 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "vr_landing_path.h"
@@ -28,6 +30,8 @@
 #if defined(_WIN32) && !defined(SKYO_LANDING_OFFLINE)
 extern "C" __declspec(dllimport) short __stdcall GetAsyncKeyState(int vKey);
 extern "C" __declspec(dllimport) char *__stdcall GetCommandLineA(void);
+extern "C" __declspec(dllimport) void *__stdcall GetCurrentThread(void);
+extern "C" __declspec(dllimport) int __stdcall SetThreadPriority(void *thread, int priority);
 #endif
 
 namespace skyo {
@@ -150,6 +154,7 @@ struct Any {
     int axis = 0, eps = 1, kind = 0;      // kind 0 = our path, 1 = the trial's own path
     std::int64_t centre[3] = {};          // the runway's centre as last read (the plates follow it if it moves)
     Path path;
+    int nplates = kPlates;                // plates of this guide: 25, or fewer when only the first part of the path clears the terrain (B54 fix round)
     int revealed = 0;                     // plates made so far (one per game frame, like the trial)
     int invalid_ticks = 0, grounded_ticks = 0;
     std::uint32_t pend_id = 0; int pend_axis = 0, pend_eps = 0, pend_ticks = 0;
@@ -409,23 +414,111 @@ inline void tick(std::uint8_t *ram, std::uint64_t frame) {
 }  // namespace openworld
 
 inline float ldf(const std::uint8_t *r, std::uint32_t a) { float v; std::memcpy(&v, r + a, 4); return v; }
-inline Terrain &terrain() {
-    static Terrain t;
-    static bool tried = false;
-    if (!tried) {
-        tried = true;
-        std::vector<std::string> c;
-        if (const char *e = std::getenv("SKYO_LANDING_HEIGHTMAP")) c.push_back(e);
-        if (const char *e = std::getenv("SKYO_VR_FARLAND_FILE")) { std::string p = e; const std::size_t k = p.find_last_of("\\/"); if (k != std::string::npos) c.push_back(p.substr(0, k + 1) + "heightmap.bin"); }
-        c.push_back("build/farland/heightmap.bin"), c.push_back("../../build/farland/heightmap.bin"), c.push_back("heightmap.bin");
-        for (const std::string &p : c) if (t.load(p.c_str())) { std::fprintf(stderr, "[skyo-landing] terrain heights: %s (%d x %d cells of %d m): the guide's path is checked against the terrain\n", p.c_str(), t.w, t.hh, t.cell); break; }
-        if (!t.ok()) std::fprintf(stderr, "[skyo-landing] no terrain heights (build\\farland\\heightmap.bin; make it with tools\\farland\\build_heightmap.py): the guide's path is NOT checked against the terrain\n");
+// ---- the data files and the path search live on ONE low-priority background thread (started with the program when the guide or its key is on):
+// it reads heightmap.bin (143 MB) and cavemap.bin, then waits for jobs (the path of a new guide, the cave test of a record). The game thread never waits for it and takes no lock:
+// it posts a job through an atomic state (0 free, 1 posted, 2 running, 3 done) and looks at the answer a later frame. No guide is offered until the files are loaded.
+namespace loader {
+struct PathJob { std::atomic<int> state{0}; Runway r; int axis = 0, eps = 1, stage = 0; Plane pl; bool trial = false; std::int64_t centre[3] = {}; PathChoice pc; double ms = 0; };
+struct CaveJob { std::atomic<int> state{0}; Runway r; bool cave = false; double share = 0; };
+struct L {
+    Terrain t;
+    CaveMap c;
+    std::atomic<int> ready{0};
+    std::atomic<bool> stop{false};
+    std::thread th;
+    PathJob job;
+    CaveJob cjob;
+    ~L() { stop = true; if (th.joinable()) th.join(); }   // closing while the files load: the reader checks `stop` every 4 MB
+};
+inline L &get() { static L l; return l; }
+inline bool ready() { return get().ready.load(std::memory_order_acquire) != 0; }
+inline void run(L *l) {
+#if defined(_WIN32) && !defined(SKYO_LANDING_OFFLINE)
+    SetThreadPriority(GetCurrentThread(), -2);   // THREAD_PRIORITY_LOWEST while reading
+#endif
+    const auto t0 = std::chrono::steady_clock::now();
+    std::vector<std::string> c;
+    if (const char *e = std::getenv("SKYO_LANDING_HEIGHTMAP")) c.push_back(e);
+    std::string dir;
+    if (const char *e = std::getenv("SKYO_VR_FARLAND_FILE")) { std::string p = e; const std::size_t k = p.find_last_of("\\/"); if (k != std::string::npos) dir = p.substr(0, k + 1), c.push_back(dir + "heightmap.bin"); }
+    c.push_back("build/farland/heightmap.bin"), c.push_back("../../build/farland/heightmap.bin"), c.push_back("heightmap.bin");
+    std::string tp;
+    for (const std::string &p : c) { if (l->stop) return; if (l->t.load(p.c_str(), &l->stop)) { tp = p; break; } }
+    const auto t1 = std::chrono::steady_clock::now();
+    std::vector<std::string> v;
+    if (const char *e = std::getenv("SKYO_LANDING_CAVEMAP")) v.push_back(e);
+    if (!dir.empty()) v.push_back(dir + "cavemap.bin");
+    v.push_back("build/farland/cavemap.bin"), v.push_back("../../build/farland/cavemap.bin"), v.push_back("cavemap.bin");
+    std::string cp;
+    for (const std::string &p : v) { if (l->stop) return; if (l->c.load(p.c_str())) { cp = p; break; } }
+    const auto t2 = std::chrono::steady_clock::now();
+    if (l->stop) return;
+    const double ms1 = std::chrono::duration<double, std::milli>(t1 - t0).count(), ms2 = std::chrono::duration<double, std::milli>(t2 - t1).count();
+    if (l->t.ok()) std::fprintf(stderr, "[skyo-landing] terrain heights loaded on the background thread in %.0f ms: %s (%d x %d cells of %d m): the guide's path is checked against the terrain\n", ms1, tp.c_str(), l->t.w, l->t.hh, l->t.cell);
+    else std::fprintf(stderr, "[skyo-landing] no terrain heights (build\\farland\\heightmap.bin; make it with tools\\farland\\build_heightmap.py): the guide's path is NOT checked against the terrain\n");
+    if (l->c.ok()) std::fprintf(stderr, "[skyo-landing] cave layers loaded in %.0f ms: %s (%zu tiles of %d m cells): records under the land with a floor and a roof can get a cave path\n", ms2, cp.c_str(), l->c.tiles.size(), l->c.cell);
+    else std::fprintf(stderr, "[skyo-landing] no cave layers (build\\farland\\cavemap.bin; tools\\farland\\build_cavemap.py): records under the land get no guide\n");
+    l->ready.store(1, std::memory_order_release);
+    std::fprintf(stderr, "[skyo-landing] the guide's data is ready (%.0f ms in all, background thread; guides are offered from now on)\n", ms1 + ms2);
+#if defined(_WIN32) && !defined(SKYO_LANDING_OFFLINE)
+    SetThreadPriority(GetCurrentThread(), -1);   // below normal while it only waits for and runs path jobs
+#endif
+    while (!l->stop) {
+        if (l->job.state.load() == 1) {
+            PathJob &j = l->job;
+            j.state = 2;
+            const auto a = std::chrono::steady_clock::now();
+            if (j.trial) trial_path(j.r, j.stage, j.pc);
+            else if (j.r.cave) choose_cave_path(j.r, j.axis, j.eps, l->c, j.pc);
+            else choose_path(j.r, j.axis, j.eps, j.pl, l->t, j.pc);
+            j.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count();
+            j.state = 3;
+        } else if (l->cjob.state.load() == 1) {
+            CaveJob &j = l->cjob;
+            j.state = 2;
+            j.share = l->c.ok() ? l->c.floor_share(j.r.corner, j.r.up()) : 0.0;
+            j.cave = j.share >= 0.5;
+            j.state = 3;
+        } else std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    return t;
+}
+inline void start() {
+    static bool started = false;
+    if (started) return;
+    started = true;
+    L &l = get();
+    l.th = std::thread(run, &l);
+}
+}  // namespace loader
+inline const bool g_started = (cfg::init(), (!cfg::locked_off && cfg::kind == Mode::AnyPlane ? loader::start() : void()), true);   // at program start: the data files are read on a background thread when the guide (or its key) is on
+
+inline Terrain &terrain() { return loader::get().t; }
+inline CaveMap &cavemap() { return loader::get().c; }
+// is a buried record a cave runway? (a floor at its height with a roof over it, over at least half of its area); decided once per record and place, on the loader thread (false until the answer is there)
+inline bool is_cave(const Runway &r) {
+    struct E { std::uint32_t id; long cx, cz; bool done, cave; };
+    static std::vector<E> cache;
+    const long cx = std::lround(r.c[0] / 20.0), cz = std::lround(r.c[2] / 20.0);
+    loader::CaveJob &j = loader::get().cjob;
+    if (j.state.load() == 3) {   // an answer: store it with its record
+        for (E &e : cache) if (!e.done && e.id == j.r.id) {
+            e.done = true, e.cave = j.cave;
+            std::fprintf(stderr, "[skyo-landing] runway 0x%X lies under the land: floor at its height with a roof over it on %.0f%% of its area -> %s\n", j.r.id, j.share * 100.0, j.cave ? "a cave runway (path checked against the cave layers)" : "not a landable surface, no guide");
+        }
+        j.state = 0;
+    }
+    for (E &e : cache) if (e.id == r.id && std::labs(e.cx - cx) <= 2 && std::labs(e.cz - cz) <= 2) {
+        if (!e.done && j.state.load() == 0) { j.r = r, j.state = 1; }   // the pending one is asked again when the slot is free
+        return e.done && e.cave;
+    }
+    cache.push_back({r.id, cx, cz, false, false});
+    if (j.state.load() == 0) { j.r = r, j.state = 1; }
+    return false;
 }
 
 // the guide for any runway (mode any): once per game frame
 inline void any_tick(std::uint8_t *ram, std::uint64_t frame) {
+    if (!loader::ready()) return;   // the terrain and cave files are still loading on the background thread: no guide is offered yet, the game thread never waits
     State &s = S;
     Any &a = A;
     const std::uint32_t stage = ld32(ram, kStage), plane = ld32(ram, kPlane), gmode = ld32(ram, kGameMode), goal_id = ld32(ram, kGoalId);
@@ -457,7 +550,7 @@ inline void any_tick(std::uint8_t *ram, std::uint64_t frame) {
     static std::vector<Runway> rw;
     Terrain &t = terrain();
     if (!read_runways(ram, rw)) return;
-    for (Runway &r : rw) r.buried = is_buried(r, t);
+    for (Runway &r : rw) { r.buried = is_buried(r, t); if (r.buried) r.cave = is_cave(r); }
     const bool airborne = pl.hag > 8.0 && !crash, high = pl.hag > 20.0;
     auto armed_of = [&](const Runway &r, double d3) -> bool & {
         for (Arm &x : a.arm) if (x.id == r.id) return x.armed;
@@ -469,7 +562,7 @@ inline void any_tick(std::uint8_t *ram, std::uint64_t frame) {
         std::fprintf(stderr, "[skyo-landing] flight starts: stage %u, aircraft %u, game mode %u, %zu runway records, %.0f m above ground: guide on the approach to any runway%s\n", stage, plane, gmode, rw.size(), pl.hag, t.ok() ? "" : " (no terrain check)");
         for (const Runway &r : rw) armed_of(r, dist3(r));
         std::string ids;   // the list as the game has it now (it differs by stage: a mission can add records, the carrier is id 0)
-        for (const Runway &r : rw) { char b[64]; std::snprintf(b, sizeof b, " %X@%X%s", r.id, r.rec, r.buried ? "(buried)" : ""); ids += b; }
+        for (const Runway &r : rw) { char b[64]; std::snprintf(b, sizeof b, " %X@%X%s", r.id, r.rec, r.cave ? "(cave)" : r.buried ? "(buried)" : ""); ids += b; }
         std::fprintf(stderr, "[skyo-landing] runway list (id@record address):%s\n", ids.c_str());
     }
     a.grounded_ticks = (pl.hag < 4.5 && !crash) ? a.grounded_ticks + 1 : 0;
@@ -497,7 +590,7 @@ inline void any_tick(std::uint8_t *ram, std::uint64_t frame) {
                 if (a.moved >= 5.0 && a.move_logs < 12) { ++a.move_logs, std::fprintf(stderr, "[skyo-landing] runway 0x%X moves (%.1f m since the last line): the plates follow it%s\n", a.id, a.moved, a.move_logs == 12 ? " (no more of these lines)" : ""); a.moved = 0; }
                 std::memcpy(a.centre, now, sizeof now);
             }
-            if (a.revealed < kPlates) {   // one plate per game frame, like the trial's helper object
+            if (a.revealed < a.nplates) {   // one plate per game frame, like the trial's helper object
                 const int n = a.revealed;
                 Plate &p = s.pl[n];
                 p = Plate();
@@ -519,14 +612,14 @@ inline void any_tick(std::uint8_t *ram, std::uint64_t frame) {
         }
     }
     if (s.live > 0) plates_update(ram, frozen);
-    if (!s.live && a.active && a.revealed >= kPlates) a.active = false;
+    if (!s.live && a.active && a.revealed >= a.nplates) a.active = false;
     // choosing: the best-aligned runway end the aircraft is approaching (only when there is no guide, or the guide has not fitted the aircraft's heading for 5 s and another end has been the best for 1 s; a new guide needs the same end to be the best for 20 frames)
     if (!a.active || a.invalid_ticks > 300) {
         Cand best;
         if (airborne) {
             for (int ri = 0; ri < static_cast<int>(rw.size()); ++ri) {
                 const Runway &r = rw[ri];
-                if (r.buried) continue;
+                if (r.buried && !r.cave) continue;
                 const double d3 = dist3(r);
                 if (d3 > kTrigger || !armed_of(r, d3)) continue;
                 for (int axis = 0; axis < r.naxes; ++axis) for (int eps = 1; eps >= -1; eps -= 2) {
@@ -547,21 +640,39 @@ inline void any_tick(std::uint8_t *ram, std::uint64_t frame) {
             const double want = stage == 4 ? 135.0 : 90.0;
             double dd = std::fmod(outyaw - want + 540.0, 360.0) - 180.0;
             const bool trial_curve = gmode == 0 && (stage == 4 || stage == 7) && r.id == goal_id && std::fabs(dd) < 15.0;   // the mission's own goal runway, approached over the trial's end: the trial's curve exactly
-            if (trial_curve) trial_path(r, static_cast<int>(stage), pc); else choose_path(r, best.axis, best.eps, pl, t, pc);
+            // the path is searched on the loader thread (12 tries, then 52 more over the 25 m raster: a few ms): post the job, look at the answer in a later frame; an answer for another end than the best one now is dropped
+            loader::PathJob &job = loader::get().job;
+            bool have = false;
+            if (job.state.load() == 3) {
+                if (job.r.id == r.id && job.axis == best.axis && job.eps == best.eps) {
+                    pc = job.pc, have = true;
+                    std::int64_t nowc[3];
+                    if (runway_centre(ram, r.id, nowc)) for (int n = 0; n < kPlates; ++n) for (int k = 0; k < 3; ++k) pc.path.pos[n][k] += nowc[k] - job.centre[k];   // the record moved while it was computed
+                    static double worst_job = 0;
+                    if (job.ms > worst_job) { worst_job = job.ms; std::fprintf(stderr, "[skyo-landing] path search for runway 0x%X took %.2f ms on the loader thread (worst so far %.2f ms; the game thread only posts and takes the result)\n", r.id, job.ms, worst_job); }
+                }
+                job.state = 0;
+            } else if (job.state.load() == 0) {
+                job.r = r, job.axis = best.axis, job.eps = best.eps, job.pl = pl, job.stage = static_cast<int>(stage), job.trial = trial_curve;
+                if (!runway_centre(ram, r.id, job.centre)) std::memset(job.centre, 0, sizeof job.centre);
+                job.state = 1;
+            }
+            if (have) {
             bool &ar = armed_of(r, best.d3);
             if (pc.blocked) {
-                std::fprintf(stderr, "[skyo-landing] NO guide for runway 0x%X end %c%d (way out heading %.0f): the terrain is in the way of every path tried (%d), %.0f m too low at the worst point; not armed again until the aircraft has been away\n", r.id, best.axis ? 'n' : 'a', best.eps, outyaw < 0 ? outyaw + 360 : outyaw, pc.tried, -pc.margin);
+                std::fprintf(stderr, "[skyo-landing] NO guide for runway 0x%X end %c%d (way out heading %.0f): no stretch of at least %d plates from the runway outward clears the %s (%d paths tried); not armed again until the aircraft has been away\n", r.id, best.axis ? 'n' : 'a', best.eps, outyaw < 0 ? outyaw + 360 : outyaw, kMinPlates, r.cave ? "cave's floor and roof" : "terrain", pc.tried);
                 ar = false, a.pend_ticks = 0;
             } else {
                 if (a.active) clear_plates("another runway end is better aligned with the aircraft's heading");
-                a.active = true, a.id = r.id, a.axis = best.axis, a.eps = best.eps, a.kind = pc.trial ? 1 : 0, a.path = pc.path, a.revealed = 0, a.invalid_ticks = 0, a.created = frame, a.pend_ticks = 0;
+                a.active = true, a.id = r.id, a.axis = best.axis, a.eps = best.eps, a.kind = pc.trial ? 1 : 0, a.path = pc.path, a.revealed = 0, a.nplates = pc.n, a.invalid_ticks = 0, a.created = frame, a.pend_ticks = 0;
                 runway_centre(ram, r.id, a.centre);
                 s.made = 0, s.live = 0;
                 std::fprintf(stderr, "[skyo-landing] guide starts: runway 0x%X end %c%d (way out heading %.0f), aircraft %.0f m (3-D) from its centre and %.0f m above it, %s: bend %s, climb %.1f degrees per plate, %s%s; first plate at (%.1f, %.1f, %.1f), last at (%.1f, %.1f, %.1f)\n", r.id, best.axis ? 'n' : 'a', best.eps, outyaw < 0 ? outyaw + 360 : outyaw,
                              best.d3, -(pl.p[1] - r.c[1]), pc.trial ? "the trial's own curve" : "our path", pc.trial ? "as the trial" : pc.bend > 0 ? "to the right of the way out" : pc.bend < 0 ? "to the left of the way out" : "none",
-                             static_cast<double>(pc.dp), pc.trial ? "no terrain check for the trial's curve" : pc.terrain_checked ? (pc.safe ? "terrain clear" : "TERRAIN PARTLY IN THE WAY") : "terrain not checked",
-                             pc.terrain_checked && !pc.trial ? "" : "", pc.path.pos[0][0] / 32768.0, pc.path.pos[0][1] / 32768.0, pc.path.pos[0][2] / 32768.0, pc.path.pos[24][0] / 32768.0, pc.path.pos[24][1] / 32768.0, pc.path.pos[24][2] / 32768.0);
-                if (pc.terrain_checked && !pc.trial) std::fprintf(stderr, "[skyo-landing]   path check: lowest clearance beyond 150 m %.1f m, margin against the required %.1f m, %d of 12 tries%s\n", pc.minclr, pc.margin, pc.tried, pc.safe ? "" : " (none clears: the best is shown)");
+                             static_cast<double>(pc.dp), pc.trial ? "no terrain check for the trial's curve" : pc.terrain_checked ? (pc.shortened ? "SHORTENED, see the next line" : "terrain clear") : "terrain not checked",
+                             pc.terrain_checked && !pc.trial ? "" : "", pc.path.pos[0][0] / 32768.0, pc.path.pos[0][1] / 32768.0, pc.path.pos[0][2] / 32768.0, pc.path.pos[pc.n - 1][0] / 32768.0, pc.path.pos[pc.n - 1][1] / 32768.0, pc.path.pos[pc.n - 1][2] / 32768.0);
+                if (pc.terrain_checked && !pc.trial) std::fprintf(stderr, "[skyo-landing]   path check: %d of 25 plates (%s), %d paths tried; no plate is inside the %s%s\n", pc.n, pc.shortened ? "SHORTENED: the terrain or the cave roof is in the way beyond that" : "the whole path clears", pc.tried, r.cave ? "cave's floor or roof" : "terrain", pc.shortened ? " (the last plate is at the log's last position)" : "");
+            }
             }
         }
     }
@@ -653,7 +764,13 @@ inline void tick(std::uint8_t *ram, std::uint64_t frame) {
         if (std::getenv("SKYO_LANDING_TEST_TELEPORT")) test_teleport(ram, stage_of(ram));
         return;
     }
-    if (m == Mode::Trial) trial_tick(ram, frame); else any_tick(ram, frame);
+    if (m == Mode::Trial) { trial_tick(ram, frame); return; }
+    const auto t0 = std::chrono::steady_clock::now();
+    any_tick(ram, frame);
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();   // the game thread's whole time in the guide this frame
+    static double worst = 0;
+    static int logs = 0;
+    if (ms > worst && ms > 0.05) { worst = ms; if (logs < 12) { ++logs; std::fprintf(stderr, "[skyo-landing] game-thread time of the guide this frame: %.3f ms (worst so far %.3f ms)\n", ms, worst); } }
 }
 
 inline bool snapshot(Snapshot &out) {
