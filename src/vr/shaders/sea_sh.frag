@@ -149,9 +149,18 @@ void main() {
         const float rl = max(length(r.xz), 1e-4);
         const float al = clamp(dot(r.xz / rl, hs / hd), -1.0, 1.0);
         const float ang = acos(al);
-        const float wdt = 0.03 + 3.0 * sqrt(var);
+        const float wdt0 = 0.03 + 3.0 * sqrt(var);
         const float tanr = r.y / rl, tant = max(-SH.lt0.z, 1.0) / hd;
-        const float streak = exp(-(ang * ang) / (wdt * wdt)) * (1.0 - smoothstep(0.6 * tant, tant, tanr)) * (0.25 + fr) * (SH.lt1.x * SH.lt1.z / (1.0 + (hd / 1500.0) * (hd / 1500.0)));
+        float streak;
+        if (SH.lt1.w < 1.5) {   // B59: a bolt that reaches the sea: a streak from its foot, which starts soft (the foot has a width of its own, about 50 m, so no hard apex) and runs towards the viewer
+            const float wdt = sqrt(wdt0 * wdt0 + (50.0 / hd) * (50.0 / hd));
+            streak = exp(-(ang * ang) / (wdt * wdt)) * (1.0 - smoothstep(0.6 * tant, tant, tanr)) * (0.25 + fr) * (SH.lt1.x * SH.lt1.z / (1.0 + (hd / 1500.0) * (hd / 1500.0)));
+            streak *= smoothstep(0.0, 120.0, hd);
+            streak *= 1.0 - smoothstep(2.0, 20.0, -SH.lt0.w);   // the bolt ends on land well above the sea: no reflection streak
+        } else {                // B59: a bolt in the clouds does not strike the water: only a broad, faint sheen (the 800 m wide cloud lit from inside), no point and no edge
+            const float wdt = 0.9 + 0.5 * sqrt(var);
+            streak = exp(-(ang * ang) / (wdt * wdt)) * (1.0 - smoothstep(0.15 * tant, 1.8 * tant, tanr)) * (0.25 + fr) * (SH.lt1.x * SH.lt1.z / (1.0 + (hd / 2500.0) * (hd / 2500.0))) * 0.22;
+        }
         col += vec3(0.3137, 0.3922, 0.7843) * streak * 1.5;
     }
     col = max(col, vec3(0.0));

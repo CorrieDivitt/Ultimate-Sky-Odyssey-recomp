@@ -813,6 +813,136 @@ OwnAudit &own_audit() { static OwnAudit a; return a; }
 
 }  // namespace
 
+// B59 (docs\LIGHTNING.md, FAULT 31 / 33): our own smooth glow of a lightning bolt and the soft brightening of the sky round it. Both are built from the points of the game's bolt sheet (mesh space: x right, y up, z back = the
+// game's camera frame with y and z flipped) and drawn additive with a vertex alpha that falls off smoothly: no texture, so no tile borders. world list: depth tested, not written; sky list: rotation only, no depth (the land and the sea cover it).
+// SKYO_LIGHTNING_GLOW (default 1, 0 = no glow), SKYO_LIGHTNING_GLOW_AMP (default 0.30), SKYO_LIGHTNING_GLOW_W (m, default 60), SKYO_LIGHTNING_SKY (default 0.16, 0 = the sky is not lit), SKYO_LIGHTNING_CUT (default 1, 0 = the sheet is not cut at the ground).
+struct LtBoltAcc {
+    bool glow = false, cut = false, have = false, vert = false;
+    float cut_y = 0.0f;
+    DrawKey key;
+    std::vector<float> pts;   // x, y, z of the (cut) bolt triangles' vertices
+};
+static float lt_env_f(const char *n, float d) { const char *e = std::getenv(n); return e && *e ? static_cast<float>(std::atof(e)) : d; }
+static float lt_ss(float a, float b, float x) { float t = std::min(1.0f, std::max(0.0f, (x - a) / (b - a))); return t * t * (3.0f - 2.0f * t); }
+static void lt_build_glow(Mesh &out, const LtBoltAcc &B) {
+    if (!B.have || B.pts.size() < 9) return;
+    static const float amp0 = lt_env_f("SKYO_LIGHTNING_GLOW_AMP", 0.30f), gw0 = lt_env_f("SKYO_LIGHTNING_GLOW_W", 60.0f), skyamp = lt_env_f("SKYO_LIGHTNING_SKY", 0.16f);
+    const float I = out.far_lt[0];
+    const std::size_t n = B.pts.size() / 3;
+    double c0[3] = {0, 0, 0};
+    for (std::size_t i = 0; i < n; ++i) for (int j = 0; j < 3; ++j) c0[j] += B.pts[3 * i + j];
+    for (int j = 0; j < 3; ++j) c0[j] /= static_cast<double>(n);
+    // up in mesh space: the world's up (game y down) through far_m (off = far_m * cam), then mesh = (X, -Y, -Z)
+    double up[3] = {-out.far_m[3], out.far_m[4], out.far_m[5]};
+    auto nrm = [](double *v) { const double l = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]); if (l > 1e-12) for (int j = 0; j < 3; ++j) v[j] /= l; return l; };
+    auto crs = [](const double *a, const double *b, double *r) { r[0] = a[1] * b[2] - a[2] * b[1], r[1] = a[2] * b[0] - a[0] * b[2], r[2] = a[0] * b[1] - a[1] * b[0]; };
+    nrm(up);
+    double dir[3] = {c0[0], c0[1], c0[2]};
+    const double R0 = nrm(dir);
+    if (!(R0 > 5.0)) return;
+    double rt[3];
+    crs(up, dir, rt);
+    if (nrm(rt) < 1e-6) return;   // looking straight up at it
+    double a0 = 1e30, a1 = -1e30, b0 = 1e30, b1 = -1e30;
+    for (std::size_t i = 0; i < n; ++i) {
+        double p[3] = {B.pts[3 * i] - c0[0], B.pts[3 * i + 1] - c0[1], B.pts[3 * i + 2] - c0[2]};
+        const double a = p[0] * rt[0] + p[1] * rt[1] + p[2] * rt[2], b = p[0] * up[0] + p[1] * up[1] + p[2] * up[2];
+        a0 = std::min(a0, a), a1 = std::max(a1, a), b0 = std::min(b0, b), b1 = std::max(b1, b);
+    }
+    const float ac = static_cast<float>(0.5 * (a0 + a1)), bc = static_cast<float>(0.5 * (b0 + b1));
+    auto at = [&](float a, float b, double *P) { for (int j = 0; j < 3; ++j) P[j] = c0[j] + rt[j] * a + up[j] * b; };
+    const std::uint32_t rgb = 100u | 120u << 8 | 230u << 16;
+    auto vx = [&](float a, float b, float al) {
+        Vertex v{};
+        double P[3];
+        at(a, b, P);
+        v.x = static_cast<float>(P[0]), v.y = static_cast<float>(P[1]), v.z = static_cast<float>(P[2]), v.fog = 1.0f;
+        v.rgba = rgb | static_cast<std::uint32_t>(std::min(255.0f, std::max(0.0f, al * 128.0f) + 0.5f)) << 24;
+        return v;
+    };
+    std::vector<Vertex> wv, sv;
+    auto prof = [](float s) { const float q = std::max(0.0f, 1.0f - s * s); return q * q * q; };   // (1 - s^2)^3: smooth, zero at the rim
+    auto ellipse = [&](std::vector<Vertex> &o, float ca, float cb, float ra, float rb, float amp) {
+        static const float rr[5] = {0.0f, 0.25f, 0.5f, 0.75f, 1.0f};
+        const int S = 32;
+        for (int s = 0; s < S; ++s) {
+            const float p0 = 6.2831853f * s / S, p1 = 6.2831853f * (s + 1) / S;
+            for (int r = 0; r < 4; ++r) {
+                const Vertex a0v = vx(ca + ra * rr[r] * std::cos(p0), cb + rb * rr[r] * std::sin(p0), amp * prof(rr[r])), a1v = vx(ca + ra * rr[r + 1] * std::cos(p0), cb + rb * rr[r + 1] * std::sin(p0), amp * prof(rr[r + 1]));
+                const Vertex b0v = vx(ca + ra * rr[r] * std::cos(p1), cb + rb * rr[r] * std::sin(p1), amp * prof(rr[r])), b1v = vx(ca + ra * rr[r + 1] * std::cos(p1), cb + rb * rr[r + 1] * std::sin(p1), amp * prof(rr[r + 1]));
+                if (r == 0) { o.push_back(a0v), o.push_back(a1v), o.push_back(b1v); }
+                else { o.push_back(a0v), o.push_back(a1v), o.push_back(b1v), o.push_back(a0v), o.push_back(b1v), o.push_back(b0v); }
+            }
+        }
+    };
+    auto strip = [&](std::vector<Vertex> &o, float W, float amp, float bot, float top) {   // a vertical strip: soft across, soft at both ends
+        static const float us[] = {0.0f, 0.03f, 0.06f, 0.15f, 0.3f, 0.5f, 0.7f, 0.82f, 0.9f, 0.96f, 1.0f};
+        static const float ss[] = {-1.0f, -0.75f, -0.5f, -0.25f, 0.0f, 0.25f, 0.5f, 0.75f, 1.0f};
+        const int NU = 11, NS = 9;
+        auto al = [&](int i, int j) { const float u = us[i]; return amp * prof(ss[j]) * lt_ss(0.0f, 0.06f, u) * (1.0f - lt_ss(0.82f, 1.0f, u)); };
+        for (int i = 0; i + 1 < NU; ++i) for (int j = 0; j + 1 < NS; ++j) {
+            const float bl = bot + (top - bot) * us[i], bh = bot + (top - bot) * us[i + 1];
+            const Vertex p00 = vx(ac + W * ss[j], bl, al(i, j)), p01 = vx(ac + W * ss[j + 1], bl, al(i, j + 1)), p10 = vx(ac + W * ss[j], bh, al(i + 1, j)), p11 = vx(ac + W * ss[j + 1], bh, al(i + 1, j + 1));
+            o.push_back(p00), o.push_back(p01), o.push_back(p11), o.push_back(p00), o.push_back(p11), o.push_back(p10);
+        }
+    };
+    const float amp = amp0 * std::min(1.0f, I * 1.5f);
+    if (B.vert) {
+        const float bot = static_cast<float>(b0), top = static_cast<float>(b1);
+        strip(wv, gw0, amp, bot, top);
+        strip(wv, gw0 * 3.2f, amp * 0.28f, bot, top);
+        ellipse(wv, ac, bot, gw0 * 3.0f, gw0 * 1.2f, amp * 0.55f);   // a soft pool where it ends
+    } else {
+        const float ra = 0.5f * static_cast<float>(a1 - a0), rb = 0.5f * static_cast<float>(b1 - b0);
+        ellipse(wv, ac, bc, ra * 0.85f, rb * 0.85f, amp * 0.75f);
+        ellipse(wv, ac, bc, ra * 1.4f, rb * 1.6f, amp * 0.22f);
+    }
+    if (skyamp > 0.0f) {   // the sky and the clouds round the bolt: a disc facing the bolt's direction, alpha falling off with the angle (Gaussian, window to zero at 63 degrees)
+        double sp[3];
+        at(ac, B.vert ? static_cast<float>(b1 - 0.35 * (b1 - b0)) : bc, sp);
+        double d[3] = {sp[0], sp[1], sp[2]};
+        const double R = nrm(d);
+        double t1[3], t2[3];
+        crs(up, d, t1);
+        if (R > 5.0 && nrm(t1) > 1e-6) {
+            crs(d, t1, t2);
+            static const float th[8] = {0.0f, 0.1f, 0.2f, 0.32f, 0.46f, 0.62f, 0.82f, 1.1f};
+            auto sa = [&](int r) { const float g = std::exp(-(th[r] / 0.42f) * (th[r] / 0.42f)), e = std::exp(-(1.1f / 0.42f) * (1.1f / 0.42f)); return std::max(0.0f, (g - e) / (1.0f - e)); };
+            const float asky = skyamp * std::min(1.0f, I * 1.5f);
+            const int S = 36;
+            auto sv1 = [&](int r, int s) {
+                const float ph = 6.2831853f * s / S, tn = std::tan(th[r]);
+                Vertex v{};
+                for (int j = 0; j < 3; ++j) { const double P = R * (d[j] + tn * (std::cos(ph) * t1[j] + std::sin(ph) * t2[j])); (j == 0 ? v.x : j == 1 ? v.y : v.z) = static_cast<float>(P); }
+                v.fog = 1.0f;
+                v.rgba = rgb | static_cast<std::uint32_t>(std::min(255.0f, asky * sa(r) * 128.0f + 0.5f)) << 24;
+                return v;
+            };
+            for (int s = 0; s < S; ++s) for (int r = 0; r < 7; ++r) {
+                const Vertex a = sv1(r, s), b = sv1(r + 1, s), c = sv1(r + 1, s + 1), e = sv1(r, s + 1);
+                if (r == 0) { sv.push_back(a), sv.push_back(b), sv.push_back(c); }
+                else { sv.push_back(a), sv.push_back(b), sv.push_back(c), sv.push_back(a), sv.push_back(c), sv.push_back(e); }
+            }
+        }
+    }
+    auto emit = [&](std::vector<Vertex> &o, std::vector<Draw> &list, bool sky) {
+        if (o.empty()) return;
+        Draw d;
+        d.key = B.key;
+        d.key.tme = d.key.tfx = d.key.tcc = d.key.fge = d.key.ate = d.key.atst = d.key.aref = d.key.afail = 0;
+        d.key.blend = 2, d.key.alpha_mode = 0, d.key.alpha_fix = 0, d.key.depth_write = 0, d.key.color_write = 1, d.key.wrap_u = d.key.wrap_v = 0, d.key.filter = 1, d.key.pad = 0, d.key.fogcol = 0, d.key.tex = 0;
+        d.key.sky = sky ? 1 : 0;
+        if (sky) d.key.depth_test = 0;
+        d.first = static_cast<std::uint32_t>(out.verts.size()), d.count = static_cast<std::uint32_t>(o.size());
+        out.verts.insert(out.verts.end(), o.begin(), o.end());
+        list.push_back(d);
+    };
+    emit(wv, out.world, false);
+    emit(sv, out.sky, true);
+    static int logged = 0;
+    if (logged < 8) { ++logged; std::fprintf(stderr, "[skyo-lightning] glow built (field %llu): %s, %zu bolt vertices, extent %.0f x %.0f m at %.0f m, glow %zu verts, sky %zu verts, intensity %.2f\n", static_cast<unsigned long long>(out.field), B.vert ? "vertical" : "horizontal", n, a1 - a0, b1 - b0, R0, wv.size(), sv.size(), static_cast<double>(I)); }
+}
+
 void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCamera *cam, float scale, Mesh &out) {
     const auto t0 = std::chrono::steady_clock::now();
     out.verts.clear();
@@ -946,6 +1076,12 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
     const bool sea2_drop = sea2_requested() && g_sea2_active.load() && out.far_valid;   // docs\NEW_SEA.md: the game's sea prims are dropped (our own sea is drawn instead)
     out.sea2_dropped_on = sea2_drop;
     std::uint32_t sea2_dropped = 0;
+    LtBoltAcc ltb;   // B59: the lightning bolt sheet of this field (glow, cut at the ground)
+    {
+        static const bool lt_glow = [] { const char *e = std::getenv("SKYO_LIGHTNING_GLOW"); return !(e && e[0] == '0'); }(), lt_cut = [] { const char *e = std::getenv("SKYO_LIGHTNING_CUT"); return !(e && e[0] == '0'); }();
+        ltb.glow = lt_glow && out.far_valid && out.far_lt[0] > 0.0f;
+        ltb.cut = lt_cut && out.far_valid && out.far_lt[8] > 0.5f, ltb.cut_y = out.far_lt[9];
+    }
     std::uint32_t rain_n_field = 0;   // SKYO_VR_RAIN_LOG: rain ribbons of this field
     const bool land_on = land_own_requested();   // SKYO_VR_LAND_OWN: the runtime's land tag (record byte 124 bit 1) routes the game's land prims into out.land_game
     bool land_open = false, world_after_land = false;
@@ -1217,6 +1353,41 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
             const std::uint64_t c = ++n;
             if (c == 1 || c % 20000 == 0) std::fprintf(stderr, "[skyo-rain] SKYO_VR_RAIN: %llu line prims drawn as ribbons so far; field %llu, last: w %.1f / %.1f m, length %.2f m, width %.4f m\n", static_cast<unsigned long long>(c), static_cast<unsigned long long>(out.field), pw[0], pw[1], std::sqrt(dx * dx + dy * dy + dz * dz) / scale, 2.0f * hw / scale);
         }
+        if ((ltb.glow || ltb.cut) && !sky && nv == 3 && tme && (alpha & 0xFF) == 0x48) {   // B59: the game's lightning bolt sheet (TBP of the five variants, additive): cut at the ground, and collected for our glow
+            const unsigned tb = static_cast<unsigned>(tex0 & 0x3FFF);
+            const bool vv = tb == 0x2B58u || tb == 0x2B8Cu, hh = tb == 0x2BCCu || tb == 0x2BFCu || tb == 0x2C2Cu;
+            if (vv || hh) {
+                if (vv && ltb.cut) {   // game y down: the part above the ground has a world y <= cut_y (Sutherland-Hodgman against that plane; the sheet is vertical, a straight cut of it is exact)
+                    double wy[3];
+                    for (int i = 0; i < 3; ++i) wy[i] = out.far_eye[1] + out.far_m[3] * px[i] + out.far_m[4] * py[i] + out.far_m[5] * pw[i];
+                    const bool ins[3] = {wy[0] <= ltb.cut_y, wy[1] <= ltb.cut_y, wy[2] <= ltb.cut_y};
+                    if (!(ins[0] && ins[1] && ins[2])) {
+                        Vertex poly[4];
+                        int np = 0;
+                        auto lerp = [](const Vertex &a, const Vertex &b, float t) {
+                            Vertex r;
+                            r.x = a.x + (b.x - a.x) * t, r.y = a.y + (b.y - a.y) * t, r.z = a.z + (b.z - a.z) * t, r.u = a.u + (b.u - a.u) * t, r.v = a.v + (b.v - a.v) * t, r.fog = a.fog + (b.fog - a.fog) * t, r.rgba = 0;
+                            for (int c = 0; c < 4; ++c) { const float ca = static_cast<float>((a.rgba >> (8 * c)) & 255u), cb = static_cast<float>((b.rgba >> (8 * c)) & 255u); r.rgba |= static_cast<std::uint32_t>(ca + (cb - ca) * t + 0.5f) << (8 * c); }
+                            return r;
+                        };
+                        for (int i = 0; i < 3; ++i) {
+                            const int j = (i + 1) % 3;
+                            if (ins[i]) poly[np++] = out_v[i];
+                            if (ins[i] != ins[j]) poly[np++] = lerp(out_v[i], out_v[j], static_cast<float>((ltb.cut_y - wy[i]) / (wy[j] - wy[i])));
+                        }
+                        if (np < 3) { ++out.st.flat; continue; }   // wholly under the ground
+                        Vertex t[6] = {poly[0], poly[1], poly[2]};
+                        nv = 3;
+                        if (np == 4) t[3] = poly[0], t[4] = poly[2], t[5] = poly[3], nv = 6;
+                        for (int i = 0; i < nv; ++i) out_v[i] = t[i];
+                    }
+                }
+                if (ltb.glow) {
+                    if (!ltb.have) ltb.have = true, ltb.key = k, ltb.vert = vv;
+                    if (vv == ltb.vert) for (int i = 0; i < nv; ++i) ltb.pts.push_back(out_v[i].x), ltb.pts.push_back(out_v[i].y), ltb.pts.push_back(out_v[i].z);
+                }
+            }
+        }
 
         std::uint8_t own = (!sky && own_on && smooth::own_prim(rec)) ? 1 : 0;   // SKYO_VR_SMOOTH: the own aircraft's prims (tagged by the runtime) are kept out of the correction D
         out.st.own_prims += own;
@@ -1291,30 +1462,11 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
         }
         list.back().count += nv;
         out.verts.insert(out.verts.end(), out_v, out_v + nv);
-        {   // B58 (docs\LIGHTNING.md item 4, SKYO_LIGHTNING_GLOW, default 1; only while our lightning light is on for this field): a soft glow round the game's own bolt sheet: two fainter, enlarged copies of each bolt triangle (TBP 0x2B58 and 0x2B8C = the vertical variants 1 and 2; the horizontal variants 3 to 5 got a grid pattern where the enlarged copies overlap and have no glow, additive), scaled about the triangle's centre; the game's own triangle is not touched
-            static const bool glow = [] { const char *e = std::getenv("SKYO_LIGHTNING_GLOW"); return !(e && e[0] == '0'); }();
-            const std::uint32_t tb = static_cast<std::uint32_t>(tex0 & 0x3FFF);
-            if (glow && !sky && nv == 3 && tme && out.far_valid && out.far_lt[0] > 0.0f && (tb == 0x2B58u || tb == 0x2B8Cu) && (alpha & 0xFF) == 0x48) {
-                const float cx = (out_v[0].x + out_v[1].x + out_v[2].x) / 3.0f, cy = (out_v[0].y + out_v[1].y + out_v[2].y) / 3.0f, cz = (out_v[0].z + out_v[1].z + out_v[2].z) / 3.0f;
-                const float gain = std::min(1.0f, out.far_lt[0] * 1.5f);
-                for (int pass = 0; pass < 2; ++pass) {
-                    const float f = pass ? 3.4f : 1.9f, al = (pass ? 0.06f : 0.13f) * gain;
-                    Vertex g[3];
-                    for (int i = 0; i < 3; ++i) {
-                        g[i] = out_v[i];
-                        g[i].x = cx + (out_v[i].x - cx) * f, g[i].y = cy + (out_v[i].y - cy) * f, g[i].z = cz + (out_v[i].z - cz) * f;
-                        const std::uint32_t a8 = static_cast<std::uint32_t>(static_cast<float>(out_v[i].rgba >> 24) * al + 0.5f);
-                        g[i].rgba = (out_v[i].rgba & 0x00FFFFFFu) | (a8 << 24);
-                    }
-                    list.back().count += 3;
-                    out.verts.insert(out.verts.end(), g, g + 3);
-                }
-            }
-        }
         ++out.st.prims;
         if (nsat) ++out.st.near_kept;
         if (sky) ++out.st.sky_prims;
     }
+    if (ltb.glow) lt_build_glow(out, ltb);   // B59: our own glow and sky light of the bolt (additive, own vertices at the end of the lists)
     {   // SKYO_VR_LAND_LOG=1 (debug, works with the switch off too): one line per field with the number of prims and a hash of all vertices in order: the same with SKYO_VR_LAND_OWN on and off = no prim dropped or changed by the land list
         static const bool lg = [] { const char *v = std::getenv("SKYO_VR_LAND_LOG"); return v && v[0] == '1'; }();
         if (lg && out.far_valid) {

@@ -1469,7 +1469,7 @@ private:
         sphere_state_log();
         dash_frame();
         sea2_frame_begin();
-        if (far_qp_) { vkCmdResetQueryPool(cmd_, far_qp_, 0, 6); vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, far_qp_, 4); far_ts_pending_ = true; }
+        if (far_qp_) { vkCmdResetQueryPool(cmd_, far_qp_, 0, 6); vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, far_qp_, 4); far_ts_pending_ = true; ts_flash_ = mesh_ && mesh_->far_valid && mesh_->far_lt[0] > 0.0f; }
         sun_prepare();   // SKYO_VR_SUN_OCCLUDE / SKYO_VR_FLARE_SIZE / SKYO_VR_FLARE_STRENGTH (nothing when all are at their off values)
         if (sun_use_ && sun_ts_) { vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, sun_ts_, 0); sun_ts_pending_ = true; }
         if (mesh_ && !stale_) { land_ring_watch(*mesh_); land_decide(*mesh_); }   // SKYO_VR_LAND_OWN: ONE land source for both eyes of this frame
@@ -1769,6 +1769,7 @@ private:
             if (vkGetQueryPoolResults(dev_, far_qp_, 0, 6, sizeof r, r, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
                 far_gpu_ms_.add(static_cast<double>((r[1] - r[0]) + (r[3] - r[2])) * far_ts_period_ * 1e-6);
                 eyes_gpu_ms_.add(static_cast<double>(r[5] - r[4]) * far_ts_period_ * 1e-6);
+                (ts_flash_ ? lt_flash_ms_ : lt_calm_ms_).add(static_cast<double>(r[5] - r[4]) * far_ts_period_ * 1e-6);   // B59: single pictures inside a lightning flash against the rest (summary at the end of each window)
             }
             far_ts_pending_ = false;
         }
@@ -1841,7 +1842,8 @@ private:
     VkQueryPool far_qp_ = VK_NULL_HANDLE;   // GPU timestamps: 0/1 eye 0 far land, 2/3 eye 1 far land, 4/5 whole record_eyes
     float far_ts_period_ = 1.0f;
     bool far_ts_pending_ = false;
-    Percentiles far_gpu_ms_, eyes_gpu_ms_;
+    Percentiles far_gpu_ms_, eyes_gpu_ms_, lt_flash_ms_, lt_calm_ms_;
+    bool ts_flash_ = false;
     VkQueryPool panel_qp_ = VK_NULL_HANDLE;   // HUD2: GPU timestamps around the panel passes (0 start, 1 end of record_panel), read at the next begin_cmd
     bool panel_ts_pending_ = false;
     Percentiles panel_gpu_ms_;
@@ -3369,6 +3371,7 @@ private:
                      far_tex_on_ ? "ON" : "OFF", far_stat_groups_tex_, far_stat_groups_tint_, far_stat_flat_, far_stat_miss_tex_, far_map_on_ ? "ON" : "OFF", far_stat_map_, far_stat_miss_alb_, far_light_on_ ? "ON" : "OFF", far_tex_resident_, far_tex_.size(),
                      static_cast<double>(far_tex_bytes_) / 1048576.0, far_alb_resident_, far_alb_.size(), static_cast<double>(far_alb_bytes_) / 1048576.0, static_cast<double>(far_vb_bytes_ + far_ib_bytes_) / 1048576.0);
         if (far_qp_) std::fprintf(stderr, "[skyo-far]   GPU time (timestamp period %.3f ns, both eyes): far land mean %.3f ms p95 %.3f max %.3f | whole eye pass (world, far land, HUD) mean %.3f ms p95 %.3f max %.3f\n", static_cast<double>(far_ts_period_), far_gpu_ms_.mean(), far_gpu_ms_.pct(0.95), far_gpu_ms_.max(), eyes_gpu_ms_.mean(), eyes_gpu_ms_.pct(0.95), eyes_gpu_ms_.max());
+        if (!lt_flash_ms_.v.empty()) std::fprintf(stderr, "[skyo-lightning] GPU single eye passes: inside a flash n %zu mean %.3f p95 %.3f max %.3f ms | outside n %zu mean %.3f p95 %.3f ms\n", lt_flash_ms_.v.size(), lt_flash_ms_.mean(), lt_flash_ms_.pct(0.95), lt_flash_ms_.max(), lt_calm_ms_.v.size(), lt_calm_ms_.mean(), lt_calm_ms_.pct(0.95));
         far_gpu_ms_.clear(), eyes_gpu_ms_.clear();
         if (sun_gpu_ms_.v.size() > 0) std::fprintf(stderr, "[skyo-sun]   GPU time of the whole eye passes in the frames with a flare (the timer spans all of record_eyes, so the sun part alone is not isolated): mean %.4f ms p95 %.4f max %.4f (%zu frames)\n", sun_gpu_ms_.mean(), sun_gpu_ms_.pct(0.95), sun_gpu_ms_.max(), sun_gpu_ms_.v.size()), sun_gpu_ms_.clear();
         far_ms_.clear();

@@ -2359,7 +2359,10 @@ struct LtState {
     bool vertical = true;
     std::uint32_t strikes = 0, accepted = 0, limited = 0;
     bool key_last = false;
-    float out[8] = {};
+    float out[12] = {};
+    bool cut_valid = false;   // B59: a vertical bolt of the game is alive over land: the picture cuts it at the ground
+    std::uint64_t cut_until = 0;
+    double cut_y = 0.0;
 };
 LtState g_lt;
 void lt_init() {
@@ -2406,6 +2409,7 @@ void lightning_vblank(std::uint64_t frame, std::uint8_t *ram) {
         double up = 0.0; bool tok = false;
         if (vert && skyo::landing::detail::loader::ready()) { up = skyo::landing::detail::terrain().up_wide(x, z, 25.0), tok = true; }
         ++L.strikes;
+        if (L.mode != 0 && vert) { L.cut_valid = tok && up > 2.0; L.cut_y = -up; L.cut_until = frame + (lng ? 68u : 12u); }   // B59: SKYO_LIGHTNING_CUT (vr_mesh.cpp) cuts the game's vertical bolt at the ground under it (only over land: more than 2 m above the sea)
         const bool ok = L.mode != 0 && (!L.have_accept || frame - L.last_accept >= 60);
         if (L.mode != 0 && !ok) ++L.limited;
         if (L.log)
@@ -2417,6 +2421,7 @@ void lightning_vblank(std::uint64_t frame, std::uint8_t *ram) {
             L.x = x, L.z = z, L.ytop = -800.0, L.ybot = -up, L.vertical = vert;
         }
     }
+    if (L.mode != 0 && L.cut_valid && frame < L.cut_until) L.out[8] = 1.0f, L.out[9] = static_cast<float>(L.cut_y);
     if (L.mode == 0 || !L.cur_valid) return;
     if (frame < L.start) return;
     const double a = static_cast<double>(frame - L.start);
@@ -2428,7 +2433,7 @@ void lightning_vblank(std::uint64_t frame, std::uint8_t *ram) {
     if (a >= R + F + 4.0) { L.cur_valid = false; return; }
     L.out[0] = static_cast<float>(std::min(1.0, env) * L.strength), L.out[1] = static_cast<float>(L.x), L.out[2] = static_cast<float>(L.z), L.out[3] = static_cast<float>(L.ytop), L.out[4] = static_cast<float>(L.ybot), L.out[5] = L.vertical ? 1.0f : 2.0f, L.out[6] = static_cast<float>(a);
 }
-struct FarRec { std::uint64_t frame = ~0ull; double eye[3] = {}; bool own_ok = false; double apos[3] = {}; float att[9] = {}; std::int32_t wanted[9] = {}, resident[9] = {}; float light[28] = {}; float lt[8] = {}; std::uint8_t obj[9 * 0x400] = {}; };
+struct FarRec { std::uint64_t frame = ~0ull; double eye[3] = {}; bool own_ok = false; double apos[3] = {}; float att[9] = {}; std::int32_t wanted[9] = {}, resident[9] = {}; float light[28] = {}; float lt[12] = {}; std::uint8_t obj[9 * 0x400] = {}; };
 std::mutex g_far_m;
 FarRec g_far_ring[8];
 std::uint64_t g_far_reuse = 0;
