@@ -11,11 +11,13 @@
 #       -Landing <mode>       the landing guide (25 pulsing yellow to red-orange plates in the air before a runway; docs\LANDING_GUIDE.md): any = on the approach to any runway (all stages, game modes and aircraft), trial = stage 4 and 7 with aircraft 0 to 2 (the trial's rules), off; needs a build that has it (skyo_flat_land, which starts with any)
 #       -NoLanding            skyo_flat_land only: start with the landing guide OFF (F12 turns it on in flight)
 #       -NoOpenWorld          skyo_flat_land only: start with the open world OFF (Free Flight keeps the game's forbidden areas; docs\OPEN_WORLD.md)
+#       skyo_flat_shadow      flat10: the sun shadows of the land (docs\SHADOWS.md Gate B): our own land (build\farland\farland_ring.bin), the sun shadows, the landing guide and the open world, all ON; Shift+F10 = shadows on / off in flight
+#       -NoShadows            skyo_flat_shadow only: start with the shadows OFF (our land stays; Shift+F10 turns them on in flight)
 #       -Build <name>         the game build (default skyo_flat; skyo_flat2 = flat plus the new HUD and the new picture work; skyo_flat3 = flat2 plus smooth motion in all views, docs\FLAT_MODE.md, SMOOTH_OUTSIDE.md; skyo_tex = flat3 plus the 4x texture packs from build\texpack, F10 = packs on / off, docs\TEXPACK.md section 8; skyo_flat5 = skyo_flat4b (stick camera, wide clip margin, clock keys) plus the sun fix, the texture packs (F10) and the hitch work: block timer, log writer thread, disc image in memory; docs\FLAT_MODE.md; skyo_flat6 = skyo_flat5 plus a stick camera whose ground queries cost no game time, no lost fields or flicker with the camera pulled back and low over the sea, docs\FLAT_MODE.md fault 23)
 #       skyo_flat8 (default) = skyo_flat7 plus: calm shore foam (SKYO_VR_SEA_FOAM_STYLE), the minimap owner rule (SKYO_VR_MINIMAP_OWNER), F11 that always switches window / full screen (docs\FLAT_MODE.md fault 26)
 # Other settings are SKYO_FLAT_* variables (FOV, resolution scale, MSAA, vsync, limiter, HUD safe width): see docs\FLAT_MODE.md. This script clears every SKYO_*/PS2_* variable first.
 param([string]$Run = ("flat_" + (Get-Date -Format "yyyy-MM-dd_HH-mm")), [switch]$CheckOnly, [int]$Width = 0, [int]$Height = 0, [switch]$Windowed, [switch]$Fullscreen,
-      [string]$Save = "", [string]$Pnr = "", [string]$Data = "", [switch]$Pause, [string]$Build = "skyo_flat8", [string]$Landing = "", [switch]$NoLanding, [switch]$NoOpenWorld)
+      [string]$Save = "", [string]$Pnr = "", [string]$Data = "", [switch]$Pause, [string]$Build = "skyo_flat8", [string]$Landing = "", [switch]$NoLanding, [switch]$NoOpenWorld, [switch]$NoShadows)
 
 $root = Split-Path -Parent $PSScriptRoot
 if ($Data) { $data = $Data }
@@ -25,7 +27,7 @@ $exeRelPath = "build\native-$Build\ps2run.exe"
 if ($Pnr) { $game = $Pnr }
 else {   # the runtime folder that holds the flat build: the worktree's own copy while the code is still in the worktree, else the shared one
     $game = $null
-    foreach ($c in @((Join-Path $root "..\wt_flat_pnr"), (Join-Path $data "build\wt_flat_pnr"), (Join-Path $root "..\wt_land_pnr"), (Join-Path $data "build\wt_land_pnr"), (Join-Path $data "external\ps2-native-recomp"))) {
+    foreach ($c in @((Join-Path $root "..\wt_shadow_pnr"), (Join-Path $data "build\wt_shadow_pnr"), (Join-Path $root "..\wt_flat_pnr"), (Join-Path $data "build\wt_flat_pnr"), (Join-Path $root "..\wt_land_pnr"), (Join-Path $data "build\wt_land_pnr"), (Join-Path $data "external\ps2-native-recomp"))) {
         if (Test-Path -LiteralPath (Join-Path $c $exeRelPath)) { $game = (Resolve-Path $c).Path; break }
     }
     if (-not $game) { $game = Join-Path $data "external\ps2-native-recomp" }
@@ -59,9 +61,16 @@ $settings = [ordered]@{
     PS2_FRAME_LOG        = (Join-Path $out "frames.txt")
     SKYO_VR_STEER_LOG    = (Join-Path $out "steer.log")
 }
-if ($Build -like "*land*") {   # the landing test build (skyo_flat_land, docs\LANDING_GUIDE.md, docs\OPEN_WORLD.md): both options on unless switched off here
+if ($Build -like "*land*" -or $Build -like "*shadow*") {   # the landing test build (and the shadow test build, which has it too) (skyo_flat_land, docs\LANDING_GUIDE.md, docs\OPEN_WORLD.md): both options on unless switched off here
     if (-not $Landing) { $Landing = if ($NoLanding) { "off" } else { "any" } }
     $settings["SKYO_OPEN_WORLD"] = if ($NoOpenWorld) { "0" } else { "1" }
+}
+$ringFile = Join-Path $data "build\farland\farland_ring.bin"
+if ($Build -like "*shadow*") {   # the shadow test build (skyo_flat_shadow, docs\SHADOWS.md Gate B): our own land (the ring file) and the sun shadows are ON; -NoShadows starts with the shadows off
+    $settings["SKYO_VR_LAND_OWN"] = "1"
+    $settings["SKYO_VR_SUN_SHADOWS"] = "1"
+    $settings["SKYO_VR_FARLAND_FILE"] = $ringFile
+    if ($NoShadows) { $settings["SKYO_VR_SHADOW_START"] = "0" }
 }
 if ($Landing) {   # SKYO_LANDING_GUIDE (docs\LANDING_GUIDE.md): off unless asked for
     if ($Landing -notin @("trial", "any", "anyplane", "on", "1", "off", "0")) { Stop-WithMessage "-Landing: use any, trial or off." }
@@ -77,6 +86,7 @@ $files = @(
     @{ Path = (Join-Path $game "games\$Build\disc.iso");           What = "the disc image (games\$Build\disc.iso)";                  Fix = "It is a link to your Sky Odyssey disc image; the build step makes it." },
     @{ Path = (Join-Path $game "games\$Build\patches.txt");        What = "the patch list (games\$Build\patches.txt)";               Fix = "Build it first: bash tools/build_skyo_flat.sh." },
     @{ Path = (Join-Path $data "build\farland\farland.bin");       What = "the far-land data (build\farland\farland.bin)";           Fix = "Make it with: python tools\farland\build_farland.py" },
+    @{ Path = $(if ($Build -like "*shadow*") { $ringFile } else { Join-Path $data "build\farland\farland.bin" }); What = "the land data of this build (the ring file for the shadow build)"; Fix = "Make it with: python tools\farland\build_farland.py --split-skirts --out build\farland\farland_ring.bin" },
     @{ Path = (Join-Path $data "build\farland\farobj.bin");        What = "the far-object data (build\farland\farobj.bin)";          Fix = "Make it with: python tools\farland\build_farobj.py" },
     @{ Path = $savePath;                                           What = "the save card ($savePath)";                                Fix = "Copy your save card to that place." }
 )

@@ -1,0 +1,108 @@
+// Sun shadows of the land (docs\SHADOWS.md, Gate B). Included by far_sh.frag (SH_SET 3), world_sh.frag (SH_SET 2) and sea_sh.frag (SH_SET 1).
+// Three cached, world-fixed orthographic sun-depth maps of the land (near 20 km, middle 80 km, whole world); every position here is relative to the game's eye (game axes, y down),
+// the same for both eyes. The parameters are written once per frame by the renderer (vr_shadow.inc).
+layout(set = SH_SET, binding = 0, std140) uniform ShU {
+    vec4 rx[3];    // per map: ndc.x = dot(rx.xyz, rel) + rx.w
+    vec4 ry[3];
+    vec4 rz[3];    // depth 0..1 (0 = nearest the sun); |rz.xyz| = 1 / depth range in metres
+    vec4 tx[3];    // x: texel width u (m), y: texel height v (m), z: 1 / size, w: receiver bias (m)
+    vec4 ax;       // xyz: the light frame's u axis in game axes (unit)
+    vec4 ay;       // xyz: its v axis
+    vec4 sun;      // xyz: direction to the sun (unit, game axes, y down: up is negative y), w: sin(elevation)
+    vec4 p0;       // x: strength (after the sun's height fade), y: strength under a roof (same fade), z: filter spacing in texels, w: receiver offset factor (texels)
+    vec4 p1;       // blend zone edges z0 z1 (near -> next) and z2 z3 (middle -> world), metres from the maps' centre
+    vec4 p2;       // xyz: the maps' centre relative to the eye; w: debug view (0 off, 1 maps tinted, 2 shadow factor, 3 roof)
+    vec4 p3;       // x: map mask (1 near, 2 middle, 4 world), y: roof rise lo (m), z: roof rise hi (m), w: the eye's world y
+    vec4 m0;       // columns of mesh -> eye-relative world (xyz), for the game's own prims
+    vec4 m1;
+    vec4 m2;
+    vec4 ld0;      // the game's three light directions (game axes)
+    vec4 ld1;
+    vec4 ld2;
+    vec4 lc0;      // their colours (rgb), ambient in lam
+    vec4 lc1;
+    vec4 lc2;
+    vec4 lam;
+    vec4 p4;       // x: share of the sun in the light of a horizontal surface (sea body), y: unused, z: 1 = light per pixel, w: unused
+} SH;
+layout(set = SH_SET, binding = 1) uniform texture2D shm0;
+layout(set = SH_SET, binding = 2) uniform texture2D shm1;
+layout(set = SH_SET, binding = 3) uniform texture2D shm2;
+layout(set = SH_SET, binding = 4) uniform samplerShadow shcmp;
+layout(set = SH_SET, binding = 5) uniform sampler shraw;
+
+vec3 sh_ndc(int k, vec3 rel) {
+    const vec4 r = vec4(rel, 1.0);
+    return vec3(dot(SH.rx[k], r), dot(SH.ry[k], r), dot(SH.rz[k], r));
+}
+// receiver bias: the receiver is moved towards the sun along the light ray by the depth a plane like its own changes over factor texels of the map (slope scaled), plus a few metres.
+// (A move along the normal by the same length gave only sin(elevation) of it in depth: at 9 degrees the open ground shadowed itself.)
+float sh_bias(int k, vec3 n) {
+    const float slope = (abs(dot(n, SH.ax.xyz)) * SH.tx[k].x + abs(dot(n, SH.ay.xyz)) * SH.tx[k].y) / max(dot(n, SH.sun.xyz), 0.05);
+    return SH.p0.w * slope + SH.tx[k].w;
+}
+float sh_cmp(int k, vec3 uvz) {
+    if (k == 0) return texture(sampler2DShadow(shm0, shcmp), uvz);
+    if (k == 1) return texture(sampler2DShadow(shm1, shcmp), uvz);
+    return texture(sampler2DShadow(shm2, shcmp), uvz);
+}
+float sh_raw(int k, vec2 uv) {
+    if (k == 0) return textureLod(sampler2D(shm0, shraw), uv, 0.0).r;
+    if (k == 1) return textureLod(sampler2D(shm1, shraw), uv, 0.0).r;
+    return textureLod(sampler2D(shm2, shraw), uv, 0.0).r;
+}
+// lit share of map k at rel, the receiver moved along n (the flat face normal, towards the sun); 3 x 3 taps of the bilinear compare
+float sh_lit_map(int k, vec3 rel, vec3 n) {
+    const float off = sh_bias(k, n);
+    vec3 q = sh_ndc(k, rel + SH.sun.xyz * off);
+    q.z = min(q.z, 1.0);
+    const vec2 uv = q.xy * 0.5 + 0.5;
+    const float t = SH.tx[k].z * SH.p0.z;
+    float a = 0.0;
+    for (int j = -1; j <= 1; ++j)
+        for (int i = -1; i <= 1; ++i) a += sh_cmp(k, vec3(uv + vec2(float(i), float(j)) * t, q.z));
+    return a * (1.0 / 9.0);
+}
+// blocker's height above the receiver along the vertical (m) from the nearest raw depth of map k: small = a roof or an overhang, large = a far mountain
+float sh_rise(int k, vec3 rel, vec3 n) {
+    const float off = sh_bias(k, n);
+    vec3 q = sh_ndc(k, rel + SH.sun.xyz * off);
+    q.z = min(q.z, 1.0);
+    const float d = sh_raw(k, q.xy * 0.5 + 0.5);
+    return max(q.z - d, 0.0) / length(SH.rz[k].xyz) * SH.sun.w;
+}
+// lit fraction (1 = full sun) over the three maps with the blend zones; kk = the strength to apply (roof strength where the blocker is close above); dbg = tint for the debug views
+void sh_eval(vec3 rel, vec3 nsun, out float lit, out float kk, out vec3 dbg) {
+    const int mask = int(SH.p3.x + 0.5);
+    const float r = length(rel.xz - SH.p2.xz);
+    const float wn = (mask & 1) != 0 ? 1.0 - smoothstep(SH.p1.x, SH.p1.y, r) : 0.0;
+    const float ww = (mask & 4) != 0 ? smoothstep(SH.p1.z, SH.p1.w, r) : 0.0;
+    const float wm = (mask & 2) != 0 ? max(0.0, 1.0 - wn - ww) : 0.0;
+    float acc = 0.0, wsum = 0.0;
+    if (wn > 0.0) { acc += wn * sh_lit_map(0, rel, nsun); wsum += wn; }
+    if (wm > 0.0) { acc += wm * sh_lit_map(1, rel, nsun); wsum += wm; }
+    if (ww > 0.0) { acc += ww * sh_lit_map(2, rel, nsun); wsum += ww; }
+    lit = acc + (1.0 - min(wsum, 1.0));
+    kk = SH.p0.x;
+    if (lit < 0.999) {
+        const int kp = wn >= 0.5 ? 0 : (ww >= 0.5 ? 2 : 1);
+        const float rise = sh_rise(kp, rel, nsun);
+        kk = mix(SH.p0.y, SH.p0.x, smoothstep(SH.p3.y, SH.p3.z, rise));
+    }
+    dbg = vec3(wn, wm, ww);
+}
+// the debug views: 1 = the maps tinted (near red, middle green, world blue, none = grey), 2 = the shadow factor alone (white = sun, black = shadow), 3 = the strength used (red = roof strength)
+vec3 sh_debug(vec3 c, float lit, float kk, vec3 w) {
+    const int m = int(SH.p2.w + 0.5);
+    if (m == 1) return mix(c, vec3(w.x, w.y, w.z) * 255.0 + (1.0 - min(w.x + w.y + w.z, 1.0)) * vec3(120.0), 0.4);
+    if (m == 2) return vec3(255.0 * (1.0 - kk * (1.0 - lit) / max(SH.p0.x, 0.01)));
+    if (m == 3) return mix(c, vec3(255.0, 0.0, 0.0) * (1.0 - clamp(kk / max(SH.p0.x, 0.01), 0.0, 1.0)) + vec3(0.0, 255.0, 0.0) * clamp(kk / max(SH.p0.x, 0.01), 0.0, 1.0), 0.5);
+    return c;
+}
+// a flat facet normal from the screen derivatives of the eye-relative position, turned towards the sun
+vec3 sh_facet_sun(vec3 rel) {
+    vec3 n = cross(dFdx(rel), dFdy(rel));
+    const float l = length(n);
+    n = l > 1e-12 ? n / l : vec3(0.0, -1.0, 0.0);
+    return dot(n, SH.sun.xyz) < 0.0 ? -n : n;
+}

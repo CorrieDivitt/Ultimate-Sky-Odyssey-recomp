@@ -22,6 +22,7 @@
 #include "vr_sea.h"
 #include "vr_sea_spv.h"
 #include "vr_shaders_spv.h"
+#include "vr_shadow_spv.h"   // SKYO_VR_SUN_SHADOWS (docs\SHADOWS.md Gate B)
 #include "vr_smooth.h"
 #include "vr_sun.h"
 #include "vr_texpack.h"
@@ -206,6 +207,7 @@ public:
         create_farobj();
         create_sea();
         create_sea2();
+        create_shadow();   // SKYO_VR_SUN_SHADOWS=1 (default 0) with SKYO_VR_LAND_OWN=1: the sun depth maps and the shadow pipelines (vr_shadow.inc); nothing without them
         if (far_ready_) pipeline_for(1u | 8u | 16u | 32u | (1u << 12)), pipeline_for(8u | 16u | 32u | (1u << 12));
         for (std::uint32_t blend = 0; blend <= 4; ++blend)
             for (std::uint32_t dt = 0; dt < 2; ++dt)
@@ -877,9 +879,10 @@ private:
         const unsigned kind = (key >> 8) & 15;
         const bool one_sample = (kind & (1u | 2u | 8u)) != 0;
         const bool is_far = ((key >> 12) & 1) != 0;   // the far land's pipeline (far.vert / far.frag, FarVertex, its own layout)
+        const bool is_sh = ((key >> 14) & 1) != 0;    // SKYO_VR_SUN_SHADOWS: the shadow variant (far_sh / world_sh shaders, layouts with the shadow set); never asked for with the switch off
         VkPipelineShaderStageCreateInfo st[2] = {{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}, {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}};
-        st[0].stage = VK_SHADER_STAGE_VERTEX_BIT, st[0].module = is_far ? far_vs_ : vs_, st[0].pName = "main";
-        st[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT, st[1].module = is_far ? far_fs_ : fs_, st[1].pName = "main";
+        st[0].stage = VK_SHADER_STAGE_VERTEX_BIT, st[0].module = is_sh ? (is_far ? sh_far_vs_ : sh_world_vs_) : is_far ? far_vs_ : vs_, st[0].pName = "main";
+        st[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT, st[1].module = is_sh ? (is_far ? sh_far_fs_ : sh_world_fs_) : is_far ? far_fs_ : fs_, st[1].pName = "main";
         const VkVertexInputBindingDescription bind{0, static_cast<std::uint32_t>(is_far ? sizeof(FarVertex) : sizeof(Vertex)), VK_VERTEX_INPUT_RATE_VERTEX};
         const VkVertexInputAttributeDescription attrs[4] = {{0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(Vertex, x)}, {1, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(Vertex, u)},
                                                             {2, 0, VK_FORMAT_R8G8B8A8_UNORM, offsetof(Vertex, rgba)}, {3, 0, is_far ? VK_FORMAT_R8G8B8A8_SNORM : VK_FORMAT_R32_SFLOAT, static_cast<std::uint32_t>(is_far ? offsetof(FarVertex, nrm) : offsetof(Vertex, fog))}};
@@ -939,7 +942,7 @@ private:
         dy.dynamicStateCount = 2, dy.pDynamicStates = dyn;
         VkGraphicsPipelineCreateInfo pi{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
         pi.stageCount = 2, pi.pStages = st, pi.pVertexInputState = &vin, pi.pInputAssemblyState = &ia, pi.pViewportState = &vp, pi.pRasterizationState = &rs;
-        pi.pMultisampleState = &ms, pi.pDepthStencilState = (kind & 8u) ? nullptr : &ds, pi.pColorBlendState = &bs, pi.pDynamicState = &dy, pi.layout = is_far ? far_layout_ : layout_;
+        pi.pMultisampleState = &ms, pi.pDepthStencilState = (kind & 8u) ? nullptr : &ds, pi.pColorBlendState = &bs, pi.pDynamicState = &dy, pi.layout = is_sh ? (is_far ? far_sh_layout_ : world_sh_layout_) : is_far ? far_layout_ : layout_;
         pi.renderPass = (kind & 3u) ? panel_rp_ : (kind & 8u) ? quad_rp_ : rp_;
         VkPipeline p;
         vk_check(vkCreateGraphicsPipelines(dev_, pcache_, 1, &pi, nullptr, &p), "vkCreateGraphicsPipelines");
@@ -1351,7 +1354,7 @@ private:
         }
         VkDeviceSize used = 0;
         if (!tp_inited_) tp_init();
-        tp_.begin_frame(mesh_ ? mesh_->field : 0, tp_.key_vk() != 0 && (GetAsyncKeyState(tp_.key_vk()) & 0x8000) != 0);
+        tp_.begin_frame(mesh_ ? mesh_->field : 0, tp_.key_vk() != 0 && (GetAsyncKeyState(tp_.key_vk()) & 0x8000) != 0 && !(sh_.key == tp_.key_vk() && sh_ready_ && (GetAsyncKeyState(VK_SHIFT) & 0x8000)));   // Shift + the same key belongs to the shadow toggle (vr_shadow.inc)
         if (!have_white_) {
             upload_texture(white_pending_, used, white_);
             have_white_ = true;
@@ -1409,9 +1412,10 @@ private:
     bool a2c_draw(const DrawKey &k, bool sky) const { return a2c_on_ && !sky && k.ate && k.tme && !k.blend && k.color_write && !k.alpha_mode && (k.atst == 5 || k.atst == 6); }
 
     // vp_own (SKYO_VR_SMOOTH): the matrix of the draws classified as the own aircraft (no correction D); null = the same as vp
-    void record_list(const std::vector<Draw> &list, bool sky, const Mat4 &vp, const Mat4 *vp_own = nullptr, const Mat4 *vp_sh = nullptr, const Mat4 *vp_tr = nullptr, std::size_t i0 = 0, std::size_t i1 = static_cast<std::size_t>(-1)) {   // i0 / i1: draw indices i0 .. i1-1 (SKYO_VR_LAND_OWN: the world list around the game's land)   // vp_sh: class 3 (the shadow), vp_tr: class 4 (the wing-tip trails), SKYO_VR_SMOOTH_OUTSIDE
+    void record_list(const std::vector<Draw> &list, bool sky, const Mat4 &vp, const Mat4 *vp_own = nullptr, const Mat4 *vp_sh = nullptr, const Mat4 *vp_tr = nullptr, std::size_t i0 = 0, std::size_t i1 = static_cast<std::size_t>(-1), bool shadow_ok = false) {   // shadow_ok: the world list (SKYO_VR_SUN_SHADOWS: opaque prims get the sun ratio); i0 / i1: draw indices i0 .. i1-1 (SKYO_VR_LAND_OWN: the world list around the game's land)   // vp_sh: class 3 (the shadow), vp_tr: class 4 (the wing-tip trails), SKYO_VR_SMOOTH_OUTSIDE
         std::uint32_t cur_pipe = ~0u, cur_smp = ~0u;
         VkDescriptorSet cur_set = VK_NULL_HANDLE;
+        bool cur_shd = false, need_sh = false;
         PushConstants pc{};
         std::memcpy(pc.vp, vp.m, sizeof pc.vp);
         pc.q[0] = srgb_ ? 1.0f : 0.0f;
@@ -1421,11 +1425,14 @@ private:
             const DrawKey &k = d.key;
             if (sm_only_own_ && !d.own) continue;   // SKYO_VR_SMOOTH_TEST: pictures of the own aircraft alone
             if (vp_own) std::memcpy(pc.vp, (d.own == 3 && vp_sh ? *vp_sh : d.own == 4 && vp_tr ? *vp_tr : d.own ? *vp_own : vp).m, sizeof pc.vp);
-            const std::uint32_t pk = k.blend | ((sky && !flare_depth_ ? 0u : k.depth_test) << 3) | ((sky ? 0u : k.depth_write) << 4) | (std::uint32_t(k.color_write) << 5) | (a2c_draw(k, sky) ? 1u << 13 : 0u);
+            const bool shd = shadow_ok && sh_use_ && sh_world_on_ && !sky && k.blend == 0 && k.color_write && !k.alpha_mode && !k.sky && d.own != 3 && d.own != 4 && (sh_.own || !d.own);   // opaque prims of the game's own: the sun's share is taken out by the ratio
+            const std::uint32_t pk = k.blend | ((sky && !flare_depth_ ? 0u : k.depth_test) << 3) | ((sky ? 0u : k.depth_write) << 4) | (std::uint32_t(k.color_write) << 5) | (a2c_draw(k, sky) ? 1u << 13 : 0u) | (shd ? 1u << 14 : 0u);
             if (pk != cur_pipe) {
                 vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_for(pk));
                 cur_pipe = pk;
             }
+            if (shd != cur_shd) { cur_shd = shd; cur_set = VK_NULL_HANDLE, cur_smp = ~0u; need_sh = shd; }   // the shadow variant has its own layout: every set is bound again with it
+            const VkPipelineLayout bl = shd ? world_sh_layout_ : layout_;
             VkDescriptorSet set = white_.set;
             float tus = 1.0f, tvs = 1.0f;
             bool tpk = false;   // the texture pack's BC7 image is used for this draw (alpha scale in the shader, UV scale for a cropped replacement)
@@ -1435,20 +1442,21 @@ private:
                 else ++missing_tex_draws_;
             }
             if (set != cur_set) {
-                vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, 1, &set, 0, nullptr);
+                vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, bl, 0, 1, &set, 0, nullptr);
                 cur_set = set;
             }
             const std::uint32_t si = std::uint32_t(k.filter) * 4 + std::uint32_t(k.wrap_u) * 2 + k.wrap_v;
             if (si != cur_smp) {
-                vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 1, 1, &smp_sets_[si], 0, nullptr);
+                vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, bl, 1, 1, &smp_sets_[si], 0, nullptr);
                 cur_smp = si;
             }
+            if (need_sh) { vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, world_sh_layout_, 2, 1, &sh_set_, 0, nullptr); need_sh = false; }
             pc.p[0] = std::uint32_t(k.tme) | std::uint32_t(k.tfx) << 1 | std::uint32_t(k.tcc) << 3 | std::uint32_t(k.fge) << 4 | std::uint32_t(k.ate) << 5 | std::uint32_t(k.atst) << 6 |
                       std::uint32_t(k.aref) << 9 | std::uint32_t(k.alpha_mode) << 17 | (a2c_draw(k, sky) ? 1u << 19 : 0u) | (tpk ? 1u << 23 : 0u);
             pc.p[1] = k.fogcol;
             pc.p[2] = tus != 1.0f ? texpack::float_bits(tus) : 0u, pc.p[3] = tvs != 1.0f ? texpack::float_bits(tvs) : 0u;
             pc.q[1] = static_cast<float>(k.alpha_fix) / 128.0f;
-            vkCmdPushConstants(cmd_, layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
+            vkCmdPushConstants(cmd_, shd ? world_sh_layout_ : layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
             vkCmdDraw(cmd_, d.count, 1, d.first, 0);
         }
     }
@@ -1463,6 +1471,7 @@ private:
         sun_prepare();   // SKYO_VR_SUN_OCCLUDE / SKYO_VR_FLARE_SIZE / SKYO_VR_FLARE_STRENGTH (nothing when all are at their off values)
         if (sun_use_ && sun_ts_) { vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, sun_ts_, 0); sun_ts_pending_ = true; }
         if (mesh_ && !stale_) { land_ring_watch(*mesh_); land_decide(*mesh_); }   // SKYO_VR_LAND_OWN: ONE land source for both eyes of this frame
+        shadow_frame();   // SKYO_VR_SUN_SHADOWS: the maps (when due) and this frame's shadow data, for both eyes (outside any render pass)
         const float clear_rgb = static_cast<float>(env_num("SKYO_VR_CLEAR", 0.03));
         for (int e = 0; e < eye_n_; ++e) {   // eye_n_ = 1 in the flat build
             VkClearValue cv[2] = {};
@@ -1495,8 +1504,8 @@ private:
                     const bool game_land_here = !mesh_->land_game.empty() && !land_use_own_;
                     const std::size_t la = game_land_here ? std::min<std::size_t>(mesh_->land_at, mesh_->world.size()) : 0, wn = mesh_->world.size();
                     auto world_part = [&](std::size_t i0, std::size_t i1) {
-                        if (view_own) { const Mat4 vpo = mul(proj[e], (*view_own)[e]); const Mat4 vps = view_sh ? mul(proj[e], (*view_sh)[e]) : vpo, vpt = view_tr ? mul(proj[e], (*view_tr)[e]) : vpo; record_list(mesh_->world, false, mul(proj[e], view[e]), &vpo, &vps, &vpt, i0, i1); }   // SKYO_VR_SMOOTH: the own aircraft keeps the uncorrected view (outside views: its own pose; the shadow: its horizontal move)
-                        else record_list(mesh_->world, false, mul(proj[e], view[e]), nullptr, nullptr, nullptr, i0, i1);
+                        if (view_own) { const Mat4 vpo = mul(proj[e], (*view_own)[e]); const Mat4 vps = view_sh ? mul(proj[e], (*view_sh)[e]) : vpo, vpt = view_tr ? mul(proj[e], (*view_tr)[e]) : vpo; record_list(mesh_->world, false, mul(proj[e], view[e]), &vpo, &vps, &vpt, i0, i1, true); }   // SKYO_VR_SMOOTH: the own aircraft keeps the uncorrected view (outside views: its own pose; the shadow: its horizontal move)
+                        else record_list(mesh_->world, false, mul(proj[e], view[e]), nullptr, nullptr, nullptr, i0, i1, true);
                     };
                     if (!game_land_here) world_part(0, wn);
                     else { world_part(0, la); record_list(mesh_->land_game, false, mul(proj[e], view[e])); world_part(la, wn); }
@@ -1768,6 +1777,7 @@ private:
         }
         sun_poll();
         sea2_poll();
+        sh_poll();
         vkResetCommandBuffer(cmd_, 0);
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         vk_check(vkBeginCommandBuffer(cmd_, &bi), "vkBeginCommandBuffer");
@@ -2552,7 +2562,7 @@ private:
     }
 
     // called from record_farland (both eyes, and the RING overlay pass). pl = frustum planes of the projection, game_draws = chunks the game draws itself this field.
-    void record_farobj(const Mat4 &proj, const Mat4 &view, const float (*pl)[4], const bool *game_draws, bool overlay) {
+    void record_farobj(const Mat4 &proj, const Mat4 &view, const float (*pl)[4], const bool *game_draws, bool overlay, bool shf = false) {
         (void)proj;
         if (!fo_ready_ || !fo_tex_all_ || !mesh_) return;
         if (overlay && !far_ring_) return;
@@ -2566,14 +2576,17 @@ private:
         const std::uint64_t vbl_now = ms.field + 1;
         const VkDeviceSize zero = 0;
         vkCmdBindVertexBuffers(cmd_, 0, 1, &fo_vb_, &zero);
-        vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_for(8u | 16u | 32u | (1u << 12)));
+        const std::uint32_t shb = shf ? 1u << 14 : 0u;   // SKYO_VR_SUN_SHADOWS: the far objects receive the shadows too (far_sh shaders, the far shadow layout; its sets 2 and 3 were bound by record_farland)
+        const VkPipelineLayout fl = shf ? far_sh_layout_ : far_layout_;
+        vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_for(8u | 16u | 32u | (1u << 12) | shb));
         VkDescriptorSet cur_set = VK_NULL_HANDLE;
         std::uint32_t cur_smp = ~0u;
         VkBuffer cur_vb = fo_vb_;
         const std::uint32_t smp_idx = fo_game_filter_ ? 0u : 4u;
-        const std::uint32_t pk_fo = 8u | 16u | 32u | (1u << 12), pk_fo_a2c = pk_fo | (1u << 13);   // B9: textured groups use the alpha-to-coverage pipeline (far.frag tint.a = 4)
+        const std::uint32_t pk_fo = 8u | 16u | 32u | (1u << 12) | shb, pk_fo_a2c = pk_fo | (1u << 13);   // B9: textured groups use the alpha-to-coverage pipeline (far.frag tint.a = 4)
         std::uint32_t fo_pipe = pk_fo;
-        struct FarPC { float vp[16]; float q[4]; float tint[4]; } fpc{};
+        struct FarPC { float vp[16]; float q[4]; float tint[4]; float org[4]; } fpc{};
+        const std::uint32_t fpc_size = shf ? 112u : 96u;
         fpc.q[0] = srgb_ ? 1.0f : 0.0f;
         std::uint32_t drawn = 0, hidden = 0, overlap = 0, culled = 0, farc = 0, draws = 0, part = 0, part_tris = 0, part_all = 0;
         std::uint64_t tris = 0;
@@ -2597,6 +2610,7 @@ private:
             }
             const Mat4 vp = mul(proj, mul(view, M));
             std::memcpy(fpc.vp, vp.m, sizeof fpc.vp);
+            fpc.org[0] = static_cast<float>(tx), fpc.org[1] = static_cast<float>(ty), fpc.org[2] = static_cast<float>(tz), fpc.org[3] = 0.0f;
             for (std::uint32_t ri = ch.r0; ri < ch.r0 + ch.nr; ++ri) {
                 const FoRec &R = fo_recs_[ri];
                 bool hid = false;
@@ -2647,9 +2661,9 @@ private:
                         } else fpc.tint[0] = fpc.tint[1] = fpc.tint[2] = 1.0f, fpc.tint[3] = 0.0f;
                         const std::uint32_t want_pipe = (tex != 0xFFFFFFFFu && a2c_on_ && !fo_game_filter_) ? pk_fo_a2c : pk_fo;
                         if (want_pipe != fo_pipe) { vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_for(want_pipe)); fo_pipe = want_pipe; }
-                        if (set != cur_set) { vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, far_layout_, 0, 1, &set, 0, nullptr); cur_set = set; }
-                        if (cur_smp != smp_idx) { vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, far_layout_, 1, 1, &smp_sets_[smp_idx], 0, nullptr); cur_smp = smp_idx; }
-                        vkCmdPushConstants(cmd_, far_layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof fpc, &fpc);
+                        if (set != cur_set) { vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, fl, 0, 1, &set, 0, nullptr); cur_set = set; }
+                        if (cur_smp != smp_idx) { vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, fl, 1, 1, &smp_sets_[smp_idx], 0, nullptr); cur_smp = smp_idx; }
+                        vkCmdPushConstants(cmd_, fl, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, fpc_size, &fpc);
                         return true;
                 };
                 auto draw_groups = [&](const FoGroup *gs, std::uint32_t ng, std::uint32_t vbase, VkBuffer vb) {
@@ -2746,6 +2760,7 @@ private:
     std::uint64_t sea_last_logged_ = 0, sea_last_field_ = ~0ull;
     std::uint32_t sea_fit_n_ = 0, sea_rej_ = 0;
 #include "vr_sea.inc"   // the new sea (SKYO_VR_SEA=1, docs\NEW_SEA.md)
+#include "vr_shadow.inc"   // sun shadows of the land (SKYO_VR_SUN_SHADOWS=1, docs\SHADOWS.md Gate B)
     void create_sea() {
         sea_on_ = farsea_requested() && far_ready_;
         if (!sea_on_) { std::fprintf(stderr, "[skyo-far] FARSEA off (SKYO_VR_FARSEA=0 or no far land)\n"); return; }
@@ -3106,13 +3121,18 @@ private:
         if (sea2_on_ && ms.sea2_dropped_on && !overlay) { record_sea2(ms, proj, view); vkCmdBindVertexBuffers(cmd_, 0, 1, &far_vb_, &zero); }   // docs\NEW_SEA.md: the new sea replaces the far sea and the wash layers (only for a mesh that was built without the game's sea prims: the live sea switch, docs\NEXT_BUILD.md)
         else if (sea_on_ && !overlay) { record_sea(ms, proj, view, pc); vkCmdBindVertexBuffers(cmd_, 0, 1, &far_vb_, &zero); }   // record_sea binds sea_vb_: put the far vertex buffer back (FAR_INVISIBLE.md)
         // the far land's own pipeline layout (sets 0 / 1 as the world's, set 2 = the lights)
-        const std::uint32_t pk_alpha = 1u | 8u | 16u | 32u | (1u << 12), pk_opaque = 8u | 16u | 32u | (1u << 12);
+        const bool shf = sh_use_ && !overlay;   // SKYO_VR_SUN_SHADOWS: the far land (and the far objects) with the shadow shaders and layout
+        const bool sh_lv = sh_ready_ && sh_C_valid_ && land_use_own_ && !overlay;   // the land levels from the maps' centre (the maps are drawn with the same levels)
+        const VkPipelineLayout fl = shf ? far_sh_layout_ : far_layout_;
+        const std::uint32_t pk_alpha = 1u | 8u | 16u | 32u | (1u << 12) | (shf ? 1u << 14 : 0u), pk_opaque = 8u | 16u | 32u | (1u << 12) | (shf ? 1u << 14 : 0u);
         const std::uint32_t dmask = ~0u;
         std::uint32_t cur_pipe = 0;
         VkDescriptorSet cur_set = VK_NULL_HANDLE;
         std::uint32_t cur_smp = ~0u;
-        vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, far_layout_, 2, 1, &far_ubo_set_, 0, nullptr);
-        struct FarPC { float vp[16]; float q[4]; float tint[4]; } fpc{};
+        vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, fl, 2, 1, &far_ubo_set_, 0, nullptr);
+        if (shf) vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, fl, 3, 1, &sh_set_, 0, nullptr);
+        struct FarPC { float vp[16]; float q[4]; float tint[4]; float org[4]; } fpc{};   // org: the shadow variant's chunk origin relative to the eye (the first 96 bytes are the old layout's)
+        const std::uint32_t fpc_size = shf ? 112u : 96u;
         fpc.q[0] = srgb_ ? 1.0f : 0.0f;
         std::uint32_t nring_own = 0;
         std::uint32_t nch = 0, ntri = 0, nring = 0, ncull = 0, lodn[3] = {}, ndraw = 0, gtex = 0, gtint = 0, gmap = 0, gflat = 0, miss_tex = 0, miss_alb = 0;
@@ -3127,7 +3147,8 @@ private:
             const double cy = 0.5 * (c.ymin + c.ymax);
             const double cx2 = tx + 2000.0, cz2 = tz + 2000.0, cy2 = ty + cy;
             const double dist = std::sqrt(cx2 * cx2 + cy2 * cy2 + cz2 * cz2);
-            const int lv = ring_own ? 0 : in_ring ? far_ring_lod_ : dist < far_l0_ ? 0 : dist < far_l1_ ? 1 : 2;
+            const double dlv = sh_lv ? sh_dist_c(c) : dist;
+            const int lv = ring_own ? 0 : in_ring ? far_ring_lod_ : dlv < far_l0_ ? 0 : dlv < far_l1_ ? 1 : 2;
             const FarLod &Lo = c.lod[lv];
             if (!Lo.nidx) continue;
             // mesh-from-chunk
@@ -3156,10 +3177,11 @@ private:
             const Mat4 vp = mul(proj, mul(view, M));
             std::memcpy(fpc.vp, vp.m, sizeof fpc.vp);
             fpc.q[1] = 0.0f, fpc.q[3] = overlay ? far_ring_lift_ : 0.0f;
+            fpc.org[0] = static_cast<float>(tx), fpc.org[1] = static_cast<float>(ty), fpc.org[2] = static_cast<float>(tz), fpc.org[3] = 0.0f;
             auto bind = [&](std::uint32_t pk, VkDescriptorSet set, std::uint32_t smp) {
                 if (pk != cur_pipe) { vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_for(pk)); cur_pipe = pk; }
-                if (set != cur_set) { vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, far_layout_, 0, 1, &set, 0, nullptr); cur_set = set; }
-                if (smp != cur_smp) { vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, far_layout_, 1, 1, &smp_sets_[smp], 0, nullptr); cur_smp = smp; }
+                if (set != cur_set) { vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, fl, 0, 1, &set, 0, nullptr); cur_set = set; }
+                if (smp != cur_smp) { vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, fl, 1, 1, &smp_sets_[smp], 0, nullptr); cur_smp = smp; }
             };
             if (lv == 0) {
                 fpc.q[2] = 0.0f;
@@ -3191,7 +3213,7 @@ private:
                         if (G.tex == kFarNoTex) ++gtint; else ++gflat;
                     }
                     bind(pk_alpha & dmask, set, smp);
-                    vkCmdPushConstants(cmd_, far_layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof fpc, &fpc);
+                    vkCmdPushConstants(cmd_, fl, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, fpc_size, &fpc);
                     if (!ring_own) {
                         vkCmdDrawIndexed(cmd_, G.count, 1, Lo.first + G.first, Lo.voff, 0);
                         ++ndraw, drawn_idx += G.count;
@@ -3226,7 +3248,7 @@ private:
                     ++gflat;
                 }
                 bind(pk_opaque & dmask, set, smp);
-                vkCmdPushConstants(cmd_, far_layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof fpc, &fpc);
+                vkCmdPushConstants(cmd_, fl, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, fpc_size, &fpc);
                 vkCmdDrawIndexed(cmd_, Lo.nidx, 1, Lo.first, Lo.voff, 0);
                 ++ndraw, ntri += Lo.nidx / 3;
             }
@@ -3234,7 +3256,7 @@ private:
             nring_own += ring_own ? 1u : 0u;
         }
         land_ring_drawn_ = nring_own;
-        record_farobj(proj, view, pl, game_draws, overlay);   // SKYO_VR_FAROBJ (docs\OBJECT_POPIN.md O6): the host-drawn scenery objects, after the terrain
+        record_farobj(proj, view, pl, game_draws, overlay, shf && sh_farobj_on_);   // SKYO_VR_FAROBJ (docs\OBJECT_POPIN.md O6): the host-drawn scenery objects, after the terrain
         if (overlay) { far_stat_ring_drawn_ = nch; return; }
         far_stat_chunks_ = nch, far_stat_tris_ = ntri, far_stat_skipped_ring_ = nring, far_stat_culled_ = ncull;
         far_stat_draws_ = ndraw, far_stat_groups_tex_ = gtex, far_stat_groups_tint_ = gtint, far_stat_map_ = gmap, far_stat_flat_ = gflat, far_stat_miss_tex_ = miss_tex, far_stat_miss_alb_ = miss_alb;
@@ -3338,6 +3360,7 @@ private:
         if (!far_ready_) return;
         print_farobj_stats();
         print_land_stats();
+        print_shadow_stats();
         std::fprintf(stderr, "[skyo-far]   far land per eye: %u chunks drawn (L0 %u, L1 %u, L2 %u), %u triangles in %u draw calls; skipped %u in the game's ring (%u ring chunks painted over the game's by the RING test), %u outside the view | record ms mean %.3f max %.3f (both eyes)\n", far_stat_chunks_, far_stat_lod_[0],
                      far_stat_lod_[1], far_stat_lod_[2], far_stat_tris_, far_stat_draws_, far_stat_skipped_ring_, far_stat_ring_drawn_, far_stat_culled_, far_ms_.mean() * 1.0, far_ms_.max());
         std::fprintf(stderr, "[skyo-far]   far land textures: TEX %s: %u groups drawn textured, %u untextured/tinted, %u flat-coloured (TEX off), %u skipped (texture not resident yet); MAP %s: %u chunks with albedo map, %u skipped (map not resident yet); LIGHT %s | resident %u of %zu textures (%.0f MB), %u of %zu albedo maps (%.0f MB), far buffers %.0f MB\n",
