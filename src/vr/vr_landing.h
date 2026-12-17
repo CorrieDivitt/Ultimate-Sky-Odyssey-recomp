@@ -188,18 +188,12 @@ inline bool g_test_goal_set = false;
 inline std::int64_t g_test_goal[3] = {0, 0, 0};
 inline bool runway_centre(const std::uint8_t *ram, std::uint32_t id, std::int64_t *out) {
     if (g_test_goal_set) { std::memcpy(out, g_test_goal, sizeof g_test_goal); return true; }
-    std::uint32_t node = ld32(ram, kRunwayHead);
-    for (int guard = 0; node != kRunwayHead && node != 0 && node < 0x01FF0000u && guard < 512; ++guard) {
-        const std::uint32_t rec = ld32(ram, node + 8);
-        if (rec != 0 && rec < 0x01FF0000u && static_cast<std::uint32_t>(ld64(ram, rec)) == id) {
-            out[0] = (ld64(ram, rec + 0x08) + ld64(ram, rec + 0x18) + ld64(ram, rec + 0x28) + ld64(ram, rec + 0x38)) >> 2;
-            out[1] = ld64(ram, rec + 0x48);
-            out[2] = (ld64(ram, rec + 0x10) + ld64(ram, rec + 0x20) + ld64(ram, rec + 0x30) + ld64(ram, rec + 0x40)) >> 2;
-            return true;
-        }
-        node = ld32(ram, node);
-    }
-    return false;
+    const std::uint32_t rec = main_record(ram, id);   // the same piece as read_runways (a ship is several records with one id)
+    if (!rec) return false;
+    out[0] = (ld64(ram, rec + 0x08) + ld64(ram, rec + 0x18) + ld64(ram, rec + 0x28) + ld64(ram, rec + 0x38)) >> 2;
+    out[1] = ld64(ram, rec + 0x48);
+    out[2] = (ld64(ram, rec + 0x10) + ld64(ram, rec + 0x20) + ld64(ram, rec + 0x30) + ld64(ram, rec + 0x40)) >> 2;
+    return true;
 }
 // 3-D distance in metres between the aircraft and a position: the 32-bit differences of the integer positions, as the game does
 inline float dist_to(const std::uint8_t *ram, const std::int64_t *g) {
@@ -623,6 +617,7 @@ inline void any_tick(std::uint8_t *ram, std::uint64_t frame) {
                 const double d3 = dist3(r);
                 if (d3 > kTrigger || !armed_of(r, d3)) continue;
                 for (int axis = 0; axis < r.naxes; ++axis) for (int eps = 1; eps >= -1; eps -= 2) {
+                    if (r.oneway && eps < 0) continue;   // a ship is landed on over its stern only
                     if (a.active && r.id == a.id && axis == a.axis && eps == a.eps) continue;
                     double sc = 0;
                     if (approach_ok(r, axis, eps, pl, 1.0, &sc) && sc < best.score) best.ri = ri, best.axis = axis, best.eps = eps, best.score = sc, best.d3 = d3;
