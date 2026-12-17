@@ -7,10 +7,11 @@
 #       -Save <file>          another save card (default saves\skyo_owner.ps2: the same card as the VR build)
 #       -Pnr <folder>         the runtime folder (default external\ps2-native-recomp); -Data <folder> the project folder that holds saves\ and build\farland\ (default: this project)
 #       -Pause                wait for Enter before closing the window on an error
+#       -Landing <mode>       the trial's landing guide (25 pulsing yellow to red-orange plates in the air before the goal runway; docs\LANDING_GUIDE.md): trial = stage 4 and 7 with aircraft 0 to 2 (the trial's rules), anyplane = stages 4 and 7 with any aircraft; default off. Needs a build that has it (skyo_flat_land)
 #       -Build <name>         the game build (default skyo_flat; skyo_flat2 = flat plus the new HUD and the new picture work; skyo_flat3 = flat2 plus smooth motion in all views, docs\FLAT_MODE.md, SMOOTH_OUTSIDE.md; skyo_tex = flat3 plus the 4x texture packs from build\texpack, F10 = packs on / off, docs\TEXPACK.md section 8; skyo_flat5 = skyo_flat4b (stick camera, wide clip margin, clock keys) plus the sun fix, the texture packs (F10) and the hitch work: block timer, log writer thread, disc image in memory; docs\FLAT_MODE.md; skyo_flat6 = skyo_flat5 plus a stick camera whose ground queries cost no game time, no lost fields or flicker with the camera pulled back and low over the sea, docs\FLAT_MODE.md fault 23)
 # Other settings are SKYO_FLAT_* variables (FOV, resolution scale, MSAA, vsync, limiter, HUD safe width): see docs\FLAT_MODE.md. This script clears every SKYO_*/PS2_* variable first.
 param([string]$Run = ("flat_" + (Get-Date -Format "yyyy-MM-dd_HH-mm")), [switch]$CheckOnly, [int]$Width = 0, [int]$Height = 0, [switch]$Windowed, [switch]$Fullscreen,
-      [string]$Save = "", [string]$Pnr = "", [string]$Data = "", [switch]$Pause, [string]$Build = "skyo_flat7")
+      [string]$Save = "", [string]$Pnr = "", [string]$Data = "", [switch]$Pause, [string]$Build = "skyo_flat7", [string]$Landing = "")
 
 $root = Split-Path -Parent $PSScriptRoot
 if ($Data) { $data = $Data }
@@ -20,7 +21,7 @@ $exeRelPath = "build\native-$Build\ps2run.exe"
 if ($Pnr) { $game = $Pnr }
 else {   # the runtime folder that holds the flat build: the worktree's own copy while the code is still in the worktree, else the shared one
     $game = $null
-    foreach ($c in @((Join-Path $root "..\wt_flat_pnr"), (Join-Path $data "build\wt_flat_pnr"), (Join-Path $data "external\ps2-native-recomp"))) {
+    foreach ($c in @((Join-Path $root "..\wt_flat_pnr"), (Join-Path $data "build\wt_flat_pnr"), (Join-Path $root "..\wt_land_pnr"), (Join-Path $data "build\wt_land_pnr"), (Join-Path $data "external\ps2-native-recomp"))) {
         if (Test-Path -LiteralPath (Join-Path $c $exeRelPath)) { $game = (Resolve-Path $c).Path; break }
     }
     if (-not $game) { $game = Join-Path $data "external\ps2-native-recomp" }
@@ -53,6 +54,10 @@ $settings = [ordered]@{
     SKYO_VR_FARLAND_FILE = (Join-Path $data "build\farland\farland.bin")
     PS2_FRAME_LOG        = (Join-Path $out "frames.txt")
     SKYO_VR_STEER_LOG    = (Join-Path $out "steer.log")
+}
+if ($Landing) {   # SKYO_LANDING_GUIDE (docs\LANDING_GUIDE.md): off unless asked for
+    if ($Landing -notin @("trial", "anyplane", "off", "0")) { Stop-WithMessage "-Landing: use trial, anyplane or off." }
+    $settings["SKYO_LANDING_GUIDE"] = $Landing
 }
 foreach ($k in $settings.Keys) { Set-Item ("Env:" + $k) $settings[$k] }
 

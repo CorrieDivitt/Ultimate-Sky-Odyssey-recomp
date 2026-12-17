@@ -9,6 +9,7 @@
 #include "vr_smooth.h"
 #include "vr_next.h"
 #include "vr_mesh.h"
+#include "vr_landing.h"   // SKYO_LANDING_GUIDE (docs\LANDING_GUIDE.md)
 
 #include <algorithm>
 #include <cmath>
@@ -1638,6 +1639,7 @@ extern "C" int64_t skyo_vr_eye_hook(int phase, uint8_t *ram, uint32_t record, Sk
     if (!skyo_vr_enabled() || !ram) return 0;
     const bool hand = allmodes() && steer_enabled();   // all-views steering: the cave words stay 0 (the game's LookAt makes the exact unsteered matrices), the head angles are applied here after the build
     if (phase == 0) {
+        skyo::landing::tick(ram, g_frame);   // SKYO_LANDING_GUIDE: the guide's rules, once per game frame (nothing unless the switch is on)
         g_used_a = hand ? g_req_a : 0.0f, g_used_b = hand ? g_req_b : 0.0f;
         g_used_fwd = 0.0f, g_used_seatfwd = 0.0f, g_used_up = 0.0f, g_used_seatup = 0.0f;
         rig_offset_eye(ram, record, terrain, ctx);
@@ -2475,6 +2477,7 @@ extern "C" void skyo_vr_vblank(uint64_t frame, uint8_t *ram) {
     if (ram) unlock_planes_vblank(frame, ram);   // SKYO_UNLOCK_PLANES: independent of SKYO_VR
     if (!skyo_vr_enabled() || !ram) return;
     g_frame = frame;
+    { static const bool lg = (skyo::landing::mode(), true); (void)lg; }   // SKYO_LANDING_GUIDE: the switch state in the log at start
     if (skyovr::dash_enabled() || skyovr::vstick_enabled()) dash_vblank(frame, ram);
     {   // SKYO_VR_GAME_NEAR=<game m> (test, default unset = the game's 1.0; docs\SHOW_PLANE.md): the game's near-plane float 0x28349C (read by its projection setup
         // 0x1B5BCC / 0x1B5C64; the renderer takes A / B of the game's projection matrix, so the depth mapping follows)

@@ -18,6 +18,7 @@
 #include "vr_dash.h"
 #include "vr_dash_default_planes.h"
 #include "vr_internal.h"
+#include "vr_landing.h"   // SKYO_LANDING_GUIDE: the trial's landing guide (docs\LANDING_GUIDE.md)
 #include "vr_sea.h"
 #include "vr_sea_spv.h"
 #include "vr_shaders_spv.h"
@@ -1496,6 +1497,7 @@ private:
                     vkCmdBindVertexBuffers(cmd_, 0, 1, &vb_, &zero);
                 }
                 draws_last_ = static_cast<std::uint32_t>(mesh_->world.size() + mesh_->sky.size());
+                record_landing(e, proj[e], view[e]);   // SKYO_LANDING_GUIDE (vr_landing_render.inc): nothing unless the switch is on and the guide has plates
                 if (cockpit_now_) {   // slice step 4: the placeholder cockpit, depth-tested against the world, before the fade so that the fade covers it too
                     const VkDeviceSize zc = 0;
                     vkCmdBindVertexBuffers(cmd_, 0, 1, &cock_vb_, &zc);
@@ -4813,6 +4815,7 @@ private:
     }
 
 #include "vr_flat_render.inc"   // SKYO_FLAT members: window swapchain, flat camera, HUD placement, hand-over, test output
+#include "vr_landing_render.inc"   // SKYO_LANDING_GUIDE: the landing guide's plates
     // ---------------------------------------------------------------------------------------- SKYO_VR_SMOOTH_TEST (offscreen proof 2, docs\SMOOTH_MOTION.md)
     // For each listed field A (meshes A and A + 1 kept by the builder): mesh A drawn normally, mesh A + 1 drawn with D set exactly to the camera of field A, the same head pose; the two pictures
     // are compared (pixel differences, a difference image) and the own-aircraft classifier is scored against the prims that are fixed in the un-steered camera frame between the two fields.
