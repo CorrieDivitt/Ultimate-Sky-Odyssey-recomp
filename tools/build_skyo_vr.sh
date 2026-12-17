@@ -19,8 +19,8 @@ FLAGS_H="$ROOT/src/vr/vr_build_flags.h"; WANT="#define SKYO_NEXT_BUILD $([ "$GAM
 if [ "$GAME" = skyo_vr ] || [ "$GAME" = skyo_next3 ] || [ "$GAME" = skyo_next4 ] || [ "$GAME" = skyo_next5 ] || [ "$GAME" = skyo_next6 ]; then WANT="$WANT
 #define SKYO_HITCH_BUILD 1
 #define SKYO_SUN_BUILD 1"; fi
-# skyo_next4 (docs/TEXPACK.md, VR section): the texture packs are on by default (vr_texpack.h); only that name gets the line
-if [ "$GAME" = skyo_next4 ] || [ "$GAME" = skyo_next5 ] || [ "$GAME" = skyo_next6 ]; then WANT="$WANT
+# texture packs on by default (docs/TEXPACK.md, VR section; vr_texpack.h): skyo_next4 and later, and the main build since run52
+if [ "$GAME" = skyo_vr ] || [ "$GAME" = skyo_next4 ] || [ "$GAME" = skyo_next5 ] || [ "$GAME" = skyo_next6 ]; then WANT="$WANT
 #define SKYO_TEX_BUILD 1"; fi
 [ "$(cat "$FLAGS_H" 2>/dev/null)" = "$WANT" ] || printf '%s\n' "$WANT" > "$FLAGS_H"
 # a worktree build (build/wt_*): the runtime clone and OpenXR are the main repo's (the worktree has no external/)

@@ -29,7 +29,7 @@ python tools\iso_extract.py "gamefiles\Sky Odyssey (USA).iso" extracted\disc ext
 
 ## 3. The recompiler, with our patches
 
-We use [ps2-native-recomp](https://github.com/exoteric33/ps2-native-recomp) at one fixed commit. The flat version has its own copy, because it needs two more patches. From here on, use Git Bash, starting in the project folder.
+We use [ps2-native-recomp](https://github.com/exoteric33/ps2-native-recomp) at one fixed commit. The flat version has its own copy, because it needs extra patches. From here on, use Git Bash, starting in the project folder.
 
 Checked on 2026-12-16: on a fresh copy, both lists below apply without errors, in this order.
 
@@ -40,12 +40,12 @@ P="$PWD/tools/pnr_patches"
 # VR
 git clone https://github.com/exoteric33/ps2-native-recomp.git external/ps2-native-recomp
 ( cd external/ps2-native-recomp && git checkout $BASE &&
-  for p in skyo_trial_and_tap skyo_hitch skyo_f9; do git apply "$P/$p.patch"; done )
+  for p in skyo_trial_and_tap skyo_hitch skyo_f9 skyo_own_range; do git apply "$P/$p.patch"; done )
 
 # flat screen
 git clone https://github.com/exoteric33/ps2-native-recomp.git build/wt_flat_pnr
 ( cd build/wt_flat_pnr && git checkout $BASE &&
-  for p in skyo_trial_and_tap skyo_flat skyo_hitch skyo_f9 skyo_flat6; do git apply "$P/$p.patch"; done )
+  for p in skyo_trial_and_tap skyo_flat skyo_hitch skyo_f9 skyo_flat6 skyo_own_range; do git apply "$P/$p.patch"; done )
 ```
 
 Then run `scripts/setup.sh --native-only` with `bash` inside each copy you use.
@@ -92,11 +92,11 @@ In Git Bash, in the project folder:
 bash tools/build_skyo_vr.sh
 
 # flat screen
-SKYO_FLAT_PNR="$PWD/build/wt_flat_pnr" SKYO_FLAT_GAME=skyo_flat6 \
+SKYO_FLAT_PNR="$PWD/build/wt_flat_pnr" SKYO_FLAT_GAME=skyo_flat7 \
   SKYO_FLAT_SEED="$PWD/external/ps2-native-recomp/games/skyo_aot" bash tools/build_skyo_flat.sh
 ```
 
-Other build names turn newer features on. `SKYO_VR_GAME=skyo_next4` is the VR build with sharper textures. The scripts list them.
+Other build names turn features on or off, mostly for tests. The scripts list them.
 
 ## 8. Play
 
@@ -106,16 +106,12 @@ The launchers ask for a save card. An empty file should do for the first start; 
 New-Item -ItemType File saves\skyo_owner.ps2
 ```
 
-VR: double-click `Play Sky Odyssey VR.cmd`. With another build name:
-
-```powershell
-powershell -ExecutionPolicy Bypass -File tools\play_skyo_vr.ps1 -Build skyo_next4
-```
+VR: double-click `Play Sky Odyssey VR.cmd`.
 
 Flat screen:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File tools\play_skyo_flat.ps1 -Build skyo_flat6
+powershell -ExecutionPolicy Bypass -File tools\play_skyo_flat.ps1 -Build skyo_flat7
 ```
 
 Each start writes its logs to a folder under `build`.

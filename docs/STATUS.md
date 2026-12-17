@@ -16,9 +16,9 @@ Only one PC has been used so far. AMD and Intel graphics cards and other headset
 
 ## Known faults
 
-- **Ghost wings (VR, first person):** the Me-262's moving wing flaps and wing-tip lights float beside the wing, because smooth motion treats them as scenery. A fix for all planes is being made.
-- **Vines by the sea cave pop in and out:** about 2 km away neither the game nor our far copy draws them. A fix is being made.
-- **Low camera over the sea (flat):** the game dropped to half speed. Fixed here (`skyo_flat6`), not yet tested by a player.
+- **Foam on shallow water:** the white water along the shore is too busy up close. Where the water is shallow everywhere, such as inside caves, it covers the whole surface and looks like static. Being fixed.
+- **F11 (full screen) does nothing in the flat version.** Being looked at. The launcher's `-Fullscreen` option starts the game in full screen.
+- **Minimap (flat):** a tiny orange speck can show beside the map for a moment ([MINIMAP_MARKER.md](MINIMAP_MARKER.md)).
 - **Saving in the flat version** can pause the picture for about 0.6 seconds.
 
 ## Planned

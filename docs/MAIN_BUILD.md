@@ -48,3 +48,8 @@ Go back: copy `ps2run.exe.good_run42` (same file as `ps2run.exe.bak_20261216_pre
 ## Main = the run50 version since 2026-12-16 (owner decision)
 `build\native-skyo_vr\ps2run.exe` is a byte copy of the skyo_next3 exe flown in run 50 (md5 a154f03f...). New against run48: F9 only recentres (Shift+F9 = problem report), clock keys in VR (docs\GAME_CLOCK.md), sun and flare hidden by land and a smaller flare (docs\SUN_FLARE.md). `games\skyo_vr` is unchanged.
 Go back: copy `ps2run.exe.good_run48` over `ps2run.exe`. This exe is kept as `ps2run.exe.good_run50`.
+
+## Main = the run52 version since 2026-12-16 (owner decision)
+`build\native-skyo_vr\ps2run.exe` is a byte copy of the skyo_next6 exe flown in run 52 (md5 d9d0e97d...). New against run50: texture packs on by default (docs\TEXPACK.md), moving wing parts and wing-tip lights stay attached (docs\SMOOTH_MOTION.md, fault 23), see-through scenery such as vines no longer vanishes about 2 km away (docs\OBJECT_POPIN.md, O7). `games\skyo_vr` is unchanged.
+`tools\build_skyo_vr.sh` gives skyo_vr the same compile flags; the main build has not been rebuilt from source since.
+Go back: copy `ps2run.exe.good_run50` over `ps2run.exe`. This exe is kept as `ps2run.exe.good_run52`.

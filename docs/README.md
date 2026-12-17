@@ -62,6 +62,8 @@ Most of the other files are working notes, written while the work was going on. 
 - [VU_OVERLAYS.md](VU_OVERLAYS.md): Vector unit programs
 - [GIF_SOURCE.md](GIF_SOURCE.md): Who builds the graphics packets
 - [FEEDBACK_SOURCE.md](FEEDBACK_SOURCE.md): The screen feedback effect
+- [MINIMAP_MARKER.md](MINIMAP_MARKER.md): The runway marker on the minimap
+- [LANDING_GUIDE.md](LANDING_GUIDE.md): The landing guide in the Japanese trial version
 - [WORLD_SCALE.md](WORLD_SCALE.md): World scale
 - [PROTOTYPES.md](PROTOTYPES.md): Prototype builds
 - [RESOURCES.md](RESOURCES.md): Other sources on the web
