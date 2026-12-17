@@ -10,6 +10,8 @@ struct ShCfg {
     double redraw_m = 2000.0, redraw_deg = 0.05, z0 = 8000.0, z1 = 9900.0, z2 = 35000.0, z3 = 39900.0, bias[3] = {0.15, 5.0, 15.0}, y_up_lo = -400.0, y_up_hi = 2900.0;
     bool obj = true, sea = true, farobj = true, own = true, test_sun = false;
     double test_az = 0.0, test_el = 30.0;
+    int edge = 1, alt = 0, slices = 6;   // SKYO_VR_SHADOW_EDGE (I57, B57: default 1), SKYO_VR_SHADOW_ALT (test), SKYO_VR_SHADOW_SLICES (B57: draws per map of the first drawing)
+    float edge_band = 0.1f, edge_gpu = 0.0f;   // SKYO_VR_SHADOW_EDGE_BAND
     int key = 0x79, force_every = 0;        // F10 (with Shift)
 };
 ShCfg sh_;
@@ -25,8 +27,16 @@ struct ShFrame { double w[3] = {0, -1, 0}, u[3] = {1, 0, 0}, v[3] = {0, 0, 1}, a
 ShFrame sh_fr_;                              // the light frame the maps were drawn with
 bool sh_fade_t0_valid_ = false;
 Clock::time_point sh_fade_t0_{};
-int sh_stage_ = 0;   // the first drawing of the maps: one map per frame (0..2), so no flight frame carries all three
-double sh_stage_sun_[3] = {0, -1, 0};
+// B57: the first drawing of the maps is cut into slices of about the same number of triangles, one slice per picture (each at most about 2 ms of GPU time); no shadows until all maps are complete, then the 1 s fade
+struct ShDraw { std::uint32_t ci; std::int32_t lv; std::uint64_t tris; };
+std::vector<ShDraw> sh_list_[3];
+std::size_t sh_pos_[3] = {0, 0, 0};
+int sh_msl_[3] = {0, 0, 0};
+std::uint64_t sh_tris_tot_[3] = {0, 0, 0};
+int sh_stage_ = -1;      // -1 = not started; else the map being drawn (0..2)
+int sh_stage_slices_ = 0;
+double sh_stage_sun_[3] = {0, -1, 0}, sh_stage_C_[3] = {0, 0, 0};
+VkRenderPass sh_rp_load_ = VK_NULL_HANDLE;   // the same pass but loading the depth (a map drawn in several slices)
 bool sh_ready_ = false, sh_live_ = true, sh_use_ = false, sh_world_on_ = false, sh_sea_on_ = false, sh_farobj_on_ = false, sh_force_ = false, sh_maps_valid_ = false, sh_C_valid_ = false, sh_active_logged_ = false;
 double sh_C_[3] = {0, 0, 0}, sh_maps_C_[3] = {1e30, 0, 0};
 double sh_maps_sun_[3] = {0, -1, 0};         // the (clamped) sun direction of the last map draw
@@ -42,11 +52,13 @@ VkSampler sh_cmp_smp_ = VK_NULL_HANDLE, sh_raw_smp_ = VK_NULL_HANDLE;
 VkQueryPool sh_qp_ = VK_NULL_HANDLE; bool sh_ts_pending_ = false;
 Percentiles sh_redraw_gpu_, sh_redraw_cpu_;
 std::uint32_t sh_redraws_ = 0, sh_frames_on_ = 0, sh_frames_off_ = 0, sh_dbg_ = 0;
-std::uint64_t sh_last_field_ = ~0ull;
+std::uint64_t sh_last_field_ = ~0ull, sh_toggle_last_ = ~0ull;
+std::vector<std::uint64_t> sh_toggle_at_;
 bool sh_key_last_ = false;
 const char *sh_reason_ = "";
 VkDeviceSize sh_bytes_ = 0;
 static constexpr int kShUboFloats = 120;
+bool sh_map_used(int k) const { return k < (sh_.maps >= 2 ? 3 : 1) && !(sh_.maps == 2 && k == 1); }
 
 static double sh_dot(const double *a, const double *b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
 
@@ -200,6 +212,11 @@ void create_shadow() {
     if (const char *t = env("SKYO_VR_SHADOW_SUN")) { double a = 0, e = 30; if (std::sscanf(t, "%lf,%lf", &a, &e) == 2) sh_.test_sun = true, sh_.test_az = a, sh_.test_el = e; }
     sh_.roof_lo = static_cast<float>(env_num("SKYO_VR_SHADOW_ROOF_LO", 8.0)), sh_.roof_hi = static_cast<float>(env_num("SKYO_VR_SHADOW_ROOF_HI", 40.0));
     sh_live_ = env_num("SKYO_VR_SHADOW_START", 1) != 0;
+    if (const char *t = env("SKYO_VR_SHADOW_KEY_TEST")) { for (const char *q = t; *q;) { char *e = nullptr; const unsigned long long v = std::strtoull(q, &e, 10); if (e == q) break; sh_toggle_at_.push_back(v); q = *e ? e + 1 : e; } std::fprintf(stderr, "[skyo-shadow] SKYO_VR_SHADOW_KEY_TEST: %zu scripted toggles (TEST ONLY)\n", sh_toggle_at_.size()); }
+    sh_.edge = static_cast<int>(env_num("SKYO_VR_SHADOW_EDGE", 1)), sh_.alt = static_cast<int>(env_num("SKYO_VR_SHADOW_ALT", 0));
+    sh_.edge_band = static_cast<float>(env_num("SKYO_VR_SHADOW_EDGE_BAND", 0.1)), sh_.slices = std::max(1, static_cast<int>(env_num("SKYO_VR_SHADOW_SLICES", 6)));
+    std::fprintf(stderr, "[skyo-shadow] SKYO_VR_SHADOW_EDGE %d (default 1; 0 = the old single-texel strength; 1 = the strength from the blocked taps, only where the filter says partly shadowed, blended in over lit 0..%.2f = SKYO_VR_SHADOW_EDGE_BAND, 0 = everywhere) | first drawing in about %d slices per map (SKYO_VR_SHADOW_SLICES)\n", sh_.edge, static_cast<double>(sh_.edge_band), sh_.slices);
+    if (sh_.alt) std::fprintf(stderr, "[skyo-shadow] SKYO_VR_SHADOW_ALT %d (test, default 0; 1 = by frame count, logged: bit 0 EDGE on, bit 1 debug view 2 else 0, bit 2 roof strength = strength)\n", sh_.alt);
     const std::uint32_t nn[3] = {static_cast<std::uint32_t>(sh_.near_n), static_cast<std::uint32_t>(sh_.mid_n), static_cast<std::uint32_t>(sh_.world_n)};
     { VkFormatProperties fp; vkGetPhysicalDeviceFormatProperties(gpu_, VK_FORMAT_D32_SFLOAT, &fp); if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT)) std::fprintf(stderr, "[skyo-shadow] WARNING: D32 has no linear filtering with depth compare on this device: the shadow edges will be hard\n"); }
     // shaders
@@ -224,6 +241,11 @@ void create_shadow() {
         VkRenderPassCreateInfo ri{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
         ri.attachmentCount = 1, ri.pAttachments = &d, ri.subpassCount = 1, ri.pSubpasses = &sub, ri.dependencyCount = 2, ri.pDependencies = dep;
         vk_check(vkCreateRenderPass(dev_, &ri, nullptr, &sh_rp_), "vkCreateRenderPass(shadow)");
+        // B57: the continuation of a map drawn in slices: loads the depth (it is in the read-only layout between slices)
+        d.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, d.initialLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+        dep[0].srcStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT, dep[0].srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        dep[0].dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
+        vk_check(vkCreateRenderPass(dev_, &ri, nullptr, &sh_rp_load_), "vkCreateRenderPass(shadow load)");
     }
     for (int k = 0; k < 3; ++k) sh_make_depth_image(nn[k], sh_map_[k]);
     // samplers: bilinear depth compare (a smooth step per tap) and a raw nearest read for the blocker's height; the border is white = the sun's side of everything (outside a map: lit)
@@ -341,6 +363,11 @@ void create_shadow() {
     std::fprintf(stderr, "[skyo-shadow]   keys: Shift+F10 shadows on / off (now %s), Ctrl+Shift+F10 debug view cycle, Ctrl+Alt+Shift+F10 force a redraw (SKYO_VR_SHADOW_KEY = virtual-key code, 0 = none); every press is logged\n", sh_live_ ? "ON" : "OFF");
 }
 
+// the Shift+F10 action (also called by the test switch SKYO_VR_SHADOW_KEY_TEST)
+void sh_toggle(const Mesh &ms, const char *who) {
+    sh_live_ = !sh_live_, sh_fade_t0_ = Clock::now(), sh_fade_t0_valid_ = true;
+    std::fprintf(stderr, "[skyo-shadow] %s: sun shadows %s at field %llu\n", who, sh_live_ ? "ON" : "OFF", static_cast<unsigned long long>(ms.field));
+}
 bool sh_key_down(int mask) const {   // mask 1 = Shift, 2 = Ctrl, 4 = Alt must be down and no others
 #if defined(_WIN32)
     const bool s = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0, c = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0, a = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
@@ -369,12 +396,134 @@ double sh_dist_c(const FarChunk &c) const {   // the picture's distance rule wit
 }
 int sh_level_c(const FarChunk &c) const { const double d = sh_dist_c(c); return d < far_l0_ ? 0 : d < far_l1_ ? 1 : 2; }
 
+// the chunk's box in the light frame against the map's rectangle
+bool sh_cull(const ShMap &m, const FarChunk &c) const {
+    const double X0 = c.x * 4000.0, Z0 = c.z * 4000.0, Y0 = std::min(c.ymin, c.ymax), Y1 = std::max(c.ymin, c.ymax);
+    double ul = 1e30, uh = -1e30, bl = 1e30, bh = -1e30;
+    for (int i = 0; i < 8; ++i) {
+        const double p[3] = {X0 + ((i & 1) ? 4000.0 : 0.0), (i & 2) ? Y1 : Y0, Z0 + ((i & 4) ? 4000.0 : 0.0)};
+        const double a = sh_dot(p, sh_fr_.u), b = sh_dot(p, sh_fr_.v);
+        ul = std::min(ul, a), uh = std::max(uh, a), bl = std::min(bl, b), bh = std::max(bh, b);
+    }
+    return !(uh < m.u0 || ul > m.u0 + m.wu || bh < m.b0 || bl > m.b0 + m.wb);
+}
+std::uint64_t sh_chunk_tris(const FarChunk &c, int lv) const {
+    const FarLod &Lo = c.lod[lv];
+    if (lv != 0) return Lo.nidx / 3;
+    std::uint64_t t = 0;
+    for (std::uint32_t gi = 0; gi < c.ngrp; ++gi) { const FarGroup &G = far_groups_[c.grp0 + gi]; if (G.tex == kFarNoTex && G.tint[3] == 1) continue; t += (G.real ? G.real : G.count) / 3; }
+    return t;
+}
+// records the draws of one chunk into the open map pass; returns its triangles
+std::uint64_t sh_draw_chunk(const ShMap &m, const FarChunk &c, int lv, std::uint32_t &draws) {
+    const double iw = 1.0 / (m.dmax - m.dmin);
+    const FarLod &Lo = c.lod[lv];
+    const double org[3] = {c.x * 4000.0, 0.0, c.z * 4000.0};
+    float rows[12];
+    for (int i = 0; i < 3; ++i) rows[i] = static_cast<float>(2.0 * sh_fr_.u[i] / m.wu), rows[4 + i] = static_cast<float>(2.0 * sh_fr_.v[i] / m.wb), rows[8 + i] = static_cast<float>(-sh_fr_.w[i] * iw);
+    rows[3] = static_cast<float>(2.0 * (sh_dot(org, sh_fr_.u) - m.u0) / m.wu - 1.0), rows[7] = static_cast<float>(2.0 * (sh_dot(org, sh_fr_.v) - m.b0) / m.wb - 1.0), rows[11] = static_cast<float>((m.dmax - sh_dot(org, sh_fr_.w)) * iw);
+    vkCmdPushConstants(cmd_, sh_cast_pl_, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof rows, rows);
+    std::uint64_t tris = 0;
+    if (lv == 0) {
+        for (std::uint32_t gi = 0; gi < c.ngrp; ++gi) {
+            const FarGroup &G = far_groups_[c.grp0 + gi];
+            if (G.tex == kFarNoTex && G.tint[3] == 1) continue;   // the see-through pieces (rivers, falling water, fences) cast nothing
+            const std::uint32_t cnt = G.real ? G.real : G.count;
+            if (!cnt) continue;
+            vkCmdDrawIndexed(cmd_, cnt, 1, Lo.first + G.first, Lo.voff, 0);
+            ++draws, tris += cnt / 3;
+        }
+    } else {
+        vkCmdDrawIndexed(cmd_, Lo.nidx, 1, Lo.first, Lo.voff, 0);
+        ++draws, tris += Lo.nidx / 3;
+    }
+    return tris;
+}
+void sh_pass_begin(ShMap &m, bool load) {
+    VkClearValue cv{};
+    cv.depthStencil = {1.0f, 0};
+    VkRenderPassBeginInfo bi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+    bi.renderPass = load ? sh_rp_load_ : sh_rp_, bi.framebuffer = m.fb, bi.renderArea.extent = {m.n, m.n}, bi.clearValueCount = 1, bi.pClearValues = &cv;
+    vkCmdBeginRenderPass(cmd_, &bi, VK_SUBPASS_CONTENTS_INLINE);
+    const VkViewport vp{0, 0, float(m.n), float(m.n), 0, 1};
+    const VkRect2D sc{{0, 0}, {m.n, m.n}};
+    vkCmdSetViewport(cmd_, 0, 1, &vp);
+    vkCmdSetScissor(cmd_, 0, 1, &sc);
+    const VkDeviceSize zero = 0;
+    vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, sh_cast_pipe_);
+    vkCmdBindVertexBuffers(cmd_, 0, 1, &far_vb_, &zero);
+    vkCmdBindIndexBuffer(cmd_, far_ib_, 0, VK_INDEX_TYPE_UINT32);
+}
+
+// B57: the first drawing, one slice per picture. The first call fixes the sun, the centre, each map's box and the list of its chunks (so a centre that moves meanwhile changes nothing); every call then draws about
+// 1 / slices of one map's triangles (the first slice also clears it). Returns true when the last slice of the last map has been recorded.
+bool sh_stage_slice(const Mesh &ms, const double sun[3], const char *why) {
+    const auto t0 = Clock::now();
+    if (sh_stage_ < 0) {
+        for (int i = 0; i < 3; ++i) sh_stage_sun_[i] = sun[i], sh_stage_C_[i] = sh_C_[i];
+        sh_fr_ = sh_make_frame(sun);
+        std::uint64_t all = 0;
+        for (int k = 0; k < 3; ++k) {
+            sh_list_[k].clear(), sh_pos_[k] = 0, sh_msl_[k] = 0, sh_tris_tot_[k] = 0;
+            ShMap &m = sh_map_[k];
+            m.chunks = m.draws = 0, m.tris = 0, m.drawn = false;
+            if (!sh_map_used(k)) continue;
+            sh_geometry(k, sh_fr_, m);
+            for (std::size_t ci = 0; ci < far_chunks_.size(); ++ci) {
+                const FarChunk &c = far_chunks_[ci];
+                if (!sh_cull(m, c)) continue;
+                const int lv = sh_level_c(c);
+                if (!c.lod[lv].nidx) continue;
+                const std::uint64_t t = sh_chunk_tris(c, lv);
+                sh_list_[k].push_back({static_cast<std::uint32_t>(ci), lv, t});
+                sh_tris_tot_[k] += t, ++m.chunks;
+            }
+            all += sh_tris_tot_[k];
+        }
+        sh_stage_ = 0;
+        while (sh_stage_ < 3 && !sh_map_used(sh_stage_)) ++sh_stage_;
+        sh_stage_slices_ = 0;
+        std::fprintf(stderr, "[skyo-shadow] field %llu: first drawing starts (%s): %llu triangles in all (near %llu, middle %llu, world %llu), about %d slices per map, no shadows until all maps are complete\n", static_cast<unsigned long long>(ms.field), why,
+                     static_cast<unsigned long long>(all), static_cast<unsigned long long>(sh_tris_tot_[0]), static_cast<unsigned long long>(sh_tris_tot_[1]), static_cast<unsigned long long>(sh_tris_tot_[2]), sh_.slices);
+    }
+    const int k = sh_stage_;
+    ShMap &m = sh_map_[k];
+    const int nsl = std::max(1, k == 2 ? sh_.slices * 2 / 3 : sh_.slices);
+    const std::uint64_t budget = (sh_tris_tot_[k] + static_cast<std::uint64_t>(nsl) - 1) / static_cast<std::uint64_t>(nsl);
+    if (sh_qp_) { vkCmdResetQueryPool(cmd_, sh_qp_, 0, 2); vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, sh_qp_, 0); }
+    sh_pass_begin(m, sh_msl_[k] != 0);
+    std::uint64_t got = 0;
+    while (sh_pos_[k] < sh_list_[k].size() && got < budget) {
+        const ShDraw &d = sh_list_[k][sh_pos_[k]++];
+        got += sh_draw_chunk(m, far_chunks_[d.ci], d.lv, m.draws);
+    }
+    m.tris += got;
+    vkCmdEndRenderPass(cmd_);
+    if (sh_qp_) { vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, sh_qp_, 1); sh_ts_pending_ = true; }
+    ++sh_stage_slices_, ++sh_msl_[k];
+    bool done = false;
+    if (sh_pos_[k] >= sh_list_[k].size()) {
+        m.drawn = true;
+        do ++sh_stage_; while (sh_stage_ < 3 && !sh_map_used(sh_stage_));
+        if (sh_stage_ >= 3) done = true;
+    }
+    if (done) {
+        sh_stage_ = -1;
+        sh_maps_valid_ = true, sh_fade_t0_ = Clock::now(), sh_fade_t0_valid_ = true;   // the 1 s fade in starts with the FIRST complete set only
+        for (int i = 0; i < 3; ++i) sh_maps_C_[i] = sh_stage_C_[i], sh_maps_sun_[i] = sh_stage_sun_[i];
+        ++sh_redraws_;
+        std::fprintf(stderr, "[skyo-shadow] field %llu: first drawing complete after %d slices: near %u chunks %u draws %llu tris, middle %u / %u / %llu, world %u / %u / %llu\n", static_cast<unsigned long long>(ms.field), sh_stage_slices_,
+                     sh_map_[0].chunks, sh_map_[0].draws, static_cast<unsigned long long>(sh_map_[0].tris), sh_map_[1].chunks, sh_map_[1].draws, static_cast<unsigned long long>(sh_map_[1].tris), sh_map_[2].chunks, sh_map_[2].draws, static_cast<unsigned long long>(sh_map_[2].tris));
+    }
+    sh_redraw_cpu_.add(ms_between(t0, Clock::now()));
+    return done;
+}
+
 // draws the three maps from the land at the levels of the centre C
 void sh_redraw(const Mesh &ms, const double sun[3], const char *why, int kmask = 7) {
     const auto t0 = Clock::now();
     sh_fr_ = sh_make_frame(sun);
     if (sh_qp_) { vkCmdResetQueryPool(cmd_, sh_qp_, 0, 2); vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, sh_qp_, 0); }
-    const VkDeviceSize zero = 0;
     std::uint32_t tot_draws = 0; std::uint64_t tot_tris = 0;
     const int nmaps = sh_.maps >= 3 ? 3 : sh_.maps == 2 ? 3 : 1;   // 2 = near + world: the middle map is skipped
     for (int k = 0; k < nmaps; ++k) {
@@ -383,52 +532,14 @@ void sh_redraw(const Mesh &ms, const double sun[3], const char *why, int kmask =
         if (!(kmask >> k & 1)) continue;
         sh_geometry(k, sh_fr_, m);
         m.chunks = 0, m.draws = 0, m.tris = 0;
-        VkClearValue cv{};
-        cv.depthStencil = {1.0f, 0};
-        VkRenderPassBeginInfo bi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
-        bi.renderPass = sh_rp_, bi.framebuffer = m.fb, bi.renderArea.extent = {m.n, m.n}, bi.clearValueCount = 1, bi.pClearValues = &cv;
-        vkCmdBeginRenderPass(cmd_, &bi, VK_SUBPASS_CONTENTS_INLINE);
-        const VkViewport vp{0, 0, float(m.n), float(m.n), 0, 1};
-        const VkRect2D sc{{0, 0}, {m.n, m.n}};
-        vkCmdSetViewport(cmd_, 0, 1, &vp);
-        vkCmdSetScissor(cmd_, 0, 1, &sc);
-        vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, sh_cast_pipe_);
-        vkCmdBindVertexBuffers(cmd_, 0, 1, &far_vb_, &zero);
-        vkCmdBindIndexBuffer(cmd_, far_ib_, 0, VK_INDEX_TYPE_UINT32);
-        const double iw = 1.0 / (m.dmax - m.dmin);
+        sh_pass_begin(m, false);
         for (std::size_t ci = 0; ci < far_chunks_.size(); ++ci) {
             const FarChunk &c = far_chunks_[ci];
-            // cull: the chunk's box in the light frame against the map's rectangle
-            const double X0 = c.x * 4000.0, Z0 = c.z * 4000.0, Y0 = std::min(c.ymin, c.ymax), Y1 = std::max(c.ymin, c.ymax);
-            double ul = 1e30, uh = -1e30, bl = 1e30, bh = -1e30;
-            for (int i = 0; i < 8; ++i) {
-                const double p[3] = {X0 + ((i & 1) ? 4000.0 : 0.0), (i & 2) ? Y1 : Y0, Z0 + ((i & 4) ? 4000.0 : 0.0)};
-                const double a = sh_dot(p, sh_fr_.u), b = sh_dot(p, sh_fr_.v);
-                ul = std::min(ul, a), uh = std::max(uh, a), bl = std::min(bl, b), bh = std::max(bh, b);
-            }
-            if (uh < m.u0 || ul > m.u0 + m.wu || bh < m.b0 || bl > m.b0 + m.wb) continue;
+            if (!sh_cull(m, c)) continue;
             const int lv = sh_level_c(c);
-            const FarLod &Lo = c.lod[lv];
-            if (!Lo.nidx) continue;
-            const double org[3] = {X0, 0.0, Z0};
-            float rows[12];
-            for (int i = 0; i < 3; ++i) rows[i] = static_cast<float>(2.0 * sh_fr_.u[i] / m.wu), rows[4 + i] = static_cast<float>(2.0 * sh_fr_.v[i] / m.wb), rows[8 + i] = static_cast<float>(-sh_fr_.w[i] * iw);
-            rows[3] = static_cast<float>(2.0 * (sh_dot(org, sh_fr_.u) - m.u0) / m.wu - 1.0), rows[7] = static_cast<float>(2.0 * (sh_dot(org, sh_fr_.v) - m.b0) / m.wb - 1.0), rows[11] = static_cast<float>((m.dmax - sh_dot(org, sh_fr_.w)) * iw);
-            vkCmdPushConstants(cmd_, sh_cast_pl_, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof rows, rows);
+            if (!c.lod[lv].nidx) continue;
             ++m.chunks;
-            if (lv == 0) {
-                for (std::uint32_t gi = 0; gi < c.ngrp; ++gi) {
-                    const FarGroup &G = far_groups_[c.grp0 + gi];
-                    if (G.tex == kFarNoTex && G.tint[3] == 1) continue;   // the see-through pieces (rivers, falling water, fences) cast nothing
-                    const std::uint32_t cnt = G.real ? G.real : G.count;
-                    if (!cnt) continue;
-                    vkCmdDrawIndexed(cmd_, cnt, 1, Lo.first + G.first, Lo.voff, 0);
-                    ++m.draws, m.tris += cnt / 3;
-                }
-            } else {
-                vkCmdDrawIndexed(cmd_, Lo.nidx, 1, Lo.first, Lo.voff, 0);
-                ++m.draws, m.tris += Lo.nidx / 3;
-            }
+            m.tris += sh_draw_chunk(m, c, lv, m.draws);
         }
         vkCmdEndRenderPass(cmd_);
         m.drawn = true;
@@ -453,10 +564,14 @@ void shadow_frame() {
     sh_use_ = sh_world_on_ = sh_sea_on_ = sh_farobj_on_ = false;
     if (!sh_ready_ || !mesh_ || stale_) return;
     const Mesh &ms = *mesh_;
+    if (!sh_toggle_at_.empty() && ms.field != sh_toggle_last_) {   // TEST ONLY (SKYO_VR_SHADOW_KEY_TEST="field,field,..."): the same toggle as the key, at the first picture at or after each field
+        sh_toggle_last_ = ms.field;
+        while (!sh_toggle_at_.empty() && ms.field >= sh_toggle_at_.front()) { sh_toggle_at_.erase(sh_toggle_at_.begin()); sh_toggle(ms, "SKYO_VR_SHADOW_KEY_TEST (the key's action)"); }
+    }
     if (sh_.key) {   // Shift + F10 / Ctrl + Shift + F10 / Ctrl + Alt + Shift + F10, edge triggered
         const int which = sh_key_down(1) ? 1 : sh_key_down(3) ? 2 : sh_key_down(7) ? 3 : 0;
         if (which && !sh_key_last_) {
-            if (which == 1) { sh_live_ = !sh_live_; sh_fade_t0_ = Clock::now(), sh_fade_t0_valid_ = true; std::fprintf(stderr, "[skyo-shadow] key Shift+F10: sun shadows %s at field %llu\n", sh_live_ ? "ON" : "OFF", static_cast<unsigned long long>(ms.field)); }
+            if (which == 1) sh_toggle(ms, "key Shift+F10");
             else if (which == 2) { sh_dbg_ = (sh_dbg_ + 1) % 4; std::fprintf(stderr, "[skyo-shadow] key Ctrl+Shift+F10: debug view %u (0 off, 1 maps tinted, 2 shadow factor, 3 roof) at field %llu\n", sh_dbg_, static_cast<unsigned long long>(ms.field)); }
             else { sh_force_ = true; std::fprintf(stderr, "[skyo-shadow] key Ctrl+Alt+Shift+F10: forced redraw at field %llu\n", static_cast<unsigned long long>(ms.field)); }
         }
@@ -464,7 +579,7 @@ void shadow_frame() {
     }
     if (ms.field == sh_last_field_ && !sh_force_) { /* same field again (display frame between fields): the same state, but the uniform data is rewritten below */ }
     const bool flight = ms.far_valid && !(ms.hud && !ms.flight);
-    if (!flight || !land_use_own_) return;   // menus, hangar, cuts, or the game's land as the source: the game's picture
+    if (!flight || !land_use_own_) { sh_stage_ = -1; return; }   // (a first drawing in slices starts again after a menu)   // menus, hangar, cuts, or the game's land as the source: the game's picture
     // the centre of the maps (and so the picture's land levels): moves after redraw_m of travel
     const double E[3] = {ms.far_eye[0], ms.far_eye[1], ms.far_eye[2]};
     bool c_moved = false;
@@ -499,11 +614,10 @@ void shadow_frame() {
         else if (sh_.force_every > 0 && ms.field != sh_last_field_ && ms.field % static_cast<std::uint64_t>(sh_.force_every) == 0) why = "test cadence";
     }
     (void)c_moved;
-    if (why && !sh_maps_valid_ && !sh_force_) {   // the first drawing: map 0, 1, 2 in three frames; no shadows until all are there, then a fade in over about 1 s
-        if (sh_stage_ == 0) for (int i = 0; i < 3; ++i) sh_stage_sun_[i] = sun[i];
-        sh_redraw(ms, sh_stage_sun_, why, 1 << sh_stage_);
-        if (++sh_stage_ >= 3) sh_stage_ = 0;
+    if (why && !sh_maps_valid_ && !sh_force_) {   // the first drawing: sliced over many pictures; no shadows until all maps are there, then a fade in over about 1 s
+        const bool done = sh_stage_slice(ms, sun, why);
         sh_last_field_ = ms.field;
+        (void)done;   // the picture of the last slice has no shadow data yet either: the fade starts from the next one
         return;
     }
     if (why) { sh_redraw(ms, sun, why); sh_force_ = false; }
@@ -540,6 +654,12 @@ void shadow_frame() {
         const float s0 = lum(ms.far_light + 12) * std::max(0.0f, -ms.far_light[4]);
         const float tot = s0 + lum(ms.far_light + 16) * std::max(0.0f, -ms.far_light[5]) + lum(ms.far_light + 20) * std::max(0.0f, -ms.far_light[6]) + lum(ms.far_light + 24);
         u[116] = tot > 1e-4f ? s0 / tot : 0.0f;
+    }
+    u[117] = sh_.edge ? 1.0f : 0.0f, u[119] = sh_.edge_band;
+    if (sh_.alt) {
+        const std::uint32_t b = sh_frames_on_ & 7u;
+        u[117] = (b & 1) ? 1.0f : 0.0f, u[71] = (b & 2) ? 2.0f : 0.0f, u[61] = (b & 4) ? u[60] : u[61];
+        std::fprintf(stderr, "[skyo-shadow] alt field %llu bits %u | previous frame GPU ms: far land %.3f eye pass %.3f\n", static_cast<unsigned long long>(ms.field), b, far_gpu_ms_.v.empty() ? -1.0 : far_gpu_ms_.v.back(), eyes_gpu_ms_.v.empty() ? -1.0 : eyes_gpu_ms_.v.back());
     }
     sh_use_ = true;
     sh_world_on_ = sh_.obj, sh_sea_on_ = sh_.sea && sea_sh_pipe_ != VK_NULL_HANDLE, sh_farobj_on_ = sh_.farobj;

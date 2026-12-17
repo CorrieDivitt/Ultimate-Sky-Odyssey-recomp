@@ -23,7 +23,7 @@ layout(set = SH_SET, binding = 0, std140) uniform ShU {
     vec4 lc1;
     vec4 lc2;
     vec4 lam;
-    vec4 p4;       // x: share of the sun in the light of a horizontal surface (sea body), y: unused, z: 1 = light per pixel, w: unused
+    vec4 p4;       // x: share of the sun in the light of a horizontal surface (sea body), y: 1 = the strength from the blocked taps of the disc (SKYO_VR_SHADOW_EDGE), z: 1 = light per pixel, w: edge band (B57, SKYO_VR_SHADOW_EDGE_BAND)
 } SH;
 layout(set = SH_SET, binding = 1) uniform texture2D shm0;
 layout(set = SH_SET, binding = 2) uniform texture2D shm1;
@@ -85,6 +85,26 @@ float sh_rise(int k, vec3 rel, vec3 n) {
     const float d = sh_raw(k, q.xy * 0.5 + 0.5);
     return max(q.z - d, 0.0) / length(SH.rz[k].xyz) * SH.sun.w;
 }
+// I57 (SKYO_VR_SHADOW_EDGE=1): the strength from the mean over the taps of sh_lit_map's disc that are blocked, each with its own blocker height. sh_rise reads ONE nearest texel: outside the outline of a far mountain
+// it finds no blocker (rise 0 = "roof", the weaker strength) while the disc still sees the mountain, so the strength jumped along the texel outline in the middle of the soft edge: the saw-teeth.
+float sh_strength_disc(int k, vec3 rel, vec3 n) {
+    vec3 q = sh_ndc(k, rel + SH.sun.xyz * sh_bias(k, n));
+    q.z = min(q.z, 1.0);
+    const vec2 uv = q.xy * 0.5 + 0.5;
+    const float nw = max(dot(n, SH.sun.xyz), 0.05), rng = 1.0 / length(SH.rz[k].xyz);
+    const float stretch = clamp(1.0 / max(dot(n, SH.sun.xyz), 0.001), 1.0, SH_STRETCH_MAX);
+    const vec2 t = vec2(SH.tx[k].z) * SH.p0.z * vec2(1.0, stretch) * SH_RADIUS;
+    const float rot = 6.2831853 * fract(dot(uv / SH.tx[k].z, vec2(0.137, 0.211)));
+    const vec2 gz = vec2(dot(n, SH.ax.xyz), dot(n, SH.ay.xyz)) * (SH.tx[k].xy * (1.0 / SH.tx[k].z)) / (nw * rng);
+    float a = 0.0, w = 0.0;
+    for (int i = 0; i < 16; ++i) {
+        const float r = sqrt((float(i) + 0.5) * (1.0 / 16.0)), ang = float(i) * 2.399963 + rot;
+        const vec2 o = vec2(cos(ang), sin(ang)) * r * t;
+        const float dz = q.z + dot(gz, o) - sh_raw(k, uv + o);
+        if (dz > 0.0) { a += smoothstep(SH.p3.y, SH.p3.z, dz * rng * SH.sun.w); w += 1.0; }
+    }
+    return mix(SH.p0.y, SH.p0.x, w > 0.0 ? a / w : 1.0);
+}
 // lit fraction (1 = full sun) over the three maps with the blend zones; kk = the strength to apply (roof strength where the blocker is close above); dbg = tint for the debug views
 void sh_eval(vec3 rel, vec3 nsun, out float lit, out float kk, out vec3 dbg) {
     const int mask = int(SH.p3.x + 0.5);
@@ -100,8 +120,16 @@ void sh_eval(vec3 rel, vec3 nsun, out float lit, out float kk, out vec3 dbg) {
     kk = SH.p0.x;
     if (lit < 0.999) {
         const int kp = wn >= 0.5 ? 0 : (ww >= 0.5 ? 2 : 1);
-        const float rise = sh_rise(kp, rel, nsun);
-        kk = mix(SH.p0.y, SH.p0.x, smoothstep(SH.p3.y, SH.p3.z, rise));
+        // B57: the average over the blocked taps (16 more raw reads) only where the filter says partly shadowed; fully shadowed (lit = 0) keeps the single lookup. In between the two are blended
+        // by smoothstep(0, band, lit), so no jump where the cases meet. band <= 0: the disc everywhere (the I57 way).
+        const float wd = SH.p4.y > 0.5 ? (SH.p4.w > 0.0 ? smoothstep(0.0, SH.p4.w, lit) : 1.0) : 0.0;
+        float ks = 0.0, kd = 0.0;
+        if (wd < 1.0) {
+            const float rise = sh_rise(kp, rel, nsun);
+            ks = mix(SH.p0.y, SH.p0.x, smoothstep(SH.p3.y, SH.p3.z, rise));
+        }
+        if (wd > 0.0) kd = sh_strength_disc(kp, rel, nsun);
+        kk = mix(ks, kd, wd);
     }
     dbg = vec3(wn, wm, ww);
 }

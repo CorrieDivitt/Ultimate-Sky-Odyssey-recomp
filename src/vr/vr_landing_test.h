@@ -36,6 +36,9 @@ struct Ctl {
     std::atomic<int> att_pitch{0}, att_yaw{0};
     std::atomic<float> thr{100.0f};
     std::atomic<int> status_every{0};
+    std::atomic<std::uint32_t> setf_addr[8] = {};   // B57: `setf <hex address> <float>`: a float word held every tick (the game's clock and weather for the shadow pictures)
+    std::atomic<float> setf_val[8] = {};
+    std::atomic<int> setf_n{0};
     std::atomic<int> cam{-1};   // the camera mode word 0x283FC0 held every tick (1 = chase, 2 = first person, 3 = front, 0 = lagging chase); -1 = not touched
 };
 inline Ctl C;
@@ -109,6 +112,12 @@ inline void worker(std::string path) {
             C.att_pitch = static_cast<int>(p * 65536.0 / 360.0), C.att_yaw = static_cast<int>(h * 65536.0 / 360.0);
             C.thr = static_cast<float>(t);
             C.hold_att = true;
+        } else if (c == "setf") {
+            std::string a;
+            double v = 0;
+            is >> a >> v;
+            const int n = C.setf_n.load();
+            if (n < 8) { C.setf_addr[n] = static_cast<std::uint32_t>(std::strtoul(a.c_str(), nullptr, 16)), C.setf_val[n] = static_cast<float>(v), C.setf_n = n + 1; }
         } else if (c == "cam") {
             int n = 1;
             is >> n;
@@ -149,6 +158,7 @@ inline void tick(std::uint8_t *ram, std::uint64_t frame) {
         const float th = C.thr.load();
         std::memcpy(ram + 0x375fa0 + 0x620, &th, 4);
     }
+    for (int i = 0; i < C.setf_n.load(); ++i) { const float v = C.setf_val[i].load(); std::memcpy(ram + C.setf_addr[i].load(), &v, 4); }
     if (C.cam.load() >= 0) w32(0x283fc0, static_cast<std::uint32_t>(C.cam.load()));
     const int se = C.status_every.load();
     if (se > 0 && t % static_cast<std::uint64_t>(se) == 0) {
