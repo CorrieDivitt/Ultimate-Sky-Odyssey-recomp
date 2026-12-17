@@ -118,6 +118,12 @@ bool hud_mission() {
     static const bool on = [] { const char *v = std::getenv("SKYO_VR_HUD_MISSION"); return v && v[0] == '1' && v[1] == 0; }();
     return on;
 }
+// SKYO_VR_MINIMAP_OWNER (docs\MINIMAP_MARKER.md; default 0 = as before, 1 in the skyo_next7 / skyo_flat8 builds): a prim drawn with the minimap's GS scissor (x 24..151, y 12..71) always goes to the compass tile,
+// where the round mask applies too (the route band's last pixel column could land in the "other" tile by its centre: the orange tick of FAULT 25).
+bool minimap_owner() {
+    static const bool on = [] { const char *v = std::getenv("SKYO_VR_MINIMAP_OWNER"); return v && v[0] == '1' && v[1] == 0; }();
+    return on;
+}
 int hud_panel_scale() {
     static const int s = [] { const char *v = std::getenv("SKYO_VR_HUD_PANEL_SCALE"); const int n = v && *v ? std::atoi(v) : 1; return n < 1 ? 1 : n > 3 ? 3 : n; }();
     return s;
@@ -671,6 +677,11 @@ void add_panel_prim(Mesh &out, const std::uint8_t *rec, bool flat, const FlareXf
             ++out.st.clip_prims;
             if (pi.x1 <= pi.sc[0] || pi.x0 >= pi.sc[2] || pi.y1 <= pi.sc[1] || pi.y0 >= pi.sc[3]) { ++out.st.clip_dropped; return; }   // no pixel of it is inside the scissor: the GS draws nothing, and it must not own or log anything
         }
+    }
+    if (!flat && hud_clip() && minimap_owner() && pi.sc[0] == 24 && pi.sc[1] == 12 && pi.sc[2] == 152 && pi.sc[3] == 72) {   // the minimap's scissor: the compass tile owns the prim
+        ++out.st.minimap_owned;
+        route_prim(out, pi, 0);
+        return;
     }
     if (!flat && hud_mission()) {   // HUD2: the "Checkpoint! n/ m" line and the trick-letter group (decided at the end of the field)
         if (hud_group_candidate(pi)) { g_pend.push_back(pi); return; }
@@ -1435,7 +1446,7 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
     if (hud && flight && hud_clip() && out.st.clip_prims) {
         static int logged = 0;
         static std::uint64_t last = 0;
-        if (logged < 6 && (logged == 0 || out.field > last + 3000)) { ++logged, last = out.field; std::fprintf(stderr, "[skyo-hud] HUD_CLIP: field %llu: %u panel prims carry a GS scissor smaller than the field; %u of them have no pixel inside it and are dropped (SKYO_VR_HUD_CLIP=0 = drawn uncut as before)\n", static_cast<unsigned long long>(out.field), out.st.clip_prims, out.st.clip_dropped); }
+        if (logged < 6 && (logged == 0 || out.field > last + 3000)) { ++logged, last = out.field; std::fprintf(stderr, "[skyo-hud] HUD_CLIP: field %llu: %u panel prims carry a GS scissor smaller than the field; %u of them have no pixel inside it and are dropped (SKYO_VR_HUD_CLIP=0 = drawn uncut as before)%s\n", static_cast<unsigned long long>(out.field), out.st.clip_prims, out.st.clip_dropped, minimap_owner() ? (std::string("; SKYO_VR_MINIMAP_OWNER on: ") + std::to_string(out.st.minimap_owned) + " of them carry the minimap scissor and go to the compass tile").c_str() : ""); }
     }
     if (hud && flight && hud_mission() && out.st.trick_prims) {
         static int logged = 0;

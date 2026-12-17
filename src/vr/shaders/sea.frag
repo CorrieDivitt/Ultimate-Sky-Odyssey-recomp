@@ -18,7 +18,7 @@ layout(set = 0, binding = 0, std140) uniform SeaU {
     vec4 misc;
 } u;
 layout(set = 0, binding = 1) uniform sampler2DArray waves;   // 4 layers: (mean sx, mean sz, mean sx^2, mean sz^2), RGBA16F with mips, repeat
-layout(set = 0, binding = 2) uniform sampler2D bedmap;       // R8: 0 = land, else 1 + 254 * sqrt(depth / 500 m)
+layout(set = 0, binding = 2) uniform sampler2D bedmap;       // R: 0 = land, else 1 + 254 * sqrt(depth / 500 m); G (foam style 1 only, else 0): how open the water is (share of deep water within 1 km, 255 = half or more)
 layout(location = 0) in vec3 lp;
 layout(location = 0) out vec4 outc;
 
@@ -44,13 +44,15 @@ vec3 sky(vec3 d, vec3 sundir, vec3 sunc, float sunk) {
     c += sunc * sunk * (0.35 * pow(s, 10.0) + 0.9 * pow(s, 250.0));
     return c;
 }
-float bed_depth(vec2 p) {   // metres of water over the sea bed here; 500 = deep / no data
-    if (u.bed.z <= 0.0) return 500.0;
+// the sea bed here: x = metres of water over it (500 = deep / no data), y = how open the water is (0..1), z = the raw bed code (0 = land: under a roof if the plane is seen there)
+vec3 bed_info(vec2 p) {
+    if (u.bed.z <= 0.0) return vec3(500.0, 1.0, 255.0);
     const vec2 uv = (p - u.bed.xy) * u.bed.zw;
-    if (uv.x < 0.0 || uv.y < 0.0 || uv.x > 1.0 || uv.y > 1.0) return 500.0;
-    const float b = texture(bedmap, uv).r * 255.0;
+    if (uv.x < 0.0 || uv.y < 0.0 || uv.x > 1.0 || uv.y > 1.0) return vec3(500.0, 1.0, 255.0);
+    const vec2 t = texture(bedmap, uv).rg;
+    const float b = t.r * 255.0;
     const float q = max(b - 1.0, 0.0) / 254.0;
-    return b < 0.5 ? 0.0 : 500.0 * q * q;
+    return vec3(b < 0.5 ? 0.0 : 500.0 * q * q, t.g, b);
 }
 
 void main() {
@@ -62,13 +64,19 @@ void main() {
     const float dist = length(dv);
     const vec3 V = dv / dist;
     const float wave = u.sunc.w;
+    const bool st1 = u.misc.w > 0.5;   // foam style 1 (SKYO_VR_SEA_FOAM_STYLE): calm shore foam, and calmer water in shallow and enclosed places
+    vec3 bi = vec3(500.0, 1.0, 255.0);
+    if (hi) bi = bed_info(p);
+    float wd = bi.x;
+    const float enc = st1 ? 1.0 - smoothstep(0.0, 3.0, bi.z) : 0.0;   // the plane seen where the map says land all round: a cave, under a roof
+    const float shal_calm = st1 ? mix(0.55, 1.0, smoothstep(0.3, 4.0, wd)) : 1.0;
     // wave layers: world position -> layer space (rotated, scaled), the moments, summed over the layers
     float gust = 1.0;
     if (hi) gust = 0.7 + 0.6 * vnoise(p * u.misc.y + vec2(u.misc.x * 0.01, 0.0));   // slow patches of rougher / calmer water: hides repeats of the big layers
     vec2 mean = vec2(0.0);
     float var = 0.0;
     for (int i = 0; i < 4; ++i) {
-        const float amp = u.lay_a[i].w * wave * gust;
+        const float amp = u.lay_a[i].w * wave * gust * shal_calm * (1.0 - 0.3 * enc);
         if (amp <= 0.0) continue;
         const float c = u.lay_r[i].x, s = u.lay_r[i].y;
         const vec2 uv = vec2(c * p.x - s * p.y, s * p.x + c * p.y) * u.lay_a[i].z + u.lay_a[i].xy;
@@ -89,27 +97,41 @@ void main() {
     if (r.y < 0.03) r.y = 0.03 + (0.03 - r.y) * 0.25;
     r = normalize(r);
     const float F0 = 0.02;
-    const float fr = (F0 + (1.0 - F0) * pow(1.0 - ca, 5.0)) / (1.0 + 6.0 * rg);
+    const float fr = (F0 + (1.0 - F0) * pow(1.0 - ca, 5.0)) / (1.0 + 6.0 * rg) * (1.0 - 0.3 * enc);
     const vec3 sk = sky(r, sundir, u.sunc.rgb, sunk);
     // water body: deep colour, turquoise over a shallow bed
-    float wd = 500.0;
-    if (hi) wd = bed_depth(p);
-    const vec3 body = mix(u.deep.rgb, u.shal.rgb, exp(-wd / 9.0));
+    const vec3 body = mix(u.deep.rgb, u.shal.rgb, exp(-wd / 9.0)) * (1.0 - 0.2 * enc);
     // sun glitter: GGX of the microfacet normal, Fresnel at the half vector, no glitter without sun
     const vec3 H = normalize(L + V);
     const float nh = max(dot(n, H), 0.0);
     const float D = a2 / (PI * pow(nh * nh * (a2 - 1.0) + 1.0, 2.0));
     const float vh = max(dot(V, H), 0.0);
     const float Fh = F0 + (1.0 - F0) * pow(1.0 - vh, 5.0);
-    const float spec = min(30.0, D * Fh * 0.25 / max(0.15, ca)) * step(0.0, dot(n, L)) * smoothstep(0.0, 0.04, L.y);
+    const float spec = min(30.0, D * Fh * 0.25 / max(0.15, ca)) * step(0.0, dot(n, L)) * smoothstep(0.0, 0.04, L.y) * (1.0 - 0.85 * enc);
     vec3 col = mix(body, sk, fr) + u.sunc.rgb * (spec * sunk * 2.2);
-    if (hi && u.deep.w > 0.0) {   // shore foam: a band where the sea bed comes up, broken by noise, with slow rolling stripes
+    if (hi && u.deep.w > 0.0 && !st1) {   // shore foam, style 0 (the old one): a band where the sea bed comes up, broken by noise, with slow rolling stripes
         const float t = u.misc.x;
         const float n1 = vnoise(p * 0.35 + vec2(t * 0.15, 0.0)), n2 = vnoise(p * 0.9 - vec2(0.0, t * 0.25));
         const float band = smoothstep(1.6, 0.0, wd) * smoothstep(0.15, 0.7, 0.35 + 0.8 * n1 + 0.5 * n2 - 0.4);
         const float stripe = smoothstep(7.0, 0.5, wd) * smoothstep(0.55, 0.95, 0.5 + 0.5 * sin(wd * 1.7 - t * 1.3 + n1 * 4.0)) * n2 * 0.45;
         const float fo = clamp((band + stripe) * u.deep.w, 0.0, 1.0);
         col = mix(col, vec3(0.75, 0.78, 0.8) * (0.3 + 0.7 * u.shal.w) * (0.5 + 0.5 * dot(u.sunc.rgb, vec3(0.33))) , fo * 0.75);
+    }
+    if (hi && u.deep.w > 0.0 && st1) {   // shore foam, style 1: a narrow soft line that laps slowly, only on open water; detail only where the pixel is small and the water far
+        const float t = u.misc.x;
+        const float fopen = smoothstep(0.03, 0.22, bi.y);                  // 0: enclosed, wide shallows, ponds, caves; 1: open sea
+        const float fp = max(length(dFdx(p)), length(dFdy(p)));            // metres of water per pixel
+        const float lam = 14.0;                                            // the one noise: 14 m wavelength, moving 0.15 m/s
+        const float kd = (1.0 - smoothstep(lam * 0.08, lam * 0.25, fp)) * smoothstep(20.0, 90.0, dist);
+        const float n1 = vnoise(p / lam + vec2(t * 0.011, t * 0.004));
+        const float lap = 0.5 + 0.5 * sin(t * 0.7 + vnoise(p / 45.0) * 6.2832);   // each stretch of shore laps in its own phase, a 9 s period
+        const float reach = 0.25 + 0.45 * lap;                             // metres of water depth the foam reaches
+        float line = 1.0 - smoothstep(0.0, reach + 0.35, wd);
+        line *= mix(1.0, 0.45 + 0.9 * n1, kd * 0.8);
+        const float phs = wd * 0.9 - t * 0.5 + n1 * 2.5;
+        const float stripe = smoothstep(6.0, 0.5, wd) * smoothstep(0.55, 0.95, 0.5 + 0.5 * sin(phs)) * (1.0 - smoothstep(0.4, 1.2, fwidth(phs))) * (0.25 + 0.75 * kd) * 0.35;
+        const float fo = clamp((line * mix(0.3, 1.0, fopen) + stripe * fopen) * (1.0 - enc) * u.deep.w, 0.0, 1.0);
+        col = mix(col, vec3(0.75, 0.78, 0.8) * (0.3 + 0.7 * u.shal.w) * (0.5 + 0.5 * dot(u.sunc.rgb, vec3(0.33))), fo * 0.7);
     }
     col = max(col, vec3(0.0));
     col = mix(col, vec3(0.8) + 0.2 * (1.0 - exp(-(col - 0.8) / 0.2)), greaterThan(col, vec3(0.8)));   // soft knee above 0.8

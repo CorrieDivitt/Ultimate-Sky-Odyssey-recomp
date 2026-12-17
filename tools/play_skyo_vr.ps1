@@ -4,6 +4,7 @@
 #       -Build skyo_vf        the old test build, exactly as before (explicit settings kept below)
 #       -Build skyo_rg        any other build folder: started like the main build (built-in defaults)
 #       -Build skyo_next      the picture test build (docs\NEXT_BUILD.md): smooth motion, birds, see-through blending, rain and the new sea are ON by default; Home / End / L3 + D-pad down switch them live
+#       -Build skyo_next7     run53: the main build plus calm shore foam (SKYO_VR_SEA_FOAM_STYLE=1) and the minimap owner rule (SKYO_VR_MINIMAP_OWNER=1), both ON by default there (docs\NEW_SEA.md)
 #       -Save <file>          another save card (default saves\skyo_owner.ps2)
 #       -NoHotas              main build: HOTAS input off for this run (sets SKYO_HOTAS=0; HOTAS is on by default since 2026-12-15, docs\MAIN_BUILD.md)
 #       -Pause                wait for Enter before closing the window on an error (used by "Play Sky Odyssey VR.cmd")

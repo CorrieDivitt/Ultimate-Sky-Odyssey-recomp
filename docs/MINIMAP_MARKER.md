@@ -51,3 +51,8 @@ The runtime's own frame and our HUD picture were saved in the same run, so they 
 - The headset, and which build the owner last saw the fault in.
 - Screens outside flight in VR (pause, briefing): the cut covers flight fields only.
 - The sliver in VR pictures, and the proposed fix itself.
+
+## The leftover tick, fixed (B52, branch sea2, skyo_next7 / skyo_flat8; O = observed)
+- **Change:** `add_panel_prim()` in `src\vr\vr_mesh.cpp`: with `SKYO_VR_HUD_CLIP` on, a prim whose GS scissor is the minimap's (24,12 to 151,71, i.e. 24,12,152,72 after the +1) now always goes to the compass tile (`route_prim(out, pi, 0)`), where the round mask applies. Switch `SKYO_VR_MINIMAP_OWNER` (0 = as before, the code default; 1 = on, default only in skyo_next7 and skyo_flat8, set by `vr_bridge.cpp`). Log: the `[skyo-hud] HUD_CLIP` line gains "SKYO_VR_MINIMAP_OWNER on: 22 of them carry the minimap scissor and go to the compass tile" (field 2944; 18 at fields 5945 and 8946: flight prims with this scissor are 18 to 22 of the 22 to 24 clipped ones, so the premise of the proposal holds, O).
+- **Check (O, replay of the recording of run flat04, 1600x900, crop of the pictures `build\sea2\pics\minimap_check.png`, rows skyo_flat7 / skyo_flat8 / skyo_flat8 with the switch 0):** the orange tick above the beach is there in skyo_flat7 at fields 11315 and 11317 and in skyo_flat8 with the switch 0 at 11317; it is gone in skyo_flat8 with the switch on at 11315, 11317 and 11321. At 11321 no run shows it (the tick comes and goes). Field 11313 has no picture in the skyo_flat8 run (the dump list hit other presents), so 11315 stands in for it.
+- **Not checked:** the headset (VR path is the same code, not looked at in pictures), other scissors, fields outside this recording.
