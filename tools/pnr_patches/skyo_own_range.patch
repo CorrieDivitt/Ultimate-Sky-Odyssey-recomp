@@ -1,0 +1,34 @@
+--- a/runtime/src/gs/gs.cpp
++++ b/runtime/src/gs/gs.cpp
+@@ -1279,6 +1279,18 @@
+ #else
+ extern const bool g_own_on = false;
+ #endif
++// SKYO_VR_OWN_RANGE (default 1, 0 = the old four-address exemption only; docs\SMOOTH_MOTION.md, fault 23): every model batch sender lies in 0x1B9E28..0x1BF100 (40 functions, each one jal to a batch send); a 15-quadword
++// DMA started from there is a model batch that happens to be 15 quadwords long, never the entry's matrix packet, so the entry's tag goes on. SKYO_OWN_RA_LOG=1: one stderr line per new (return address, actor, tag) of a 15-quadword DMA.
++static const bool g_own_range = [] { const char *v = skyo_getenv("SKYO_VR_OWN_RANGE"); return !(v && v[0] == '0' && !v[1]); }();
++static const bool g_own_ra_log = [] { const char *v = skyo_getenv("SKYO_OWN_RA_LOG"); return v && *v && !(v[0] == '0' && !v[1]); }();
++static std::uint32_t own_ram_word(std::uint32_t a) { std::uint32_t v = 0; a &= 0x1FFFFFFu; if (a <= 0x1FFFFFCu) std::memcpy(&v, ps2::g_ram + a, 4); return v; }
++static void own_ra_log(std::uint32_t ra, std::uint32_t own, bool kept) {
++    static std::unordered_set<std::uint64_t> seen;
++    const std::uint32_t a16 = kept ? 0u : own_ram_word(ps2::g_cpu.r[16].w[0] + 0x4Cu), a19 = kept ? 0u : own_ram_word(ps2::g_cpu.r[19].w[0] + 0x4Cu);   // a batch's registers hold no record: only the cleared / set cases name an actor
++    const std::uint64_t key = (static_cast<std::uint64_t>(ra) << 32) ^ (static_cast<std::uint64_t>(a16) * 0x9E3779B1u) ^ a19 ^ (own << 1) ^ (kept ? 1ull << 40 : 0ull);
++    if (seen.insert(key).second && seen.size() < 4000)
++        std::fprintf(stderr, "[skyo-own-ra] 15-qw DMA ra %X: s0 actor %X, s3 actor %X -> %s%s\n", ra, a16, a19, kept ? "tag kept" : (own ? "tag OWN" : "tag cleared"), kept && g_own_range && !(ra == 0x1BD6E8u || ra == 0x1BC6F4u || ra == 0x1BEC04u || ra == 0x1BD548u) ? " (range rule)" : "");
++}
+ void own_dma(std::uint32_t qwc) {
+     if (qwc != 15) return;
+     const std::uint32_t ra = ps2::g_cpu.r[31].w[0];
+@@ -1288,9 +1300,11 @@
+         rec = (rec + 0x4Cu) & 0x1FFFFFFu;
+         if (rec <= 0x1FFFFFCu) std::memcpy(&actor, ps2::g_ram + rec, 4);
+         own = actor == 0x457230u ? 1u : 0u;
+-    } else if (ra == 0x1BD6E8u || ra == 0x1BC6F4u || ra == 0x1BEC04u || ra == 0x1BD548u) {
++    } else if (ra == 0x1BD6E8u || ra == 0x1BC6F4u || ra == 0x1BEC04u || ra == 0x1BD548u || (g_own_range && ra >= 0x1B9E28u && ra <= 0x1BF100u)) {
++        if (g_own_ra_log) own_ra_log(ra, 0, true);
+         return;   // a model batch that happens to be 15 quadwords long: the entry goes on
+     }
++    if (g_own_ra_log) own_ra_log(ra, own, false);
+     if (queue::active()) queue::post(queue::kOwn, own, 0, nullptr, 0);
+     else g_own_cur = own;
+ }
