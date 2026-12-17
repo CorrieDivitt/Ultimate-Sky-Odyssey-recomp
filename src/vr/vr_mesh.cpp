@@ -13,8 +13,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <set>
 #include <string>
+#include <tuple>
+#include <vector>
 
 namespace skyovr {
 float skyo_far_m();   // vr_bridge.cpp
@@ -743,6 +746,55 @@ void add_fade_draws(Mesh &out) {
     }
 }
 
+// SKYO_VR_OWN_FX (default 1, 0 = as before; docs\SMOOTH_MOTION.md, fault 23): in FIRST PERSON the own aircraft's attached effects (the wing-tip lights, TBP 0x2D23), which come from the sorted effect list that never
+// carries the runtime's own tag, get class 2 = kept out of the camera correction D, the rule of the outside views (class 2 of docs\SMOOTH_OUTSIDE.md) limited to these texture slots and to 12 m from the aircraft's origin.
+// 2 = the broad rule of the outside views (every see-through prim within 12 m; test only: it also takes world objects that happen to be that close). SKYO_VR_OWN_FX_TBP=<hex,hex,..> replaces the list. The shadow (class 3) and the wing-tip trails (class 4) stay with the world.
+int own_fx_fp() { static const int on = [] { const char *v = std::getenv("SKYO_VR_OWN_FX"); return !v || !*v ? 1 : v[0] == '0' ? 0 : v[0] == '2' ? 2 : 1; }(); return on; }
+bool own_fx_tbp(std::uint32_t tbp) {
+    static const std::vector<std::uint32_t> l = [] {
+        std::vector<std::uint32_t> r;
+        const char *e = std::getenv("SKYO_VR_OWN_FX_TBP");
+        if (!e || !*e) return std::vector<std::uint32_t>{0x2D23u};
+        for (const char *q = e; *q;) { char *end = nullptr; const unsigned long v = std::strtoul(q, &end, 16); if (end == q) break; r.push_back(static_cast<std::uint32_t>(v)); q = *end == ',' ? end + 1 : end; }
+        return r;
+    }();
+    return std::find(l.begin(), l.end(), tbp) != l.end();
+}
+
+// SKYO_VR_OWN_AUDIT=1 (test only, no effect on the picture): in first person, every drawn world prim is counted by (tagged own, TBP, ALPHA, blend, distance from the aircraft's origin); printed every 1500 meshes and at exit. A tagged prim far away
+// = a foreign draw that inherited the tag; an untagged prim close by = an own-aircraft draw that was not tagged (or an effect / the ground).
+struct OwnAudit {
+    struct Key { int tagged; std::uint32_t tbp, alpha; int blend, tme, bin; unsigned long long tex; bool operator<(const Key &o) const { return std::tie(tagged, tbp, alpha, blend, tme, bin, tex) < std::tie(o.tagged, o.tbp, o.alpha, o.blend, o.tme, o.bin, o.tex); } };
+    struct Val { std::uint64_t n = 0, first = 0; double dmin = 1e30, dmax = 0; };
+    std::map<Key, Val> m;
+    std::uint64_t meshes = 0, fields = 0, skipped = 0;
+    std::uint64_t every = [] { const char *v = std::getenv("SKYO_VR_OWN_AUDIT"); const long n = v ? std::atol(v) : 0; return n <= 0 ? 0ull : n == 1 ? 1500ull : static_cast<std::uint64_t>(n); }();   // 1 = every 1500 meshes, n = every n meshes
+    bool on = every != 0;
+    static int bin(double d) { return d < 3 ? 0 : d < 6 ? 1 : d < 9 ? 2 : d < 12 ? 3 : d < 16 ? 4 : d < 25 ? 5 : d < 60 ? 6 : 7; }
+    struct Pend { Key k; double d; std::uint64_t field; };
+    std::vector<Pend> pend;   // this mesh's counts: kept only when the player's aircraft was drawn in it (after a crash the actor is gone and the debris must not count)
+    void add(int tagged, std::uint32_t tbp, std::uint32_t alpha, int blend, int tme, unsigned long long tex, double d, std::uint64_t field) {
+        if (!tagged && d >= 25.0) return;   // the whole world beyond 25 m is not interesting
+        pend.push_back(Pend{Key{tagged, tbp, alpha, blend, tme, bin(d), tex}, d, field});
+    }
+    void commit(bool own_drawn) {
+        if (own_drawn) {
+            ++fields;
+            for (const Pend &p : pend) { Val &v = m[p.k]; if (!v.n) v.first = p.field; ++v.n, v.dmin = std::min(v.dmin, p.d), v.dmax = std::max(v.dmax, p.d); }
+        } else ++skipped;
+        pend.clear();
+    }
+    void print(const char *why) const {
+        std::fprintf(stderr, "[skyo-own-audit] %s: first-person meshes with the own aircraft drawn %llu (%llu first-person meshes without it not counted) (distance bins 0 <3 <6 <9 <12 <16 <25 <60 >=60 m from the aircraft origin; untagged beyond 25 m not counted)\n", why, static_cast<unsigned long long>(fields), static_cast<unsigned long long>(skipped));
+        for (const auto &kv : m) {
+            const Key &k = kv.first; const Val &v = kv.second;
+            std::fprintf(stderr, "[skyo-own-audit]   %s tbp %04x alpha %02x blend %d tme %d tex %016llx bin %d : %llu prims, dist %.2f..%.2f m, first field %llu\n", k.tagged == 2 ? "TAGGED-FX" : k.tagged ? "TAGGED   " : "untagged ", k.tbp, k.alpha, k.blend, k.tme, k.tex, k.bin, static_cast<unsigned long long>(v.n), v.dmin, v.dmax, static_cast<unsigned long long>(v.first));
+        }
+    }
+    ~OwnAudit() { if (on && fields) print("at exit"); }
+};
+OwnAudit &own_audit() { static OwnAudit a; return a; }
+
 }  // namespace
 
 void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCamera *cam, float scale, Mesh &out) {
@@ -867,8 +919,12 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
     const bool own_on = smooth_own_wanted() && smooth::own_enabled();
     // SKYO_VR_SMOOTH_OUTSIDE: in an outside view with the aircraft's pose known, see-through prims close to the aircraft get class 2 (follow its pose) or 3 (shadow: its horizontal move)
     const bool outside_cls = own_on && smooth::outside_on() && cam && cam->own_valid && cam->far_valid && cam->valid && cam->mode_valid && cam->mode != 2 && cam->mode <= 3;
+    // SKYO_VR_OWN_FX: first person, the aircraft's pose and the far data of this field are known (the same data the outside views use)
+    const bool fp_cls = own_on && own_fx_fp() && cam && cam->own_valid && cam->far_valid && cam->valid && cam->mode_valid && cam->mode == 2 && flight;
+    OwnAudit &audit = own_audit();
+    const bool aud = audit.on && own_on && cam && cam->own_valid && cam->far_valid && cam->valid && cam->mode_valid && cam->mode == 2 && flight;
     double ow_rel[3] = {0, 0, 0};
-    if (outside_cls) for (int i = 0; i < 3; ++i) ow_rel[i] = cam->own_pos[i] - cam->far_eye[i];
+    if (outside_cls || fp_cls || aud) for (int i = 0; i < 3; ++i) ow_rel[i] = cam->own_pos[i] - cam->far_eye[i];
     std::uint64_t own_h = 1469598103934665603ull;   // SKYO_VR_OWN_LOG: a hash of which prims (by their number among the drawn ones) were tagged own
     const bool sea2_drop = sea2_requested() && g_sea2_active.load() && out.far_valid;   // docs\NEW_SEA.md: the game's sea prims are dropped (our own sea is drawn instead)
     out.sea2_dropped_on = sea2_drop;
@@ -1172,6 +1228,31 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
                 }
             }
         }
+        if (!own && !sky && fp_cls && k.blend != 0) {   // SKYO_VR_OWN_FX (first person): the same proximity rule as the outside views' class 2; the shadow and the wing-tip trails are NOT taken (they lie in the world)
+            double yl = 1e30, dmax = 0, off[3][3];
+            for (int i = 0; i < 3; ++i) {
+                const double c3[3] = {px[i], py[i], pw[i]};
+                for (int j = 0; j < 3; ++j) off[i][j] = out.far_m[j * 3 + 0] * c3[0] + out.far_m[j * 3 + 1] * c3[1] + out.far_m[j * 3 + 2] * c3[2];
+                const double dx = off[i][0] - ow_rel[0], dy = off[i][1] - ow_rel[1], dz = off[i][2] - ow_rel[2];
+                dmax = std::max(dmax, std::sqrt(dx * dx + dy * dy + dz * dz));
+                yl = std::min(yl, dy);
+            }
+            const bool trail = (tex0 & 0x3FFF) == 0x2EEF && (alpha & 0xFF) == 0x48;
+            const double e1[3] = {off[1][0] - off[0][0], off[1][1] - off[0][1], off[1][2] - off[0][2]}, e2[3] = {off[2][0] - off[0][0], off[2][1] - off[0][1], off[2][2] - off[0][2]};
+            const double nx = e1[1] * e2[2] - e1[2] * e2[1], ny = e1[2] * e2[0] - e1[0] * e2[2], nz = e1[0] * e2[1] - e1[1] * e2[0], nl = std::sqrt(nx * nx + ny * ny + nz * nz);
+            const bool shadow = !trail && nl > 1e-9 && std::fabs(ny) / nl > 0.9 && yl > 0.3 && (alpha & 0xFF) == 0x44;
+            if (!trail && !shadow && dmax < 12.0 && (own_fx_fp() == 2 || own_fx_tbp(static_cast<std::uint32_t>(tex0 & 0x3FFF)))) own = 2, ++out.st.attached_prims;
+        }
+        if (aud && !sky) {
+            double dmax = 0;
+            for (int i = 0; i < 3; ++i) {
+                const double c3[3] = {px[i], py[i], pw[i]};
+                double o[3];
+                for (int j = 0; j < 3; ++j) o[j] = out.far_m[j * 3 + 0] * c3[0] + out.far_m[j * 3 + 1] * c3[1] + out.far_m[j * 3 + 2] * c3[2] - ow_rel[j];
+                dmax = std::max(dmax, std::sqrt(o[0] * o[0] + o[1] * o[1] + o[2] * o[2]));
+            }
+            audit.add(own == 2 ? 2 : own ? 1 : 0, static_cast<std::uint32_t>(tex0 & 0x3FFF), static_cast<std::uint32_t>(alpha & 0xFF), static_cast<int>(k.blend), tme ? 1 : 0, static_cast<unsigned long long>(k.tex), dmax, out.field);
+        }
         own_h = (own_h ^ (own ? static_cast<std::uint64_t>(out.st.prims + 1) : 0ull)) * 1099511628211ull;
         std::vector<Draw> &list = sky ? out.sky : (is_wash && wash_full()) ? out.wash_game : out.world;   // B16: the game's wash lattice apart (the renderer draws it itself over the whole plane, or as the fallback)
         if (list.empty() || !(list.back().key == k) || list.back().own != own || list.back().first + list.back().count != out.verts.size()) {
@@ -1187,6 +1268,7 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
         if (nsat) ++out.st.near_kept;
         if (sky) ++out.st.sky_prims;
     }
+    if (aud) { audit.commit(out.st.own_prims > 0); if (++audit.meshes % audit.every == 0) audit.print("running"); }
     if (rain_n_field) { static const bool lg = std::getenv("SKYO_VR_RAIN_LOG") != nullptr; static std::uint64_t last = 0; if (lg && out.field >= last + 100) { last = out.field; std::fprintf(stderr, "[skyo-rain] field %llu: %u ribbons, camera mode %d%s\n", static_cast<unsigned long long>(out.field), rain_n_field, out.mode_valid ? out.mode : -1, out.mode_valid && out.mode == 2 ? " (first person)" : ""); } }
     if (pd) std::fclose(pd);
     if (fd) std::fclose(fd);
