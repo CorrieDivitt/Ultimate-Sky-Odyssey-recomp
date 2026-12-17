@@ -64,6 +64,7 @@ Gain is my judgement from the mock-ups (G). GPU class for both eyes at run-42 si
 | 10 | **Distance haze**, thin, blue | have | medium: adds scale | low | **the owner asked for no fog**: off by default, owner decides | yes | S |
 | 11 | **Flat: HDR / 10-bit output** | needs 3 and the flat window | medium on an HDR screen | low | low | not for the headset: we get 8-bit sRGB images | S after 3 |
 | 12 | **Flat: temporal anti-aliasing** | needs motion vectors | low: MSAA 8x + supersampling is enough on this PC | mid | blur | avoid in VR | L |
+| 13 | **Lightning** (added 2026-12-16, owner request): flash lights land, sea, clouds and aircraft from the bolt; brief shadows; glowing bolts with a reflection on the sea; thunder delayed by distance | U: how the game draws the bolt and flash, and whether our far land and sea follow it. Known: the setting 0x28434C (GAME_CLOCK.md) | high in storms | low to mid | medium: must suit the original | comfort: full-view flashes; softer in VR, with a reduce / off setting | S to check the original, M for the rest (shadows need 2) |
 
 Screen-space AO and screen-space reflections are not recommended for VR: the two eyes see different results at edges.
 
@@ -72,7 +73,8 @@ Screen-space AO and screen-space reflections are not recommended for VR: the two
 2. Rain points (7): small, and it repairs something missing.
 3. Near ring drawn by our land, at first with unchanged light. The comparison test `SKYO_VR_FARLAND_RING` already draws it (mean difference 1.3-3.8 levels, FAR_TEX.md). Dropping the game's land triangles needs a safe way to recognise them.
 4. Shadows (2) with baked AO (4) on top.
-5. Float target (3), then soft particles and bloom.
+5. Lightning (13): check what the original does at the start of the lighting work; build it after the shadows.
+6. Float target (3), then soft particles and bloom.
 
 ## 5. The two parked faults
 - **Sea sheen turns with the head.** Cause: the glow lattice keeps a fixed offset to the camera yaw (O, WATER.md B14), and that camera is steered by the head (I). Finding 3 shows it is not tied to the sun. A new sea would replace the game's black sheet, both 0x3480 layers, the 0x1A40 glow, and our far-sea and wash copies.
