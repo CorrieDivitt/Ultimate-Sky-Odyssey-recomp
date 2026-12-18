@@ -105,7 +105,7 @@ The Sports Model is the extra entry after the last UFO on the Select Aircraft sc
 
 ### HOTAS (Thrustmaster T.Flight Hotas X)
 
-On by default; set `SKYO_HOTAS=0` to turn it off. The mapping is in `config\hotas.ini`, which the game re-reads about once a second, so you can edit it while the game runs (button numbers are the Windows ones, as in `joy.cpl`: 1 to 12).
+On by default; set `SKYO_HOTAS=0` to turn it off. The default mapping is `config\hotas.ini`; the build copies it to the game's folder (`external\ps2-native-recomp\games\skyo_beta\hotas.ini` for VR, `...\games\skyo_flat_beta\hotas.ini` for flat), and that copy is the one the game reads and re-reads about once a second, so you can edit it while the game runs (button numbers are the Windows ones, as in `joy.cpl`: 1 to 12).
 
 | Control | What it does |
 | --- | --- |
