@@ -177,7 +177,7 @@ inline bool expected(int aircraft, Counts &c) {
 // The whole job. p2 = the own prims with the cloud texture (TBP 0x2710), p1 = the own prims of TBP 0x1A40, both as collected from one field (view space, scaled metres; scale = metres per game metre).
 // On success: out.valid, hull (empty when !want_hull), balls, and giveback[i] = 1 for the p1 triangles that are neither hull nor ball (the floor disc): the caller draws them as the game did.
 // On failure: false and `why`; the caller draws everything as today.
-inline bool build(const std::vector<Tri3> &p2, const std::vector<Tri3> &p1, int aircraft, const float up_hint[3], double scale, bool want_hull, UfoData &out, std::vector<std::uint8_t> &giveback, std::string &why) {
+inline bool build(const std::vector<Tri3> &p2, const std::vector<Tri3> &p1, int aircraft, const float up_hint[3], double scale, bool want_hull, UfoData &out, std::vector<std::uint8_t> &giveback, std::string &why, bool sports = false) {
     const auto t0 = std::chrono::steady_clock::now();
     out.valid = false;
     out.hull.clear();
@@ -311,6 +311,36 @@ inline bool build(const std::vector<Tri3> &p2, const std::vector<Tri3> &p1, int 
         }
         out.nballs = bi;
         if (bi) csum = csum * (1.0 / bi);
+        if (sports && bi > 0 && aircraft == 9) {   // B65: the Sports Model's ring of light replaces the balls' spheres: a torus round the axis through the balls' centres (the balls' data stay for the halo and the hull light)
+            double rr = 0, rb = 0;
+            for (int i = 0; i < bi; ++i) {
+                const V3 d = V3(out.ball[i][0], out.ball[i][1], out.ball[i][2]) - csum;
+                const V3 pr = d - ax * dot(d, ax);
+                rr += len(pr), rb += out.ball[i][3];
+            }
+            rr /= bi, rb /= bi;
+            const V3 t1 = norm(cross(ax, std::fabs(ax.x) < 0.9 ? V3(1, 0, 0) : V3(0, 1, 0)));
+            const V3 t2 = cross(ax, t1);
+            const double rt = std::max(0.04 * scale, 0.22 * rb);
+            const int NM = 72, Nm = 10;
+            out.balls.clear();
+            auto tp = [&](int i, int j) {
+                const double a = 6.28318530717959 * (i % NM) / NM, b = 6.28318530717959 * (j % Nm) / Nm;
+                const V3 er = t1 * std::cos(a) + t2 * std::sin(a);
+                const V3 nrm = er * std::cos(b) + ax * std::sin(b);
+                const V3 p = csum + er * rr + nrm * rt;
+                UfoVertex v;
+                v.x = static_cast<float>(p.x), v.y = static_cast<float>(p.y), v.z = static_cast<float>(p.z), v.nx = static_cast<float>(nrm.x), v.ny = static_cast<float>(nrm.y), v.nz = static_cast<float>(nrm.z), v.u = 0.0f, v.v = 0.0f;
+                return v;
+            };
+            for (int i = 0; i < NM; ++i)
+                for (int j = 0; j < Nm; ++j) {
+                    out.balls.push_back(tp(i, j)), out.balls.push_back(tp(i + 1, j)), out.balls.push_back(tp(i, j + 1));
+                    out.balls.push_back(tp(i + 1, j)), out.balls.push_back(tp(i + 1, j + 1)), out.balls.push_back(tp(i, j + 1));
+                }
+            static bool lg = false;
+            if (!lg) { lg = true; std::fprintf(stderr, "[skyo-ufo] Sports Model ring: radius %.3f, tube %.3f (balls: radius %.3f), %zu triangles replace the %d balls\n", rr, rt, rb, out.balls.size() / 3, bi); }
+        }
         out.centre[0] = static_cast<float>(csum.x), out.centre[1] = static_cast<float>(csum.y), out.centre[2] = static_cast<float>(csum.z);
         out.axis[0] = static_cast<float>(ax.x), out.axis[1] = static_cast<float>(ax.y), out.axis[2] = static_cast<float>(ax.z);
     }
@@ -416,7 +446,7 @@ inline bool build(const std::vector<Tri3> &p2, const std::vector<Tri3> &p1, int 
             std::fprintf(stderr, "[skyo-ufo] hull built: %zu triangles from %zu (aircraft %d), axis %.3f %.3f %.3f, variances %.3f %.3f %.3f, %d of %zu face normals turned outward\n", out.hull.size() / 3, n2, aircraft, ax.x, ax.y, ax.z, ev[imin], ev[ia], ev[ib], flipped, n2);
         }
     }
-    out.kind = aircraft == 9 ? 1 : 2;
+    out.kind = aircraft == 9 ? (sports ? 3 : 1) : 2;
     out.valid = true;
     out.build_ms = static_cast<float>(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
     return true;

@@ -1690,11 +1690,12 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
             if (out.far_valid) up[0] = -out.far_m[3], up[1] = out.far_m[4], up[2] = out.far_m[5];
             std::vector<std::uint8_t> giveback;
             std::string why;
-            if (ufo::build(ufo_p2, ufo_p1, cam->aircraft, up, static_cast<double>(scale), true, out.ufo, giveback, why)) {
+            if (ufo::build(ufo_p2, ufo_p1, cam->aircraft, up, static_cast<double>(scale), true, out.ufo, giveback, why, cam->sports != 0)) {   // B65: sports = the Sports Model look (kind 3)
                 out.ufo.cloud_tex = ufo_cloud, out.ufo.rpm = cam->rpm;
+                if (out.ufo.kind == 3) std::fill(giveback.begin(), giveback.end(), std::uint8_t(0));   // B65: the Sports Model has no black floor disc: the hull's own underside shows
                 std::size_t i1 = 0;
                 for (std::size_t i = 0; i < ufo_hold.size(); ++i) if (!ufo_is2[i]) { if (giveback[i1]) readd(ufo_hold[i]); ++i1; }
-                if (++ufo_n_ok == 1 || ufo_n_ok % 3000 == 0) std::fprintf(stderr, "[skyo-ufo] field %llu: UFO look takes over: aircraft %d (%s), hull %zu triangles (from %zu), %d balls (%zu triangles), %zu floor triangles left to the game, rebuilt in %.2f ms, %llu fields so far\n", static_cast<unsigned long long>(out.field), cam->aircraft, cam->aircraft == 9 ? "silver" : "gold", out.ufo.hull.size() / 3, ufo_p2.size(), out.ufo.nballs, out.ufo.balls.size() / 3, static_cast<std::size_t>(std::count(giveback.begin(), giveback.end(), std::uint8_t(1))), static_cast<double>(out.ufo.build_ms), static_cast<unsigned long long>(ufo_n_ok));
+                if (++ufo_n_ok == 1 || ufo_n_ok % 3000 == 0) std::fprintf(stderr, "[skyo-ufo] field %llu: UFO look takes over: aircraft %d (%s), hull %zu triangles (from %zu), %d balls (%zu triangles), %zu floor triangles left to the game, rebuilt in %.2f ms, %llu fields so far\n", static_cast<unsigned long long>(out.field), cam->aircraft, out.ufo.kind == 3 ? "SPORTS MODEL" : cam->aircraft == 9 ? "silver" : "gold", out.ufo.hull.size() / 3, ufo_p2.size(), out.ufo.nballs, out.ufo.balls.size() / 3, static_cast<std::size_t>(std::count(giveback.begin(), giveback.end(), std::uint8_t(1))), static_cast<double>(out.ufo.build_ms), static_cast<unsigned long long>(ufo_n_ok));
             } else {
                 out.ufo.valid = false;
                 for (const UfoHold &h : ufo_hold) readd(h);

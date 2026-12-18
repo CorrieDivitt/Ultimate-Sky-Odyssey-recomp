@@ -100,7 +100,7 @@ struct Draw {
 struct UfoVertex { float x, y, z, nx, ny, nz, u, v; };   // balls: u = the ball's index, v = 0
 struct UfoData {
     bool valid = false;           // the hull / balls below replace the game's two hull passes and its balls in this mesh
-    int kind = 0;                 // 1 silver, 2 gold
+    int kind = 0;                 // 1 silver, 2 gold, 3 Sports Model (B65: the silver hull with the satin material and a ring of light instead of the balls)
     std::vector<UfoVertex> hull;  // triangle list (empty in first person: the hull is left out)
     std::vector<UfoVertex> balls; // triangle list
     std::uint64_t cloud_tex = 0;  // texture hash of the game's cloud picture (TBP 0x2710)

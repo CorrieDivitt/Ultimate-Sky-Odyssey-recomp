@@ -73,6 +73,7 @@ typedef struct SkyoVrCamera {
     int32_t aircraft;
     uint32_t game_mode;
     float rpm;
+    uint32_t sports;   // B65 (docs\SPORTS_MODEL.md): 1 = the Sports Model flies (host flag on, Free Flight, aircraft 9): the UFO look draws the Sports look
 } SkyoVrCamera;
 
 // B10 Dash v1 (docs\COCKPIT_DESIGN.md): the live flight values read from the guest RAM at the newest vblank (read only; never written). valid = 0 until the first read.

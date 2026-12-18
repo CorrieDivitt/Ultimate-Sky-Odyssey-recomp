@@ -67,3 +67,10 @@ Switch `SKYO_SPORTS_MODEL=0|1`, default **0** (off: nothing written, nothing dra
 4. When the flag goes off or the flight ends: stop writing (the game restores mass and weight at the next flight start).
 5. Flat build: `landing::tick` runs only with `SKYO_VR` set; the flat build needs the same per-step call outside that test (check how the landing guide runs in flat12).
 6. Missions: not in scope (flag ignored outside mode 4).
+
+## Built (B65)
+
+Switches (all env; the launchers set `SKYO_SPORTS_MODEL=1` for builds named *sports*, `-NoSportsModel` turns it off): `SKYO_SPORTS_MODEL` (master), `_LIST` (virtual entry after gold), `_NAME` (temporary name "SPORTS MODEL" on record 9 while shown), `_UPDOWN` (R2 up / L2 down), `_WATER` (1 m floor over sea), `_LIFTOFF` (3 m/s lift off the ground), `_COMFORT` (accel 20, vert 25, gentler turns), `_VMAX` (400, cap 470), `_ACCEL` (60), `_VERT` (50), `_FORCE` (test), `_LOG=<n>` (log every n steps).
+
+Findings: Free Flight only (mode word 0x283F7C == 4, plane 9, flag on). Mass held 1e30, weight 0, stick gains 0; attitude words and world velocity written each step; all restored on crash, edge autopilot (the hold is taken again afterwards), leaving Free Flight. Sea level is y = 0, hag over sea = altitude; ground contact at hag about 1.0 m. R2/L2 are HUD buttons in Free Flight; Triangle does nothing for UFOs (game forces gear down every step). While the Sports Model flies the filter hides L2/R2 from the game. The select screen only reloads the 3D preview when the game itself moves the choice, so the entry is made by translating presses (Right at gold = game Left, flag on). Look: kind 3 = pale satin hull plus a torus ring of light in place of the three balls.
+Limits: collision is end-point only (tunnelling possible at 400 m/s); the big title picture and specs stay the silver ones; the ring of light was not seen in pictures (hidden from above); the temporary name could persist if the game saved the card while the entry is shown.
