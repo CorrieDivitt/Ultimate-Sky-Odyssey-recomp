@@ -18,7 +18,7 @@ Yes, a soft one: **the engine is faded out with height.** There is no wall and n
 | (a) clamp or push down | None found in the player's flight code. Held well above the limit and released, the plane just fell, engine at 0. |
 | (b) turn back | No: the area tests use x and z only (0x15E940, 0x184E78, 0x1F0E78). Autopilot word 0 in the r2-r4 flights. |
 | (c) power falling with height | **Yes**, as above. The thinning air (0x154FF0) adds a gentle effect: 100 % at sea level, 78 % at 2500 m, 43 % at 8 km, lowest (26 %) at about 15.4 km; above that the game's formula wrongly rises again. |
-| (d) something else | The plane stalls after the engine fades. No fail or end from height seen. Wind: in weather zones 13, 14 and 15 it's strongest above about 2000-2600 m (0x147A50, 0x13FA10); not flown. |
+| (d) something else | The plane stalls after the engine fades. No fail or end from height seen. Wind: in Free Flight areas 13, 14 and 15 (area word gp-0x599c = gp-0x66CC, not weather zones; checked in code 2026-12-18 (prompted by outside notes)) it's strongest above about 2000-2600 m (0x147A50, 0x13FA10); not flown. |
 
 0x15E6F0 has a 2150 m test, but only under the flag 0x284030, which is set in Adventure's end sequence (0x1019BC, mode 0 only).
 

@@ -63,7 +63,7 @@ field 7988 via `PS2_DUMP_VU1AT`; `CL1.ram`, `CL2_21000.ram`).
   Callers: 0x1B100C (init) and 0x1B1624 = a **time-of-day + weather** routine (0x1B1108): t = clock 0x284324 / day length 0x2828BC (86400);
   colours interpolated from 24-hour tables 0x26AE60 (sun colour), 0x26AFF0 (ambient), 0x26B170 (sky/fog RGB); directions rotated by an
   angle from t; colours desaturated/scaled by weather values 0x284350 and 0x284338 (/100). Many mission-setup sites (0x13xxxx) write the
-  clock and weather; 0x135A20 advances the clock under input-flag conditions (I: debug/free-flight time control).
+  clock and weather; 0x135A20 advances the clock under input-flag conditions (O, checked in code 2026-12-18 (prompted by outside notes): it is inside the debug menu "Time Set" page 0x1359A0, see GAME_CLOCK.md).
 - **Variation (O this replay, I in general):** clock 43200 s (12:00), weather 0/0 and identical lights at fields 7990, ~7994, ~8200 and 21000
   (eye moved ~16 km). Hour 12 of the tables = exactly the values seen (0.64, 0.07, sky 160,180,255). **Different missions/times of day will
   give different values (I, from the code; not observed)** -> a host mesh must read them at run time, not bake them.
@@ -75,4 +75,4 @@ Re-bake when any of the 112 bytes change (cheap compare).
 
 ### Not verified
 Values in another mission / time of day / weather (needs a replay or save in a different mission); which missions set which clock;
-the 0x135A20 clock-advance condition; lighting of non-terrain objects (other entries use 0x57A150/0x57A190/0x57A5B0 copies).
+the 0x135A20 clock-advance condition (since found: debug "Time Set" page 0x1359A0, GAME_CLOCK.md); lighting of non-terrain objects (other entries use 0x57A150/0x57A190/0x57A5B0 copies).

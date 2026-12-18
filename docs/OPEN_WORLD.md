@@ -101,7 +101,7 @@ value is stored (0x284014) and no reader was found. Negative cells call the auto
 | Train (7), balloon (2), tanker (16), carrier pieces (17) | created by the mission's start routine | missing (I) |
 | Sound bank, voices, briefing, music | stage (0x130FF8) | Adventure keeps the old ones (I); Free Flight has a shared bank |
 | Wind | mission script or area | the old wind stays in Adventure (I) |
-| Weather | mission in Adventure; 20 zones by position in Free Flight (0x250E40) | Free Flight changes it on the way |
+| Weather | mission in Adventure; in Free Flight, overcast is driven by 20 darkening gates (0x250E40, 20 point pairs; crossing one ramps overcast 0x284350 over 60 frames to 100, 30 or 0), not by weather zones; wind by altitude per current area (0x147A50) | Free Flight changes it on the way (O: checked in code 2026-12-18 (prompted by outside notes); see GAME_CLOCK.md) |
 
 ## 5. Number range and sea
 

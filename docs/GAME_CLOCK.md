@@ -25,8 +25,13 @@ Leave the weather words alone in the first version: mission scripts own them, an
 - O: 0x1B0C60, called from the flight loop (0x100744), runs 0x1B1108 (lights and colours from the clock) and then 0x1B2DC8(rate) (clock += rate, wrap at 86400). Nothing needs triggering.
 - O: mission init 0x1B0E70 sets 43200 and rate 0 when mode word 0x283F7C < 4, else rate 1/60 (real time). So in most missions the clock stands still. Mission scripts then set their own:
   18:00 at 12x (0x13B440), 15:50 at 8x (0x13D900), 16:30 at 1x (0x14F898), 16:48 and later 475x until 19:00 (0x14CC78), others fixed at 7:15, 8:00, 12:00, 19:00. One script (0x13C8DC) sweeps the clock itself.
-- O: 0x135A20 is the "Time Set" page of the developers' debug menu (pad buttons, +-60 or +-600 s per press). It writes the clock, then calls 0x1B2DC8(0) and 0x1B16F8: the same method as ours.
+- O: 0x1359A0 is the "Time Set" page of the developers' debug menu (entry 0x1359A0, index 8 of handler table 0x248F28, name table 0x248F00; 0x135A20 is its clock load, not the entry. Index 9 "Item Set" = 0x135AD0, toggles 0x81/0 in the 127 bytes from 0x3840F4; index 7 0x1357E8 = "Voice Chk". Checked in code 2026-12-18 (prompted by outside notes)) (pad buttons, +-60 or +-600 s per press). It writes the clock, then calls 0x1B2DC8(0) and 0x1B16F8: the same method as ours.
   The menu is called from 0x133FD4 (screen 0x133E88). Whether a player can reach it was not tested.
+- O (checked in code 2026-12-18 (prompted by outside notes)): in Free Flight (mode 4) overcast 0x284350 is written every frame by 0x147068 (from the mode-4 frame routine 0x146990).
+  Init 0x146FB0 (from mode-4 init 0x146820) builds 20 gate objects of 0x118 bytes (0x146688) from 40 points at 0x250E40 read as 20 pairs (0x40 bytes per pair).
+  Each frame 0x1466E8 tests the player position 0x3764F0 (= 0x375FA0+0x550) against each gate; on the first hit the target is 0 if flag bit 1 (0x146808) is set,
+  else 0.7 (0x281B04) for gates 0-3 and 1.0 for the rest, reached over 60 frames (0x1F18E0). Then 0x284320 = value and 0x284350 = (1 - value) x 100,
+  so overcast goes to 100, 30 or 0. The pairs come in close couples (e.g. gates 0/1, 2/3, 8/9; I: entry and exit of a dark passage). gp-0x5990 = 1 on the dark (bit 1) branch, else 0; 0x147A50 reads it.
 
 ## Who reads the clock (all direct references, O)
 - 0x1B1108 lights, ambient, sky. 0x1B1EC8 (hour 6..18) and 0x1B2968: sun / night-sky drawing. 0x1EF400: a brightness in an effect (G: cloud layer). 0x1D2004: prints the time on screen in modes 1 and 2 under a flag (I: debug).

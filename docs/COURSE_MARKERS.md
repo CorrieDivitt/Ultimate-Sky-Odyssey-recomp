@@ -26,7 +26,11 @@ Scratch: `<scratch>\i2\` (`rings.py` decodes all ring lists, `ptr.py`).
   +0x20/24/28 f32 rotation in degrees. All 10 courses lie in one ~10 x 9 km area around chunks (34-36, 31-33) (I: world = metres as for chunks).
 - **Which mode (O):** the lists are reached only through table 0x2547B0[stage] -> 0x14CEA8 (init: 0x14E050 clears the 130-entry ring table
   0x56D8B0, calls the course function, sets a timer 0x4650 frames for stage <= 9), called only from the game-mode switch 0x1336DC case
-  **gp-0x55F4 == 2** (table 0x274980). Mode 0 is G adventure (O6: mode != 0 disables set-piece events). G: mode 2 = Target Trial; not confirmed.
+  **gp-0x55F4 == 2** (table 0x274980). Mode 0 is G adventure (O6: mode != 0 disables set-piece events). **O: mode 2 = Sky Canvas, not Target** (checked in code 2026-12-18 (prompted by outside notes)):
+  the debug mode-name table 0x248DF0 reads 0 Adventure, 1 Point Check, 2 Sky Canvas, 3 Training, 4 Cruising (= Free Flight), and the 11 course names at 0x248C80
+  (STRAIGHT LINE, TRIANGLE, DIAMOND, INFINITY, PENTAGON, HEART, CLOCK, CHAIN, SMILEY FACE, GOOD!, FREE CANVAS) match the 11 lists (FREE CANVAS = the 1-ring list, I).
+  The rings are the Sky Canvas drawing course. Target mode (mode 1, "Point Check") uses other data: table 0x253CA0[gp-0x66CC] -> 9 arrays 0x251CC0..0x2537E0,
+  0x38 bytes per entry, -1 at +4 ends, +4 actor id (177; 187/188/189 in some stages), +0x2C s16 target number; read by 0x149288 (init, from 0x14C5F8) and 0x149388 (frame, from 0x14C638).
   Both RAM dumps D2/D3 are mode 0, stage 4, with 0 ring objects and an empty ring table (O): consistent.
 - **Spawn (O, 0x14E0E8):** for every record whose handle in 0x56D8B0[n]+0xC is not alive (0x1F2DF8 = handle table 0x297500 check),
   create object class **0x6A** via 0x19EA80 (pos = metres<<15, rot floats, kind, index) in the 512-slot object pool 0x3C7440 (0x440 B each;
