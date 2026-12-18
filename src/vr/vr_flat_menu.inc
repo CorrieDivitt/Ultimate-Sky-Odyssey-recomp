@@ -26,7 +26,7 @@
     std::uint8_t *menu_vb_ptr_ = nullptr;
     VkDeviceSize menu_vb_cap_ = 0;
     // sides
-    int sides_ = 3;                       // 0 black, 1 edge, 2 blur, 3 auto
+    int sides_ = 1;                       // 0 black, 1 edge, 2 blur, 3 auto
     int sides_vk_ = 0x91;                 // Scroll Lock
     bool sides_key_down_ = false;
     double sides_busy_thr_ = 6.0, sides_dark_thr_ = 25.0;
@@ -62,7 +62,7 @@
             if (!std::strcmp(s, "black") || !std::strcmp(s, "0")) sides_ = 0;
             else if (!std::strcmp(s, "edge") || !std::strcmp(s, "1")) sides_ = 1;
             else if (!std::strcmp(s, "blur") || !std::strcmp(s, "2")) sides_ = 2;
-            else sides_ = 3;
+            else sides_ = 3;   // (B63: unset = edge, the owner's pick; "auto" still gives 3)
         }
         sides_vk_ = static_cast<int>(env_num("SKYO_FLAT_SIDES_KEY", 0x91));
         sides_busy_thr_ = env_num("SKYO_FLAT_SIDES_BUSY", 6.0);

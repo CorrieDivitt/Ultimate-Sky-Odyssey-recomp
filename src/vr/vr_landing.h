@@ -453,6 +453,47 @@ inline void tick(std::uint8_t *ram, std::uint64_t frame) {
 }
 }  // namespace ceiling
 
+// ---- SKYO_FLIGHT_DENSITY_HOLD=1 (B63, docs\ALTITUDE.md "Built B63"): above the game's air-density turning point (about 15.4 km) the game's quadratic for the density (0x154FF0:
+// rho = ((P*h - Q)*h + R)*S with P 0x281DEC, Q 0x281DF0, R 0x281DF4, S 0x281DF8, h = float 0x3766D4 = P+0x734) rises again. In Free Flight (mode 4) only: above the turning point h* = Q / (2 P)
+// the three words are set to P = 0, Q = 0, R = R - Q^2 / (4 P) (= the minimum, the same value at h*), so the density stays at its minimum; the game's own words are put back below h* - 100 m
+// and in every other mode. The write is one vblank late at most; the function is flat at h* so the error is second order.
+namespace density {
+constexpr std::uint32_t kP = 0x281DEC, kQ = 0x281DF0, kR = 0x281DF4, kH = 0x3766D4;
+inline bool on() {
+    static const bool v = [] {
+        const char *e = std::getenv("SKYO_FLIGHT_DENSITY_HOLD");
+        const bool r = e && *e && std::strcmp(e, "0") && std::strcmp(e, "off");
+        std::fprintf(stderr, "[skyo-density] SKYO_FLIGHT_DENSITY_HOLD %s%s\n", r ? "ON: in Free Flight the air density is held at its minimum above its turning point (about 15.4 km)" : "off (the game's own formula, which rises again above 15.4 km)", "");
+        return r;
+    }();
+    return v;
+}
+inline void tick(std::uint8_t *ram, std::uint64_t frame) {
+    if (!on()) return;
+    static bool held = false;
+    static float orig[3] = {};
+    const std::uint32_t gmode = ld32(ram, 0x283F7C);
+    float P, Q, R, h;
+    std::memcpy(&P, ram + kP, 4), std::memcpy(&Q, ram + kQ, 4), std::memcpy(&R, ram + kR, 4), std::memcpy(&h, ram + kH, 4);
+    if (!held) {
+        if (gmode != 4 || !(P > 0.0f) || !std::isfinite(h)) return;
+        const float hs = Q / (2.0f * P);
+        if (!(hs > 1000.0f) || !(hs < 60000.0f) || !(h > hs)) return;
+        orig[0] = P, orig[1] = Q, orig[2] = R;
+        const float zero = 0.0f, rm = R - Q * Q / (4.0f * P);
+        std::memcpy(ram + kP, &zero, 4), std::memcpy(ram + kQ, &zero, 4), std::memcpy(ram + kR, &rm, 4);
+        held = true;
+        std::fprintf(stderr, "[skyo-density] vblank %llu: height %.0f m is above the turning point %.0f m: density held at its minimum (R %.1f -> %.1f, P and Q 0)\n", static_cast<unsigned long long>(frame), static_cast<double>(h), static_cast<double>(hs), static_cast<double>(R), static_cast<double>(rm));
+    } else {
+        const float hs = orig[1] / (2.0f * orig[0]);
+        if (gmode == 4 && std::isfinite(h) && h > hs - 100.0f) return;
+        std::memcpy(ram + kP, &orig[0], 4), std::memcpy(ram + kQ, &orig[1], 4), std::memcpy(ram + kR, &orig[2], 4);
+        held = false;
+        std::fprintf(stderr, "[skyo-density] vblank %llu: %s: the game's own density words put back\n", static_cast<unsigned long long>(frame), gmode != 4 ? "game mode is not Free Flight" : "below the turning point");
+    }
+}
+}  // namespace density
+
 inline float ldf(const std::uint8_t *r, std::uint32_t a) { float v; std::memcpy(&v, r + a, 4); return v; }
 // ---- the data files and the path search live on ONE low-priority background thread (started with the program when the guide or its key is on):
 // it reads heightmap.bin (143 MB) and cavemap.bin, then waits for jobs (the path of a new guide, the cave test of a record). The game thread never waits for it and takes no lock:

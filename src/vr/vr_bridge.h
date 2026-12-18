@@ -68,6 +68,11 @@ typedef struct SkyoVrCamera {
     uint32_t own_valid;
     double own_pos[3];
     float own_att[9];
+    // B63 (docs\UFO_LOOK.md): the aircraft word 0x283F24, the game mode word 0x283F7C and the engine rpm float 0x3765C4 (0..100) read at the same vblank as the pose; ufo_valid = 1 when they were read (far_valid fields)
+    uint32_t ufo_valid;
+    int32_t aircraft;
+    uint32_t game_mode;
+    float rpm;
 } SkyoVrCamera;
 
 // B10 Dash v1 (docs\COCKPIT_DESIGN.md): the live flight values read from the guest RAM at the newest vblank (read only; never written). valid = 0 until the first read.
