@@ -29,16 +29,16 @@ python tools\iso_extract.py "gamefiles\Sky Odyssey (USA).iso" extracted\disc ext
 
 ## 3. The recompiler, with our patches
 
-We use [ps2-native-recomp](https://github.com/exoteric33/ps2-native-recomp) at one fixed commit, with eight patches. One copy serves both the VR and the flat version. From here on, use Git Bash, starting in the project folder.
+We use [ps2-native-recomp](https://github.com/exoteric33/ps2-native-recomp) at one fixed commit, with twelve patches. One copy serves both the VR and the flat version. From here on, use Git Bash, starting in the project folder.
 
-Checked on 2026-12-17: on a clean copy of that commit, the patches apply without errors in this order, and the result is the source our builds use. A whole build from zero on another PC has not been tried.
+Checked on 2026-12-18 (B68, `build\beta_clean`): on a fresh clone of that commit, these twelve patches apply without errors in this order, and the result is byte-identical to the runtime tree the flown exes were built from (the only addition is `skyo_halt_guard`, which makes a plain build without the VR renderer compile; the VR and flat builds are not affected). The VR and flat exes were then built from that tree; see [BETA_BUILD.md](BETA_BUILD.md).
 
 ```bash
 BASE=b33a00b495a58476b037090f9ff30070fd18a61c
 P="$PWD/tools/pnr_patches"
 git clone https://github.com/exoteric33/ps2-native-recomp.git external/ps2-native-recomp
 ( cd external/ps2-native-recomp && git checkout $BASE &&
-  for p in skyo_trial_and_tap skyo_flat skyo_hitch skyo_f9 skyo_flat6 skyo_own_range skyo_flat8 skyo_land_tag; do git apply "$P/$p.patch"; done )
+  for p in skyo_trial_and_tap skyo_flat skyo_hitch skyo_f9 skyo_flat6 skyo_own_range skyo_flat8 skyo_land_tag skyo_minimap_clamp skyo_speed_cap skyo_hotas_recentre skyo_halt_guard; do git apply "$P/$p.patch"; done )
 ```
 
 Then run `scripts/setup.sh --native-only` with `bash` inside that copy.
