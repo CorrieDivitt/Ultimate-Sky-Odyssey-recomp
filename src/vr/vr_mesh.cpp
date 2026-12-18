@@ -1256,6 +1256,9 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
     std::vector<std::uint8_t> ufo_is2;
     std::uint64_t ufo_cloud = 0;
     std::uint32_t ufo_fp_dropped = 0;
+    const int ufo_diag_mode = (ufo_try && std::getenv("SKYO_UFO_DIAG")) ? std::atoi(std::getenv("SKYO_UFO_DIAG")) : 0;
+    const bool ufo_diag = ufo_diag_mode > 0;
+    std::map<std::uint64_t, int> ufo_diag_n;
     const bool land_on = land_own_requested();   // SKYO_VR_LAND_OWN: the runtime's land tag (record byte 124 bit 1) routes the game's land prims into out.land_game
     bool land_open = false, world_after_land = false;
     std::uint32_t obj1a40 = 0;   // SKYO_VR_FAROBJ_DIAG: textured triangles of the shared object texture slot (TBP 0x1A40)
@@ -1619,6 +1622,11 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
             audit.add(own == 2 ? 2 : own ? 1 : 0, static_cast<std::uint32_t>(tex0 & 0x3FFF), static_cast<std::uint32_t>(alpha & 0xFF), static_cast<int>(k.blend), tme ? 1 : 0, static_cast<unsigned long long>(k.tex), dmax, out.field);
         }
         own_h = (own_h ^ (own ? static_cast<std::uint64_t>(out.st.prims + 1) : 0ull)) * 1099511628211ull;
+        if (ufo_diag && own && !sky) {   // B64 SKYO_UFO_DIAG=1 (test only): the own-tagged prims of a UFO field by (tag, TBP, ALPHA, blend, tme, depth, vertices): FAULT 38
+            auto &e = ufo_diag_n[(static_cast<std::uint64_t>(own) << 56) | (static_cast<std::uint64_t>(tex0 & 0x3FFF) << 32) | (static_cast<std::uint64_t>(alpha & 0xFF) << 24) | (static_cast<std::uint64_t>(k.blend) << 20) | (static_cast<std::uint64_t>(k.tme) << 19) | (static_cast<std::uint64_t>(k.depth_test) << 18) | (static_cast<std::uint64_t>(k.depth_write) << 17) | static_cast<std::uint64_t>(nv)];
+            ++e;
+        }
+        if (ufo_diag_mode == 2 && own == 1 && !sky && !k.tme && (tex0 & 0x3FFF) == 0x1A40) continue;   // B64 test: leave out the own untextured TBP 1A40 prims (FAULT 38)
         if (ufo_try && own == 1 && !sky && k.tme && ((tex0 & 0x3FFF) == 0x2710 || (tex0 & 0x3FFF) == 0x1A40) && (ufo_fp || nv == 3)) {   // B63: held back (see above)
             const bool pass2 = (tex0 & 0x3FFF) == 0x2710;
             if (ufo_fp) { ++ufo_fp_dropped; continue; }
@@ -1653,6 +1661,13 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
         ++out.st.prims;
         if (nsat) ++out.st.near_kept;
         if (sky) ++out.st.sky_prims;
+    }
+    if (ufo_diag) {
+        static std::string last_diag;
+        std::string cur;
+        char b[160];
+        for (const auto &kv : ufo_diag_n) { std::snprintf(b, sizeof b, " [tag %llu tbp %04llx alpha %02llx blend %llu tme %llu dtest %llu dwrite %llu nv %llu] x%d", static_cast<unsigned long long>(kv.first >> 56), static_cast<unsigned long long>((kv.first >> 32) & 0x3FFF), static_cast<unsigned long long>((kv.first >> 24) & 0xFF), static_cast<unsigned long long>((kv.first >> 20) & 15), static_cast<unsigned long long>((kv.first >> 19) & 1), static_cast<unsigned long long>((kv.first >> 18) & 1), static_cast<unsigned long long>((kv.first >> 17) & 1), static_cast<unsigned long long>(kv.first & 0x1FFFF), kv.second); cur += b; }
+        if (cur != last_diag) { last_diag = cur; std::fprintf(stderr, "[skyo-ufo-diag] field %llu aircraft %d own-tagged prims:%s\n", static_cast<unsigned long long>(out.field), cam->aircraft, cur.c_str()); }
     }
     if (ufo_try) {   // B63: the UFO's rebuilt hull and balls, or (any doubt) the held prims back as the game sent them
         auto readd = [&](const UfoHold &h) {

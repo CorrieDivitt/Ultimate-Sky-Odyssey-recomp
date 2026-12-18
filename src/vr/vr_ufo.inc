@@ -1,7 +1,7 @@
 // B63 (docs\UFO_LOOK.md "Built"): the own UFO's rounded hull, balls and halo, renderer side. Included INSIDE class Renderer in vr_render.cpp (like vr_sea.inc).
 // Own resources: shaders (vr_ufo_spv.h), a descriptor set (one dynamic uniform block, per eye), two pipelines (opaque hull / balls, additive halo), one vertex buffer, one query pool.
 // Switches: SKYO_UFO_LOOK (0 = the game's own draw, 1 / 2 = this), SKYO_UFO_GLOW (0 / 1), SKYO_UFO_CONTRAST (silver / gold contrast exponent, default 1.25),
-// SKYO_UFO_HALO (halo strength, default 1.0), SKYO_UFO_POOL (strength of the blue pool on land and sea, default 1.0; needs the sun shadow path = SKYO_VR_SUN_SHADOWS),
+// SKYO_UFO_HALO (halo strength, 0 = none, default 0.3 since B64), SKYO_UFO_RIM (gold: share of the grazing-angle Fresnel rise, default 0.25, 1 = B63), SKYO_UFO_POOL (strength of the blue pool on land and sea, default 1.0; needs the sun shadow path = SKYO_VR_SUN_SHADOWS),
 // SKYO_UFO_HULL_LIGHT (the balls' light on the hull, default 1.0).
 
     bool ufo_on_ = false;
@@ -19,10 +19,12 @@
     std::uint32_t ufo_nhull_ = 0, ufo_nballs_v_ = 0;   // vertices of the hull / the balls in ufo_vb_ (balls after the hull)
     bool ufo_has_ = false;                              // the current mesh has a UFO to draw
     bool ufo_glow_ = false;
+    float ufo_debug_ = 0.0f;   // B64 SKYO_UFO_DEBUG 0 / 1 / 2: test colours (back faces red; flat white)
     float ufo_g_ = 0.06f;                               // the eased glow 0..1
     std::uint64_t ufo_g_field_ = ~0ull;
     bool ufo_g_init_ = false;
-    float ufo_pool_k_ = 1.0f, ufo_halo_k_ = 1.0f, ufo_hull_k_ = 1.0f, ufo_contrast_ = 1.25f;
+    float ufo_rim_ = 0.25f;   // B64 SKYO_UFO_RIM
+    float ufo_pool_k_ = 1.0f, ufo_halo_k_ = 0.3f, ufo_hull_k_ = 1.0f, ufo_contrast_ = 1.25f;
     VkQueryPool ufo_qp_ = VK_NULL_HANDLE;
     bool ufo_ts_pending_ = false;
     Percentiles ufo_gpu_ms_;
@@ -36,7 +38,9 @@
         skyovr::ufo::glow_on();
         if (!want) { std::fprintf(stderr, "[skyo-ufo] UFO look OFF (SKYO_UFO_LOOK=0): the game's own UFO draw, output unchanged\n"); return; }
         ufo_glow_ = skyovr::ufo::glow_on();
-        ufo_pool_k_ = static_cast<float>(env_num("SKYO_UFO_POOL", 1.0)), ufo_halo_k_ = static_cast<float>(env_num("SKYO_UFO_HALO", 1.0)), ufo_hull_k_ = static_cast<float>(env_num("SKYO_UFO_HULL_LIGHT", 1.0)), ufo_contrast_ = static_cast<float>(env_num("SKYO_UFO_CONTRAST", 1.5));
+        ufo_debug_ = static_cast<float>(env_num("SKYO_UFO_DEBUG", 0.0));
+        ufo_rim_ = static_cast<float>(env_num("SKYO_UFO_RIM", 0.25));
+        ufo_pool_k_ = static_cast<float>(env_num("SKYO_UFO_POOL", 1.0)), ufo_halo_k_ = static_cast<float>(env_num("SKYO_UFO_HALO", 0.3)), ufo_hull_k_ = static_cast<float>(env_num("SKYO_UFO_HULL_LIGHT", 1.0)), ufo_contrast_ = static_cast<float>(env_num("SKYO_UFO_CONTRAST", 1.5));
         ufo_vs_ = shader(k_ufo_vert_spv, sizeof k_ufo_vert_spv);
         ufo_fs_ = shader(k_ufo_frag_spv, sizeof k_ufo_frag_spv);
         {
@@ -104,8 +108,8 @@
             if (vkCreateQueryPool(dev_, &qi, nullptr, &ufo_qp_) != VK_SUCCESS) ufo_qp_ = VK_NULL_HANDLE;
         }
         ufo_on_ = true;
-        std::fprintf(stderr, "[skyo-ufo] UFO look ON: rounded hull + per-pixel reflection (silver / gold), balls, glow %s (SKYO_UFO_GLOW), pool %.2f, halo %.2f, hull light %.2f, contrast %.2f; own UFO draws only when the aircraft word is 9 or 10 and the shape checks pass\n",
-                     ufo_glow_ ? "ON" : "off", static_cast<double>(ufo_pool_k_), static_cast<double>(ufo_halo_k_), static_cast<double>(ufo_hull_k_), static_cast<double>(ufo_contrast_));
+        std::fprintf(stderr, "[skyo-ufo] UFO look ON: rounded hull + per-pixel reflection (silver / gold), balls, glow %s (SKYO_UFO_GLOW), pool %.2f, halo %.2f (SKYO_UFO_HALO), rim %.2f (SKYO_UFO_RIM), hull light %.2f, contrast %.2f; own UFO draws only when the aircraft word is 9 or 10 and the shape checks pass\n",
+                     ufo_glow_ ? "ON" : "off", static_cast<double>(ufo_pool_k_), static_cast<double>(ufo_halo_k_), static_cast<double>(ufo_rim_), static_cast<double>(ufo_hull_k_), static_cast<double>(ufo_contrast_));
     }
 
     // the mesh's UFO into the vertex buffer (called by upload_mesh_vb; the GPU is idle there)
@@ -216,6 +220,7 @@
             u[35] = 1.0f;   // cloud strength
             const float zm[3] = {0.30f, 0.42f, 0.74f};   // a deeper zenith than the sea's: the chrome needs the contrast
             for (int k = 0; k < 3; ++k) u[36 + k] = bgc[k] * zm[k];
+            u[39] = ufo_rim_;
         }
         {   // the ground in the reflection: land (a made-up soil and grass tone, by daylight) mixed with the sea's colour when the field has a sea
             const float land[3] = {0.09f, 0.10f, 0.05f}, sea[3] = {0.01f, 0.04f, 0.10f};
@@ -224,9 +229,9 @@
             for (int k = 0; k < 3; ++k) u[40 + k] = (has_sea ? 0.5f * land[k] + 0.5f * sea[k] : land[k]) * dl;
             u[43] = 0.55f;
         }
-        u[44] = ufo_glow_ ? ufo_g_ : 0.0f, u[45] = ufo_glow_ ? ufo_halo_k_ : 0.0f, u[46] = ufo_glow_ ? ufo_hull_k_ : 0.0f;
+        u[44] = ufo_glow_ ? ufo_g_ : 0.0f, u[45] = ufo_glow_ ? ufo_halo_k_ : 0.0f, u[46] = ufo_glow_ ? ufo_hull_k_ : 0.0f; u[47] = ufo_debug_;   // B64: SKYO_UFO_DEBUG (test only)
         for (int i = 0; i < ud.nballs && i < 8; ++i) for (int k = 0; k < 4; ++k) u[48 + i * 4 + k] = ud.ball[i][k];
-        u[80] = static_cast<float>(ud.nballs), u[81] = 5.0f, u[82] = 0.0f, u[83] = ud.kind == 2 ? 2.0f : 1.0f;
+        u[80] = static_cast<float>(ud.nballs), u[81] = 3.2f, u[82] = 0.0f, u[83] = ud.kind == 2 ? 2.0f : 1.0f;
         std::uint64_t ctex = ud.cloud_tex;
         VkDescriptorSet tset = white_.set;
         auto it = ctex ? tex_.find(ctex) : tex_.end();

@@ -400,6 +400,19 @@ inline bool build(const std::vector<Tri3> &p2, const std::vector<Tri3> &p1, int 
         static bool logged = false;
         if (!logged) {
             logged = true;
+            {   // B64 (FAULT 38): is the hull a closed surface? boundary edges (used by one triangle) by height and radius
+                std::unordered_map<std::uint64_t, int> ec;
+                for (std::size_t t = 0; t < n2; ++t) for (int k = 0; k < 3; ++k) { int x = w.ids[t * 3 + static_cast<std::size_t>(k)], y = w.ids[t * 3 + static_cast<std::size_t>((k + 1) % 3)]; if (x > y) std::swap(x, y); ++ec[static_cast<std::uint64_t>(x) << 32 | static_cast<std::uint64_t>(y)]; }
+                int nb1 = 0, nbad = 0;
+                double hmin = 1e9, hmax = -1e9, rmax = 0;
+                for (const auto &kv : ec) {
+                    if (kv.second == 1) { ++nb1; const int x = static_cast<int>(kv.first >> 32), y = static_cast<int>(kv.first & 0xFFFFFFFFu); hmin = std::min(hmin, std::min(H[static_cast<std::size_t>(x)], H[static_cast<std::size_t>(y)])), hmax = std::max(hmax, std::max(H[static_cast<std::size_t>(x)], H[static_cast<std::size_t>(y)])), rmax = std::max(rmax, std::max(R[static_cast<std::size_t>(x)], R[static_cast<std::size_t>(y)])); }
+                    else if (kv.second > 2) ++nbad;
+                }
+                double hlo = 1e9, hhi = -1e9;
+                for (int id : hull_ids) hlo = std::min(hlo, H[static_cast<std::size_t>(id)]), hhi = std::max(hhi, H[static_cast<std::size_t>(id)]);
+                std::fprintf(stderr, "[skyo-ufo] hull topology (aircraft %d): %zu edges, %d boundary edges (open rim; heights %.2f..%.2f, max radius %.2f), %d edges with more than 2 triangles; hull height range %.2f..%.2f\n", aircraft, ec.size(), nb1, hmin, hmax, rmax, nbad, hlo, hhi);
+            }
             std::fprintf(stderr, "[skyo-ufo] hull built: %zu triangles from %zu (aircraft %d), axis %.3f %.3f %.3f, variances %.3f %.3f %.3f, %d of %zu face normals turned outward\n", out.hull.size() / 3, n2, aircraft, ax.x, ax.y, ax.z, ev[imin], ev[ia], ev[ib], flipped, n2);
         }
     }

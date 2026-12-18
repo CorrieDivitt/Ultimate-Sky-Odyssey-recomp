@@ -8,7 +8,7 @@ layout(set = 0, binding = 0, std140) uniform UfoU {
     vec4 sun;       // xyz: direction to the sun, w: sun strength
     vec4 sunc;      // rgb: sun colour, w: daylight 0..1
     vec4 skyh;      // rgb: sky at the horizon (linear), w: cloud strength
-    vec4 skyz;      // rgb: sky at the zenith (linear), w: unused
+    vec4 skyz;      // rgb: sky at the zenith (linear), w: SKYO_UFO_RIM (gold)
     vec4 gnd;       // rgb: ground seen in the reflection (linear), w: haze towards the horizon
     vec4 glow;      // x: glow 0..1, y: halo strength, z: hull light strength, w: unused
     vec4 ball[8];   // xyz: centre, w: radius

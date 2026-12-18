@@ -41,10 +41,10 @@ void main() {
         const vec3 d = normalize(wp - u.eye.xyz);
         const vec3 ec = B.xyz - u.eye.xyz;
         const float b = length(ec - d * dot(ec, d));
-        const float R0 = B.w * 0.9;
+        const float R0 = B.w * 0.75;   // B64: 0.9 -> 0.75 (a tighter core)
         const float k = R0 * R0 / (b * b + R0 * R0);
         const float win = 1.0 - smoothstep(0.55, 1.0, length(quv));
-        const vec3 col = mix(kBlue, kWhite, clamp(g * g * 0.65 * k, 0.0, 1.0)) * (u.glow.y * g * k * k * win);
+        const vec3 col = mix(kBlue, kWhite, clamp(g * g * 0.12 * k, 0.0, 1.0)) * (u.glow.y * g * k * k * win);   // B64: blue (white share 0.65 -> 0.12); the strength u.glow.y = SKYO_UFO_HALO (default 0.3)
         outc = vec4(u.eye.w > 0.5 ? col : pow(max(col, vec3(0.0)), vec3(1.0 / 2.2)), 1.0);
         return;
     }
@@ -57,6 +57,11 @@ void main() {
         const vec3 em = mix(kBlue, kWhite, clamp(g * g * 0.75 * core, 0.0, 1.0)) * ((0.10 + 2.4 * g) * (0.30 + 0.70 * core) * u.glow.y);
         const vec3 shell = vec3(0.018, 0.022, 0.03) + vec3(0.05) * u.sunc.w * max(dot(N, u.sun.xyz), 0.0);
         outc = vec4(enc(shell + em), 1.0);
+        return;
+    }
+    if (u.glow.w > 0.5) {   // B64 SKYO_UFO_DEBUG (test only): 1 = front faces green, back faces red (towards the eye = N.V > 0), 2 = flat white
+        const float f = dot(normalize(wn), V);
+        outc = vec4(enc(u.glow.w > 1.5 ? vec3(1.0) : f >= 0.0 ? vec3(0.0, 0.2 + 0.6 * f, 0.0) : vec3(0.8, 0.0, 0.0)), 1.0);
         return;
     }
     // ---- the hull
@@ -78,7 +83,8 @@ void main() {
     const bool gold = u.misc.w > 1.5;
     const vec3 F0 = gold ? vec3(1.0, 0.60, 0.10) : vec3(0.52, 0.54, 0.59);
     if (gold) env = mix(env, vec3(lum(env)) * vec3(1.0, 0.93, 0.80), 0.55);   // true gold under a blue sky would turn grey: it mirrors the brightness more than the colour
-    const vec3 F = F0 + (1.0 - F0) * pow(1.0 - ndv, 5.0);
+    const float rimk = gold ? u.skyz.w : 1.0;   // B64 SKYO_UFO_RIM (gold only, default 0.25): how much of the grazing-angle Fresnel rise the gold keeps. At 1.0 the rim turns into the mirrored sky and the hull's edge melts into the background (FAULT 38)
+    const vec3 F = F0 + (1.0 - F0) * (pow(1.0 - ndv, 5.0) * rimk);
     vec3 col = F * env;
     col = pow(max(col, vec3(0.0)), vec3(u.up.w)) * (gold ? 1.45 : 1.25);   // contrast
     const float nl = max(dot(N, u.sun.xyz), 0.0);
