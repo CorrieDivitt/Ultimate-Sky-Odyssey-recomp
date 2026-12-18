@@ -163,6 +163,7 @@ bool farsea_requested() {
     return on;
 }
 bool fog_edge() {
+    if (skyo::opt::live(skyo::opt::L_NOFOG) == 1) return false;   // B73: FOG = OFF in the PC OPTIONS menu turns the edge fog off too (it would otherwise ignore NO_FOG)
     static const bool on = [] { const char *v = std::getenv("SKYO_VR_FOG_EDGE"); return !(v && v[0] == '0' && v[1] == 0); }();
     return on && !g_farland_active.load(std::memory_order_relaxed);
 }
@@ -203,6 +204,7 @@ bool fog_fix() {
 }
 // SKYO_VR_NO_FOG (default 1; 0 = FOG_FIX behaviour as before): every FGE prim that passes the same K*Z consistency check (not sky / cloud layer) gets F = 255 (no fog).
 bool no_fog() {
+    { const int lv = skyo::opt::live(skyo::opt::L_NOFOG); if (lv >= 0) return lv != 0; }   // B73: the PC OPTIONS menu (DISTANCE page)
     static const bool on = [] { const char *v = std::getenv("SKYO_VR_NO_FOG"); return !(v && v[0] == '0' && v[1] == 0); }();
     return on;
 }
@@ -213,6 +215,7 @@ bool sky_debug() { static const bool on = [] { const char *v = std::getenv("SKYO
 bool sky_band() { static const bool on = [] { const char *v = std::getenv("SKYO_VR_SKY_BAND"); return v && v[0] == '1'; }(); return on; }
 std::uint64_t g_sky_all = 0, g_sky_lowfar = 0, g_sky_inband = 0, g_sky_magenta = 0, g_sky_moved = 0, g_sky_kept = 0, g_sky_z320 = 0;
 float fog_scale() {
+    { const int lv = skyo::opt::live(skyo::opt::L_FOGSCALE); if (lv > 0) return static_cast<float>(lv) / 100.0f; }   // B73
     static const float s = [] { const char *v = std::getenv("SKYO_VR_FOG_SCALE"); float f = v ? static_cast<float>(std::atof(v)) : 1.0f; if (!(f > 0.0f)) f = 1.0f; return std::min(std::max(f, 0.25f), 8.0f); }();
     return s;
 }

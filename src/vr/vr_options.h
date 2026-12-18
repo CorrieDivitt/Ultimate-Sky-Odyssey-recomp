@@ -32,6 +32,8 @@ inline const char *envs(const char *n) { const char *v = std::getenv(n); return 
 inline bool env_is0(const char *n) { const char *v = envs(n); return v && v[0] == '0' && !v[1]; }
 inline bool enabled() { static const bool v = !env_is0("SKYO_PC_OPTIONS"); return v; }   // SKYO_PC_OPTIONS=0: nothing of this file does anything
 inline bool log_on() { static const bool v = envs("SKYO_PC_OPTIONS_LOG") != nullptr; return v; }
+// B73: SKYO_OPT_VIEW=0 hides the DISTANCE page (draw distance, fog) and leaves the old readers of SKYO_FAR / SKYO_VR_NO_FOG / SKYO_VR_FOG_SCALE exactly as before (the live table is never set for them)
+inline bool view_on() { static const bool v = !env_is0("SKYO_OPT_VIEW"); return v; }
 inline bool flat_mode() { const char *v = envs("SKYO_FLAT"); return v && !(v[0] == '0' && !v[1]); }
 inline void put_env(const char *n, const char *v) {
 #ifdef _WIN32
@@ -42,7 +44,7 @@ inline void put_env(const char *n, const char *v) {
 }
 
 // ---- live overrides: the old readers (vr_landing.h, vr_ufo.h, vr_sports.h, vr_bridge.cpp) are static-const reads of the environment; they ask live() first. -1 = the menu never set it.
-enum LiveId { L_OPENWORLD, L_CEILING, L_DENSITY, L_UFOLOOK, L_UFOGLOW, L_SPORTS, L_LIGHTNING, L_COUNT };
+enum LiveId { L_OPENWORLD, L_CEILING, L_DENSITY, L_UFOLOOK, L_UFOGLOW, L_SPORTS, L_LIGHTNING, L_FAR, L_NOFOG, L_FOGSCALE, L_COUNT };   // B73: L_FAR game metres (0 = stock 2000), L_NOFOG 1 = fog off, L_FOGSCALE = SKYO_VR_FOG_SCALE x 100
 struct LiveTable { std::atomic<int> v[L_COUNT]; LiveTable() { for (auto &x : v) x.store(-1); } };
 inline LiveTable &live_table() { static LiveTable t; return t; }
 inline int live(LiveId id) { return live_table().v[id].load(std::memory_order_relaxed); }
@@ -137,7 +139,7 @@ struct Item {
     const char *help = "";
     bool needs_pack = false;
 };
-struct Page { const char *name; std::vector<int> items; bool flat = true, vr = true, clk = false; };
+struct Page { const char *name; std::vector<int> items; bool flat = true, vr = true, clk = false, view = false; };
 
 struct Model {
     std::vector<Item> items;
@@ -159,7 +161,7 @@ struct Model {
             items.push_back(std::move(it)); return static_cast<int>(items.size()) - 1;
         };
         const std::vector<Choice> offon = {{"0", "OFF"}, {"1", "ON"}};
-        Page aids{"FLIGHT AIDS", {}}, pic{"PICTURE", {}}, view{"VIEW", {}, true, false}, vrp{"VR", {}, false, true}, tod{"TIME OF DAY", {}, true, true, true};
+        Page aids{"FLIGHT AIDS", {}}, pic{"PICTURE", {}}, view{"VIEW", {}, true, false}, vrp{"VR", {}, false, true}, tod{"TIME OF DAY", {}, true, true, true}, dist{"DISTANCE", {}, true, true, false, true};
         aids.items = {
             C("SKYO_LANDING_GUIDE", "common", "LANDING GUIDE", {{"off", "OFF"}, {"trial", "TRIAL"}, {"any", "ANY"}}, "off", kLive, "Glowing plates in the air that lead down to the runway. ANY: every runway. TRIAL: the trial's rules."),
             C("SKYO_OPEN_WORLD", "common", "OPEN WORLD", offon, "0", kLive, "Free Flight: the aircraft is no longer turned back at the edge of the game's areas."),
@@ -182,6 +184,11 @@ struct Model {
             C("SKYO_FLAT_SIDES", "flat", "SIDES", {{"black", "BLACK"}, {"edge", "EDGE"}, {"blur", "BLUR"}, {"auto", "AUTO"}}, "edge", kLive, "What fills the sides of the 4:3 menu pictures."),
             C("SKYO_FLAT_VSYNC", "flat", "VSYNC", offon, "1", kLive, "Locks the picture to the screen's refresh."),
         };
+        dist.items = {   // B73: all three act on the next picture of the flight (the fog is part of the vertices of the mesh; the frozen preview is the old mesh)
+            C("SKYO_FAR", "common", "DRAW DISTANCE", {{"0", "STOCK"}, {"4000", "4 KM"}, {"8000", "8 KM"}, {"12000", "12 KM"}, {"20000", "20 KM"}, {"30000", "30 KM"}}, "0", kOnResume, "How far the game draws its land and objects (stock: 2 km). Needs the beta's far-distance build."),
+            C("SKYO_VR_NO_FOG", "common", "FOG", {{"1", "OFF"}, {"0", "ON"}}, "1", kOnResume, "The haze in the distance. ON: the fog as the game draws it. OFF: none."),
+            C("SKYO_VR_FOG_SCALE", "common", "FOG DENSITY", {{"0.5", "HEAVY"}, {"1", "NORMAL"}, {"2", "LIGHT"}, {"4", "THIN"}}, "1", kOnResume, "How far away the fog starts when FOG is ON. NORMAL: as the game draws it."),
+        };
         vrp.items = {
             N("SKYO_VR_HUD_DIST", "vr", "HUD DISTANCE", 0.8, 4.0, 0.1, 1, "1.8", kLive, "How far in front of you the instruments hang (metres)."),
             N("SKYO_VR_HUD_SIZE", "vr", "HUD SIZE", 0.8, 4.0, 0.1, 1, "1.8", kLive, "Width of the instrument panel (metres)."),
@@ -200,7 +207,7 @@ struct Model {
             tod.items.push_back(A("CLOCK_HOUR", "ONE HOUR LATER", "Moves the time of day on by one hour. Also Insert while flying."));
             tod.items.push_back(A("CLOCK_MISSION", "MISSION TIME", "Back to the mission's own time of day. Also Delete while flying."));
         }
-        pages = {aids, pic, view, vrp, tod};
+        pages = {aids, pic, dist, view, vrp, tod};
         val.assign(items.size(), std::string());
         for (size_t i = 0; i < items.size(); ++i) {
             const char *e = items[i].kind >= kAction ? nullptr : envs(items[i].key);
@@ -220,6 +227,8 @@ struct Model {
                     else if (!std::strcmp(it.key, "SKYO_LANDING_GUIDE") && (val[i] == "1" || val[i] == "on" || val[i] == "anyplane")) val[i] = "any";
                     else if (!std::strcmp(it.key, "SKYO_UFO_LOOK") && val[i] != "0") val[i] = "2";
                     else if (!std::strcmp(it.key, "SKYO_FLAT_HUD_SAFE")) val[i] = (val[i] == "16:9" || val[i] == "21:9") ? val[i] : "0";
+                    else if (!std::strcmp(it.key, "SKYO_FAR")) { const double f = std::atof(val[i].c_str()); const char *best = "0"; double bd = 1e9; for (const Choice &c : it.ch) { const double d = std::fabs(std::atof(c.val) - (f < 3000 ? 0 : f)); if (d < bd) bd = d, best = c.val; } val[i] = best; }
+                    else if (!std::strcmp(it.key, "SKYO_VR_FOG_SCALE")) { const double f = std::atof(val[i].c_str()); val[i] = f < 0.75 ? "0.5" : f < 1.5 ? "1" : f < 3 ? "2" : "4"; }
                     else if (!std::strcmp(it.key, "SKYO_FLIGHT_CEILING")) val[i] = std::atof(val[i].c_str()) >= 20000 ? "30000" : std::atof(val[i].c_str()) > 3000 ? "15000" : "0";
                     else if (it.ch.size() == 2 && it.ch[0].val[0] == '0') val[i] = (val[i] == "0" || val[i] == "off") ? "0" : "1";
                     else val[i] = it.def;
@@ -233,7 +242,7 @@ struct Model {
             }
         }
     }
-    bool page_visible(const Page &p) const { return (flat ? p.flat : p.vr) && (!p.clk || g_clk_on.load()); }
+    bool page_visible(const Page &p) const { return (flat ? p.flat : p.vr) && (!p.clk || g_clk_on.load()) && (!p.view || view_on()); }
 };
 
 // ---- the live state ----------------------------------------------------------------------------------------------------------------------------------------------------------------

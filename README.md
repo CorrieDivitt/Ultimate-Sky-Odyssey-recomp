@@ -79,7 +79,7 @@ Keys the port adds:
 Notes:
 - F3, F4, F6, F7, F9, F10, F12, Home, End and Shift + F8 are read even when the game window is not in front. The clock keys need the window in front in flat; in VR any window will do.
 - The runtime keeps its own F1 (quick menu), F2 (picture look) and F11 (full screen; flat is borderless).
-- Page Up, Page Down, Insert and Delete also have rows on the PC OPTIONS page TIME OF DAY.
+- Page Up, Page Down, Insert and Delete also have rows on the PC OPTIONS page TIME OF DAY. The page DISTANCE has the draw distance (stock 2 km up to 30 km) and the fog (off, on, how thick); `SKYO_OPT_VIEW=0` hides it.
 
 ### Gamepad
 

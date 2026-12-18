@@ -2241,6 +2241,7 @@ namespace skyovr {
 // SKYO_FAR=<game metres> (0 / unset = the stock game; docs\FAR_BUILD.md): the far distance of the game (stock 2000 m), run-time switchable in a build made with
 // tools\pnr_patches\far_cave (the skyo_vf test build). SKYO_FAR_VU0=0 leaves the VU0 micro-program constants (2000.0 x2, reject 3000.0) alone (default 1).
 float skyo_far_m() {
+    { const int lv = skyo::opt::live(skyo::opt::L_FAR); if (lv >= 0) return lv > 0 ? std::min(static_cast<float>(lv), 30000.0f) : 0.0f; }   // B73: the PC OPTIONS menu (DISTANCE page); -1 = never set (SKYO_OPT_VIEW=0 or untouched)
     static const float v = [] { const float f = env_f("SKYO_FAR", 0.0f); return f > 0.0f ? std::min(f, 30000.0f) : 0.0f; }();
     return v;
 }
@@ -2263,12 +2264,21 @@ void far_vblank(std::uint64_t frame, std::uint8_t *ram) {
         std::fprintf(stderr, "[skyo-far] SKYO_FAR=%.1f m (0 = stock), SKYO_FAR_VU0=%d, cave installed: %s (ELF words 0x1B1768 = %08X, 0x1DA16C = %08X; installed = 3C010022 / 3C090022)%s\n", far_m, far_vu0() ? 1 : 0,
                      cave ? "YES" : "NO", w1768, w1da16c, (far_m > 0.0f && !cave) ? "; SKYO_FAR has NO effect on this build (not a skyo_vf ELF)" : "");
     }
-    if (far_m > 0.0f && cave) {
-        wr<float>(ram, 0x225744, far_m);                                              // far base, read by 0x1B1768 (far = base - 10 * visibility)
-        wr<std::uint32_t>(ram, 0x225748, static_cast<std::uint32_t>(far_m) << 16);    // terrain chunk range (stock 2000 << 16)
+    {   // B73: the DISTANCE page of the PC OPTIONS menu: the log line proves the switch and the start value, and every later change
+        static int last_live = -2;
+        const int lv = skyo::opt::live(skyo::opt::L_FAR);
+        if (last_live == -2) std::fprintf(stderr, "[skyo-options] DISTANCE page (draw distance, fog): %s; start values SKYO_FAR=%.0f m (0 = stock 2000), SKYO_VR_NO_FOG=%s, SKYO_VR_FOG_SCALE=%s; draw distance %s\n", skyo::opt::view_on() ? "ON (SKYO_OPT_VIEW=0 hides it)" : "OFF (SKYO_OPT_VIEW=0)",
+                                           far_m, std::getenv("SKYO_VR_NO_FOG") ? std::getenv("SKYO_VR_NO_FOG") : "unset", std::getenv("SKYO_VR_FOG_SCALE") ? std::getenv("SKYO_VR_FOG_SCALE") : "unset", cave ? "can change at run time (far cave installed)" : "has NO effect on this build (no far cave)");
+        else if (lv != last_live) std::fprintf(stderr, "[skyo-options] draw distance now %.0f m (0 = stock 2000), written to the game at every vblank from field %llu%s\n", far_m, static_cast<unsigned long long>(frame), cave ? "" : " (no far cave: no effect)");
+        last_live = lv;
+    }
+    if ((far_m > 0.0f || skyo::opt::live(skyo::opt::L_FAR) >= 0) && cave) {   // after a menu change back to STOCK the stock values are written again (2000 m)
+        const float fm = far_m > 0.0f ? far_m : 2000.0f;
+        wr<float>(ram, 0x225744, fm);                                              // far base, read by 0x1B1768 (far = base - 10 * visibility)
+        wr<std::uint32_t>(ram, 0x225748, static_cast<std::uint32_t>(fm) << 16);    // terrain chunk range (stock 2000 << 16)
         if (far_vu0()) {
-            wr<float>(ram, 0x22DA78, far_m), wr<float>(ram, 0x22DC40, far_m);         // VU0 micro-program: the "2000.0" limit (two LOI words)
-            wr<float>(ram, 0x22DCF0, far_m + 1000.0f);                                // the "rejected" marker (stock 3000.0) must stay above far
+            wr<float>(ram, 0x22DA78, fm), wr<float>(ram, 0x22DC40, fm);         // VU0 micro-program: the "2000.0" limit (two LOI words)
+            wr<float>(ram, 0x22DCF0, fm + 1000.0f);                                // the "rejected" marker (stock 3000.0) must stay above far
         }
     }
     // SKYO_RING_DIST=<metres> (unset/0 = stock 1800 m; docs\COURSE_MARKERS.md): the course-ring (and classes 0x60/0x61/0x66, same routine 0x1B3918) draw cut. Needs the skyo_vf ELF patch (0x1B3950 = 3C010022).
@@ -2629,6 +2639,13 @@ void opt_bridge_apply(const char *k, const char *v) {
     else if (is("SKYO_VR_SMOOTH")) { if (smooth::available()) smooth::mode_atomic().store(iv != 0 ? 1 : 0); }
     else if (is("SKYO_VR_HIDE_PARTS")) { if (hp_on()) g_hp_mod = iv == 1; }
     else if (is("SKYO_VR_HORIZON_LOCK")) { if (vl_enabled()) { g_vl_h = iv != 0; vl_save(); } }
+    else if (is("SKYO_FAR")) {   // B73
+        if (!skyo::opt::view_on()) return;
+        skyo::opt::set_live(skyo::opt::L_FAR, std::max(0, std::min(iv, 30000)));
+        if (g_fog_end.load() > 0.0f) { float fs, fe; fog_edge_defaults(&fs, &fe); g_fog_start.store(fs), g_fog_end.store(fe); }   // the edge fog follows the far distance (0.6 / 0.97 x far)
+    }
+    else if (is("SKYO_VR_NO_FOG")) { if (skyo::opt::view_on()) { skyo::opt::set_live(skyo::opt::L_NOFOG, iv != 0 ? 1 : 0); std::fprintf(stderr, "[skyo-options] fog now %s (the next mesh is built so)\n", iv != 0 ? "OFF" : "ON"); } }
+    else if (is("SKYO_VR_FOG_SCALE")) { if (skyo::opt::view_on()) { const float x = static_cast<float>(std::atof(v)); skyo::opt::set_live(skyo::opt::L_FOGSCALE, static_cast<int>(std::lround(std::min(8.0f, std::max(0.25f, x)) * 100.0f))); std::fprintf(stderr, "[skyo-options] fog density scale now %.2f (the next mesh is built so)\n", x); } }
     else if (is("SKYO_VR_SCALE")) { const float x = static_cast<float>(std::atof(v)); if (x >= 0.5f && x <= 2.0f) g_world_scale.store(x); }
 }
 struct OptHook { OptHook() { skyo::opt::g_bridge_apply = &opt_bridge_apply; } } g_opt_hook;
