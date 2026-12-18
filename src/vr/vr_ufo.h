@@ -10,6 +10,7 @@
 #define SKYO_VR_UFO_H
 
 #include "vr_mesh.h"
+#include "vr_options.h"   // B69: live overrides from the PC OPTIONS menu
 
 #include <algorithm>
 #include <chrono>
@@ -28,7 +29,7 @@ namespace skyovr {
 namespace ufo {
 
 // SKYO_UFO_LOOK = 0 | 1 | 2 (default 0 here; the launchers of the *ufo builds set 2): 0 = the game's own draw, exactly as before; >= 1 = the new hull and balls (1 and 2 are the same: the rounded hull)
-inline int look() {
+inline int look_start() {   // the value at start (the renderer's resources exist only when it was above 0)
     static const int v = [] {
         const char *e = std::getenv("SKYO_UFO_LOOK");
         int r = (e && *e) ? std::atoi(e) : 0;
@@ -39,8 +40,13 @@ inline int look() {
     }();
     return v;
 }
+inline int look() {   // B69: the PC OPTIONS menu may switch it between OFF and ON when the build started with it on (the hull of a mesh is rebuilt at the next picture of the flight)
+    const int lv = skyo::opt::live(skyo::opt::L_UFOLOOK);
+    return (lv >= 0 && look_start() > 0) ? std::min(2, lv) : look_start();
+}
 // SKYO_UFO_GLOW = 0 | 1 (default 0 here; the launchers of the *ufo builds set 1)
 inline bool glow_on() {
+    { const int lv = skyo::opt::live(skyo::opt::L_UFOGLOW); if (lv >= 0) return lv != 0; }   // B69
     static const bool v = [] {
         const char *e = std::getenv("SKYO_UFO_GLOW");
         const bool r = e && *e && std::strcmp(e, "0") != 0;

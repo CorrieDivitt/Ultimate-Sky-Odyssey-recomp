@@ -11,6 +11,7 @@
 #include "vr_mesh.h"
 #include "vr_landing.h"   // SKYO_LANDING_GUIDE (docs\LANDING_GUIDE.md)
 #include "vr_sports.h"    // B65 SKYO_SPORTS_MODEL (docs\SPORTS_MODEL.md)
+#include "vr_options.h"   // B69 the PC OPTIONS menu and the settings file (docs\PC_OPTIONS.md)
 
 #include <algorithm>
 #include <cmath>
@@ -95,14 +96,43 @@ bool steamvr_runtime_default(std::string &path) {
     for (const char *c : cand) if (std::FILE *f = std::fopen(c, "rb")) { std::fclose(f); path = c; return true; }
     return false;
 }
+// B69: the beta names (SKYO_BETA_BUILD 1 = skyo_beta, 2 = skyo_flat_beta) have the features the launchers used to switch on by name as built-in defaults: landing guide for any runway, open world, our own land (the ring file is searched
+// next to farland.bin), sun shadows, full lightning, ceiling 30000 m with the air density hold, UFO look and glow, the Sports Model. Environment and the settings file (saves\skyo_settings.ini) override them.
+const DefEnv kBetaDefaults[] = {
+    {"SKYO_LANDING_GUIDE", "any"}, {"SKYO_OPEN_WORLD", "1"}, {"SKYO_VR_LAND_OWN", "1"}, {"SKYO_VR_SUN_SHADOWS", "1"}, {"SKYO_LIGHTNING", "full"},
+    {"SKYO_FLIGHT_CEILING", "30000"}, {"SKYO_FLIGHT_DENSITY_HOLD", "1"}, {"SKYO_UFO_LOOK", "2"}, {"SKYO_UFO_GLOW", "1"}, {"SKYO_SPORTS_MODEL", "1"},
+};
 __attribute__((constructor(101))) void apply_default_env() {
+#if SKYO_BETA_BUILD == 2
+    if (!(std::getenv("SKYO_FLAT") && *std::getenv("SKYO_FLAT"))) put_env("SKYO_FLAT", "1");   // B69: the flat beta exe starts flat by itself (SKYO_FLAT=0 = no)
+#endif
     const char *off = std::getenv("SKYO_VR_DEFAULTS");
     if (off && off[0] == '0' && off[1] == 0) return;
     const char *vr = std::getenv("SKYO_VR");
     if (vr && vr[0] == '0' && vr[1] == 0) return;   // the flat game: untouched
+    // B69: the settings file first, before every other reader (env > file > built-in): its values go into the environment, the lines below see them as set and say (file)
+    skyo::opt::load_settings(skyo::landing::cfg::memcard_dir(), flat_env_on());
     std::string line = "[skyo-vr] effective settings (built-in main-build defaults = run 40; an env var overrides, SKYO_VR_DEFAULTS=0 = no defaults; (default) or (env) per setting):";
     const bool flat = flat_env_on();
     if (flat) line = "[skyo-flat] effective settings (built-in main-build defaults with the flat-build replacements; an env var overrides; (default) or (env) per setting):";
+    if (SKYO_BETA_BUILD_ON) {
+        for (const DefEnv &d : kBetaDefaults) {
+            const char *cur = std::getenv(d.name);
+            const bool set = cur && *cur;
+            const char *dv = (!std::strcmp(d.name, "SKYO_LIGHTNING") && !flat_env_on()) ? "reduced" : d.value;   // VR: reduced (the launcher's old value), flat: full
+            if (!set) put_env(d.name, dv);
+            line += std::string(" ") + d.name + "=" + (set ? cur : dv) + (set ? skyo::opt::src_tag(d.name) : "(default beta)");
+        }
+        // small settings files in saves\ (beside the settings file / the memory card), not in the working directory (B68: a stray skyo_vr_viewlock.ini there turned the horizon lock on)
+        std::string sd = skyo::opt::fd().path;
+        if (sd.empty()) sd = skyo::landing::cfg::memcard_dir();
+        const size_t sl = sd.find_last_of("\\/");
+        sd = sl == std::string::npos ? std::string() : sd.substr(0, sl + 1);
+        if (!sd.empty() && !flat_env_on()) {
+            const struct { const char *name, *file; } fl[] = {{"SKYO_VR_VIEW_LOCK_FILE", "skyo_vr_viewlock.ini"}, {"SKYO_VR_HUD_LAYOUT_FILE", "skyo_vr_hud.ini"}, {"SKYO_VR_DASH_FILE", "skyo_vr_dash.ini"}};
+            for (const auto &x : fl) if (!(std::getenv(x.name) && *std::getenv(x.name))) { put_env(x.name, (sd + x.file).c_str()); line += std::string(" ") + x.name + "=" + sd + x.file + "(default beta)"; }
+        }
+    }
     for (const DefEnv &d0 : kDefaults) {
         DefEnv d = d0;
         if (flat) if (const char *fv = flat_value(d.name)) d.value = fv;
@@ -117,25 +147,25 @@ __attribute__((constructor(101))) void apply_default_env() {
         const bool table_on = !(tb && tb[0] == '0' && !tb[1]);
         if (!set && table_on && (!std::strcmp(d.name, "SKYO_VR_SEAT_Z") || !std::strcmp(d.name, "SKYO_VR_SEAT_Y"))) { line += std::string(" ") + d.name + "=0(trim, table on)"; continue; }
         if (!set) put_env(d.name, d.value);
-        line += std::string(" ") + d.name + "=" + (set ? cur : d.value) + (set ? "(env)" : "(default)");
+        line += std::string(" ") + d.name + "=" + (set ? cur : d.value) + (set ? skyo::opt::src_tag(d.name) : "(default)");
     }
     if (SKYO_NEXT_BUILD_ON) for (const DefEnv &d : kNextDefaults) {
         const char *cur = std::getenv(d.name);
         const bool set = cur && *cur;
         if (!set) put_env(d.name, d.value);
-        line += std::string(" ") + d.name + "=" + (set ? cur : d.value) + (set ? "(env)" : "(default next)");
+        line += std::string(" ") + d.name + "=" + (set ? cur : d.value) + (set ? skyo::opt::src_tag(d.name) : "(default next)");
     }
     if (SKYO_HUD2_BUILD_ON) for (const DefEnv &d : kHud2Defaults) {
         const char *cur = std::getenv(d.name);
         const bool set = cur && *cur;
         if (!set) put_env(d.name, d.value);
-        line += std::string(" ") + d.name + "=" + (set ? cur : d.value) + (set ? "(env)" : "(default next2)");
+        line += std::string(" ") + d.name + "=" + (set ? cur : d.value) + (set ? skyo::opt::src_tag(d.name) : "(default next2)");
     }
     if (SKYO_SEA2_BUILD_ON) for (const DefEnv &d : kSea2Defaults) {   // skyo_next7 / skyo_flat8: the calm shore foam and the minimap owner rule (0 = the old behaviour)
         const char *cur = std::getenv(d.name);
         const bool set = cur && *cur;
         if (!set) put_env(d.name, d.value);
-        line += std::string(" ") + d.name + "=" + (set ? cur : d.value) + (set ? "(env)" : "(default sea2)");
+        line += std::string(" ") + d.name + "=" + (set ? cur : d.value) + (set ? skyo::opt::src_tag(d.name) : "(default sea2)");
     }
     if (flat && SKYO_FLAT6_BUILD_ON && !(std::getenv("SKYO_FLAT_EE_HOLD") && *std::getenv("SKYO_FLAT_EE_HOLD"))) {   // skyo_flat6: the stick camera's terrain queries do not use the game's time (runtime system.cpp; 0 = they do)
         put_env("SKYO_FLAT_EE_HOLD", "1");
@@ -145,7 +175,7 @@ __attribute__((constructor(101))) void apply_default_env() {
         const char *cur = std::getenv(d.name);
         const bool set = cur && *cur;
         if (!set) put_env(d.name, d.value);
-        line += std::string(" ") + d.name + "=" + (set ? cur : d.value) + (set ? "(env)" : "(default next3)");
+        line += std::string(" ") + d.name + "=" + (set ? cur : d.value) + (set ? skyo::opt::src_tag(d.name) : "(default next3)");
     }
     if (flat && SKYO_FLAT3_BUILD_ON) {
         auto sw3 = [](const char *n) { const char *v = std::getenv(n); return !(v && v[0] == '0' && !v[1]); };
@@ -153,7 +183,7 @@ __attribute__((constructor(101))) void apply_default_env() {
             const char *cur = std::getenv(d.name);
             const bool set = cur && *cur;
             if (!set) put_env(d.name, d.value);
-            line += std::string(" ") + d.name + "=" + (set ? cur : d.value) + (set ? "(env)" : "(default flat3)");
+            line += std::string(" ") + d.name + "=" + (set ? cur : d.value) + (set ? skyo::opt::src_tag(d.name) : "(default flat3)");
         }
     }
     if (flat && SKYO_FLAT2_BUILD_ON) {
@@ -162,13 +192,13 @@ __attribute__((constructor(101))) void apply_default_env() {
             const char *cur = std::getenv(d.name);
             const bool set = cur && *cur;
             if (!set) put_env(d.name, d.value);
-            line += std::string(" ") + d.name + "=" + (set ? cur : d.value) + (set ? "(env)" : "(default flat2)");
+            line += std::string(" ") + d.name + "=" + (set ? cur : d.value) + (set ? skyo::opt::src_tag(d.name) : "(default flat2)");
         }
         if (sw("SKYO_FLAT_PIC")) for (const DefEnv &d : kFlat2PicDefaults) {
             const char *cur = std::getenv(d.name);
             const bool set = cur && *cur;
             if (!set) put_env(d.name, d.value);
-            line += std::string(" ") + d.name + "=" + (set ? cur : d.value) + (set ? "(env)" : "(default flat2)");
+            line += std::string(" ") + d.name + "=" + (set ? cur : d.value) + (set ? skyo::opt::src_tag(d.name) : "(default flat2)");
         }
     }
     if (flat) {
@@ -176,8 +206,9 @@ __attribute__((constructor(101))) void apply_default_env() {
             const char *cur = std::getenv(d.name);
             const bool set = cur && *cur;
             if (!set) put_env(d.name, d.value);
-            line += std::string(" ") + d.name + "=" + (set ? cur : d.value) + (set ? "(env)" : "(default)");
+            line += std::string(" ") + d.name + "=" + (set ? cur : d.value) + (set ? skyo::opt::src_tag(d.name) : "(default)");
         }
+        line += skyo::opt::file_summary();
         std::fprintf(stderr, "%s\n", line.c_str());   // no OpenXR in the flat build: XR_RUNTIME_JSON is left alone
         return;
     }
@@ -188,6 +219,7 @@ __attribute__((constructor(101))) void apply_default_env() {
         const char *ff = std::getenv("SKYO_VR_FARLAND_FILE");
         line += std::string(" SKYO_VR_FARLAND_FILE=") + (ff && *ff ? ff : "(search: <project>\\build\\farland\\farland.bin)") + (ff && *ff ? "(env)" : "(default)");
     }
+    line += skyo::opt::file_summary();
     std::fprintf(stderr, "%s\n", line.c_str());
 }
 }   // namespace
@@ -2121,9 +2153,13 @@ void clock_vblank(std::uint64_t frame, std::uint8_t *ram) {
 }  // namespace
 }  // namespace skyovr
 
+// B69: port 2 neutral while the menu is open (a second pad reaches the game on port 2), and the ports the runtime must hand over this frame (bit 0 = port 1 even when the host changed nothing, bit 1 = port 2)
+extern "C" unsigned skyo_vr_pad_menu(uint16_t *buttons2, uint8_t *axes2) { return skyo::opt::pad2(buttons2, axes2); }
+
 extern "C" int skyo_vr_pad_filter(uint16_t *buttons, uint8_t *axes, uint64_t frame) {
     using namespace skyovr;
     if (!skyo_vr_enabled() || !buttons || !axes) return 0;
+    if (skyo::opt::pad(buttons, axes, frame)) return 1;   // B69: the PC OPTIONS menu is open (or was just closed and a button is still down): the game gets a neutral pad, none of the filters below run
     clock_pad(frame);   // SKYO_CLOCK_CTL (docs\GAME_CLOCK.md): key polling; the clock is written at the vblank
     int vl_sw = vl_pad(buttons, frame);   // B25: view lock presses (L3 + D-pad), first person only
     vl_sw |= smooth_pad(buttons, frame);   // SKYO_VR_SMOOTH: F6 / L3 + D-pad up
@@ -2541,6 +2577,35 @@ void farobj_diag_vblank(std::uint64_t frame, const std::uint8_t *ram) {
 }  // namespace
 }  // namespace skyovr
 
+// ---- B69: the items of the PC OPTIONS menu that live in the bridge, applied at once when the menu changes them (called from the pad filter's thread; renderer items are applied by the renderer)
+namespace skyovr {
+namespace {
+void opt_bridge_apply(const char *k, const char *v) {
+    auto is = [&](const char *n) { return !std::strcmp(k, n); };
+    const int iv = std::atoi(v);
+    if (is("SKYO_OPEN_WORLD")) skyo::opt::set_live(skyo::opt::L_OPENWORLD, iv != 0 ? 1 : 0);
+    else if (is("SKYO_FLIGHT_CEILING")) { skyo::opt::set_live(skyo::opt::L_CEILING, iv); skyo::opt::set_live(skyo::opt::L_DENSITY, iv >= 30000 ? 1 : 0); }
+    else if (is("SKYO_UFO_LOOK")) skyo::opt::set_live(skyo::opt::L_UFOLOOK, iv);
+    else if (is("SKYO_UFO_GLOW")) skyo::opt::set_live(skyo::opt::L_UFOGLOW, iv != 0 ? 1 : 0);
+    else if (is("SKYO_LANDING_GUIDE")) skyo::landing::cfg::menu_set(v);
+    else if (is("SKYO_LIGHTNING")) {
+        const int m = !std::strcmp(v, "reduced") ? 1 : (!std::strcmp(v, "full") || !std::strcmp(v, "1")) ? 2 : 0;
+        if (g_lt.init) {
+            g_lt.cfg_mode = g_lt.mode = m;
+            const char *s = std::getenv("SKYO_LIGHTNING_STRENGTH");
+            if (!(s && *s)) g_lt.strength = m == 2 ? 1.0f : 0.35f;
+            g_lt.log = g_lt.log || m != 0;
+        }
+    }
+    else if (is("SKYO_VR_SMOOTH")) { if (smooth::available()) smooth::mode_atomic().store(iv != 0 ? 1 : 0); }
+    else if (is("SKYO_VR_HIDE_PARTS")) { if (hp_on()) g_hp_mod = iv == 1; }
+    else if (is("SKYO_VR_HORIZON_LOCK")) { if (vl_enabled()) { g_vl_h = iv != 0; vl_save(); } }
+    else if (is("SKYO_VR_SCALE")) { const float x = static_cast<float>(std::atof(v)); if (x >= 0.5f && x <= 2.0f) g_world_scale.store(x); }
+}
+struct OptHook { OptHook() { skyo::opt::g_bridge_apply = &opt_bridge_apply; } } g_opt_hook;
+}  // namespace
+}  // namespace skyovr
+
 // ---- B10 Dash v1: the live flight values for the dash gauges and the virtual stick (read only). Called at every vblank from skyo_vr_vblank when SKYO_VR_DASH or SKYO_VR_VSTICK is on.
 namespace {
 std::mutex g_dash_m;
@@ -2594,6 +2659,8 @@ extern "C" void skyo_vr_vblank(uint64_t frame, uint8_t *ram) {
     if (ram) unlock_planes_vblank(frame, ram);   // SKYO_UNLOCK_PLANES: independent of SKYO_VR
     if (!skyo_vr_enabled() || !ram) return;
     g_frame = frame;
+    skyo::opt::note_game(ram, frame);   // B69: pause / Options page, for the PC OPTIONS menu and its hint
+    if (skyo::opt::take_recentre()) g.recentre_req.store(1);   // B69: the menu's RECENTRE
     skyo::landing::detail::ceiling::tick(ram, frame);   // SKYO_FLIGHT_CEILING (docs\ALTITUDE.md): nothing unless the switch is set
     skyo::landing::detail::density::tick(ram, frame);   // SKYO_FLIGHT_DENSITY_HOLD (B63, docs\ALTITUDE.md): nothing unless the switch is set
     skyo::sports::vblank(ram, frame);   // B65 SKYO_SPORTS_MODEL: select screen, restore on leaving Free Flight (nothing unless the switch is set)

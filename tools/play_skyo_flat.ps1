@@ -58,6 +58,7 @@ function Stop-WithMessage([string]$text) {
 
 # Start from a clean set, so nothing left over in the terminal can change the run.
 Get-ChildItem Env: | Where-Object { $_.Name -like "SKYO_*" -or $_.Name -like "PS2_*" -or $_.Name -eq "XR_RUNTIME_JSON" } | ForEach-Object { Remove-Item ("Env:" + $_.Name) }
+$isBeta = ($Build -like "*beta*")   # B69: skyo_flat_beta
 
 if ($Width -lt 320 -or $Height -lt 240) { Stop-WithMessage "-Width / -Height too small (at least 320 x 240)." }
 # every real setting is built into the exe (a "flat" set of the VR defaults, vr_bridge.cpp); here only: flat on, the window size, the logs
@@ -65,7 +66,7 @@ $settings = [ordered]@{
     SKYO_FLAT            = "1"
     SKYO_FLAT_W          = "$Width"
     SKYO_FLAT_H          = "$Height"
-    SKYO_VR_FARLAND_FILE = (Join-Path $data "build\farland\farland.bin")
+    SKYO_VR_FARLAND_FILE = $(if ($isBeta) { Join-Path $data "build\farland\farland_ring.bin" } else { Join-Path $data "build\farland\farland.bin" })   # (the beta: the ring file of our own land)
     PS2_FRAME_LOG        = (Join-Path $out "frames.txt")
     SKYO_VR_STEER_LOG    = (Join-Path $out "steer.log")
 }
@@ -80,6 +81,17 @@ if (($Build -like "*shadow*" -or $Build -like "*light*" -or ($Build -like "*menu
     if ($Build -like "*light*" -or ($Build -like "*menu*" -or $Build -match "fix|ufo|sports")) { $settings["SKYO_LIGHTNING"] = $(if ($NoLightning) { "0" } else { "full" }) }   # B58 lightning (docs\LIGHTNING.md): full by default; -NoLightning = off; Shift+F8 = on / off in flight
     $settings["SKYO_VR_FARLAND_FILE"] = $ringFile
     if ($NoShadows) { $settings["SKYO_VR_SHADOW_START"] = "0" }
+}
+if ($isBeta) {   # B69 (docs\PC_OPTIONS.md): the beta names have every feature built in as a default (vr_bridge.cpp) and a settings file (saves\skyo_settings.ini, written by the in-game PC OPTIONS menu); the switches below only turn one off for this run
+    if ($NoLanding -and -not $Landing) { $Landing = "off" }
+    if ($NoOpenWorld) { $settings["SKYO_OPEN_WORLD"] = "0" }
+    if ($NoShadows) { $settings["SKYO_VR_SHADOW_START"] = "0" }
+    if ($NoLightning) { $settings["SKYO_LIGHTNING"] = "0" }
+    if ($NoHighFlight) { $settings["SKYO_FLIGHT_CEILING"] = "0" }
+    if ($NoUfoLook) { $settings["SKYO_UFO_LOOK"] = "0"; $settings["SKYO_UFO_GLOW"] = "0" }
+    if ($NoUfoGlow) { $settings["SKYO_UFO_GLOW"] = "0" }
+    if ($NoDensityHold) { $settings["SKYO_FLIGHT_DENSITY_HOLD"] = "0" }
+    if ($NoSportsModel) { $settings["SKYO_SPORTS_MODEL"] = "0" }
 }
 if ($Landing) {   # SKYO_LANDING_GUIDE (docs\LANDING_GUIDE.md): off unless asked for
     if ($Landing -notin @("trial", "any", "anyplane", "on", "1", "off", "0")) { Stop-WithMessage "-Landing: use any, trial or off." }
@@ -105,7 +117,7 @@ $files = @(
     @{ Path = (Join-Path $game "games\$Build\disc.iso");           What = "the disc image (games\$Build\disc.iso)";                  Fix = "It is a link to your Sky Odyssey disc image; the build step makes it." },
     @{ Path = (Join-Path $game "games\$Build\patches.txt");        What = "the patch list (games\$Build\patches.txt)";               Fix = "Build it first: bash tools/build_skyo_flat.sh." },
     @{ Path = (Join-Path $data "build\farland\farland.bin");       What = "the far-land data (build\farland\farland.bin)";           Fix = "Make it with: python tools\farland\build_farland.py" },
-    @{ Path = $(if (($Build -like "*shadow*" -or $Build -like "*light*" -or ($Build -like "*menu*" -or $Build -match "fix|ufo|sports"))) { $ringFile } else { Join-Path $data "build\farland\farland.bin" }); What = "the land data of this build (the ring file for the shadow build)"; Fix = "Make it with: python tools\farland\build_farland.py --split-skirts --out build\farland\farland_ring.bin" },
+    @{ Path = $(if ($isBeta -or ($Build -like "*shadow*" -or $Build -like "*light*" -or ($Build -like "*menu*" -or $Build -match "fix|ufo|sports"))) { $ringFile } else { Join-Path $data "build\farland\farland.bin" }); What = "the land data of this build (the ring file for the shadow build)"; Fix = "Make it with: python tools\farland\build_farland.py --split-skirts --out build\farland\farland_ring.bin" },
     @{ Path = (Join-Path $data "build\farland\farobj.bin");        What = "the far-object data (build\farland\farobj.bin)";          Fix = "Make it with: python tools\farland\build_farobj.py" },
     @{ Path = $savePath;                                           What = "the save card ($savePath)";                                Fix = "Copy your save card to that place." }
 )

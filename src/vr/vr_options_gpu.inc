@@ -1,0 +1,215 @@
+// Sky Odyssey: the PC OPTIONS menu's picture and its live settings, on the renderer's side (B69, docs\PC_OPTIONS.md). This file is #included INSIDE class Renderer (vr_render.cpp).
+// The menu itself (pages, values, input, the settings file) is src\vr\vr_options.h; here: one 1280 x 960 RGBA bitmap composed on the CPU (skyo::opt::compose, only when something changed),
+// uploaded to one texture and drawn as ONE alpha-blended quad inside a render pass that is already open (the eye pass, the panel pass, the flat menu target pass: they are CLEAR-only
+// passes with MSAA resolve, so a LOAD pass on top is not possible). The colour path is the GS path (MODULATE, vertex colour 128), so the alpha byte is on the PS2 scale (128 = opaque).
+// SKYO_PC_OPTIONS=0: nothing here runs (the callers test skyo::opt::enabled()).
+    VkImage ovl_img_ = VK_NULL_HANDLE;
+    VkDeviceMemory ovl_mem_ = VK_NULL_HANDLE, ovl_stage_mem_ = VK_NULL_HANDLE, ovl_vb_mem_ = VK_NULL_HANDLE;
+    VkImageView ovl_view_ = VK_NULL_HANDLE;
+    VkDescriptorSet ovl_set_ = VK_NULL_HANDLE;
+    VkBuffer ovl_stage_ = VK_NULL_HANDLE, ovl_vb_ = VK_NULL_HANDLE;
+    std::uint8_t *ovl_stage_ptr_ = nullptr, *ovl_vb_ptr_ = nullptr;
+    bool ovl_layout_ready_ = false, ovl_have_ = false, ovl_failed_ = false;
+    std::uint64_t ovl_ver_ = 0, ovl_composed_ = 0;
+    int ovl_mode_ = -1;                       // 1 hint, 2 menu over the flight picture, 3 menu on black
+    std::unique_ptr<skyo::opt::Canvas> ovl_cv_;
+    bool ovl_preview_picked_ = false;         // the preview's flight mesh is chosen (flat: one before the pause's first fields)
+    std::uint64_t ovl_menu_field_ = ~0ull;
+    std::shared_ptr<const Mesh> ovl_last_flight_;   // the newest flight mesh the VR renderer took (the VR preview's picture)
+    Mat4 ovl_world_ = identity();
+    std::deque<std::shared_ptr<const Mesh>> ovl_ring_;   // VR: the last flight meshes (the preview shows one from before the pause's first fields)
+    bool ovl_prev_flight_ = false, ovl_panel_hint_ = false;
+    std::uint64_t ovl_dump_ver_ = 0;
+    std::uint64_t ovl_first_nf_ = 0;
+    bool ovl_preview_now() const { return skyo::opt::enabled() && skyo::opt::g_open.load() && skyo::opt::g_preview.load() != 0; }
+    bool ovl_panel_stale() const { return skyo::opt::enabled() && ovl_panel_hint_ != skyo::opt::hint_wanted(); }
+    // VR feed(): keeps the flight meshes and, while the menu is open over a flight picture, freezes the picture to one of them (and keeps it from going stale)
+    // returns true = do not adopt g.latest this frame
+    bool ovl_vr_hold(bool &changed) {
+        if (!skyo::opt::enabled()) return false;
+        if (!ovl_preview_now()) { ovl_preview_picked_ = false; return false; }
+        if (!ovl_preview_picked_) {
+            std::shared_ptr<const Mesh> pick;
+            for (auto it = ovl_ring_.rbegin(); it != ovl_ring_.rend(); ++it) if (ovl_first_nf_ == 0 || (*it)->field + 4 <= ovl_first_nf_) { pick = *it; break; }
+            if (!pick && !ovl_ring_.empty()) pick = ovl_ring_.back();
+            if (!pick) return false;   // no flight picture seen (the menu was opened from a pause with nothing before it): the game's own latest mesh stays
+            ovl_preview_picked_ = true;
+            if (pick.get() != mesh_.get()) { note_mesh_retired(); mesh_ = pick; mesh_uses_ = 0; changed = true; }
+            std::fprintf(stderr, "[skyo-options] preview: the flight picture of field %llu is held behind the menu (first non-flight field %llu)\n", static_cast<unsigned long long>(mesh_->field), static_cast<unsigned long long>(ovl_first_nf_));
+        }
+        mesh_time_ = Clock::now();   // not stale while the menu is open
+        return true;
+    }
+    void ovl_vr_note(const std::shared_ptr<const Mesh> &m) {   // after feed() took a new mesh
+        if (!m) return;
+        const bool fl = m->flight_known && m->flight && !m->verts.empty();
+        if (fl) { ovl_prev_flight_ = true; ovl_ring_.push_back(m); if (ovl_ring_.size() > 16) ovl_ring_.pop_front(); }
+        else if (m->flight_known && ovl_prev_flight_) { ovl_prev_flight_ = false; ovl_first_nf_ = m->field; }
+    }
+
+    // TEST ONLY (SKYO_PC_OPTIONS_LOG): the texture hashes of the panel prims of each new non-flight mesh, to find the ones that mark the game's Options page
+    std::string ovl_tex_last_;
+    void ovl_note_mesh(const Mesh &m) {
+        if (!skyo::opt::enabled() || !skyo::opt::log_on() || (m.flight_known && m.flight)) return;
+        std::set<std::uint64_t> h;
+        for (const Draw &d : m.panel) if (d.key.tme && d.key.tex) h.insert(d.key.tex);
+        std::string s;
+        char b[40];
+        for (std::uint64_t x : h) { std::snprintf(b, sizeof b, " %016llx", static_cast<unsigned long long>(x)); s += b; }
+        if (s != ovl_tex_last_) { ovl_tex_last_ = s; std::fprintf(stderr, "[skyo-options] menu field %llu: %zu panel textures:%s\n", static_cast<unsigned long long>(m.field), h.size(), s.c_str()); }
+    }
+    // the menu or the hint is wanted this frame (the bitmap exists / is built when this returns true after ovl_prepare)
+    bool ovl_wanted() const { return skyo::opt::enabled() && !ovl_failed_ && skyo::opt::wanted(); }
+    bool ovl_menu_open() const { return skyo::opt::enabled() && skyo::opt::g_open.load(); }
+
+    void ovl_create() {
+        make_image(skyo::opt::kW, skyo::opt::kH, VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT, ovl_img_, ovl_mem_, ovl_view_);
+        make_buffer(static_cast<VkDeviceSize>(skyo::opt::kW) * skyo::opt::kH * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, ovl_stage_, ovl_stage_mem_, reinterpret_cast<void **>(&ovl_stage_ptr_));
+        make_buffer(sizeof(Vertex) * 16, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, ovl_vb_, ovl_vb_mem_, reinterpret_cast<void **>(&ovl_vb_ptr_));
+        ovl_set_ = alloc_tex_set();
+        VkDescriptorImageInfo di{VK_NULL_HANDLE, ovl_view_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        w.dstSet = ovl_set_, w.descriptorCount = 1, w.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, w.pImageInfo = &di;
+        vkUpdateDescriptorSets(dev_, 1, &w, 0, nullptr);
+        Vertex ov[9] = {};   // [3..8] the unit quad (x right, y up), vertex colour 128 (the GS's neutral modulate)
+        const float q[6][4] = {{-0.5f, 0.5f, 0, 0}, {0.5f, 0.5f, 1, 0}, {-0.5f, -0.5f, 0, 1}, {0.5f, 0.5f, 1, 0}, {0.5f, -0.5f, 1, 1}, {-0.5f, -0.5f, 0, 1}};
+        for (int i = 0; i < 6; ++i) ov[3 + i].x = q[i][0], ov[3 + i].y = q[i][1], ov[3 + i].u = q[i][2], ov[3 + i].v = q[i][3];
+        for (Vertex &v : ov) v.rgba = 0x80808080u, v.fog = 1.0f;
+        std::memcpy(ovl_vb_ptr_, ov, sizeof ov);
+        ovl_cv_ = std::make_unique<skyo::opt::Canvas>();
+        std::fprintf(stderr, "[skyo-options] picture: %dx%d RGBA, one quad per frame (SKYO_PC_OPTIONS=0 = none)\n", skyo::opt::kW, skyo::opt::kH);
+    }
+
+    // OUTSIDE any render pass (the command buffer is recording): builds the bitmap when what the menu shows changed, and uploads it
+    void ovl_prepare() {
+        ovl_have_ = false;
+        if (!ovl_wanted()) return;
+        const bool open = skyo::opt::g_open.load();
+        const int mode = open ? (skyo::opt::g_preview.load() ? 2 : 3) : 1;
+        const std::uint64_t ver = skyo::opt::g_version.load();
+        try {
+            if (!ovl_img_) ovl_create();
+            if (ver != ovl_ver_ || mode != ovl_mode_ || !ovl_layout_ready_) {
+                const auto t0 = Clock::now();
+                const bool any = skyo::opt::compose(*ovl_cv_, mode == 3);
+                ovl_ver_ = ver, ovl_mode_ = mode;
+                if (!any) return;
+                const std::uint8_t *s = ovl_cv_->px.data();
+                std::uint8_t *d = ovl_stage_ptr_;
+                const std::size_t n = static_cast<std::size_t>(skyo::opt::kW) * skyo::opt::kH;
+                for (std::size_t i = 0; i < n; ++i, s += 4, d += 4) {
+                    d[0] = s[0], d[1] = s[1], d[2] = s[2];
+                    d[3] = static_cast<std::uint8_t>((static_cast<unsigned>(s[3]) * 128u + 127u) / 255u);   // the PS2 alpha scale: 128 = opaque
+                }
+                flat_barrier(ovl_img_, ovl_layout_ready_ ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, ovl_layout_ready_ ? VK_ACCESS_SHADER_READ_BIT : 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+                             ovl_layout_ready_ ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+                VkBufferImageCopy rg{};
+                rg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, rg.imageExtent = {static_cast<std::uint32_t>(skyo::opt::kW), static_cast<std::uint32_t>(skyo::opt::kH), 1};
+                vkCmdCopyBufferToImage(cmd_, ovl_stage_, ovl_img_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &rg);
+                flat_barrier(ovl_img_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+                ovl_layout_ready_ = true;
+                ++ovl_composed_;
+                if (skyo::opt::log_on() || ovl_composed_ <= 3)
+                    std::fprintf(stderr, "[skyo-options] picture %llu composed: %s, %.1f ms\n", static_cast<unsigned long long>(ovl_composed_), mode == 1 ? "hint" : mode == 2 ? "menu over the flight picture" : "menu on black", ms_between(t0, Clock::now()));
+            }
+            ovl_have_ = ovl_layout_ready_;
+        } catch (const std::exception &e) {
+            ovl_failed_ = true;
+            std::fprintf(stderr, "[skyo-options] picture failed (%s): the menu is drawn no more\n", e.what());
+        }
+    }
+
+    // inside a pass: the bitmap as one quad. vp maps the unit quad (+-0.5, y up) to clip space; panel = the panel pass (premultiplied target, gamma space), else an eye / the flat target
+    void ovl_record(const float *vp16, bool panel_pass) {
+        if (!ovl_have_) return;
+        const VkDeviceSize zero = 0;
+        vkCmdBindVertexBuffers(cmd_, 0, 1, &ovl_vb_, &zero);
+        vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_for(panel_pass ? (1u << 5 | 1u | 1u << 8) : (1u << 5 | 1u)));
+        vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, 1, &ovl_set_, 0, nullptr);
+        vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 1, 1, &smp_sets_[7], 0, nullptr);
+        PushConstants pc{};
+        std::memcpy(pc.vp, vp16, sizeof pc.vp);
+        pc.p[0] = 1u | (1u << 3);   // TME, MODULATE, TCC
+        pc.q[0] = (!panel_pass && srgb_) ? 1.0f : 0.0f;
+        vkCmdPushConstants(cmd_, layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
+        vkCmdDraw(cmd_, 6, 1, 3, 0);
+    }
+    // the panel pass (HUD picture): the hint (menus: the bitmap's top rows) over the panel image, pixel for pixel from the top left
+    void ovl_record_panel_pass() {
+        if (!ovl_have_ || ovl_mode_ != 1) return;
+        float m[16] = {};
+        const float W = static_cast<float>(kPanelW), H = static_cast<float>(kPanelH), k = W / static_cast<float>(skyo::opt::kW), bh = skyo::opt::kH * k;
+        m[0] = 2.0f, m[12] = 0.0f;
+        m[5] = -2.0f * bh / H, m[13] = bh / H - 1.0f;
+        m[14] = 0.5f, m[15] = 1.0f;
+        ovl_record(m, true);
+    }
+    // an eye (VR) or the flat target: the menu as a 4:3 board. Flat: the 4:3 box of the render target; VR: seat-locked at the HUD's distance, 1.15 x its width
+    void ovl_record_eye(int e) {
+        if (!ovl_have_ || ovl_mode_ == 1) return;
+        float m[16];
+        if (flat_) {
+            const int W = static_cast<int>(eyes_[0].w), H = static_cast<int>(eyes_[0].h);
+            const flat::Rect box = flat::fit_rect(W, H, 4.0 / 3.0);
+            flat_quad_vp(static_cast<float>(box.x) + 0.5f * static_cast<float>(box.w), static_cast<float>(box.y) + 0.5f * static_cast<float>(box.h), static_cast<float>(box.w), static_cast<float>(box.h), m);
+        } else {
+            if (!hud_.on) return;
+            const float w = hud_.size * 1.15f;
+            Mat4 sc = identity();
+            sc.m[0] = w, sc.m[5] = w * 0.75f;
+            const Mat4 world = mul(panel_base_, mul(translation(0.0f, hud_.y, -hud_.dist * 0.92f), sc));
+            const Mat4 vp = mul(hud_eye_vp_[e], world);
+            std::memcpy(m, vp.m, sizeof m);
+        }
+        ovl_record(m, false);
+    }
+    // the flat menu target pass: the bitmap in the 4:3 box (the menu picture is in it)
+    void ovl_record_box(const flat::Rect &box) {
+        if (!ovl_have_ || ovl_mode_ == 1) return;
+        float m[16];
+        flat_quad_vp(static_cast<float>(box.x) + 0.5f * static_cast<float>(box.w), static_cast<float>(box.y) + 0.5f * static_cast<float>(box.h), static_cast<float>(box.w), static_cast<float>(box.h), m);
+        ovl_record(m, false);
+    }
+
+    // flat, menu open: over a flight pause the frozen flight picture (the "ours" path, drawn full width), else our own menu picture of the newest menu field (black behind the menu board)
+    void ovl_flat_force(bool &ours, bool &menu_show) {
+        if (skyo::opt::g_preview.load() && !flat_ring_m_.empty()) {
+            if (!ovl_preview_picked_) {
+                ovl_preview_picked_ = true;
+                std::shared_ptr<const Mesh> pick;
+                for (auto it = flat_ring_m_.rbegin(); it != flat_ring_m_.rend(); ++it) if (flat_first_nf_ == 0 || (*it)->field + 4 <= flat_first_nf_) { pick = *it; break; }
+                if (!pick) pick = flat_ring_m_.back();
+                if (pick.get() != mesh_.get()) { mesh_ = pick; upload_mesh_vb(); }
+                std::fprintf(stderr, "[skyo-options] preview: the flight picture of field %llu is held behind the menu (first non-flight field %llu)\n", static_cast<unsigned long long>(mesh_->field), static_cast<unsigned long long>(flat_first_nf_));
+            }
+            if (mesh_ && !mesh_->verts.empty()) { ours = true, menu_show = false; return; }
+        }
+        if (menu3d_ && menu_cand_) {
+            if (menu_cand_->field != ovl_menu_field_ || !menu_have_pic_) { if (flat_menu_render()) ovl_menu_field_ = menu_cand_->field; }
+            if (menu_have_pic_) { ours = false, menu_show = true; }
+        }
+    }
+
+    // ---- live settings: the menu's changes (key = the environment's name) that belong to the renderer, applied at the start of a frame, before anything is drawn
+    void ovl_apply_changes() {
+        if (!skyo::opt::enabled()) return;
+        for (const std::string &k : skyo::opt::take_changes()) {
+            const std::string v = skyo::opt::value_of(k.c_str());
+            const double d = std::atof(v.c_str());
+            if (skyo::opt::log_on()) std::fprintf(stderr, "[skyo-options] renderer: %s = %s\n", k.c_str(), v.c_str());
+            auto is = [&](const char *n) { return k == n; };
+            if (is("SKYO_VR_SHADOW_START")) {
+                if (sh_ready_ && sh_live_ != (d != 0)) { sh_live_ = d != 0, sh_fade_t0_ = Clock::now(), sh_fade_t0_valid_ = true; }
+            } else if (is("SKYO_VR_TEXPACK_START")) {
+                if (tp_.active() && tp_.on.load() != (d != 0)) tp_.on = d != 0;
+            } else if (is("SKYO_FLAT_FOV")) { fset_.fov = std::clamp(d, 0.25, 3.0);
+            } else if (is("SKYO_FLAT_SCALE")) { fset_.scale = std::clamp(d, 0.25, 4.0);
+            } else if (is("SKYO_FLAT_HUD_SCALE")) { fset_.hud_scale = std::clamp(d, 0.2, 2.0);
+            } else if (is("SKYO_FLAT_HUD_SAFE")) { fset_.hud_safe = v == "16:9" ? 16.0 / 9.0 : v == "21:9" ? 21.0 / 9.0 : 0.0;
+            } else if (is("SKYO_FLAT_VSYNC")) { if (fset_.vsync != (d != 0)) fset_.vsync = d != 0, sc_dirty_ = true;
+            } else if (is("SKYO_FLAT_SIDES")) { sides_ = v == "black" ? 0 : v == "edge" ? 1 : v == "blur" ? 2 : 3; side_blur_dirty_ = true;
+            } else if (is("SKYO_VR_HUD_DIST")) { if (d >= 0.3 && d <= 10.0) hud_.dist = static_cast<float>(d);
+            } else if (is("SKYO_VR_HUD_SIZE")) { if (d >= 0.2 && d <= 10.0) hud_.size = static_cast<float>(d);
+            }
+        }
+    }

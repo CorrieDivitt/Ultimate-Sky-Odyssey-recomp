@@ -77,3 +77,9 @@ Used in: `tools/gsdump_kinds.py` (graphics dump reader), which `tools/upload_rep
     LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
     OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
     SOFTWARE.
+
+## Arimo (the PC OPTIONS menu's letters)
+
+`src/vr/vr_optfont.h` holds letter bitmaps (ASCII, two weights) rendered from the Arimo font by `tools/optfont/make_optfont.py`.
+Arimo: Copyright 2026 The Arimo Project Authors (https://github.com/googlefonts/arimo), SIL Open Font License 1.1.
+The licence text is in `src/vr/fonts/ARIMO_OFL.txt`. The font file itself is not in the repository.

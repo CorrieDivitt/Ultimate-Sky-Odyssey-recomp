@@ -28,6 +28,9 @@ if [ "$GAME_FLAGS" = skyo_vr ] || [ "$GAME_FLAGS" = skyo_next3 ] || [ "$GAME_FLA
 # texture packs on by default (docs/TEXPACK.md, VR section; vr_texpack.h): skyo_next4 and later, and the main build since run52
 if [ "$GAME_FLAGS" = skyo_vr ] || [ "$GAME_FLAGS" = skyo_next4 ] || [ "$GAME_FLAGS" = skyo_next5 ] || [ "$GAME_FLAGS" = skyo_next6 ] || [ "$GAME_FLAGS" = skyo_next7 ] || [ "$GAME_FLAGS" = skyo_vland ] || [ "$GAME_FLAGS" = skyo_vshadow ] || [ "$GAME_FLAGS" = skyo_vlight ] || [ "$GAME_FLAGS" = skyo_vmenu ] || [ "$GAME_FLAGS" = skyo_vfix ] || [ "$GAME_FLAGS" = skyo_vufo ] || [ "$GAME_FLAGS" = skyo_vsports ]; then WANT="$WANT
 #define SKYO_TEX_BUILD 1"; fi
+# B69: the beta name has the shipped features as built-in defaults and the PC OPTIONS menu paths (vr_next.h SKYO_BETA_BUILD)
+WANT="$WANT
+#define SKYO_BETA_BUILD $([ "$GAME" = skyo_beta ] && echo 1 || echo 0)"
 [ "$(cat "$FLAGS_H" 2>/dev/null)" = "$WANT" ] || printf '%s\n' "$WANT" > "$FLAGS_H"
 # a worktree build (build/wt_*): the runtime clone and OpenXR are the main repo's (the worktree has no external/)
 MAIN_ROOT="$ROOT"; [ -d "$ROOT/external/ps2-native-recomp" ] || MAIN_ROOT="$(cd "$ROOT/../.." && pwd)"

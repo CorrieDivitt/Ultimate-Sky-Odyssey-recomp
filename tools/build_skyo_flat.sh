@@ -34,6 +34,9 @@ FLAGS_H="$ROOT/src/vr/vr_build_flags.h"; WANT="#define SKYO_NEXT_BUILD 0
 #define SKYO_HITCH_BUILD $([ "$GAME" = skyo_flat5 ] || [ "$GAME" = skyo_flat6 ] || [ "$GAME" = skyo_flat7 ] || [ "$GAME" = skyo_flat8 ] && echo 1 || echo 0)
 #define SKYO_FLAT6_BUILD $([ "$GAME" = skyo_flat6 ] || [ "$GAME" = skyo_flat7 ] || [ "$GAME" = skyo_flat8 ] && echo 1 || echo 0)
 #define SKYO_SEA2_BUILD $([ "$GAME" = skyo_flat8 ] && echo 1 || echo 0)"
+# B69: the beta name has the shipped features as built-in defaults and the PC OPTIONS menu paths (vr_next.h SKYO_BETA_BUILD; 2 = flat)
+WANT="$WANT
+#define SKYO_BETA_BUILD $([ "$GAME_REAL" = skyo_flat_beta ] && echo 2 || echo 0)"
 [ "$(cat "$FLAGS_H" 2>/dev/null)" = "$WANT" ] || printf '%s\n' "$WANT" > "$FLAGS_H"
 GAME="$GAME_REAL"
 cd "$PNR"

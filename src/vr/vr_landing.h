@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "vr_landing_path.h"
+#include "vr_options.h"   // B69: live overrides from the PC OPTIONS menu
 
 #if defined(_WIN32) && !defined(SKYO_LANDING_OFFLINE)
 extern "C" __declspec(dllimport) short __stdcall GetAsyncKeyState(int vKey);
@@ -95,6 +96,14 @@ struct Init {
     }
 };
 inline Init &init() { static Init i; return i; }
+// B69 (PC OPTIONS menu): set the guide from the menu: off | trial | any (the menu's choice replaces the environment's lock too)
+inline void menu_set(const char *v) {
+    init();
+    if (!std::strcmp(v, "off") || !std::strcmp(v, "0")) { on = 0; return; }
+    kind = !std::strcmp(v, "trial") ? Mode::Trial : Mode::AnyPlane;
+    locked_off = false;
+    on = 1;
+}
 }  // namespace cfg
 
 inline Mode mode() {
@@ -378,6 +387,7 @@ inline void poll_key(std::uint64_t frame) {
 namespace openworld {
 constexpr std::uint32_t kGrid = 0x28BDD0, kW = 160, kH = 280, kArea18 = 0x383FBC + 18;
 inline bool enabled() {
+    { const int lv = skyo::opt::live(skyo::opt::L_OPENWORLD); if (lv >= 0) return lv != 0; }   // B69: the PC OPTIONS menu
     static const bool v = [] {
         const char *e = std::getenv("SKYO_OPEN_WORLD");
         const bool r = e && *e && std::strcmp(e, "0") && std::strcmp(e, "off");
@@ -414,6 +424,7 @@ inline void tick(std::uint8_t *ram, std::uint64_t frame) {
 namespace ceiling {
 constexpr std::uint32_t kC = 0x281E08;
 inline float value() {
+    { const int lv = skyo::opt::live(skyo::opt::L_CEILING); if (lv >= 0) return lv > 3000 ? static_cast<float>(std::min(lv, 60000)) : 0.0f; }   // B69: the PC OPTIONS menu
     static const float v = [] {
         const char *e = std::getenv("SKYO_FLIGHT_CEILING");
         float r = 0.0f;
@@ -427,8 +438,11 @@ inline float value() {
 inline float rdc(const std::uint8_t *ram) { float x; std::memcpy(&x, ram + kC, 4); return x; }
 inline void tick(std::uint8_t *ram, std::uint64_t frame) {
     const float v = value();
-    if (v <= 0.0f) return;
     static bool raised = false;
+    if (v <= 0.0f) {   // B69: switched off from the menu while raised: the game's own 3000 again
+        if (raised) { const float own = 3000.0f; std::memcpy(ram + kC, &own, 4); raised = false; std::fprintf(stderr, "[skyo-ceiling] vblank %llu: ceiling switched off: 0x281E08 -> 3000 (the game's own)\n", static_cast<unsigned long long>(frame)); }
+        return;
+    }
     static std::uint32_t last_mode = 0xFFFFFFFFu, flips = 0;
     const std::uint32_t gmode = ld32(ram, kGameMode);
     if (gmode != last_mode) {
@@ -460,6 +474,7 @@ inline void tick(std::uint8_t *ram, std::uint64_t frame) {
 namespace density {
 constexpr std::uint32_t kP = 0x281DEC, kQ = 0x281DF0, kR = 0x281DF4, kH = 0x3766D4;
 inline bool on() {
+    { const int lv = skyo::opt::live(skyo::opt::L_DENSITY); if (lv >= 0) return lv != 0; }   // B69: the PC OPTIONS menu (the ceiling item carries it)
     static const bool v = [] {
         const char *e = std::getenv("SKYO_FLIGHT_DENSITY_HOLD");
         const bool r = e && *e && std::strcmp(e, "0") && std::strcmp(e, "off");
@@ -469,9 +484,9 @@ inline bool on() {
     return v;
 }
 inline void tick(std::uint8_t *ram, std::uint64_t frame) {
-    if (!on()) return;
     static bool held = false;
     static float orig[3] = {};
+    if (!on() && !held) return;   // B69: switched off from the menu while held: the words are put back below
     const std::uint32_t gmode = ld32(ram, 0x283F7C);
     float P, Q, R, h;
     std::memcpy(&P, ram + kP, 4), std::memcpy(&Q, ram + kQ, 4), std::memcpy(&R, ram + kR, 4), std::memcpy(&h, ram + kH, 4);
@@ -486,7 +501,7 @@ inline void tick(std::uint8_t *ram, std::uint64_t frame) {
         std::fprintf(stderr, "[skyo-density] vblank %llu: height %.0f m is above the turning point %.0f m: density held at its minimum (R %.1f -> %.1f, P and Q 0)\n", static_cast<unsigned long long>(frame), static_cast<double>(h), static_cast<double>(hs), static_cast<double>(R), static_cast<double>(rm));
     } else {
         const float hs = orig[1] / (2.0f * orig[0]);
-        if (gmode == 4 && std::isfinite(h) && h > hs - 100.0f) return;
+        if (on() && gmode == 4 && std::isfinite(h) && h > hs - 100.0f) return;
         std::memcpy(ram + kP, &orig[0], 4), std::memcpy(ram + kQ, &orig[1], 4), std::memcpy(ram + kR, &orig[2], 4);
         held = false;
         std::fprintf(stderr, "[skyo-density] vblank %llu: %s: the game's own density words put back\n", static_cast<unsigned long long>(frame), gmode != 4 ? "game mode is not Free Flight" : "below the turning point");
