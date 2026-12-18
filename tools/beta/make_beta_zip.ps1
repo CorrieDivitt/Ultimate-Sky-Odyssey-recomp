@@ -5,14 +5,14 @@
 #   powershell -ExecutionPolicy Bypass -File tools\beta\make_beta_zip.ps1                 (run in the repository; files come from the last COMMIT, git archive)
 #   -OutDir <dir>        where to write (default build\beta_zip)
 #   -Version <text>      override the version text (default: git describe)
-#   -IncludeEntries      also pack tools\vu_aot_entries.txt (16 numbers derived from play of the game; left out until the owner decides)
+#   -NoEntries           leave out tools\vu_aot_entries.txt (16 code offsets recorded from play; packed by default, owner decision 2026-12-18)
 #   -CheckZip <zip>      only run the content check on an existing zip
 #   -AllowDirty          pack the last commit even if the working folder has uncommitted changes (they are NOT in the zip)
 # This script does not publish anything.
 param(
     [string]$OutDir = '',
     [string]$Version = '',
-    [switch]$IncludeEntries,
+    [switch]$NoEntries,
     [switch]$AllowDirty,
     [string]$CheckZip = ''
 )
@@ -69,7 +69,7 @@ finally { $za.Dispose() }
 
 if ($CheckZip) {   # check an existing zip only (also used to test the check itself)
     $script:count = 0; $script:total = 0
-    $p = Test-BetaZip $CheckZip $false
+    $p = Test-BetaZip $CheckZip (-not $NoEntries)
     if ($p.Count -gt 0) { Write-Host 'CHECK FAILED:' -ForegroundColor Red; $p | ForEach-Object { Write-Host "  $_" -ForegroundColor Red }; exit 1 }
     Write-Host "CHECK OK: $CheckZip ($script:count files)"; exit 0
 }
@@ -87,6 +87,7 @@ if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
 
 # what we leave out of the committed files
 $exclude = @('spikes', 'tools/texpack', 'tools/git_hooks', '.gitattributes', '.gitignore', 'Play Sky Odyssey VR.cmd', 'tools/play_skyo_vr.ps1', 'tools/play_skyo_flat.ps1', 'tools/helper_run.py', 'tools/backup_save.ps1', 'tools/save_notes.sh')
+$IncludeEntries = -not $NoEntries
 if (-not $IncludeEntries) { $exclude += 'tools/vu_aot_entries.txt' }
 
 # VERSION.txt and a top-level starter, added to the archive from outside the repository
