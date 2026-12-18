@@ -117,7 +117,13 @@ inline std::string file_summary() {   // every value that came from the settings
 }
 
 // ---- the menu's items --------------------------------------------------------------------------------------------------------------------------------------------------------------
-enum Kind { kChoice = 0, kNumber = 1, kAction = 2 };
+enum Kind { kChoice = 0, kNumber = 1, kAction = 2, kClockSpeed = 3 };   // kAction and above are never written to the settings file
+// B71 TIME OF DAY (SKYO_CLOCK_CTL, vr_bridge.cpp, docs\GAME_CLOCK.md): the clock is per flight and is NOT saved. The bridge publishes its state here at every vblank; the menu sends the same events as the keys.
+inline std::atomic<bool> g_clk_on{false};     // SKYO_CLOCK_CTL is on (the page is shown only then)
+inline std::atomic<int> g_clk_active{0};      // 1 = our clock runs (a key or a row was used); 0 = the mission's own clock
+inline std::atomic<int> g_clk_idx{1};         // speed step 0..4 = stop, 1x, 60x, 600x, 3600x
+inline std::atomic<int> g_clk_sec{0};         // the time of day now (seconds)
+inline void (*g_clock_cmd)(int ev) = nullptr; // 1 faster (Page Up), 2 slower (Page Down), 3 one hour later (Insert), 4 the mission's own time (Delete)
 enum When { kLive = 0, kOnResume = 1, kAfterRestart = 2, kAtSelect = 3 };
 struct Choice { const char *val, *label; };
 struct Item {
@@ -131,7 +137,7 @@ struct Item {
     const char *help = "";
     bool needs_pack = false;
 };
-struct Page { const char *name; std::vector<int> items; bool flat = true, vr = true; };
+struct Page { const char *name; std::vector<int> items; bool flat = true, vr = true, clk = false; };
 
 struct Model {
     std::vector<Item> items;
@@ -153,7 +159,7 @@ struct Model {
             items.push_back(std::move(it)); return static_cast<int>(items.size()) - 1;
         };
         const std::vector<Choice> offon = {{"0", "OFF"}, {"1", "ON"}};
-        Page aids{"FLIGHT AIDS", {}}, pic{"PICTURE", {}}, view{"VIEW", {}, true, false}, vrp{"VR", {}, false, true};
+        Page aids{"FLIGHT AIDS", {}}, pic{"PICTURE", {}}, view{"VIEW", {}, true, false}, vrp{"VR", {}, false, true}, tod{"TIME OF DAY", {}, true, true, true};
         aids.items = {
             C("SKYO_LANDING_GUIDE", "common", "LANDING GUIDE", {{"off", "OFF"}, {"trial", "TRIAL"}, {"any", "ANY"}}, "off", kLive, "Glowing plates in the air that lead down to the runway. ANY: every runway. TRIAL: the trial's rules."),
             C("SKYO_OPEN_WORLD", "common", "OPEN WORLD", offon, "0", kLive, "Free Flight: the aircraft is no longer turned back at the edge of the game's areas."),
@@ -186,10 +192,18 @@ struct Model {
         for (Item &it : items) if (!std::strcmp(it.key, "SKYO_VR_TEXPACK_START")) it.needs_pack = true;
         const int recentre = A("RECENTRE", "RECENTRE", "Takes your present head position and direction as straight ahead.");
         vrp.items.push_back(recentre);
-        pages = {aids, pic, view, vrp};
+        {   // B71: the time of day rows send the same events as Page Up / Page Down / Insert / Delete (vr_bridge.cpp clock_vblank)
+            Item cs; cs.key = "CLOCK_SPEED", cs.sect = "none", cs.label = "CLOCK SPEED", cs.kind = kClockSpeed;
+            cs.help = "Speed of the time of day: STOP, 1X, 60X, 600X, 3600X. Also Page Up / Page Down while flying.";
+            items.push_back(std::move(cs));
+            tod.items.push_back(static_cast<int>(items.size()) - 1);
+            tod.items.push_back(A("CLOCK_HOUR", "ONE HOUR LATER", "Moves the time of day on by one hour. Also Insert while flying."));
+            tod.items.push_back(A("CLOCK_MISSION", "MISSION TIME", "Back to the mission's own time of day. Also Delete while flying."));
+        }
+        pages = {aids, pic, view, vrp, tod};
         val.assign(items.size(), std::string());
         for (size_t i = 0; i < items.size(); ++i) {
-            const char *e = items[i].kind == kAction ? nullptr : envs(items[i].key);
+            const char *e = items[i].kind >= kAction ? nullptr : envs(items[i].key);
             val[i] = e ? e : items[i].def;
         }
         normalise();
@@ -219,7 +233,7 @@ struct Model {
             }
         }
     }
-    bool page_visible(const Page &p) const { return flat ? p.flat : p.vr; }
+    bool page_visible(const Page &p) const { return (flat ? p.flat : p.vr) && (!p.clk || g_clk_on.load()); }
 };
 
 // ---- the live state ----------------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -267,7 +281,7 @@ inline bool save_file() {   // temp file, then rename (a crash never leaves half
     };
     for (size_t i = 0; i < s.model.items.size(); ++i) {
         const Item &it = s.model.items[i];
-        if (it.kind == kAction) continue;
+        if (it.kind >= kAction) continue;
         if (!s.touched.count(it.key)) continue;   // only what was changed in the menu is written (the rest stays the built-in default or the environment's)
         if (!s.model.flat && !std::strcmp(it.sect, "flat")) continue;
         if (s.model.flat && !std::strcmp(it.sect, "vr")) continue;
@@ -310,10 +324,10 @@ inline void note_change(State &s, int idx) {
     s.changed_keys.push_back(it.key);
     s.touched.insert(it.key);
     s.dirty_file = true;
-    if (it.kind != kAction) put_env(it.key, s.model.val[static_cast<size_t>(idx)].c_str());
+    if (it.kind < kAction) put_env(it.key, s.model.val[static_cast<size_t>(idx)].c_str());
     // follow-ups: the ceiling carries the air density hold with it (above 15.4 km), as the launchers did
     if (!std::strcmp(it.key, "SKYO_FLIGHT_CEILING")) put_env("SKYO_FLIGHT_DENSITY_HOLD", std::atof(s.model.val[static_cast<size_t>(idx)].c_str()) >= 30000 ? "1" : "0");
-    if (g_bridge_apply && it.kind != kAction) g_bridge_apply(it.key, s.model.val[static_cast<size_t>(idx)].c_str());
+    if (g_bridge_apply && it.kind < kAction) g_bridge_apply(it.key, s.model.val[static_cast<size_t>(idx)].c_str());
     g_version.fetch_add(1);
     std::fprintf(stderr, "[skyo-options] %s = %s (%s)\n", it.key, s.model.val[static_cast<size_t>(idx)].c_str(), it.when == kLive ? "shown at once" : it.when == kOnResume ? "applies on resume" : it.when == kAtSelect ? "applies at aircraft select" : "applies after restart");
 }
@@ -445,7 +459,14 @@ inline bool pad(std::uint16_t *buttons, std::uint8_t *axes, std::uint64_t frame)
         const int row = s.cur >= 0 && s.cur < n ? rows[static_cast<size_t>(s.cur)] : -2;
         if (row >= 0 && row < 1000) {   // an item
             Item &it = s.model.items[static_cast<size_t>(row)];
-            if (it.kind == kAction) { if (act & (kCross | kRight | kLeft)) { if (!std::strcmp(it.key, "RECENTRE")) { s.recentre_req = 1; std::fprintf(stderr, "[skyo-options] RECENTRE chosen\n"); g_version.fetch_add(1); } } }
+            auto clk = [&](int e, const char *what) {
+                if (s.ctx_at_open == kCtxPause && g_clock_cmd) { g_clock_cmd(e); std::fprintf(stderr, "[skyo-options] TIME OF DAY: %s (sent to the clock control; it is applied when the flight resumes)\n", what); }
+                else std::fprintf(stderr, "[skyo-options] TIME OF DAY: %s ignored (the menu was not opened from the pause screen of a flight)\n", what);
+            };
+            if (it.kind == kClockSpeed) { if (act & kLeft) clk(2, "slower"); if (act & (kRight | kCross)) clk(1, "faster"); }
+            else if (!std::strcmp(it.key, "CLOCK_HOUR")) { if (act & kCross) clk(3, "one hour later"); }
+            else if (!std::strcmp(it.key, "CLOCK_MISSION")) { if (act & kCross) clk(4, "back to the mission's own time"); }
+            else if (it.kind == kAction) { if (act & (kCross | kRight | kLeft)) { if (!std::strcmp(it.key, "RECENTRE")) { s.recentre_req = 1; std::fprintf(stderr, "[skyo-options] RECENTRE chosen\n"); g_version.fetch_add(1); } } }
             else {
                 if (act & kLeft) change_value(s, row, -1);
                 if (act & (kRight | kCross)) change_value(s, row, +1);
@@ -557,6 +578,8 @@ struct Canvas {
 inline const char *when_text(int w) {
     return w == kLive ? "Shown at once." : w == kOnResume ? "Applies on resume: the next picture of the flight." : w == kAtSelect ? "Applies at the next aircraft select." : "Applies after a restart.";
 }
+inline const char *clk_speed_name(int i) { static const char *n[5] = {"STOP", "1X", "60X", "600X", "3600X"}; return n[i < 0 ? 0 : i > 4 ? 4 : i]; }
+inline std::string clk_hhmm() { const int t = g_clk_sec.load(); char b[16]; std::snprintf(b, sizeof b, "%02d:%02d", (t / 3600) % 24, (t / 60) % 60); return b; }
 inline std::string shown_value(const Item &it, const std::string &v) {
     if (it.kind == kChoice) { for (const Choice &c : it.ch) if (v == c.val) return c.label; return v; }
     return v;
@@ -638,6 +661,14 @@ inline bool compose(Canvas &cv, bool full) {
                 cv.text(kFontBold, "<", 860, base, vs, vs * 1.08f, 104, 104, 108, 1.0f);
                 cv.text(kFontBold, v.c_str(), 912, base, vs * 1.02f, vs * 1.08f, sel ? 244 : 130, sel ? 244 : 130, sel ? 244 : 134, 1.0f);
                 cv.text(kFontBold, ">", 1040, base, vs, vs * 1.08f, 104, 104, 108, 1.0f);
+            } else if (it.kind == kClockSpeed) {
+                const bool ok = s.ctx_at_open == kCtxPause;
+                const std::string sv = !ok ? "-" : g_clk_active.load() ? clk_speed_name(g_clk_idx.load()) : "MISSION";
+                cv.text(kFontBold, "<", 860, base, vs, vs * 1.08f, 104, 104, 108, 1.0f);
+                cv.text(kFontBold, sv.c_str(), 900, base, vs * 1.02f, vs * 1.08f, sel ? 244 : 130, sel ? 244 : 130, sel ? 244 : 134, 1.0f);
+                const int ax = 900 + cv.width(kFontBold, sv.c_str(), vs * 1.02f) + 14;
+                cv.text(kFontBold, ">", ax, base, vs, vs * 1.08f, 104, 104, 108, 1.0f);
+                if (ok) { const std::string tm = clk_hhmm(); cv.text(kFontBold, tm.c_str(), ax + 56, base, 0.7f, 0.76f, 140, 170, 160, 1.0f); }
             } else {
                 cv.text(kFontBold, "(PRESS CROSS)", 860, base, 0.6f, 0.66f, 104, 104, 108, 1.0f);
             }
@@ -651,7 +682,8 @@ inline bool compose(Canvas &cv, bool full) {
     {
         std::string l1, l2;
         const int row = s.cur >= 0 && s.cur < n ? rows[static_cast<size_t>(s.cur)] : -2;
-        if (row >= 0 && row < 1000) { const Item &it = s.model.items[static_cast<size_t>(row)]; l1 = it.help; l2 = it.kind == kAction ? "Press CROSS." : when_text(it.when); }
+        if (row >= 0 && row < 1000) { const Item &it = s.model.items[static_cast<size_t>(row)]; l1 = it.help; l2 = it.kind == kAction ? "Press CROSS." : when_text(it.when);
+            if (it.kind == kClockSpeed || !std::strncmp(it.key, "CLOCK_", 6)) l2 = s.ctx_at_open != kCtxPause ? "Open this menu from the pause screen of a flight." : it.kind == kClockSpeed ? "Shown when you resume. LEFT / RIGHT changes it." : "Shown when you resume. Press CROSS."; }
         else if (row >= 1000) { l1 = std::string("Settings: ") + s.model.pages[static_cast<size_t>(row - 1000)].name + "."; l2 = "Press CROSS."; }
         else if (row == -2) { l1 = "Save the settings and go back to the game."; l2 = "Press CROSS (or SELECT / TRIANGLE)."; }
         else { l1 = "Back to the list of pages."; l2 = ""; }

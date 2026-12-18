@@ -10,7 +10,8 @@ Source: `src/vr/vr_options.h` (pages, values, input, settings file), `src/vr/vr_
 
 ## Pages
 FLIGHT AIDS (landing guide, open world, high flight, Sports Model), PICTURE (shadows, lightning, texture packs, smooth motion, UFO look, UFO glow),
-VIEW (flat only: field of view, render scale, HUD size and width, sides, vsync), VR (VR only: HUD distance and size, world scale, hide cockpit parts, horizon lock, recentre).
+VIEW (flat only: field of view, render scale, HUD size and width, sides, vsync), VR (VR only: HUD distance and size, world scale, hide cockpit parts, horizon lock, recentre),
+TIME OF DAY (B71; clock speed, one hour later, mission time).
 The help bar says when a change shows: "Shown at once", "Applies on resume", "Applies at the next aircraft select", "Applies after a restart".
 
 ## Flight preview
@@ -45,3 +46,9 @@ Flat: pause hint and menu over the frozen flight picture, navigation, no leak (C
 VR (offscreen, both eyes): menu board in front of the frozen flight picture, HUD distance moves the board, the hint is in the panel picture.
 Shadows: the toggle reaches the renderer (log line) but the stormy test scene shows almost no difference.
 Not checked: a real headset, mission and Adventure pauses, other modes' Options pages, the GS-fallback menu picture (no hint there), UFO look / glow in a UFO flight.
+
+## TIME OF DAY (B71)
+The page with the keys of SKYO_CLOCK_CTL (docs\GAME_CLOCK.md), so that people find them: CLOCK SPEED (left / right: stop, 1X, 60X, 600X, 3600X; shows MISSION until a key or a row was used, and the time of day), ONE HOUR LATER (CROSS), MISSION TIME (CROSS: the mission's own time again).
+The help line of each row names the key (Page Up / Page Down, Insert, Delete). The rows send the same events as the keys into the same code (`clock_vblank` in `vr_bridge.cpp`); the log says `menu: faster` etc.
+Only from the pause screen of a flight (from the Options page the rows say so and do nothing). The change is applied when the flight resumes ("Shown when you resume": the frozen preview is the last picture the game drew and is not re-lit);
+the clock does not run in the pause. The clock state is per flight and is never written to the settings file. `SKYO_CLOCK_CTL=0` hides the page.

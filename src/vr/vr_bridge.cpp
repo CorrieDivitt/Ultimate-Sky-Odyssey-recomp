@@ -2082,18 +2082,55 @@ void clock_pad(std::uint64_t frame) {
         last[i] = k;
     }
 }
-void clock_vblank(std::uint64_t frame, std::uint8_t *ram) {
-    if (!ck_cfg()) return;
+// the events (keys 1..4; the PC OPTIONS menu sends 11..14 = the same numbers + 10, only for the log line). In flight at the vblank, and in the pause while the menu opened from it is open (state only: nothing is written to the
+// game's clock but the Delete write of the mission's own time; the held time T is written when the flight goes on, so the clock never runs in the pause).
+void ck_events(std::uint64_t frame, std::uint8_t *ram, double rate) {
+    ClockState &c = g_ck;
+    for (int e0 : c.ev) {
+        char b[16];
+        const bool menu = e0 >= 10;
+        const int e = e0 % 10;
+        const char *src = menu ? (e == 1 ? "menu: faster" : e == 2 ? "menu: slower" : "menu: one hour later") : (e == 1 ? "Page Up" : e == 2 ? "Page Down" : "Insert");
+        if (e == 4) {
+            if (c.active) {
+                wr<float>(ram, kClock, static_cast<float>(c.M));
+                c.active = false, c.pend = 0;
+                ck_fmt(c.M, b, sizeof b);
+                std::fprintf(stderr, "[skyo-clock] field %llu: %s: back to the mission's own time %s (written once, we stop writing)\n", static_cast<unsigned long long>(frame), menu ? "menu: MISSION TIME" : "Delete", b);
+            }
+            continue;
+        }
+        if (!c.active) {
+            c.active = true, c.T = c.M, c.have_w = false;
+            c.idx = e == 1 ? 2 : e == 2 ? 1 : 0;
+            c.speed = e == 3 ? std::fabs(rate) * 59.94 : kCkSpeeds[c.idx];
+            if (e == 3) { c.idx = 0; for (int i = 0; i < 5; ++i) if (std::fabs(kCkSpeeds[i] - c.speed) < std::fabs(kCkSpeeds[c.idx] - c.speed)) c.idx = i; }
+        } else if (e == 1) { c.idx = std::min(4, c.idx + 1), c.speed = kCkSpeeds[c.idx]; }
+        else if (e == 2) { c.idx = std::max(0, c.idx - 1), c.speed = kCkSpeeds[c.idx]; }
+        if (e == 3) c.pend += 3600.0;
+        ck_fmt(c.T, b, sizeof b);
+        std::fprintf(stderr, "[skyo-clock] field %llu: %s: clock %s, speed %gx%s (mission's own time %.0f s)\n", static_cast<unsigned long long>(frame), src, b, c.speed, e == 3 ? ", one hour later over about 1 s" : "", c.M);
+    }
+    c.ev.clear();
+}
+void clock_vblank_inner(std::uint64_t frame, std::uint8_t *ram) {
     ClockState &c = g_ck;
     const bool fl = g_fl_state == 1;
+    const double w = static_cast<double>(rd<float>(ram, kClock)), rate = static_cast<double>(rd<float>(ram, kClockRate));
+    const bool wok = std::isfinite(w) && w >= 0.0 && w < 86400.0;
     if (!fl) {
         if (c.was_flight) c.gap = 0;
         c.was_flight = false, ++c.gap;
-        if (!c.ev.empty() && !c.active) c.ev.clear();   // a key outside flight does nothing (no mission clock to start from)
+        if (!c.ev.empty()) {
+            if (skyo::opt::g_open.load() && skyo::opt::g_ctx.load() == skyo::opt::kCtxPause && wok) {   // B71: the menu opened from the pause
+                if (!c.active) c.M = w;
+                ck_events(frame, ram, rate);
+                if (c.active && !c.have_w) c.last_w = w, c.have_w = true;   // so that the check at the flight's return sees the held mission clock, not a new mission
+            } else if (!c.active) c.ev.clear();   // a key outside flight does nothing (no mission clock to start from)
+        }
         return;
     }
-    const double w = static_cast<double>(rd<float>(ram, kClock)), rate = static_cast<double>(rd<float>(ram, kClockRate));
-    if (!std::isfinite(w) || !(w >= 0.0 && w < 86400.0)) return;
+    if (!wok) return;
     if (!c.was_flight) {   // flight (re)entered
         if (c.active) {
             double d = std::fabs(w - c.last_w);
@@ -2115,29 +2152,7 @@ void clock_vblank(std::uint64_t frame, std::uint8_t *ram) {
     } else {
         c.M = w;
     }
-    for (int e : c.ev) {
-        char b[16];
-        if (e == 4) {
-            if (c.active) {
-                wr<float>(ram, kClock, static_cast<float>(c.M));
-                c.active = false, c.pend = 0;
-                ck_fmt(c.M, b, sizeof b);
-                std::fprintf(stderr, "[skyo-clock] field %llu: Delete: back to the mission's own time %s (written once, we stop writing)\n", static_cast<unsigned long long>(frame), b);
-            }
-            continue;
-        }
-        if (!c.active) {
-            c.active = true, c.T = c.M, c.have_w = false;
-            c.idx = e == 1 ? 2 : e == 2 ? 1 : 0;
-            c.speed = e == 3 ? std::fabs(rate) * 59.94 : kCkSpeeds[c.idx];
-            if (e == 3) { c.idx = 0; for (int i = 0; i < 5; ++i) if (std::fabs(kCkSpeeds[i] - c.speed) < std::fabs(kCkSpeeds[c.idx] - c.speed)) c.idx = i; }
-        } else if (e == 1) { c.idx = std::min(4, c.idx + 1), c.speed = kCkSpeeds[c.idx]; }
-        else if (e == 2) { c.idx = std::max(0, c.idx - 1), c.speed = kCkSpeeds[c.idx]; }
-        if (e == 3) c.pend += 3600.0;
-        ck_fmt(c.T, b, sizeof b);
-        std::fprintf(stderr, "[skyo-clock] field %llu: %s: clock %s, speed %gx%s (mission's own time %.0f s)\n", static_cast<unsigned long long>(frame), e == 1 ? "Page Up" : e == 2 ? "Page Down" : "Insert", b, c.speed, e == 3 ? ", one hour later over about 1 s" : "", c.M);
-    }
-    c.ev.clear();
+    ck_events(frame, ram, rate);
     if (!c.active) return;
     wr<float>(ram, kClock, static_cast<float>(c.T));
     c.last_w = c.T, c.have_w = true, ++c.writes;
@@ -2151,6 +2166,19 @@ void clock_vblank(std::uint64_t frame, std::uint8_t *ram) {
         std::fprintf(stderr, "[skyo-clock] field %llu: clock %s speed %gx (mission's own time %.0f s, %llu writes)\n", static_cast<unsigned long long>(frame), b, c.speed, c.M, static_cast<unsigned long long>(c.writes));
     }
 }
+// B71: what the PC OPTIONS menu shows (TIME OF DAY page): published after every vblank (the time shown includes the hours still to come: T + pend)
+void clock_vblank(std::uint64_t frame, std::uint8_t *ram) {
+    if (!ck_cfg()) { skyo::opt::g_clk_on.store(false); return; }
+    clock_vblank_inner(frame, ram);
+    const float w = rd<float>(ram, kClock);
+    const int act = g_ck.active ? 1 : 0, idx = g_ck.idx, sec = static_cast<int>(g_ck.active ? ck_wrap(g_ck.T + g_ck.pend) : (std::isfinite(w) ? ck_wrap(static_cast<double>(w)) : 0.0));
+    const bool was_on = skyo::opt::g_clk_on.exchange(true);
+    const bool ch = !was_on || act != skyo::opt::g_clk_active.load() || (act && idx != skyo::opt::g_clk_idx.load()) || (sec / 60 != skyo::opt::g_clk_sec.load() / 60);
+    skyo::opt::g_clk_active.store(act), skyo::opt::g_clk_idx.store(idx), skyo::opt::g_clk_sec.store(sec);
+    if (ch && skyo::opt::g_open.load()) skyo::opt::g_version.fetch_add(1);
+}
+void clock_menu_cmd(int e) { if (ck_cfg()) g_ck.ev.push_back(e + 10); }
+struct ClockMenuHook { ClockMenuHook() { skyo::opt::g_clock_cmd = &clock_menu_cmd; } } g_clock_menu_hook;
 }  // namespace
 }  // namespace skyovr
 
