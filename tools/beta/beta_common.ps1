@@ -1,0 +1,382 @@
+# Sky Odyssey beta: shared functions of build_beta.ps1, selftest.ps1 and SkyOdysseyBeta.ps1 (dot-sourced; nothing runs here).
+# Plain ASCII on purpose: Windows PowerShell 5.1 reads a file without a byte order mark in the ANSI code page.
+#
+# Parts adapted from the app of ps2-native-recomp (MIT, Copyright (c) 2026 Samir Nuri, exoteric33; app\app.ps1 New-HomePattern /
+# Hide-Home and app\report.ps1 Hide-Private): the "hide the player's name in logs" rules. Licence text: tools\beta\vendor\LICENSE-ps2-native-recomp.txt.
+
+Set-StrictMode -Version 2
+
+# ---------------------------------------------------------------- what is pinned (one place)
+$Beta = @{
+    IsoSize   = 2298281984
+    IsoMd5    = 'c2c0bc4a5bd51cef46d7aafb1386530f'
+    SlusMd5   = '4d042d87f972752766f630f58d5def77'
+    IsoName   = 'Sky Odyssey (USA).iso'
+    PnrUrl    = 'https://github.com/exoteric33/ps2-native-recomp.git'
+    PnrBase   = 'b33a00b495a58476b037090f9ff30070fd18a61c'
+    Patches   = @('skyo_trial_and_tap', 'skyo_flat', 'skyo_hitch', 'skyo_f9', 'skyo_flat6', 'skyo_own_range', 'skyo_flat8', 'skyo_land_tag',
+                  'skyo_minimap_clamp', 'skyo_speed_cap', 'skyo_hotas_recentre', 'skyo_halt_guard')
+    VkTag     = 'v1.4.363'
+    VkUrl     = 'https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/v1.4.363.zip'
+    VkSha256  = '112c94f35e6ff2f85d4b92b50d0611883a6467dab202a2547312defb87351c16'
+    OxrTag    = 'release-1.1.54'
+    OxrUrl    = 'https://github.com/KhronosGroup/OpenXR-SDK/archive/refs/tags/release-1.1.54.zip'
+    OxrSha256 = '2722e252af11acef581eb746f40d98c772258cfdd35d9f4b9b6e5ac8776407bf'
+    NumpyUrl  = 'https://files.pythonhosted.org/packages/45/74/bb9161943fb65caf24e4bb04c788f5c7815e6cb78ac595e7f46781033c82/numpy-2.5.5-cp313-cp313-win_amd64.whl'
+    NumpySha256 = 'e0608d1585557b68dcb6a70a41654f7536567960afad79d91752d2863b242b68'
+    NumpyFile = 'numpy-2.5.5-cp313-cp313-win_amd64.whl'
+    VrGame    = 'skyo_beta'
+    FlatGame  = 'skyo_flat_beta'
+}
+
+function Get-BetaRoot {
+    # the install folder: the parent of tools\
+    $here = Split-Path -Parent $PSCommandPath
+    Split-Path -Parent (Split-Path -Parent $here)
+}
+
+function ConvertTo-Fwd([string]$path) { $path -replace '\\', '/' }
+
+# ---------------------------------------------------------------- the disc image
+# Returns @{ Ok; Message; Md5; Size }. Only the one documented USA image is accepted.
+function Test-IsoImage([string]$path, [switch]$SkipMd5) {
+    $r = @{ Ok = $false; Message = ''; Md5 = ''; Size = 0 }
+    if ([string]::IsNullOrWhiteSpace($path)) { $r.Message = 'No disc image chosen.'; return $r }
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { $r.Message = "The file does not exist: $path"; return $r }
+    $item = Get-Item -LiteralPath $path
+    $r.Size = [int64]$item.Length
+    $ext = $item.Extension.ToLowerInvariant()
+    if ($ext -in @('.cue', '.chd', '.cso', '.zso', '.ecm', '.gz', '.zip', '.7z', '.rar', '.nrg', '.mdf', '.ccd', '.img', '.bin', '.dax')) {
+        $r.Message = "This is a '$ext' file. The beta needs the plain disc image as a single .iso file (the USA disc, SLUS-20134). Convert it to .iso first."
+        return $r
+    }
+    if ($r.Size -ne $Beta.IsoSize) {
+        $r.Message = ("This is not the documented disc image. Its size is {0:N0} bytes; the USA version (SLUS-20134, disc image 'Sky Odyssey (USA).iso') is {1:N0} bytes. " +
+            "Other regions, trimmed or compressed images, and a different dump do not work in this beta.") -f $r.Size, $Beta.IsoSize
+        return $r
+    }
+    if ($SkipMd5) { $r.Ok = $true; $r.Message = 'Size matches (MD5 not checked).'; return $r }
+    $r.Md5 = (Get-FileHash -LiteralPath $path -Algorithm MD5).Hash.ToLowerInvariant()
+    if ($r.Md5 -ne $Beta.IsoMd5) {
+        $r.Message = "The size is right but the content is not: MD5 $($r.Md5), expected $($Beta.IsoMd5). This looks like a modified or damaged dump of the disc. Please dump the disc again."
+        return $r
+    }
+    $r.Ok = $true
+    $r.Message = "Disc image verified (USA, SLUS-20134, MD5 $($r.Md5))."
+    return $r
+}
+
+# ---------------------------------------------------------------- settings file (contract with the game: <install>\saves\skyo_settings.ini)
+# Sections [common] [flat] [vr]; keys = environment variable names (SKYO_*, PS2_*), values as the environment value. env > file > built-in.
+function Get-BetaDefaults {
+    # What the owner's launchers set for the "sports" builds (play_skyo_vr.ps1 / play_skyo_flat.ps1), which is the beta configuration.
+    $c = [ordered]@{
+        SKYO_HOTAS               = '1'
+        SKYO_LANDING_GUIDE       = 'any'
+        SKYO_OPEN_WORLD          = '1'
+        SKYO_VR_LAND_OWN         = '1'
+        SKYO_VR_SUN_SHADOWS      = '1'
+        SKYO_VR_SHADOW_START     = '1'
+        SKYO_FLIGHT_CEILING      = '30000'
+        SKYO_UFO_LOOK            = '2'
+        SKYO_UFO_GLOW            = '1'
+        SKYO_FLIGHT_DENSITY_HOLD = '1'
+        SKYO_SPORTS_MODEL        = '1'
+    }
+    $f = [ordered]@{ SKYO_FLAT_W = '1600'; SKYO_FLAT_H = '900'; SKYO_LIGHTNING = 'full' }
+    $v = [ordered]@{ SKYO_LIGHTNING = 'reduced'; SKYO_VR_STEAMVR = '1' }
+    @{ common = $c; flat = $f; vr = $v }
+}
+
+function Read-SettingsIni([string]$file) {
+    $s = @{ common = [ordered]@{}; flat = [ordered]@{}; vr = [ordered]@{} }
+    if (-not (Test-Path -LiteralPath $file)) { return $s }
+    $sec = ''
+    foreach ($line in (Get-Content -LiteralPath $file)) {
+        $t = $line.Trim()
+        if ($t -eq '' -or $t.StartsWith(';') -or $t.StartsWith('#')) { continue }
+        if ($t -match '^\[(\w+)\]$') { $sec = $Matches[1].ToLowerInvariant(); if (-not $s.ContainsKey($sec)) { $s[$sec] = [ordered]@{} }; continue }
+        $i = $t.IndexOf('=')
+        if ($i -gt 0 -and $sec) { $s[$sec][$t.Substring(0, $i).Trim()] = $t.Substring($i + 1).Trim() }
+    }
+    $s
+}
+
+function Write-SettingsIni([string]$file, $settings) {
+    $dir = Split-Path -Parent $file
+    if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+    $o = New-Object 'Collections.Generic.List[string]'
+    $o.Add('; Sky Odyssey beta settings. Written by the launcher (SkyOdysseyBeta). Keys are the game''s environment variable names.')
+    $o.Add('; An environment variable of the same name overrides this file; this file overrides the built-in value. Delete a line to get the built-in value.')
+    foreach ($sec in @('common', 'flat', 'vr')) {
+        $o.Add('')
+        $o.Add("[$sec]")
+        if ($settings.ContainsKey($sec)) { foreach ($k in $settings[$sec].Keys) { $o.Add("$k=$($settings[$sec][$k])") } }
+    }
+    # ASCII, LF-free of surprises: CRLF lines, no BOM
+    [IO.File]::WriteAllLines($file, $o.ToArray(), (New-Object Text.ASCIIEncoding))
+}
+
+# Does this install's game code read the settings file? (the source of src\vr is in the install folder; B69 adds SKYO_SETTINGS_FILE to vr_bridge.cpp)
+function Test-GameReadsSettingsFile([string]$root) {
+    $f = Join-Path $root 'src\vr\vr_bridge.cpp'
+    if (-not (Test-Path -LiteralPath $f)) { return $false }
+    [bool](Select-String -LiteralPath $f -SimpleMatch 'SKYO_SETTINGS_FILE' -Quiet)
+}
+
+# ---------------------------------------------------------------- SteamVR
+# The OpenXR runtimes the system knows (HKLM\SOFTWARE\Khronos\OpenXR\1\AvailableRuntimes: value names are runtime json paths) and the active one.
+function Get-OpenXrRuntimes {
+    $r = @{ SteamVr = $null; Active = $null; All = @() }
+    try {
+        $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
+        $k = $base.OpenSubKey('SOFTWARE\Khronos\OpenXR\1')
+        if ($k) {
+            $a = $k.GetValue('ActiveRuntime')
+            if ($a) { $r.Active = [string]$a }
+            $ar = $k.OpenSubKey('AvailableRuntimes')
+            if ($ar) { $r.All = @($ar.GetValueNames() | Where-Object { $_ }) }
+        }
+    } catch { }
+    foreach ($p in $r.All) { if ($p -match 'steamxr' -and (Test-Path -LiteralPath $p)) { $r.SteamVr = $p; break } }
+    if (-not $r.SteamVr) {
+        $cand = Join-Path ${env:ProgramFiles(x86)} 'Steam\steamapps\common\SteamVR\steamxr_win64.json'
+        if (Test-Path -LiteralPath $cand) { $r.SteamVr = $cand }
+    }
+    $r
+}
+
+# ---------------------------------------------------------------- the version stamp
+function Get-VersionInfo([string]$root) {
+    $v = [ordered]@{ Describe = ''; Source = '' }
+    $vf = Join-Path $root 'VERSION.txt'
+    if (Test-Path -LiteralPath $vf) {
+        foreach ($l in (Get-Content -LiteralPath $vf)) { if ($l -match '^describe=(.*)$') { $v.Describe = $Matches[1] } }
+        $v.Source = 'VERSION.txt'
+    }
+    if (-not $v.Describe -and (Test-Path -LiteralPath (Join-Path $root '.git'))) {
+        try { $d = & git -C $root describe --tags --always --dirty 2>$null; if ($d) { $v.Describe = [string]$d; $v.Source = 'git' } } catch { }
+    }
+    if (-not $v.Describe) { $v.Describe = 'unknown'; $v.Source = 'none' }
+    $v
+}
+
+function Get-PatchList([string]$root) {
+    $out = New-Object 'Collections.Generic.List[string]'
+    foreach ($p in $Beta.Patches) {
+        $f = Join-Path $root "tools\pnr_patches\$p.patch"
+        if (Test-Path -LiteralPath $f) { $out.Add(('{0}  {1}' -f (Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash.ToLowerInvariant().Substring(0, 16), $p)) } else { $out.Add("(missing)  $p") }
+    }
+    ,$out.ToArray()
+}
+
+function Get-VersionText([string]$root) {
+    $v = Get-VersionInfo $root
+    $t = New-Object 'Collections.Generic.List[string]'
+    $t.Add("Sky Odyssey beta, version: $($v.Describe) (from $($v.Source))")
+    $t.Add("ps2-native-recomp base commit: $($Beta.PnrBase)")
+    $t.Add('patches (sha256 prefix, name), applied in this order:')
+    foreach ($l in (Get-PatchList $root)) { $t.Add("  $l") }
+    $t.Add("builds: VR = $($Beta.VrGame), flat = $($Beta.FlatGame)")
+    $t.ToArray() -join "`r`n"
+}
+
+# ---------------------------------------------------------------- the install: what is built
+function Get-InstallState([string]$root) {
+    $pnr = Join-Path $root 'external\ps2-native-recomp'
+    $s = [ordered]@{
+        Root = $root; Pnr = $pnr
+        VrExe   = Join-Path $pnr "build\native-$($Beta.VrGame)\ps2run.exe"
+        FlatExe = Join-Path $pnr "build\native-$($Beta.FlatGame)\ps2run.exe"
+        Farland = Join-Path $root 'build\farland\farland_ring.bin'
+        Ini     = Join-Path $root 'saves\skyo_settings.ini'
+        Card    = Join-Path $root 'saves\skyo_card.ps2'
+    }
+    $s.VrBuilt   = (Test-Path -LiteralPath $s.VrExe) -and (Test-Path -LiteralPath (Join-Path $pnr "games\$($Beta.VrGame)\patches.txt"))
+    $s.FlatBuilt = (Test-Path -LiteralPath $s.FlatExe) -and (Test-Path -LiteralPath (Join-Path $pnr "games\$($Beta.FlatGame)\patches.txt"))
+    $s.DataBuilt = (Test-Path -LiteralPath $s.Farland) -and (Test-Path -LiteralPath (Join-Path $root 'build\farland\farland.bin')) -and (Test-Path -LiteralPath (Join-Path $root 'build\farland\farobj.bin'))
+    $s
+}
+
+# ---------------------------------------------------------------- starting the game
+# Builds what Play needs: exe, arguments, working directory, the per-process environment. $Mode = 'vr' | 'flat'.
+# $Cfg keys: Fullscreen (bool), SteamVr (bool: VR with SteamVR, else the system default runtime), OutDir, Card, SelfTest (bool), Frames (int).
+# Only paths and the runtime go into the environment (XR_RUNTIME_JSON, SKYO_SETTINGS_FILE, log and data paths, SKYO_FLAT = which build mode); the
+# settings come from saves\skyo_settings.ini. A game built before the settings file existed cannot read it: then (and only then) the file's lines are
+# handed over as environment variables for this one process, and the launch says so.
+function New-GameLaunch([string]$root, [string]$mode, $cfg) {
+    foreach ($d in @(@('Fullscreen', $false), @('SteamVr', $false), @('OutDir', ''), @('Card', ''), @('Ini', ''), @('SelfTest', $false), @('Frames', 0))) { if (-not $cfg.ContainsKey($d[0])) { $cfg[$d[0]] = $d[1] } }
+    $st = Get-InstallState $root
+    $game = if ($mode -eq 'vr') { $Beta.VrGame } else { $Beta.FlatGame }
+    $exe  = if ($mode -eq 'vr') { $st.VrExe } else { $st.FlatExe }
+    $out  = $cfg.OutDir
+    $card = if ($cfg.Card) { $cfg.Card } else { $st.Card }
+    $env_ = [ordered]@{}
+    $notes = New-Object 'Collections.Generic.List[string]'
+    $env_['SKYO_SETTINGS_FILE'] = if ($cfg.Ini) { $cfg.Ini } else { $st.Ini }
+    $env_['SKYO_VR_FARLAND_FILE'] = $st.Farland
+    $env_['PS2_FRAME_LOG'] = Join-Path $out 'frames.txt'
+    $env_['SKYO_VR_STEER_LOG'] = Join-Path $out 'steer.log'
+    if ($mode -eq 'flat') { $env_['SKYO_FLAT'] = '1' }
+    else {
+        $rt = Get-OpenXrRuntimes
+        if ($cfg.SteamVr -and $rt.SteamVr) { $env_['XR_RUNTIME_JSON'] = $rt.SteamVr; $notes.Add("VR runtime: SteamVR ($($rt.SteamVr)), this process only") }
+        elseif ($cfg.SteamVr) { $notes.Add('VR runtime: SteamVR was asked for but is not installed; the system default runtime is used') }
+        else { $notes.Add('VR runtime: the system default OpenXR runtime') }
+    }
+    if ($cfg.SelfTest) {
+        $env_['PS2_MUTE'] = '1'; $env_['PS2_WINDOW_HIDDEN'] = '1'; $env_['SKYO_SKIP_INTRO'] = '1'
+        if ($mode -eq 'vr') { $env_['SKYO_VR'] = '1'; $env_['SKYO_VR_OFFSCREEN'] = '1'; $env_['SKYO_VR_STEER_TEST'] = 'fixed:0,0'; $env_['SKYO_VR_OFF_W'] = '1280'; $env_['SKYO_VR_OFF_H'] = '720' }
+    }
+    $fileOk = Test-GameReadsSettingsFile $root
+    if (-not $fileOk) {
+        $notes.Add('NOTE: this build does not read saves\skyo_settings.ini yet; its lines are passed as environment variables for this process (fallback)')
+        $ini = Read-SettingsIni $env_['SKYO_SETTINGS_FILE']
+        foreach ($sec in @('common', $mode)) { foreach ($k in $ini[$sec].Keys) { if (-not $env_.Contains($k)) { $env_[$k] = $ini[$sec][$k] } } }
+    }
+    $win = if ($mode -eq 'flat' -and $cfg.Fullscreen) { '--fullscreen' } else { '--window' }
+    $argl = "games/$game/patched/SLUS_201.34 --disc games/$game/disc.iso $win --game-dir games/$game --memcard `"$card`" --patches games/$game/patches.txt"
+    if ($cfg.Frames) { $argl += " --frames $($cfg.Frames)" }
+    @{ Exe = $exe; Args = $argl; Cwd = $st.Pnr; Env = $env_; Game = $game; Out = $out; Notes = $notes.ToArray(); ReadsFile = $fileOk }
+}
+
+# Runs a launch description: clears the SKYO_*/PS2_*/XR_RUNTIME_JSON variables of this process first (a stray variable would override the file), sets the
+# per-process ones, starts the game with its output in files, restores the environment. Returns the Process (not waited for).
+function Start-GameProcess($launch) {
+    New-Item -ItemType Directory -Force -Path $launch.Out | Out-Null
+    $saved = @{}
+    foreach ($e in @(Get-ChildItem Env:)) { if ($e.Name -like 'SKYO_*' -or $e.Name -like 'PS2_*' -or $e.Name -eq 'XR_RUNTIME_JSON') { $saved[$e.Name] = $e.Value; Remove-Item ("Env:" + $e.Name) } }
+    foreach ($k in $launch.Env.Keys) { Set-Item ("Env:" + $k) $launch.Env[$k] }
+    try {
+        $p = Start-Process -PassThru -FilePath $launch.Exe -WorkingDirectory $launch.Cwd -ArgumentList $launch.Args `
+            -RedirectStandardOutput (Join-Path $launch.Out 'stdout.txt') -RedirectStandardError (Join-Path $launch.Out 'stderr.txt')
+    }
+    finally {
+        foreach ($k in $launch.Env.Keys) { Remove-Item ("Env:" + $k) -ErrorAction SilentlyContinue }
+        foreach ($k in $saved.Keys) { Set-Item ("Env:" + $k) $saved[$k] }
+    }
+    $null = $p.Handle   # without this the exit code can come back empty after WaitForExit
+    $p
+}
+
+function Ensure-Card([string]$card) {
+    $dir = Split-Path -Parent $card
+    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+    if (-not (Test-Path -LiteralPath $card)) { New-Item -ItemType File -Path $card | Out-Null; return $true }
+    $false
+}
+
+# ---------------------------------------------------------------- keeping the player's name out of reports
+function New-HomePattern {
+    $homes = New-Object 'Collections.Generic.List[string]'
+    $profileDir = [string]$env:USERPROFILE
+    $add = {
+        param([string]$h)
+        $h = $h.TrimEnd('\', '/')
+        if ($h.Length -lt 3 -or $h -match '^[A-Za-z]:$' -or $h -notmatch '[\\/]') { return }
+        if (-not $homes.Contains($h)) { $homes.Add($h) }
+    }
+    & $add $profileDir
+    if ($homes.Count -eq 0) { return $null }
+    try { & $add ((New-Object -ComObject Scripting.FileSystemObject).GetFolder($profileDir).ShortPath) } catch { }
+    if ($profileDir -match '^([A-Za-z]):(.*)$') { & $add ('/' + $Matches[1].ToLowerInvariant() + $Matches[2]) }
+    $parts = @($homes | Sort-Object Length -Descending | ForEach-Object {
+        (($_ -split '[\\/]') | ForEach-Object { [Text.RegularExpressions.Regex]::Escape($_) }) -join '[\\/]'
+    })
+    $name = '[\w.~$\\/-]'
+    $after = '[^\w.~$\\/-]'
+    $pattern = '(?<!' + $name + ')(?:' + ($parts -join '|') + ')(?=[\\/]|\z|' + $after + '|\.(?:\z|' + $after + '))'
+    New-Object Text.RegularExpressions.Regex($pattern, [Text.RegularExpressions.RegexOptions]'IgnoreCase, CultureInvariant')
+}
+$script:HomePattern = $null
+try { $script:HomePattern = New-HomePattern } catch { }
+
+function Hide-Private([string]$text) {
+    if ([string]::IsNullOrEmpty($text)) { return $text }
+    $o = [Text.RegularExpressions.RegexOptions]'IgnoreCase, CultureInvariant'
+    $R = [Text.RegularExpressions.Regex]
+    if ($null -ne $script:HomePattern) { $text = $script:HomePattern.Replace($text, '~') }
+    $text = $R::Replace($text, '(?<![\w.~$\\/-])[a-z]:[\\/](?:users|documents and settings)[\\/][^\\/\r\n"''<>|:*?]+', '~', $o)
+    $text = $R::Replace($text, '(?<![\w.~$\\/-])/(?:[a-z]/users|home|users)/[^/\s"''<>|:*?]+', '~', $o)
+    $text = $R::Replace($text, 'OneDrive - [^\\/\r\n"''<>|:*?]+', 'OneDrive - <org>', $o)
+    $text = $R::Replace($text, '(?<![\w\\])\\\\[\w.$-]+\\[^\\\s"''<>|]+', '\\<server>\<share>', $o)
+    foreach ($pair in @(@($env:USERNAME, '<user>'), @($env:USERDOMAIN, '<pc>'), @($env:COMPUTERNAME, '<pc>'))) {
+        $word = [string]$pair[0]
+        if ($word.Length -ge 3) { $text = $R::Replace($text, '(?<![\w])' + $R::Escape($word) + '(?![\w])', $pair[1], $o) }
+    }
+    $text = $R::Replace($text, '[\w.+-]+@[\w-]+(?:\.[\w-]+)+', '<e-mail>', $o)
+    $text = $R::Replace($text, '\bS-1-\d{1,2}(?:-\d+){1,14}\b', '<sid>', $o)
+    $text
+}
+
+# ---------------------------------------------------------------- the bug report: a local zip only, nothing is sent anywhere
+function New-BugReport([string]$root, [string]$outDir) {
+    Add-Type -AssemblyName System.IO.Compression
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    if (-not $outDir) { $outDir = Join-Path $root 'reports' }
+    New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+    $stamp = Get-Date -Format 'yyyy-MM-dd_HH-mm-ss'
+    $zipPath = Join-Path $outDir "SkyOdysseyBetaReport_$stamp.zip"
+    $tmp = Join-Path ([IO.Path]::GetTempPath()) "skyo_report_$stamp"
+    New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+    try {
+        $info = New-Object 'Collections.Generic.List[string]'
+        $info.Add("report made: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')")
+        $info.Add((Get-VersionText $root)); $info.Add('')
+        $info.Add("Windows: $([Environment]::OSVersion.VersionString), 64-bit: $([Environment]::Is64BitOperatingSystem)")
+        try {
+            foreach ($g in @(Get-CimInstance Win32_VideoController)) { $info.Add("graphics: $($g.Name), driver $($g.DriverVersion)") }
+            $cs = Get-CimInstance Win32_ComputerSystem; $info.Add(('memory: {0:N1} GB' -f ($cs.TotalPhysicalMemory / 1GB)))
+            $info.Add("processor: $((Get-CimInstance Win32_Processor | Select-Object -First 1).Name)")
+        } catch { $info.Add('(could not read the hardware list)') }
+        $rt = Get-OpenXrRuntimes
+        $info.Add("OpenXR active runtime: $($rt.Active)"); $info.Add("SteamVR runtime found: $($rt.SteamVr)")
+        $st = Get-InstallState $root
+        $info.Add("VR build present: $($st.VrBuilt); flat build present: $($st.FlatBuilt); data present: $($st.DataBuilt)")
+        $info.Add("game reads saves\skyo_settings.ini: $(Test-GameReadsSettingsFile $root)")
+        [IO.File]::WriteAllText((Join-Path $tmp 'info.txt'), (Hide-Private ($info -join "`r`n")))
+        if (Test-Path -LiteralPath $st.Ini) { [IO.File]::WriteAllText((Join-Path $tmp 'skyo_settings.ini'), (Hide-Private ([IO.File]::ReadAllText($st.Ini)))) }
+        $vt = Join-Path $root 'build\beta\version.txt'
+        if (Test-Path -LiteralPath $vt) { [IO.File]::WriteAllText((Join-Path $tmp 'build_version.txt'), (Hide-Private ([IO.File]::ReadAllText($vt)))) }
+        # the newest build log and the newest run folder (its text logs; frames.txt cut to its last 3000 lines)
+        foreach ($bl in @(Get-ChildItem -LiteralPath (Join-Path $root 'build\beta\logs') -Filter '*.log' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 2)) { $lines = @(Get-Content -LiteralPath $bl.FullName -Tail 4000); [IO.File]::WriteAllText((Join-Path $tmp ('build_' + $bl.Name)), (Hide-Private ($lines -join "`r`n"))) }
+        $run = Get-ChildItem -LiteralPath (Join-Path $root 'runs') -Directory -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1
+        if ($run) {
+            $rd = Join-Path $tmp ('run_' + $run.Name); New-Item -ItemType Directory -Force -Path $rd | Out-Null
+            foreach ($f in @(Get-ChildItem -LiteralPath $run.FullName -File)) {
+                if ($f.Extension -notin @('.txt', '.log', '.ini')) { continue }   # no pictures, no cards
+                $lines = @(Get-Content -LiteralPath $f.FullName -Tail $(if ($f.Name -eq 'frames.txt') { 3000 } else { 20000 }))
+                [IO.File]::WriteAllText((Join-Path $rd $f.Name), (Hide-Private ($lines -join "`r`n")))
+            }
+        }
+        if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
+        [IO.Compression.ZipFile]::CreateFromDirectory($tmp, $zipPath)
+    }
+    finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
+    $zipPath
+}
+
+# ---------------------------------------------------------------- reading a run's log (self-test, and the launcher's hidden start)
+# Returns a list of problems (empty = fine) and fills $info with one-line facts.
+function Test-RunLog([string]$out, [string]$mode, $launch, [int]$exitCode, $info) {
+    $fail = New-Object 'Collections.Generic.List[string]'
+    $text = ''
+    foreach ($f in 'stdout.txt', 'stderr.txt') { $fp = Join-Path $out $f; if (Test-Path -LiteralPath $fp) { $text += [IO.File]::ReadAllText($fp) + "`n" } }
+    if ($exitCode -ne 0) { $fail.Add("exit code $exitCode (expected 0)") }
+    $tag = if ($mode -eq 'vr') { 'skyo-vr' } else { 'skyo-flat' }
+    $m = [regex]::Match($text, "(?m)^\[$tag\] effective settings[^\r\n]*")
+    if (-not $m.Success) { $fail.Add("no '[$tag] effective settings' line in the log") }
+    else {
+        $line = $m.Value
+        $nFile = [regex]::Matches($line, '[(]file[)]').Count; $nEnv = [regex]::Matches($line, '[(]env[)]').Count; $nDef = [regex]::Matches($line, '[(]default').Count
+        $info.Add("effective-settings line: $($line.Length) characters; marked file: $nFile, env: $nEnv, default: $nDef")
+        $hot = '1'; try { $ini_ = Read-SettingsIni $launch.Env['SKYO_SETTINGS_FILE']; if ($ini_.common.Contains('SKYO_HOTAS')) { $hot = $ini_.common['SKYO_HOTAS'] } } catch { }
+        foreach ($tok in @("SKYO_HOTAS=$hot", 'SKYO_VR_SEA_FOAM_STYLE=1')) { if ($line -notmatch [regex]::Escape($tok)) { $fail.Add("the settings line lacks $tok") } }
+        if ($launch.ReadsFile -and $line -notmatch '[(]file[)]') { $fail.Add('the game reads the settings file but no value is marked (file)') }
+    }
+    $v = [regex]::Match($text, '(?m)^\[vu\] compiled in: (\d+) VU1 programs, (\d+) VU0 programs')
+    if (-not $v.Success) { $fail.Add("no '[vu] compiled in' line") }
+    else { $info.Add($v.Value); if ([int]$v.Groups[1].Value -lt 100) { $fail.Add('fewer than 100 VU1 programs compiled in (the vector program set is incomplete)') } }
+    if ($text -match '(?m)^\[crash\]|unhandled exception') { $fail.Add('the log reports a crash') }
+    ,$fail
+}
