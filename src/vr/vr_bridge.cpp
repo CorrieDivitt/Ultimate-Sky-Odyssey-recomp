@@ -1648,7 +1648,7 @@ extern "C" int64_t skyo_vr_eye_hook(int phase, uint8_t *ram, uint32_t record, Sk
     const bool hand = allmodes() && steer_enabled();   // all-views steering: the cave words stay 0 (the game's LookAt makes the exact unsteered matrices), the head angles are applied here after the build
     if (phase == 0) {
         skyo::landing::tick(ram, g_frame);   // SKYO_LANDING_GUIDE: the guide's rules, once per game frame (nothing unless the switch is on)
-        skyo::sports::flight_step(ram, g_frame);   // B65 SKYO_SPORTS_MODEL: the Sports Model's attitude and velocity, once per game step (nothing unless the switch is on)
+        skyo::sports::flight_step(ram, g_frame, terrain, ctx);   // B65 SKYO_SPORTS_MODEL: the Sports Model's attitude and velocity, once per game step (nothing unless the switch is on)
         g_used_a = hand ? g_req_a : 0.0f, g_used_b = hand ? g_req_b : 0.0f;
         g_used_fwd = 0.0f, g_used_seatfwd = 0.0f, g_used_up = 0.0f, g_used_seatup = 0.0f;
         rig_offset_eye(ram, record, terrain, ctx);
@@ -1689,6 +1689,7 @@ extern "C" int64_t skyo_vr_eye_hook(int phase, uint8_t *ram, uint32_t record, Sk
 }
 
 extern "C" int skyo_vr_in_flight() { return skyovr::g_fl_state; }   // SKYO_HOTAS
+extern "C" float skyo_vr_sports_glow() { return skyo::sports::g_warp_glow.load(); }   // B67
 extern "C" float skyo_vr_speed_cap() { return skyo::sports::g_speed_cap.load(); }   // B66
 extern "C" void skyo_vr_request_recentre() { skyovr::g.recentre_req.store(1); std::fprintf(stderr, "[skyo-vr] recentre requested by a HOTAS button (same as F9)\n"); }   // B66
 
@@ -2561,6 +2562,12 @@ void dash_vblank(std::uint64_t frame, const std::uint8_t *ram) {
         else if (tab) d.seat_z = 1.4f, d.seat_y = -0.35f, d.seat_kind = 0;
         else d.seat_z = 0.0f, d.seat_y = 0.0f, d.seat_kind = 0;   // table off: no seat move (only the env trims)
     }
+    {   // B67: UFOs have no virtual cockpit controls or dash in first person (owner decision 2026-12-18); SKYO_VR_UFO_NOCOCKPIT=0 = as before
+        static const bool nc = env_on("SKYO_VR_UFO_NOCOCKPIT", true);
+        static bool lg = false;
+        if (!lg) { lg = true; std::fprintf(stderr, "[skyo-vr] SKYO_VR_UFO_NOCOCKPIT=%d: %s\n", nc ? 1 : 0, nc ? "UFOs (silver, gold, Sports Model): no virtual stick, throttle, pedals or dash in first person; the gauges stay on the HUD sphere" : "OFF: the UFOs get the virtual cockpit controls and dash as before"); }
+        d.nocockpit = (nc && (d.aircraft == 9 || d.aircraft == 10)) ? 1 : 0;
+    }
     d.stick_x = std::max(-90, std::min(90, rd<std::int32_t>(ram, 0x2843C0)));
     d.stick_y = std::max(-90, std::min(90, rd<std::int32_t>(ram, 0x2843D0)));
     d.throttle = rd<float>(ram, 0x3765C0);
@@ -2569,7 +2576,7 @@ void dash_vblank(std::uint64_t frame, const std::uint8_t *ram) {
     const float nx = rd<float>(ram, 0x4572C0 + 32), ny = rd<float>(ram, 0x4572C0 + 36), nz = rd<float>(ram, 0x4572C0 + 40);   // third row = nose
     d.heading_deg = std::atan2(nx, nz) * 57.29578f, d.pitch_deg = -std::asin(std::fmax(-1.0f, std::fmin(1.0f, ny))) * 57.29578f;
     const auto fin = [](float &x, float lo, float hi) { if (!(x >= lo && x <= hi)) x = 0.0f; };
-    fin(d.throttle, 0.0f, 100.5f), fin(d.speed_kmh, -50.0f, 5000.0f), fin(d.alt_m, -500.0f, 100000.0f), fin(d.fuel, 0.0f, 100.5f);
+    fin(d.throttle, 0.0f, 100.5f), fin(d.speed_kmh, -50.0f, 60000.0f), fin(d.alt_m, -500.0f, 100000.0f), fin(d.fuel, 0.0f, 100.5f);
     if (!(d.heading_deg > -400.0f && d.heading_deg < 400.0f)) d.heading_deg = 0.0f;
     if (!(d.pitch_deg > -400.0f && d.pitch_deg < 400.0f)) d.pitch_deg = 0.0f;
     ps2::blk::Lock<std::mutex> l(g_dash_m, "g_dash_m");

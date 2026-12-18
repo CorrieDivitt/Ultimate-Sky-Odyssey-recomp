@@ -88,7 +88,9 @@ typedef struct SkyoVrDash {
     // B21: the seat in use for this aircraft (game metres, aircraft frame, table values without the env trims): seat_kind 0 = the old single seat 1.4 / -0.35 (table off, or aircraft outside the table), 1 = the old table row (SKYO_VR_SEAT_V2=0), 2 = seat table v2
     float seat_z, seat_y;
     int32_t seat_kind;
+    int32_t nocockpit;   // B67: 1 = the UFOs (aircraft 9, 10; SKYO_VR_UFO_NOCOCKPIT=0 turns it off): no virtual stick / throttle / pedals / dash in first person, the gauges stay on the HUD sphere
 } SkyoVrDash;
+float skyo_vr_sports_glow(void);   // B67: extra ring-of-light level of the Sports Model's warp drive (0 = none)
 void skyo_vr_get_dash(SkyoVrDash *out);
 
 // SKYO_VR_SMOOTH (docs\SMOOTH_MOTION.md): 1 when the smooth-motion feature exists in this run (the skyo_hfr exe, or SKYO_VR_SMOOTH set to something other than 0). The runtime's own-aircraft hook runs only then.

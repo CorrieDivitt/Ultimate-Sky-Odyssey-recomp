@@ -3705,7 +3705,7 @@ private:
     bool thrbar_fp_hidden() {
         static const bool show_fp = env_num("SKYO_VR_THRBAR_FP", 0.0) != 0.0;
         const bool fp = mesh_ && !stale_ && mesh_->mode_valid && (mesh_->mode == 2 || dash_anymode_) && mesh_->fl_known && mesh_->fl;
-        const bool hide = fp && !show_fp;
+        const bool hide = fp && !show_fp && !nocock_now_;   // B67: UFOs in first person keep the throttle bar on the HUD
         static int last = -1;
         if (mesh_ && static_cast<int>(hide) != last) {
             last = hide;
@@ -3775,7 +3775,7 @@ private:
     bool dash_on_ = false, vstick_on_ = false, dash_depth_ = false, dash_anymode_ = false, dash_log_ = false, dash_ready_ = false;
     bool dash_planes_ = true, dash_world_ = true;   // B21: SKYO_VR_DASH_PLANES (default 1; 0 = the [plane N] sections are ignored: one shared layout) / SKYO_VR_DASH_WORLD (default 1; 0 = the dash and controls keep their size at any world size)
     int dash_sec_ = 0;                              // B21: the ini section of the current aircraft: N, or 1000 + N = [plane N oldseat] (old seat, SKYO_VR_SEAT_V2=0)
-    bool dash_now_ = false, vstick_now_ = false, pedal_flip_ = false;   // pedal_flip_: SKYO_VR_PEDAL_FLIP=1 = the old toe-down pedals (B11)
+    bool dash_now_ = false, vstick_now_ = false, pedal_flip_ = false, nocock_now_ = false;   // pedal_flip_: SKYO_VR_PEDAL_FLIP=1 = the old toe-down pedals (B11)
     int dash_last_state_ = -1, dash_plane_logged_ = -2;
     SkyoVrDash dash_val_{};
     VkBuffer ctl_vb_ = VK_NULL_HANDLE;
@@ -3959,8 +3959,13 @@ private:
             dash_sec_ = (ac == 4 || ac == 7 || ac == 8) && dash_val_.seat_kind != 2 ? 1000 + ac : ac;
         }
         const bool fp = mesh_ && !stale_ && mesh_->mode_valid && (mesh_->mode == 2 || dash_anymode_) && mesh_->fl_known && mesh_->fl;
-        dash_now_ = dash_on_ && sphere_layout_ && fp && sphere_now();
-        vstick_now_ = vstick_on_ && fp && dash_val_.valid;
+        nocock_now_ = fp && dash_val_.valid && dash_val_.nocockpit;   // B67: UFOs: no controls, no dash (the tiles stay on the sphere)
+        {   // B67: one line when the UFO rule starts or stops hiding the cockpit controls
+            static int nc_last = -1;
+            if (mesh_ && static_cast<int>(nocock_now_) != nc_last) { nc_last = nocock_now_; std::fprintf(stderr, "[skyo-vr] UFO first person: virtual stick, throttle, pedals and dash %s at field %llu (SKYO_VR_UFO_NOCOCKPIT=0 = as before); gauges on the HUD sphere\n", nocock_now_ ? "HIDDEN" : "allowed", static_cast<unsigned long long>(mesh_->field)); }
+        }
+        dash_now_ = dash_on_ && sphere_layout_ && fp && sphere_now() && !nocock_now_;
+        vstick_now_ = vstick_on_ && fp && dash_val_.valid && !nocock_now_;
         if (dash_now_) ++dash_shown_;
         if (vstick_now_) ++vstick_shown_;
         const int st = (dash_now_ ? 1 : 0) | (vstick_now_ ? 2 : 0);

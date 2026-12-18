@@ -20,6 +20,7 @@
     bool ufo_has_ = false;                              // the current mesh has a UFO to draw
     bool ufo_glow_ = false;
     float ufo_debug_ = 0.0f;   // B64 SKYO_UFO_DEBUG 0 / 1 / 2: test colours (back faces red; flat white)
+    float ufo_warp_ = 0.0f;                             // B67: the Sports Model's warp drive: extra ring-of-light level (0 = none), from the bridge
     float ufo_g_ = 0.06f;                               // the eased glow 0..1
     std::uint64_t ufo_g_field_ = ~0ull;
     bool ufo_g_init_ = false;
@@ -134,6 +135,7 @@
     // once per picture, before the shadow frame: the eased glow (from the engine rpm, by fields: no flicker, no pulsing) and the pool's place
     void ufo_frame_update() {
         ufo_pool_on_ = false;
+        ufo_warp_ = skyo_vr_sports_glow();
         if (!ufo_on_ || !mesh_ || stale_ || !mesh_->ufo.valid || !ufo_has_) return;
         const Mesh &ms = *mesh_;
         const float p = std::min(1.0f, std::max(0.0f, ms.ufo.rpm / 100.0f));
@@ -153,7 +155,7 @@
             for (int k = 0; k < 3; ++k) a += ms.far_m[j * 3 + k] * sg[k] / sc * ms.ufo.centre[k];
             ufo_pool_rel_[j] = static_cast<float>(a);
         }
-        ufo_pool_k_now_ = ufo_g_ * ufo_pool_k_ * 1.15f;
+        ufo_pool_k_now_ = (ufo_g_ + ufo_warp_) * ufo_pool_k_ * 1.15f;
         ufo_pool_on_ = ufo_pool_k_now_ > 0.002f;
         if (ufo_pool_on_ && ufo_draws_ % 600 == 0) std::fprintf(stderr, "[skyo-ufo] field %llu: glow %.3f (rpm %.1f, target %.3f), pool strength %.3f at %.1f %.1f %.1f m from the eye\n", static_cast<unsigned long long>(ms.field), static_cast<double>(ufo_g_), static_cast<double>(ms.ufo.rpm), static_cast<double>(target), static_cast<double>(ufo_pool_k_now_), static_cast<double>(ufo_pool_rel_[0]), static_cast<double>(ufo_pool_rel_[1]), static_cast<double>(ufo_pool_rel_[2]));
     }
@@ -229,7 +231,7 @@
             for (int k = 0; k < 3; ++k) u[40 + k] = (has_sea ? 0.5f * land[k] + 0.5f * sea[k] : land[k]) * dl;
             u[43] = 0.55f;
         }
-        u[44] = ufo_glow_ ? ufo_g_ : 0.0f, u[45] = ufo_glow_ ? ufo_halo_k_ : 0.0f, u[46] = ufo_glow_ ? ufo_hull_k_ : 0.0f; u[47] = ufo_debug_;   // B64: SKYO_UFO_DEBUG (test only)
+        u[44] = ufo_glow_ ? ufo_g_ + ufo_warp_ : 0.0f, u[45] = ufo_glow_ ? ufo_halo_k_ : 0.0f, u[46] = ufo_glow_ ? ufo_hull_k_ : 0.0f; u[47] = ufo_debug_;   // B64: SKYO_UFO_DEBUG (test only)
         for (int i = 0; i < ud.nballs && i < 8; ++i) for (int k = 0; k < 4; ++k) u[48 + i * 4 + k] = ud.ball[i][k];
         u[80] = static_cast<float>(ud.nballs), u[81] = 3.2f, u[82] = 0.0f, u[83] = ud.kind == 3 ? 3.0f : ud.kind == 2 ? 2.0f : 1.0f;   // B65: 3 = the Sports Model
         std::uint64_t ctex = ud.cloud_tex;
