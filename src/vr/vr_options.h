@@ -247,6 +247,8 @@ inline std::atomic<std::uint64_t> g_version{1};          // any change of what t
 inline std::atomic<bool> g_open{false};                  // the menu is open (read by the renderers)
 inline std::atomic<int> g_ctx{kCtxNone};                 // the game's state, from the vblank (EE thread)
 inline std::atomic<int> g_preview{0};                    // 1: open from the pause: the renderers draw the frozen flight picture behind the menu
+inline std::atomic<bool> g_options_page{false};          // the newest non-flight mesh draws the game's OPTIONS banner (set by the renderer)
+constexpr std::uint64_t kOptionsBannerTex = 0x32a4943ab1d78b7eull;   // texture hash of the OPTIONS banner of the Options page (observed in the panel draws of the page; a fingerprint, no game data)
 inline std::atomic<bool> g_hint{false};                  // the hint "SELECT: PC OPTIONS" is wanted (closed menu, pause or Options page)
 inline std::atomic<std::uint64_t> g_close_count{0};
 
@@ -483,14 +485,9 @@ inline void note_game(const std::uint8_t *ram, std::uint64_t frame) {
     if (!enabled()) return;
     auto rd = [&](std::uint32_t a) { std::uint32_t v; std::memcpy(&v, ram + a, 4); return v; };
     const std::uint32_t w8c = rd(0x282E8C), w48 = rd(0x283F48), scr = rd(0x282EA4), mode = rd(0x283F7C);
-    if (const char *pe = envs("SKYO_PC_OPTIONS_PROBE")) {   // TEST ONLY: SKYO_PC_OPTIONS_PROBE=<dir>,<frame>,<frame>...: the game words 0x280000..0x290000 at those vblanks (to find the words that tell the Options page); remove after use
-        static std::vector<std::uint64_t> fr; static std::string dir; static bool pr = false;
-        if (!pr) { pr = true; const std::string x = pe; size_t i = x.find(','); dir = x.substr(0, i); while (i != std::string::npos) { const size_t j = x.find(',', i + 1); fr.push_back(std::strtoull(x.substr(i + 1, j == std::string::npos ? j : j - i - 1).c_str(), nullptr, 10)); i = j; } }
-        for (std::uint64_t f : fr) if (f == frame) { char n[600]; std::snprintf(n, sizeof n, "%s/ram_%llu.bin", dir.c_str(), static_cast<unsigned long long>(f)); if (std::FILE *o = std::fopen(n, "wb")) { std::fwrite(ram + 0x290000, 1, 0x570000, o); std::fclose(o); } }
-    }
     int c = kCtxNone;
     if (w8c == 1 && w48 != 0) c = kCtxPause;
-    else if (scr == 10 && w48 == 0) c = kCtxOptions;
+    else if (g_options_page.load() && w48 == 0 && w8c == 0) c = kCtxOptions;
     if (g_open.load()) c = std::max(c, st().ctx_at_open);   // while the menu is open the context stays what it was
     static int last = -1;
     static std::uint32_t l8c = ~0u, l48 = ~0u, lsc = ~0u, lmo = ~0u;

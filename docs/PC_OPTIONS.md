@@ -35,3 +35,13 @@ The symbol is weak, so a bridge without the menu still links.
 
 ## Not live
 Sports Model (applies after a restart), UFO look (on resume; it is built into the mesh; "after a restart" if the build started with it off), hide cockpit parts (next first-person camera), the game's own settings.
+
+## How the Options page is recognised
+The pause is the game's own modal loop (words 0x282E8C = 1 and 0x283F48 != 0 at the vblank). The game has no state word for its Options page that we found (compared 5.7 MB of RAM at four moments); instead the renderer notes that the newest non-flight picture draws the OPTIONS banner texture (hash in `vr_options.h`, `kOptionsBannerTex`). Seen in the Sky Canvas mode's Options page; other modes' pages are not checked (the same routine is likely).
+`SKYO_PC_OPTIONS_LOG=1` prints the state words and, for each new menu picture, its panel texture hashes (to find the marker again if a page is missed).
+
+## Checked (B69, hidden replays, pictures in build\options\b69)
+Flat: pause hint and menu over the frozen flight picture, navigation, no leak (CONTINUE stays), FOV live (preview widens), sides black after closing, Options page menu on black, game input back after closing.
+VR (offscreen, both eyes): menu board in front of the frozen flight picture, HUD distance moves the board, the hint is in the panel picture.
+Shadows: the toggle reaches the renderer (log line) but the stormy test scene shows almost no difference.
+Not checked: a real headset, mission and Adventure pauses, other modes' Options pages, the GS-fallback menu picture (no hint there), UFO look / glow in a UFO flight.

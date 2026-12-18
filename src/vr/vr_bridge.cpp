@@ -110,6 +110,7 @@ __attribute__((constructor(101))) void apply_default_env() {
     if (off && off[0] == '0' && off[1] == 0) return;
     const char *vr = std::getenv("SKYO_VR");
     if (vr && vr[0] == '0' && vr[1] == 0) return;   // the flat game: untouched
+    // B69: SKYO_SETTINGS_FILE (default saves\skyo_settings.ini; none = off): SKYO_FLAT is read from the environment first (the launcher sets it), then [common], then [flat] or [vr].
     // B69: the settings file first, before every other reader (env > file > built-in): its values go into the environment, the lines below see them as set and say (file)
     skyo::opt::load_settings(skyo::landing::cfg::memcard_dir(), flat_env_on());
     std::string line = "[skyo-vr] effective settings (built-in main-build defaults = run 40; an env var overrides, SKYO_VR_DEFAULTS=0 = no defaults; (default) or (env) per setting):";

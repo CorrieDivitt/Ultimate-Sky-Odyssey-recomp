@@ -42,6 +42,7 @@
     }
     void ovl_vr_note(const std::shared_ptr<const Mesh> &m) {   // after feed() took a new mesh
         if (!m) return;
+        ovl_note_mesh(*m);
         const bool fl = m->flight_known && m->flight && !m->verts.empty();
         if (fl) { ovl_prev_flight_ = true; ovl_ring_.push_back(m); if (ovl_ring_.size() > 16) ovl_ring_.pop_front(); }
         else if (m->flight_known && ovl_prev_flight_) { ovl_prev_flight_ = false; ovl_first_nf_ = m->field; }
@@ -50,9 +51,12 @@
     // TEST ONLY (SKYO_PC_OPTIONS_LOG): the texture hashes of the panel prims of each new non-flight mesh, to find the ones that mark the game's Options page
     std::string ovl_tex_last_;
     void ovl_note_mesh(const Mesh &m) {
-        if (!skyo::opt::enabled() || !skyo::opt::log_on() || (m.flight_known && m.flight)) return;
+        if (!skyo::opt::enabled()) return;
+        if (m.flight_known && m.flight) { skyo::opt::g_options_page = false; return; }
         std::set<std::uint64_t> h;
         for (const Draw &d : m.panel) if (d.key.tme && d.key.tex) h.insert(d.key.tex);
+        skyo::opt::g_options_page = h.count(skyo::opt::kOptionsBannerTex) != 0;   // the game's Options page draws its OPTIONS banner texture (a fingerprint, found by the log below)
+        if (!skyo::opt::log_on()) return;
         std::string s;
         char b[40];
         for (std::uint64_t x : h) { std::snprintf(b, sizeof b, " %016llx", static_cast<unsigned long long>(x)); s += b; }
