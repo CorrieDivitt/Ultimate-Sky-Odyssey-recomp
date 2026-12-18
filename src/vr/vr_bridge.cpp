@@ -1818,6 +1818,7 @@ static int pad_filter_inner(uint16_t *buttons, uint8_t *axes, uint64_t frame) { 
         const bool r3 = c.stick_cam && ((*buttons & 4u) != 0 || frame == r3_test);
         if (r3 && !r3_last && !l3) {
             for (ModeOff &m : g_off) m = ModeOff{};
+            skyo::sports::g_r3_req = true;   // B74 SKYO_SPORTS_R3SNAP: the Sports Model's chase point goes back behind the craft too (taken at its next step; ignored when it does not fly)
             g_look_a = g_look_b = 0.0f, ++g_fs_resets;   // skyo_flat4: first person looks straight ahead at once
             if (fog_edge()) { float fs, fe; fog_edge_defaults(&fs, &fe); g_fog_start.store(fs), g_fog_end.store(fe); std::fprintf(stderr, "[skyo-vr] fog edge start %.0f end %.0f (R3 reset to defaults)\n", fs, fe); }
             std::fprintf(stderr, "[skyo-vr] view reset at field %llu (R3: distance, height, orbit and first-person offset back to the defaults)\n", static_cast<unsigned long long>(frame));

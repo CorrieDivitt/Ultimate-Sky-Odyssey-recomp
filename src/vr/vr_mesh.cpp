@@ -1231,7 +1231,7 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
     }
     const bool own_on = smooth_own_wanted() && smooth::own_enabled();
     // SKYO_VR_SMOOTH_OUTSIDE: in an outside view with the aircraft's pose known, see-through prims close to the aircraft get class 2 (follow its pose) or 3 (shadow: its horizontal move)
-    const bool outside_cls = own_on && smooth::outside_on() && cam && cam->own_valid && cam->far_valid && cam->valid && cam->mode_valid && cam->mode != 2 && cam->mode <= 3;
+    const bool outside_cls = own_on && smooth::outside_active() && cam && cam->own_valid && cam->far_valid && cam->valid && cam->mode_valid && cam->mode != 2 && cam->mode <= 3;
     // SKYO_VR_OWN_FX: first person, the aircraft's pose and the far data of this field are known (the same data the outside views use)
     const bool fp_cls = own_on && own_fx_fp() && cam && cam->own_valid && cam->far_valid && cam->valid && cam->mode_valid && cam->mode == 2 && flight;
     OwnAudit &audit = own_audit();

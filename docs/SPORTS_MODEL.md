@@ -105,3 +105,28 @@ Evidence and scripts: `build\sports\b67\` (this PC only; `run.sh`, `brief.py`, `
 - **L2 over land stops at 1 m above the ground** (new; only while L2 is held and no warp): before, L2 at 100 m/s would have flown it into the ground (the sea already had a 1 m floor). Needed for "hold L2 on the ground".
 - **First person, all UFOs (`SKYO_VR_UFO_NOCOCKPIT`, default 1; 0 = as before).** Camera mode 2 with aircraft 9 or 10: no virtual stick, throttle lever, pedals or dash (`SkyoVrDash.nocockpit`, vr_render.cpp `dash_frame`); the speed, altitude, compass and throttle tiles stay on the HUD sphere, and the throttle bar beside the throttle stays too. Picture: `build\sports\b67\f1_eyes_8900.png`.
 - **Not done / not seen:** the craft is not drawn in camera mode 0 in the scripted tests (flat and VR offscreen): at hover the camera is level with the saucer, seen edge-on, and the fit of the game's silver fails ("only 1544 of 1560 pass-2 triangles have a pass-1 twin", craft left out); in the owner's log such fields are rare (68), so the cause here is probably the test's fixed view. The chase camera was therefore checked by numbers (eye minus craft), not by a picture in mode 0. Warp pictures are from camera modes 1 and 3.
+
+## Chase camera at speed (B74)
+
+Evidence: `build\inv74` (this PC only; `run74.sh`, `q.sh`, scripts `s2.txt` `s3.txt` `s4.txt`, `ana74.py` = the FINAL eye's angle off centre and distance, sheets in `pics\`). I71 measured the faults (`build\inv71`); B74 fixes them, each behind its own switch (default on; 0 = the B72 behaviour). All in `src\vr\vr_sports.h`, Sports Model only, camera mode 0.
+
+- `SKYO_SPORTS_CAMFOLLOW_VZ` (1): the vertical follow takes only the R2 / L2 part of the vertical speed (`vel[1] - nose_y * spd`), not the part from pitching the nose. Before: pitch at 1600 m/s put the eye 188 m ahead, the craft out of frame in 467 of 660 frames.
+- `SKYO_SPORTS_CAMSPEED=2` (1 = B72, 0 = off): each step the point is moved back by `g * (P+0x614 - our speed along the nose) / f12` along the nose, with P+0x614 the game's own speed word (it lags our speed about 17 steps on a throttle cut, and is about 11,430 in the warp rise). No guard: the point never ends up ahead of the craft. In the warp rise the point is put where the director's easing (1/f12 towards craft + nose * (g * P+0x614 - 12)) brings it exactly to the hold place (craft + offset at firing; the offset keeps its multiple of 131,072 m from a far teleport).
+- `SKYO_SPORTS_CAMPULL=k` (0.11, 0 = off): point += nose * k * along / 60 per step. Level 1600 m/s: eye 92 m back becomes 30 m.
+- `SKYO_SPORTS_R3SNAP` (1): R3 (the view reset, vr_bridge.cpp) sets `g_r3_req`; the next Sports step puts the point at its steady place behind the craft for the current speed (log: `R3: chase point snapped`). Tested with the fixes off: eye 335 m ahead became 79 m (the old follow fault then pushed it out again); with the fixes on it was not run (stopped, see below).
+- `SKYO_SPORTS_NOSMOOTH` (1, flat only): outside-view smoothing is off while the Sports Model flies (`smooth::sports_no_outside()`, `outside_active()`). Cause of the hidden craft NOT found: with smoothing on and the new camera the craft is still pushed to the top or bottom of the picture, or missing, in the pitch (`pics\n6_smooth_pitch.png`); with it off it stays centred (`n4_pitch.png`). VR is not changed.
+
+Measured (flat, final eye, 16:9 limits; VR offscreen run gives the same numbers; before = switches off, equals I71):
+
+| case | before: out of frame / max off centre / eye dist | after |
+|---|---|---|
+| R2/L2 hover | 0 / 0.1 / 3-19 m | 0 / 0 / 10.6-12 m |
+| level 1600 | 0 / 0 / 92 m | 0 / 0.1 / 29-30 m |
+| pitch + dive 1600 | 467 of 660 / 58 deg / 92-336 m, eye 188 m ahead | 0 / 12.9 / 30 m, always behind |
+| R2/L2 at 1600 | 0 / 0.4 / 92 | 0 / 0.1 / 30 |
+| throttle cut | 9 / 180 deg / eye 59 m ahead | 0 / 0.1 / 12-30, never ahead |
+| warp from hover | 117 / 180 / eye 179 m ahead | 0 / 6.2 / 7.6-35 |
+| warp at speed | 105-107 / 167-180 / ahead | 0 / 3.1 / 12-47 |
+| 4 deg climb, 8 deg dive at 1600 (s3) | | 0 / 6 / 30 |
+
+Single switches off: CAMPULL=0 gives 92 m again (pitch still fine); CAMFOLLOW_VZ=0 gives 558 frames out, 72 deg; CAMSPEED=0 or 1 gives the throttle-cut and warp faults back (and CAMSPEED=0 the R2/L2 hover fault). All off: the old numbers (warp at speed varies a little between runs). Stock aircraft (s4, plane 0): the camera records of this build and the previous exe are byte identical.

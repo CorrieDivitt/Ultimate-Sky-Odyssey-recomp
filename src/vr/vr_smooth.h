@@ -107,6 +107,9 @@ inline std::atomic<int> &outside_atomic() {
     return m;
 }
 inline bool outside_on() { return outside_atomic().load(std::memory_order_relaxed) != 0; }
+// B74 (vr_sports.h SKYO_SPORTS_NOSMOOTH, flat only): set while the Sports Model flies: the outside views are then not smoothed (flat smoothing drew the craft out of shot in a Sports pitch)
+inline std::atomic<bool> &sports_no_outside() { static std::atomic<bool> b{false}; return b; }
+inline bool outside_active() { return outside_on() && !sports_no_outside().load(std::memory_order_relaxed); }
 
 // ---- one camera sample (one per field, pushed by the runtime thread)
 struct PoseIn {                 // what the bridge reads from the camera record of a field
@@ -139,7 +142,7 @@ struct Pose {
     bool own_ok = false;         // the own aircraft's pose of this field
     double apos[3] = {};         // game metres, world axes (Y down)
     M3 Ra = m3_identity();       // aircraft body -> world axes (columns: side, down, nose)
-    bool eligible() const { return ok && flight && (mode == 2 || (outside_on() && mode <= 3 && own_ok)); }
+    bool eligible() const { return ok && flight && (mode == 2 || (outside_on() && !sports_no_outside().load(std::memory_order_relaxed) && mode <= 3 && own_ok)); }
 };
 // B66: a bigger "cut" distance while the Sports Model flies (set by vr_sports.h; 0 = none): at 800 m/s one field moves 13.3 m, over the 8 m cut. Other aircraft never set it.
 inline std::atomic<double> &jump_extra() { static std::atomic<double> a{0.0}; return a; }

@@ -26,6 +26,9 @@
 //   SKYO_SPORTS_CAMFOLLOW=0|1|2 (B67 default 1 = vertical only; 2 = all axes, test) the game's lagging chase camera (mode 0) keeps its smoothed point (0x44FBB0) moving WITH the craft's own motion, so the craft stays near the centre when it
 //                            climbs or dives; 0 = the game's lag as before
 //   SKYO_SPORTS_CAMSPEED=0|1 (B72 default 1) the part of the game's chase-point speed term that is not along the nose is taken out again, so R2 / L2 (straight up / down) no longer swing the camera in front of the craft; 0 = the game's own term (CAMFOLLOW=0 also turns it off)
+//   B74 (docs\SPORTS_MODEL.md "Chase camera at speed"): SKYO_SPORTS_CAMSPEED=2 (new default; 1 = B72, 0 = off) uses the game's own speed word P+0x614 (it lags our speed) against our speed along the nose;
+//                            SKYO_SPORTS_CAMFOLLOW_VZ=0|1 (default 1) the vertical follow takes only the R2 / L2 part of the vertical speed; SKYO_SPORTS_CAMPULL=<k> (default 0.11, 0 = off) pulls the chase point toward the craft
+//                            by k * speed / 60 per step; SKYO_SPORTS_R3SNAP=0|1 (default 1) R3 also puts the chase point back behind the craft; SKYO_SPORTS_NOSMOOTH=0|1 (default 1, flat only) no outside smoothing while it flies
 //   SKYO_SPORTS_SWEEP=0|1    (B67 default 1) swept ground check: the game tests collision at the end point of a step only (27 m at 1600 m/s); our code asks the game's own terrain test at up to 8 points
 //                            along the step and, when one is under the ground, shortens the step so that it ends there (the game then crashes it as it would have)
 //   SKYO_SPORTS_WARP=0|1     (B67 default 1) warp drive: on the ground / at the sea floor (height above ground <= 3 m) hold L2 for 2 s = charge (the ring of light brightens), it stays charged while L2 is held and 3 s
@@ -78,7 +81,9 @@ inline bool enabled() {
 
 struct Cfg {
     bool list, name, updown, water, comfort, force_flag, liftoff, warp, sweep;
-    bool camspeed;   // B72: the chase point's speed term only counts the speed along the nose (default on while camfollow > 0)
+    int camspeed;    // B72/B74: 0 = off, 1 = B72 (the speed term's non-nose part taken out, from our |v|), 2 = B74 (the game's own speed word P+0x614 against our speed along the nose; default)
+    bool camfollow_vz, r3snap, nosmooth;   // B74: vertical follow only of the R2 / L2 part; R3 snaps the chase point; no outside smoothing in flat while it flies
+    double campull;  // B74: the chase point is pulled toward the craft by k * speed along the nose / 60 per step
     int camfollow;   // B67: 0 = off, 1 = the vertical lag only (default), 2 = all three axes (test: puts the camera AHEAD of a fast craft, the game's speed term pushes it forward)
     double vmax, accel, vert, turn_dps, bank_deg, pitch_dps, jump_m;
     int log_every;
@@ -97,7 +102,9 @@ inline const Cfg &cfg() {
         if (r.jump_m < 0.0) r.jump_m = r.vmax / 60.0 * 1.7 + 2.0;
         r.turn_dps = r.comfort ? 30.0 : 60.0, r.bank_deg = r.comfort ? 10.0 : 30.0, r.pitch_dps = r.comfort ? 25.0 : 45.0;
         r.sweep = env_flag("SKYO_SPORTS_SWEEP", true);
-        r.camfollow = static_cast<int>(env_num("SKYO_SPORTS_CAMFOLLOW", 1.0)), r.warp = env_flag("SKYO_SPORTS_WARP", true), r.camspeed = env_flag("SKYO_SPORTS_CAMSPEED", true);
+        r.camfollow = static_cast<int>(env_num("SKYO_SPORTS_CAMFOLLOW", 1.0)), r.warp = env_flag("SKYO_SPORTS_WARP", true), r.camspeed = static_cast<int>(env_num("SKYO_SPORTS_CAMSPEED", 2.0)), r.camfollow_vz = env_flag("SKYO_SPORTS_CAMFOLLOW_VZ", true), r.campull = env_num("SKYO_SPORTS_CAMPULL", 0.11), r.r3snap = env_flag("SKYO_SPORTS_R3SNAP", true), r.nosmooth = env_flag("SKYO_SPORTS_NOSMOOTH", true);
+        if (r.campull < 0.0) r.campull = 0.0;
+        if (r.campull > 0.5) r.campull = 0.5;
         r.log_every = static_cast<int>(env_num("SKYO_SPORTS_LOG", 0.0));
         return r;
     }();
@@ -109,6 +116,7 @@ inline std::atomic<float> g_speed_cap{600.0f};   // B66: the answer to the fligh
 inline std::atomic<float> g_warp_glow{0.0f};   // B67: extra level of the ring of light (0 = none, 2.5 = fully charged, up to 4 in the rise); read by the renderer
 inline std::atomic<bool> g_flag{false};        // "Sports Model on" (the choice word stays 9)
 inline std::atomic<bool> g_look{false};        // flag && Free Flight && aircraft 9: the renderer draws the Sports look
+inline std::atomic<bool> g_r3_req{false};      // B74: R3 pressed (vr_bridge.cpp): the next step snaps the game's chase point behind the craft
 inline std::atomic<bool> g_fly{false};         // the same, and the model is flying it (R2 / L2 are ours)
 inline std::atomic<bool> g_sel_up{false};      // the Select Aircraft screen is up (its counter 0x282F60 moved lately)
 inline std::atomic<std::uint64_t> g_pend_until{0};   // frame up to which a choice move we asked the game for may still be on its way
@@ -172,6 +180,7 @@ inline void release(std::uint8_t *ram, const char *why, std::uint64_t frame) {
     M.act = false, M.inited = false, M.steps = 0;
     g_fly = false;
     skyovr::smooth::jump_extra() = 0.0;   // B66: the VR smoothing's cut distance back to its own
+    skyovr::smooth::sports_no_outside() = false;   // B74
     g_speed_cap = 600.0f;                 // B66: the game's own clamp again
     M.w_state = 0, M.w_charge = 0, M.w_level = 0, M.w_prev_up = false, g_warp_glow = 0.0f;   // B67
 }
@@ -362,37 +371,66 @@ inline void flight_step(std::uint8_t *ram, std::uint64_t frame, TerrainFn terrai
     // ---- B67 SKYO_SPORTS_CAMFOLLOW: the game's chase camera (mode 0, director 0x1E1DF8) moves a smoothed world point (0x44FBB0, three int64, 1/32768 m, y down) a small fraction of the way to its
     // wanted place each step, so it lags a craft that climbs or flies fast. The next step moves the craft by vel / 60: move the point by the same, so the lag it had stays what it was (the game's own
     // easing of turns and of the speed term still works). Modes 1 / 2 / 3 do not use the point.
-    if (c.camfollow > 0 && warp_on) {   // the rise: 190 m per step, and the game's speed term would put the point kilometres off: hold the point where it was at the moment of firing, relative to the craft
+    // B74 (docs\SPORTS_MODEL.md "Chase camera at speed"): the game's own speed word P+0x614 (|velocity| of the LAST step, written by the game after our hook; ~17 steps behind our speed on a throttle cut, ~11,430 during the warp rise) is what its
+    // wanted camera place uses (local z = -12 + g * P+0x614, easing 1/f12 per step). CAMSPEED=2 takes out g * (P+0x614 - our real speed along the nose) / f12 along the nose each step, so the point never ends up AHEAD of the craft.
+    const double cam_g = static_cast<double>(ldf(ram, 0x282CFC)), cam_f12 = static_cast<double>(ldf(ram, 0x2836D4));
+    const bool cam_ok = cam_g > 0.0 && cam_g < 5.0 && cam_f12 >= 1.0 && cam_f12 < 1000.0;
+    const double along_nose = std::max(0.0, vel[0] * f[0] + vel[1] * f[1] + vel[2] * f[2]);
+    auto move_point = [&](double metres) {   // metres along the nose (positive = ahead)
         for (std::uint32_t i = 0; i < 3; ++i) {
-            const std::int64_t v = ld64(ram, kA + 0x30 + 8u * i) + static_cast<std::int64_t>(std::llround(vel[i] / 60.0 * 32768.0)) + M.w_rel0[i];
+            std::int64_t v = ld64(ram, kCamS + 8u * i);
+            v += static_cast<std::int64_t>(std::llround(metres * f[i] * 32768.0));
+            std::memcpy(ram + kCamS + 8u * i, &v, 8);
+        }
+    };
+    auto p614_correct = [&]() {
+        const double p6 = static_cast<double>(ldf(ram, kP + 0x614));
+        if (cam_ok && std::isfinite(p6) && p6 >= 0.0 && p6 < 1e5) move_point(-cam_g * (p6 - along_nose) / cam_f12);
+    };
+    static bool said_cam = false;
+    if (!said_cam && c.camfollow > 0) {
+        said_cam = true;
+        std::fprintf(stderr, "[skyo-sports] chase camera at step %u: speed term g %.3f m per m/s, point easing 1/%.1f per step; CAMFOLLOW %d, CAMFOLLOW_VZ %d, CAMSPEED %d, CAMPULL %.3f, R3SNAP %d, NOSMOOTH %d (0 = off; CAMSPEED 1 = B72)\n", step, cam_g, cam_f12, c.camfollow, c.camfollow_vz ? 1 : 0, c.camspeed, c.campull, c.r3snap ? 1 : 0, c.nosmooth ? 1 : 0);
+    }
+    if (c.camfollow > 0 && warp_on) {   // the rise: 190 m per step, and the game's speed term would put the point kilometres off: hold the point where it was at the moment of firing, relative to the craft
+        // B74 (CAMSPEED 2): the director (after this hook) moves the point 1/f12 of the way to its wanted place c + f * (g * P+0x614 - 12): +157 m at 11,430. So that it ends the step exactly where the hold wants it (the craft + the offset at
+        // the moment of firing), the point is put where the easing brings it there: p = (want - w / f12) / (1 - 1/f12). (A smaller correction left the eye 4 m from the craft in the rise, 1 m at speed: out of the picture.)
+        const double p6 = static_cast<double>(ldf(ram, kP + 0x614));
+        const bool exact = c.camspeed >= 2 && cam_ok && std::isfinite(p6) && p6 >= 0.0 && p6 < 1e5;
+        for (std::uint32_t i = 0; i < 3; ++i) {
+            const std::int64_t cn = ld64(ram, kA + 0x30 + 8u * i) + static_cast<std::int64_t>(std::llround(vel[i] / 60.0 * 32768.0));
+            std::int64_t v = cn + M.w_rel0[i];
+            if (exact) {
+                const double rel = std::remainder(static_cast<double>(M.w_rel0[i]) / 32768.0, 131072.0), lead = f[i] * (cam_g * p6 - 12.0) / cam_f12;   // metres (the word's own multiple of 131,072 m, left from a far teleport, stays as it is)
+                v = cn + M.w_rel0[i] + static_cast<std::int64_t>(std::llround(((rel - lead) * cam_f12 / (cam_f12 - 1.0) - rel) * 32768.0));
+            }
             std::memcpy(ram + kCamS + 8u * i, &v, 8);
         }
     } else if (c.camfollow > 0) {
-        // B72 SKYO_SPORTS_CAMSPEED: the game's wanted camera place is local (0, .., -12 + P+0x614 * gp-0x6874) with P+0x614 = |velocity| (O: generated code 0x1E1DF8). A craft that only climbs or dives at 100 m/s
-        // is not moving ahead, yet the term (0.3 m per m/s) put the chase point 18 m IN FRONT of it, looking back at it, and R2 / L2 swung the camera round it. The point moves 1/f12 of the way to its wanted place per step
-        // (f12 = float at gp-0x5E9C = 0x2836D4), so the part of the term that is not along the nose is taken out again: point -= g * (|v| - max(0, v . nose)) * nose / f12.
-        // Level flight along the nose: nothing changes. The game rewrites P+0x614 itself after our hook, so the point is what has to be corrected.
-        if (c.camspeed) {
-            const double sp = std::sqrt(vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2]), along = std::max(0.0, vel[0] * f[0] + vel[1] * f[1] + vel[2] * f[2]);
-            const double g = static_cast<double>(ldf(ram, 0x282CFC)), f12 = static_cast<double>(ldf(ram, 0x2836D4));
-            static bool said = false;
-            if (!said) { said = true; std::fprintf(stderr, "[skyo-sports] CAMSPEED active at step %u: chase point speed term g %.3f m per m/s, point easing 1/%.1f per step; only the speed along the nose pulls the camera ahead (SKYO_SPORTS_CAMSPEED=0 off, SKYO_SPORTS_CAMFOLLOW=0 off with the vertical follow)\n", step, g, f12); }
-            if (g > 0.0 && g < 5.0 && f12 >= 1.0 && f12 < 1000.0 && sp > along) {
-                const double e = g * (sp - along) / f12 * 32768.0;
-                for (std::uint32_t i = 0; i < 3; ++i) {
-                    std::int64_t v = ld64(ram, kCamS + 8u * i);
-                    v -= static_cast<std::int64_t>(std::llround(e * f[i]));
-                    std::memcpy(ram + kCamS + 8u * i, &v, 8);
-                }
-            }
-        }
+        if (c.camspeed == 1) {   // B72 (kept, SKYO_SPORTS_CAMSPEED=1): the term of OUR |v|; only when it is bigger than the speed along the nose
+            const double sp = std::sqrt(vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2]);
+            if (cam_ok && sp > along_nose) move_point(-cam_g * (sp - along_nose) / cam_f12);
+        } else if (c.camspeed >= 2) p614_correct();
+        if (c.campull > 0.0) move_point(c.campull * along_nose / 60.0);   // B74: at speed the point sits nearer the craft (steady lag 22 steps x speed / 60 shrinks by this share)
         for (std::uint32_t i = 0; i < 3; ++i) {
             if (c.camfollow == 1 && i != 1) continue;   // vertical only: at speed the game's own camera sits ahead of the craft by its speed term and behind by its lag; the two nearly cancel, so only the vertical lag is taken out
             std::int64_t v = ld64(ram, kCamS + 8u * i);
-            v += static_cast<std::int64_t>(std::llround(vel[i] / 60.0 * 32768.0));
+            // B74 CAMFOLLOW_VZ: only the R2 / L2 part of the vertical speed (-vz); the part from pitching the nose is followed by the point's own lag, as in level flight (following it put the eye 188 m ahead in a pull-up)
+            const double dv = (i == 1 && c.camfollow_vz && c.camfollow == 1) ? vel[1] - f[1] * M.spd : vel[i];
+            v += static_cast<std::int64_t>(std::llround(dv / 60.0 * 32768.0));
             std::memcpy(ram + kCamS + 8u * i, &v, 8);
         }
+        if (c.r3snap && g_r3_req.exchange(false)) {   // B74 R3: the point back to where it settles behind the craft at this speed (no lag left to ease out)
+            const double fs = cam_f12 >= 1.0 ? cam_f12 : 22.0, back = 12.0 - (cam_ok ? cam_g * along_nose : 0.0) + fs * (1.0 - c.campull) * along_nose / 60.0;
+            for (std::uint32_t i = 0; i < 3; ++i) {
+                const std::int64_t v = ld64(ram, kA + 0x30 + 8u * i) + static_cast<std::int64_t>(std::llround(vel[i] / 60.0 * 32768.0)) - static_cast<std::int64_t>(std::llround(back * f[i] * 32768.0));
+                std::memcpy(ram + kCamS + 8u * i, &v, 8);
+            }
+            if (c.camspeed >= 2) p614_correct();
+            std::fprintf(stderr, "[skyo-sports] R3: chase point snapped %.1f m behind the craft along the nose (step %u)\n", back, step);
+        }
     }
+    if (c.nosmooth && std::getenv("SKYO_FLAT") && std::strcmp(std::getenv("SKYO_FLAT"), "0") != 0) skyovr::smooth::sports_no_outside() = true;   // B74 flat only fallback (see vr_smooth.h)
     if (c.log_every > 0 && (M.steps % static_cast<std::uint64_t>(c.log_every)) == 0) {
         std::fprintf(stderr, "[skyo-sports] step %u: thr %.0f spd %.1f vz %.1f | heading %.1f pitch %.1f roll %.1f | alt %.2f hag %.2f %s%s | real last step %.1f (max %.1f) | ring chunks missing %d (max %d, mean %.2f) | rpm %.0f kmh %.0f crash %u | camera point minus craft (m, x y z, y down) %.1f %.1f %.1f | camera eye minus craft %.1f %.1f %.1f (mode %u), camera target minus eye %.1f %.1f %.1f | warp state %d level %.2f\n", step, thr, M.spd, M.vz, M.yaw, M.pitch, M.roll, alt, hag, sea ? "SEA" : "land", floor_on ? " floor" : (lift ? " liftoff" : ""), real, M.real_max, miss, M.miss_max, static_cast<double>(M.miss_sum) / static_cast<double>(std::max<std::uint64_t>(1, M.steps)),
                      static_cast<double>(ldf(ram, kP + 0x624)), static_cast<double>(ldf(ram, kP + 0x610)), ld32(ram, kCrash),

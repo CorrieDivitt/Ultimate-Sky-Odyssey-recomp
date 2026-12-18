@@ -1156,7 +1156,7 @@ private:
         if (r.hit) ++sm_st_.hits;
         if (r.why) {   // not an eligible view / no data for the mesh: as before, not a snap
             ++sm_st_.inactive;
-            if (sm_prev_active_ != 3 && mesh_->mode != 2 && mesh_->mode <= 3 && smooth::outside_on() && mesh_->flight) { sm_prev_active_ = 3; if (sm_snap_lines_++ < 400) std::fprintf(stderr, "[skyo-smooth] field %llu: newest field shown unchanged (no pose data for the mesh, camera mode %u)\n", static_cast<unsigned long long>(mesh_->field), mesh_->mode); }
+            if (sm_prev_active_ != 3 && mesh_->mode != 2 && mesh_->mode <= 3 && smooth::outside_active() && mesh_->flight) { sm_prev_active_ = 3; if (sm_snap_lines_++ < 400) std::fprintf(stderr, "[skyo-smooth] field %llu: newest field shown unchanged (no pose data for the mesh, camera mode %u)\n", static_cast<unsigned long long>(mesh_->field), mesh_->mode); }
             else if (!mesh_->flight && sm_prev_active_ != 4) { sm_prev_active_ = 4; if (sm_snap_lines_++ < 400) std::fprintf(stderr, "[skyo-smooth] field %llu: newest field shown unchanged (not flight: pause / menu / hand-over)\n", static_cast<unsigned long long>(mesh_->field)); }
             return;
         }
