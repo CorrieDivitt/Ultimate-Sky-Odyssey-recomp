@@ -43,7 +43,7 @@ const DefEnv kDefaults[] = {
     {"SKYO_VR_STEER_ALLMODES", "1"}, {"SKYO_VR_STICK_CAM", "1"}, {"SKYO_VR_SCALE_LIVE", "1"}, {"SKYO_VR_SCALE", "1.25"}, {"SKYO_PAD_ANALOG", "1"},
     {"SKYO_TAP_FAST", "1"}, {"PS2_SCALE", "2"}, {"PS2_LOOK", "sharp"}, {"SKYO_FIELD_FIX", "1"}, {"PS2_VU_LIVE", "0"}, {"PS2_EE_LIVE", "0"},
     // main build (docs\MAIN_BUILD.md): the rest of what the owner-confirmed run 40 (tools\play_skyo_vr.ps1 -Build skyo_vf) set by hand
-    {"SKYO_FAR", "12000"}, {"SKYO_FAR_VU0", "0"}, {"SKYO_VR_SKY_BAND", "1"}, {"SKYO_VR_SKIP_GS3D", "1"}, {"SKYO_UNLOCK_PLANES", "all"}, {"SKYO_VR_FAROBJ", "1"},
+    {"SKYO_FAR", "max"}, {"SKYO_FAR_VU0", "0"}, {"SKYO_VR_SKY_BAND", "1"}, {"SKYO_VR_SKIP_GS3D", "1"}, {"SKYO_UNLOCK_PLANES", "all"}, {"SKYO_VR_FAROBJ", "1"},
     {"SKYO_RING_DIST", "8000"}, {"SKYO_MARKER_DIST", "8000"}, {"SKYO_ANIM_TRIGGER", "2200"},
     // 2026-12-15: HOTAS input (Thrustmaster T.Flight Hotas X, hotas.ini in the game dir) on by default; SKYO_HOTAS=0 = off (read by the PNR host code at window start, after this constructor)
     {"SKYO_HOTAS", "1"},
@@ -2241,9 +2241,18 @@ extern "C" const std::uint8_t *skyo_vu0_code_ptr();   // runtime/src/memory.cpp 
 namespace skyovr {
 // SKYO_FAR=<game metres> (0 / unset = the stock game; docs\FAR_BUILD.md): the far distance of the game (stock 2000 m), run-time switchable in a build made with
 // tools\pnr_patches\far_cave (the skyo_vf test build). SKYO_FAR_VU0=0 leaves the VU0 micro-program constants (2000.0 x2, reject 3000.0) alone (default 1).
+static constexpr float kMaxGameFar = 12000.0f;   // B75: DRAW DISTANCE = MAX: the game side stays at the beta's 12 km
 float skyo_far_m() {
     { const int lv = skyo::opt::live(skyo::opt::L_FAR); if (lv >= 0) return lv > 0 ? std::min(static_cast<float>(lv), 30000.0f) : 0.0f; }   // B73: the PC OPTIONS menu (DISTANCE page); -1 = never set (SKYO_OPT_VIEW=0 or untouched)
-    static const float v = [] { const float f = env_f("SKYO_FAR", 0.0f); return f > 0.0f ? std::min(f, 30000.0f) : 0.0f; }();
+    static const float v = [] { const char *e = std::getenv("SKYO_FAR"); if (e && !std::strcmp(e, "max")) return kMaxGameFar; const float f = env_f("SKYO_FAR", 0.0f); return f > 0.0f ? std::min(f, 30000.0f) : 0.0f; }();   // B75: "max" = the beta's built-in 12 km for the game
+    return v;
+}
+// B75: the draw limit of OUR passes. DRAW DISTANCE = MAX (the default; SKYO_FAR unset or "max"): none. A number: that number (the menu row or the settings file; SKYO_FAR=0 = STOCK = 2000 m). SKYO_OPT_VIEW_OWN=0: none.
+float own_limit_m() {
+    if (!skyo::opt::view_on() || !skyo::opt::view_own_on()) return 0.0f;
+    const int lv = skyo::opt::live(skyo::opt::L_VLIM);
+    if (lv >= 0) return static_cast<float>(lv);
+    static const float v = [] { const char *e = std::getenv("SKYO_FAR"); if (!e || !*e || !std::strcmp(e, "max")) return 0.0f; const float f = env_f("SKYO_FAR", 0.0f); return f > 0.0f ? std::min(f, 30000.0f) : 2000.0f; }();
     return v;
 }
 namespace {
@@ -2271,6 +2280,7 @@ void far_vblank(std::uint64_t frame, std::uint8_t *ram) {
         if (last_live == -2) std::fprintf(stderr, "[skyo-options] DISTANCE page (draw distance, fog): %s; start values SKYO_FAR=%.0f m (0 = stock 2000), SKYO_VR_NO_FOG=%s, SKYO_VR_FOG_SCALE=%s; draw distance %s\n", skyo::opt::view_on() ? "ON (SKYO_OPT_VIEW=0 hides it)" : "OFF (SKYO_OPT_VIEW=0)",
                                            far_m, std::getenv("SKYO_VR_NO_FOG") ? std::getenv("SKYO_VR_NO_FOG") : "unset", std::getenv("SKYO_VR_FOG_SCALE") ? std::getenv("SKYO_VR_FOG_SCALE") : "unset", !skyo::opt::view_on() ? "stays as set at the start (page off)" : cave ? "can change at run time (far cave installed)" : "has NO effect on this build (no far cave)");
         else if (lv != last_live) std::fprintf(stderr, "[skyo-options] draw distance now %.0f m (0 = stock 2000), written to the game at every vblank from field %llu%s\n", far_m, static_cast<unsigned long long>(frame), cave ? "" : " (no far cave: no effect)");
+        if (last_live == -2) std::fprintf(stderr, "[skyo-options] own passes (own land, far land, sea, far objects) follow the DISTANCE page: %s (SKYO_OPT_VIEW_OWN=0 = off); draw limit at start %.0f m (0 = none = MAX)\n", skyo::opt::view_on() && skyo::opt::view_own_on() ? "ON" : "OFF", own_limit_m());
         last_live = lv;
     }
     if ((far_m > 0.0f || skyo::opt::live(skyo::opt::L_FAR) >= 0) && cave) {   // after a menu change back to STOCK the stock values are written again (2000 m)
@@ -2642,7 +2652,9 @@ void opt_bridge_apply(const char *k, const char *v) {
     else if (is("SKYO_VR_HORIZON_LOCK")) { if (vl_enabled()) { g_vl_h = iv != 0; vl_save(); } }
     else if (is("SKYO_FAR")) {   // B73
         if (!skyo::opt::view_on()) return;
-        skyo::opt::set_live(skyo::opt::L_FAR, std::max(0, std::min(iv, 30000)));
+        const bool mx = !std::strcmp(v, "max");   // B75: MAX = the game at the beta's 12 km, no limit for our passes; a number = both
+        skyo::opt::set_live(skyo::opt::L_FAR, mx ? static_cast<int>(kMaxGameFar) : std::max(0, std::min(iv, 30000)));
+        skyo::opt::set_live(skyo::opt::L_VLIM, mx ? 0 : (iv > 0 ? std::min(iv, 30000) : 2000));
         if (g_fog_end.load() > 0.0f) { float fs, fe; fog_edge_defaults(&fs, &fe); g_fog_start.store(fs), g_fog_end.store(fe); }   // the edge fog follows the far distance (0.6 / 0.97 x far)
     }
     else if (is("SKYO_VR_NO_FOG")) { if (skyo::opt::view_on()) { skyo::opt::set_live(skyo::opt::L_NOFOG, iv != 0 ? 1 : 0); std::fprintf(stderr, "[skyo-options] fog now %s (the next mesh is built so)\n", iv != 0 ? "OFF" : "ON"); } }

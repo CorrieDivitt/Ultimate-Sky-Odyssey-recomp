@@ -34,6 +34,8 @@ inline bool enabled() { static const bool v = !env_is0("SKYO_PC_OPTIONS"); retur
 inline bool log_on() { static const bool v = envs("SKYO_PC_OPTIONS_LOG") != nullptr; return v; }
 // B73: SKYO_OPT_VIEW=0 hides the DISTANCE page (draw distance, fog) and leaves the old readers of SKYO_FAR / SKYO_VR_NO_FOG / SKYO_VR_FOG_SCALE exactly as before (the live table is never set for them)
 inline bool view_on() { static const bool v = !env_is0("SKYO_OPT_VIEW"); return v; }
+// B75: SKYO_OPT_VIEW_OWN=0: our own passes (own land, far land, sea, far objects) ignore the DISTANCE page (the B73 behaviour: only the game-drawn meshes and the game's far words follow it)
+inline bool view_own_on() { static const bool v = !env_is0("SKYO_OPT_VIEW_OWN"); return v; }
 inline bool flat_mode() { const char *v = envs("SKYO_FLAT"); return v && !(v[0] == '0' && !v[1]); }
 inline void put_env(const char *n, const char *v) {
 #ifdef _WIN32
@@ -44,7 +46,7 @@ inline void put_env(const char *n, const char *v) {
 }
 
 // ---- live overrides: the old readers (vr_landing.h, vr_ufo.h, vr_sports.h, vr_bridge.cpp) are static-const reads of the environment; they ask live() first. -1 = the menu never set it.
-enum LiveId { L_OPENWORLD, L_CEILING, L_DENSITY, L_UFOLOOK, L_UFOGLOW, L_SPORTS, L_LIGHTNING, L_FAR, L_NOFOG, L_FOGSCALE, L_COUNT };   // B73: L_FAR game metres (0 = stock 2000), L_NOFOG 1 = fog off, L_FOGSCALE = SKYO_VR_FOG_SCALE x 100
+enum LiveId { L_OPENWORLD, L_CEILING, L_DENSITY, L_UFOLOOK, L_UFOGLOW, L_SPORTS, L_LIGHTNING, L_FAR, L_NOFOG, L_FOGSCALE, L_VLIM, L_COUNT };   // B73: L_FAR game metres (0 = stock 2000), L_NOFOG 1 = fog off, L_FOGSCALE = SKYO_VR_FOG_SCALE x 100; B75: L_VLIM = the draw limit of our own passes in game metres (0 = none = MAX)
 struct LiveTable { std::atomic<int> v[L_COUNT]; LiveTable() { for (auto &x : v) x.store(-1); } };
 inline LiveTable &live_table() { static LiveTable t; return t; }
 inline int live(LiveId id) { return live_table().v[id].load(std::memory_order_relaxed); }
@@ -185,7 +187,7 @@ struct Model {
             C("SKYO_FLAT_VSYNC", "flat", "VSYNC", offon, "1", kLive, "Locks the picture to the screen's refresh."),
         };
         dist.items = {   // B73: all three act on the next picture of the flight (the fog is part of the vertices of the mesh; the frozen preview is the old mesh)
-            C("SKYO_FAR", "common", "DRAW DISTANCE", {{"0", "STOCK"}, {"4000", "4 KM"}, {"8000", "8 KM"}, {"12000", "12 KM"}, {"20000", "20 KM"}, {"30000", "30 KM"}}, "0", kOnResume, "How far the game draws its land and objects (stock: 2 km). Needs the beta's far-distance build."),
+            C("SKYO_FAR", "common", "DRAW DISTANCE", {{"0", "STOCK"}, {"4000", "4 KM"}, {"8000", "8 KM"}, {"12000", "12 KM"}, {"20000", "20 KM"}, {"30000", "30 KM"}, {"max", "MAX"}}, "max", kOnResume, "How far the land, sea and objects are drawn. MAX: as far as the game goes (the beta's 12 km for the game, the whole far land for us). Needs the beta's far-distance build."),
             C("SKYO_VR_NO_FOG", "common", "FOG", {{"1", "OFF"}, {"0", "ON"}}, "1", kOnResume, "The haze in the distance. ON: the fog as the game draws it. OFF: none."),
             C("SKYO_VR_FOG_SCALE", "common", "FOG DENSITY", {{"0.5", "HEAVY"}, {"1", "NORMAL"}, {"2", "LIGHT"}, {"4", "THIN"}}, "1", kOnResume, "How far away the fog starts when FOG is ON. NORMAL: as the game draws it."),
         };
@@ -227,7 +229,7 @@ struct Model {
                     else if (!std::strcmp(it.key, "SKYO_LANDING_GUIDE") && (val[i] == "1" || val[i] == "on" || val[i] == "anyplane")) val[i] = "any";
                     else if (!std::strcmp(it.key, "SKYO_UFO_LOOK") && val[i] != "0") val[i] = "2";
                     else if (!std::strcmp(it.key, "SKYO_FLAT_HUD_SAFE")) val[i] = (val[i] == "16:9" || val[i] == "21:9") ? val[i] : "0";
-                    else if (!std::strcmp(it.key, "SKYO_FAR")) { const double f = std::atof(val[i].c_str()); const char *best = "0"; double bd = 1e9; for (const Choice &c : it.ch) { const double d = std::fabs(std::atof(c.val) - (f < 3000 ? 0 : f)); if (d < bd) bd = d, best = c.val; } val[i] = best; }
+                    else if (!std::strcmp(it.key, "SKYO_FAR")) { if (val[i] != "max") { const double f = std::atof(val[i].c_str()); const char *best = "0"; double bd = 1e9; for (const Choice &c : it.ch) { if (!std::strcmp(c.val, "max")) continue; const double d = std::fabs(std::atof(c.val) - (f < 3000 ? 0 : f)); if (d < bd) bd = d, best = c.val; } val[i] = best; } }
                     else if (!std::strcmp(it.key, "SKYO_VR_FOG_SCALE")) { const double f = std::atof(val[i].c_str()); val[i] = f < 0.75 ? "0.5" : f < 1.5 ? "1" : f < 3 ? "2" : "4"; }
                     else if (!std::strcmp(it.key, "SKYO_FLIGHT_CEILING")) val[i] = std::atof(val[i].c_str()) >= 20000 ? "30000" : std::atof(val[i].c_str()) > 3000 ? "15000" : "0";
                     else if (it.ch.size() == 2 && it.ch[0].val[0] == '0') val[i] = (val[i] == "0" || val[i] == "off") ? "0" : "1";

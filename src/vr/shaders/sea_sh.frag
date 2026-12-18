@@ -18,6 +18,7 @@ layout(set = 0, binding = 0, std140) uniform SeaU {
     vec4 lay_r[4];
     vec4 bed;
     vec4 misc;
+    vec4 fogp;   // B75: x, y: fog clear share a + b / dist (1, 0 = none), z: draw limit (m, 0 = none), w: fog colour bits r | g << 8 | b << 16
 } u;
 layout(set = 0, binding = 1) uniform sampler2DArray waves;   // 4 layers: (mean sx, mean sz, mean sx^2, mean sz^2), RGBA16F with mips, repeat
 layout(set = 0, binding = 2) uniform sampler2D bedmap;       // R: 0 = land, else 1 + 254 * sqrt(depth / 500 m); G (foam style 1 only, else 0): how open the water is (share of deep water within 1 km, 255 = half or more)
@@ -27,6 +28,9 @@ layout(location = 0) out vec4 outc;
 
 const float PI = 3.14159265;
 
+vec3 to_linear(vec3 c) {
+    return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), greaterThan(c, vec3(0.04045)));
+}
 vec3 to_srgb(vec3 c) {
     return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, greaterThan(c, vec3(0.0031308)));
 }
@@ -167,5 +171,14 @@ void main() {
     col = max(col, vec3(0.0));
     col = mix(col, vec3(0.8) + 0.2 * (1.0 - exp(-(col - 0.8) / 0.2)), greaterThan(col, vec3(0.8)));   // soft knee above 0.8
     if (SH.p2.w > 0.5) col = sh_debug(col * 255.0, shl, shk, shw) / 255.0;
+    if (u.fogp.x < 1.0 || u.fogp.y > 0.0 || u.fogp.z > 0.0) {   // B75: the PC OPTIONS fog and draw limit (game metres from the eye; colour = the game's fog colour, converted to linear light)
+        float f = clamp(u.fogp.x + u.fogp.y / max(dist, 1.0), 0.0, 1.0);
+        if (u.fogp.z > 0.0) {
+            if (dist >= u.fogp.z) discard;
+            f *= clamp((u.fogp.z - dist) / (0.2 * u.fogp.z), 0.0, 1.0);
+        }
+        const uint fc = floatBitsToUint(u.fogp.w);
+        col = mix(to_linear(vec3(float(fc & 255u), float((fc >> 8) & 255u), float((fc >> 16) & 255u)) / 255.0), col, f);
+    }
     outc = vec4(u.skyz.w > 0.5 ? col : to_srgb(clamp(col, 0.0, 1.0)), 1.0);
 }

@@ -1938,7 +1938,7 @@ private:
         dl.bindingCount = 1, dl.pBindings = &ub;
         vk_check(vkCreateDescriptorSetLayout(dev_, &dl, nullptr, &set_far_), "vkCreateDescriptorSetLayout(far)");
         const VkDescriptorSetLayout sl[3] = {set_tex_, set_smp_, set_far_};
-        VkPushConstantRange pcr{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 96};
+        VkPushConstantRange pcr{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 128};   // B75: + org (the shadow variant's) and fog (the PC OPTIONS fog / draw limit)
         VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
         pl.setLayoutCount = 3, pl.pSetLayouts = sl, pl.pushConstantRangeCount = 1, pl.pPushConstantRanges = &pcr;
         vk_check(vkCreatePipelineLayout(dev_, &pl, nullptr, &far_layout_), "vkCreatePipelineLayout(far)");
@@ -2226,6 +2226,27 @@ private:
     bool fo_ready_ = false, fo_tex_all_ = false, fo_yawflip_ = false;
     std::uint32_t fo_cur_tex_ = 0;
     int fo_overlap_ = 3;
+    // B75 (docs\PC_OPTIONS.md, DISTANCE): fog and draw limit of our own passes (far.*, far_sh.*, sea.*, sea_sh.* shaders): f = (a, b, limit m, colour bits). a = 1, b = 0, limit 0 = the picture as before.
+    std::uint32_t ov_col_ = 0xFFB4A0u;
+    bool ov_col_seen_ = false;
+    void own_view(const Mesh &ms, float f[4]) {
+        f[0] = 1.0f, f[1] = 0.0f, f[2] = 0.0f;
+        if (ms.own_fog_col_ok) ov_col_ = ms.own_fog_col & 0xFFFFFFu, ov_col_seen_ = true;
+        else if (!ov_col_seen_ && ms.has_bg) ov_col_ = ms.bg_rgba & 0xFFFFFFu;
+        const bool on = skyo::opt::view_on() && skyo::opt::view_own_on();
+        if (on && ms.own_fog_b > 0.0f) f[0] = ms.own_fog_a, f[1] = ms.own_fog_b;
+        if (on) f[2] = own_limit_m();
+        std::memcpy(&f[3], &ov_col_, 4);
+        const bool fog = f[1] > 0.0f;
+        const float st = fog && f[0] < 1.0f ? f[1] / (1.0f - f[0]) : 0.0f, en = fog && f[0] < 0.0f ? -f[1] / f[0] : 0.0f;
+        static int s_fog = -1, s_st = -1, s_en = -1; static float s_lim = -1.0f; static std::uint32_t s_col = ~0u; static int nlog = 0;
+        const int qs = static_cast<int>(st / 250.0f), qe = static_cast<int>(en / 250.0f);
+        if ((s_fog != (fog ? 1 : 0) || s_lim != f[2] || (fog && (s_st != qs || s_en != qe)) || s_col != ov_col_) && nlog < 40) {
+            s_fog = fog ? 1 : 0, s_lim = f[2], s_st = qs, s_en = qe, s_col = ov_col_, ++nlog;
+            if (fog) std::fprintf(stderr, "[skyo-vr] own-pass fog ON range %.0f..%.0f m, colour %u,%u,%u; draw limit %.0f m (0 = none)%s\n", static_cast<double>(st), static_cast<double>(en), ov_col_ & 255u, (ov_col_ >> 8) & 255u, (ov_col_ >> 16) & 255u, static_cast<double>(f[2]), on ? "" : " (SKYO_OPT_VIEW_OWN=0 / page off: ignored)");
+            else std::fprintf(stderr, "[skyo-vr] own-pass fog OFF, colour %u,%u,%u; draw limit %.0f m (0 = none)%s\n", ov_col_ & 255u, (ov_col_ >> 8) & 255u, (ov_col_ >> 16) & 255u, static_cast<double>(f[2]), on ? "" : " (SKYO_OPT_VIEW_OWN=0 / page off: ignored)");
+        }
+    }
     float fo_bias_ = 3e-4f, fo_dist_ = 40000.0f, fo_t144_ = 2000.0f;   // fo_t144_: SKYO_VR_FAROBJ_T144 (m)
     std::uint64_t fo_last_field_ = ~0ull;
     std::uint32_t fo_stat_drawn_ = 0, fo_stat_hidden_ = 0, fo_stat_overlap_ = 0, fo_stat_culled_ = 0, fo_stat_far_ = 0, fo_events_ = 0, fo_stat_draws_ = 0;
@@ -2638,8 +2659,9 @@ private:
         const std::uint32_t smp_idx = fo_game_filter_ ? 0u : 4u;
         const std::uint32_t pk_fo = 8u | 16u | 32u | (1u << 12) | shb, pk_fo_a2c = pk_fo | (1u << 13);   // B9: textured groups use the alpha-to-coverage pipeline (far.frag tint.a = 4)
         std::uint32_t fo_pipe = pk_fo;
-        struct FarPC { float vp[16]; float q[4]; float tint[4]; float org[4]; } fpc{};
-        const std::uint32_t fpc_size = shf ? 112u : 96u;
+        struct FarPC { float vp[16]; float q[4]; float tint[4]; float org[4]; float fog[4]; } fpc{};
+        const std::uint32_t fpc_size = 128u;   // B75: the fog block follows org (both layouts)
+        own_view(ms, fpc.fog);
         fpc.q[0] = srgb_ ? 1.0f : 0.0f;
         std::uint32_t drawn = 0, hidden = 0, overlap = 0, culled = 0, farc = 0, draws = 0, part = 0, part_tris = 0, part_all = 0;
         std::uint64_t tris = 0;
@@ -2696,7 +2718,7 @@ private:
                 float ec[3];
                 for (int k = 0; k < 3; ++k) ec[k] = view.m[12 + k] + view.m[0 + k] * mc[0] + view.m[4 + k] * mc[1] + view.m[8 + k] * mc[2];
                 const float rad = sc * R.sph[3];
-                if (std::sqrt(ec[0] * ec[0] + ec[1] * ec[1] + ec[2] * ec[2]) > (fo_dist_ + R.sph[3]) * sc) { ++farc; continue; }
+                if (std::sqrt(ec[0] * ec[0] + ec[1] * ec[1] + ec[2] * ec[2]) > (((fpc.fog[2] > 0.0f && fpc.fog[2] < fo_dist_) ? fpc.fog[2] : fo_dist_) + R.sph[3]) * sc) { ++farc; continue; }   // B75: also the PC OPTIONS draw limit
                 bool out = false;
                 for (int p = 0; p < 4; ++p) if (pl[p][0] * ec[0] + pl[p][1] * ec[1] + pl[p][2] * ec[2] + pl[p][3] < -rad) { out = true; break; }
                 if (out) { ++culled; continue; }
@@ -3185,8 +3207,10 @@ private:
         std::uint32_t cur_smp = ~0u;
         vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, fl, 2, 1, &far_ubo_set_, 0, nullptr);
         if (shf) vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, fl, 3, 1, &sh_set_, 0, nullptr);
-        struct FarPC { float vp[16]; float q[4]; float tint[4]; float org[4]; } fpc{};   // org: the shadow variant's chunk origin relative to the eye (the first 96 bytes are the old layout's)
-        const std::uint32_t fpc_size = shf ? 112u : 96u;
+        struct FarPC { float vp[16]; float q[4]; float tint[4]; float org[4]; float fog[4]; } fpc{};   // org: the chunk origin relative to the eye (the shadow variant's, B75: the plain one's too); fog: B75, the PC OPTIONS fog / draw limit
+        const std::uint32_t fpc_size = 128u;
+        own_view(ms, fpc.fog);
+        const float olim = fpc.fog[2];
         fpc.q[0] = srgb_ ? 1.0f : 0.0f;
         std::uint32_t nring_own = 0;
         std::uint32_t nch = 0, ntri = 0, nring = 0, ncull = 0, lodn[3] = {}, ndraw = 0, gtex = 0, gtint = 0, gmap = 0, gflat = 0, miss_tex = 0, miss_alb = 0;
@@ -3201,6 +3225,7 @@ private:
             const double cy = 0.5 * (c.ymin + c.ymax);
             const double cx2 = tx + 2000.0, cz2 = tz + 2000.0, cy2 = ty + cy;
             const double dist = std::sqrt(cx2 * cx2 + cy2 * cy2 + cz2 * cz2);
+            if (olim > 0.0f && dist - 3600.0 > static_cast<double>(olim)) continue;   // B75: the chunk lies wholly beyond the draw limit (half diagonal 2830 m + height)
             const double dlv = sh_lv ? sh_dist_c(c) : dist;
             const int lv = ring_own ? 0 : in_ring ? far_ring_lod_ : dlv < far_l0_ ? 0 : dlv < far_l1_ ? 1 : 2;
             const FarLod &Lo = c.lod[lv];

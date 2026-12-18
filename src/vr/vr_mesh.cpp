@@ -1132,6 +1132,11 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
     } else {
         out.st.no_cam = 1;
     }
+    out.own_fog_a = 1.0f, out.own_fog_b = 0.0f, out.own_fog_col = 0, out.own_fog_col_ok = false;
+    if (skyo::opt::view_on() && skyo::opt::view_own_on() && !no_fog()) {   // B75: FOG = ON in the DISTANCE page: the game's own fog curve F = K * Z * (1 / near) * S / 255 with Z = B + A / w (the same numbers the game meshes' vertex fog is made from), for our own passes
+        const float nr = g_fog_near.load(), ratio = nr > 0.0f ? 1.0f / nr : 1.0f, kk = g_fog_k.load() * ratio * fog_scale() / 255.0f;
+        if (kk > 0.0f && A > 0.0f && std::isfinite(kk * A) && std::isfinite(kk * B)) out.own_fog_a = kk * B, out.own_fog_b = kk * A;
+    }
     float tvx = 0, tvy = 0, tvz = 0;   // SKYO_VR_PULLBACK: the view translation of this field (game view axes), 0 when off
     if (pullback_on() && cam && cam->valid && std::isfinite(cam->view[12]) && std::isfinite(cam->view[13]) && std::isfinite(cam->view[14]) && std::fabs(cam->view[14]) < 20.0f) {
         tvx = cam->view[12], tvy = cam->view[13], tvz = cam->view[14];
@@ -1372,6 +1377,7 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
         k.tcc = static_cast<std::uint8_t>((tex0 >> 34) & 1);
         k.fge = (attr & 0x20) != 0;
         k.fogcol = static_cast<std::uint32_t>(fogcol & 0xFFFFFF);
+        if (k.fge && !sky && !out.own_fog_col_ok) out.own_fog_col = k.fogcol, out.own_fog_col_ok = true;   // B75
         k.tex = tme ? tex : 0;
         k.sky = sky;
         if (magenta) { k.tme = 0; k.tex = 0; k.fge = 0; k.tfx = 0; k.tcc = 0; k.wrap_u = k.wrap_v = 0; }

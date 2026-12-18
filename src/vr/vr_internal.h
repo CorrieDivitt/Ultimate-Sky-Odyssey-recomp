@@ -80,6 +80,7 @@ extern std::mutex g_test_m;
 extern std::map<std::uint64_t, std::shared_ptr<const Mesh>> g_test_meshes;
 extern std::vector<std::uint64_t> g_test_fields;
 float skyo_far_m();                  // SKYO_FAR game metres (0 = stock 2000 m); docs\FAR_BUILD.md
+float own_limit_m();                 // B75: the draw limit of our own passes (own land, far land, sea, far objects) in game metres; 0 = none (DRAW DISTANCE = MAX, SKYO_OPT_VIEW_OWN=0)
 float world_scale();                 // metres per game unit (SKYO_VR_SCALE, default 1)
 bool steer_enabled();                // SKYO_VR_STEER (default on when SKYO_VR is on; 0 = step-1 behaviour)
 float lead_total_ms();               // SKYO_VR_LEAD_FIELDS (default 2.5) x 16.667 ms: write -> display lead the steering is predicted for

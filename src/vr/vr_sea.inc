@@ -270,7 +270,7 @@
             make_buffer(kSea2Stride * 2, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, sea2_ubo_, sea2_ubo_mem_, &mp);
             sea2_ubo_ptr_ = static_cast<std::uint8_t *>(mp);
             std::memset(sea2_ubo_ptr_, 0, kSea2Stride * 2);
-            const VkDescriptorBufferInfo bi{sea2_ubo_, 0, 352};
+            const VkDescriptorBufferInfo bi{sea2_ubo_, 0, 352};   // B75: SeaU now ends with fogp (floats 84..87)
             const VkDescriptorImageInfo wi{sea2_wsmp_, sea2_wview_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}, di{sea2_bsmp_, sea2_bview_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
             VkWriteDescriptorSet w[3] = {{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
             w[0].dstSet = sea2_set_, w[0].dstBinding = 0, w[0].descriptorCount = 1, w[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, w[0].pBufferInfo = &bi;
@@ -457,6 +457,7 @@
             u[78] = 1.0f / (static_cast<float>(sea2_bed_.w) * sea2_bed_.cell), u[79] = 1.0f / (static_cast<float>(sea2_bed_.h) * sea2_bed_.cell);
         }
         u[80] = static_cast<float>(tsec), u[81] = 1.0f / 1100.0f, u[82] = 0.0016f, u[83] = (sea2_quality_ && sea2_bed_ok_ && sea2_foam_style_) ? 1.0f : 0.0f;   // misc.w: foam style 1
+        own_view(ms, &u[84]);   // B75: fogp
         std::memcpy(sea2_ubo_ptr_ + static_cast<std::size_t>(e) * kSea2Stride, u, sizeof u);
         if (sea2_qp_) vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, sea2_qp_, 2 * e);
         const bool sea_shd = sh_use_ && sh_sea_on_ && sea_sh_pipe_ != VK_NULL_HANDLE;   // SKYO_VR_SUN_SHADOWS: the water receives the land's shadows
