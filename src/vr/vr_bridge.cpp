@@ -2268,7 +2268,7 @@ void far_vblank(std::uint64_t frame, std::uint8_t *ram) {
         static int last_live = -2;
         const int lv = skyo::opt::live(skyo::opt::L_FAR);
         if (last_live == -2) std::fprintf(stderr, "[skyo-options] DISTANCE page (draw distance, fog): %s; start values SKYO_FAR=%.0f m (0 = stock 2000), SKYO_VR_NO_FOG=%s, SKYO_VR_FOG_SCALE=%s; draw distance %s\n", skyo::opt::view_on() ? "ON (SKYO_OPT_VIEW=0 hides it)" : "OFF (SKYO_OPT_VIEW=0)",
-                                           far_m, std::getenv("SKYO_VR_NO_FOG") ? std::getenv("SKYO_VR_NO_FOG") : "unset", std::getenv("SKYO_VR_FOG_SCALE") ? std::getenv("SKYO_VR_FOG_SCALE") : "unset", cave ? "can change at run time (far cave installed)" : "has NO effect on this build (no far cave)");
+                                           far_m, std::getenv("SKYO_VR_NO_FOG") ? std::getenv("SKYO_VR_NO_FOG") : "unset", std::getenv("SKYO_VR_FOG_SCALE") ? std::getenv("SKYO_VR_FOG_SCALE") : "unset", !skyo::opt::view_on() ? "stays as set at the start (page off)" : cave ? "can change at run time (far cave installed)" : "has NO effect on this build (no far cave)");
         else if (lv != last_live) std::fprintf(stderr, "[skyo-options] draw distance now %.0f m (0 = stock 2000), written to the game at every vblank from field %llu%s\n", far_m, static_cast<unsigned long long>(frame), cave ? "" : " (no far cave: no effect)");
         last_live = lv;
     }
