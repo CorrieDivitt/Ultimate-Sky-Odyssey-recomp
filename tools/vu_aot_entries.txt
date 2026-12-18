@@ -1,0 +1,17 @@
+# B68: VU1 JR-target entry offsets (group, micro-memory byte offset in hex) that owner play recorded; offsets only, no game data. Used by tools/vu_aot_synth.py --entries=
+1 06E8
+1 0910
+1 09D8
+1 0B10
+1 0DD0
+1 0F90
+2 0C28
+2 0DE8
+2 3320
+2 3590
+2 3658
+2 37C8
+2 3B18
+2 3D08
+4 2968
+4 2B28

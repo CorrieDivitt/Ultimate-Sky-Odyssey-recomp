@@ -1,0 +1,14 @@
+diff --git a/runtime/src/system.cpp b/runtime/src/system.cpp
+index 349f412..3eb3589 100644
+--- a/runtime/src/system.cpp
++++ b/runtime/src/system.cpp
+@@ -1414,7 +1414,9 @@ int run() {
+                      100.0 * static_cast<double>(skipped) / static_cast<double>(std::max<std::uint64_t>(now() - started_at, 1)));
+     std::fprintf(stderr, "[ee] stopped after %llu frames, %llu cycles: %s\n",
+                  static_cast<unsigned long long>(g_frames), static_cast<unsigned long long>(now()), g_halt_reason.c_str());
++#ifdef SKYO_VR_BUILD
+     skyo_vr_halt(g_halt_reason.c_str());   // SKYO_VR: the window thread ends the process with _Exit (no atexit), so stop the VR threads here (src\vr\vr_bridge.cpp)
++#endif
+     return 0;
+ }
+ 

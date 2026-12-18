@@ -1362,18 +1362,22 @@ private:
             ok = (fp.optimalTilingFeatures & need) == need;
         }
         tp_.init(e, ok);
+        skyo::opt::g_have_packs = tp_.active();   // B69: the menu shows TEXTURE PACKS only with packs
     }
 
     // Takes new textures and the newest mesh; uploads what fits (recorded into cmd_, which is already begun).
     void feed(bool &changed) {
+        ovl_apply_changes();   // B69: the PC OPTIONS menu's live settings
+        const bool ovl_hold = !flat_ && ovl_vr_hold(changed);   // B69: the menu is open over a flight picture (VR): the picture is held
         {
             ps2::blk::Lock<std::mutex> l(g.m, "g.m");
             for (PendingTexture &t : g.textures) todo_.push_back(std::move(t));
             g.textures.clear();
-            if (g.latest && g.latest.get() != mesh_.get() && !(flat_ && !(g.latest->flight_known && g.latest->flight)) && !flat_skip_empty_mesh(*g.latest)) {   // flat: only flight meshes are ever drawn (the hand-over to PNR's picture is decided by the gate)
+            if (!ovl_hold && g.latest && g.latest.get() != mesh_.get() && !(flat_ && !(g.latest->flight_known && g.latest->flight)) && !flat_skip_empty_mesh(*g.latest)) {   // flat: only flight meshes are ever drawn (the hand-over to PNR's picture is decided by the gate)
                 note_mesh_retired();
                 mesh_ = g.latest;
                 mesh_time_ = g.latest_time;
+                if (!flat_) ovl_vr_note(mesh_);   // B69
                 if (flat_) { flat_ring_m_.push_back(mesh_); if (flat_ring_m_.size() > 16) flat_ring_m_.pop_front(); }   // the last flight meshes, for the clean picture held when flight ends
                 changed = true;
                 mesh_uses_ = 0;
@@ -1498,6 +1502,7 @@ private:
         dash_frame();
         sea2_frame_begin();
         ufo_frame_begin();
+        ovl_prepare();   // B69: the PC OPTIONS bitmap (outside any pass)
         ufo_frame_update();   // B63: the eased glow and the pool, before the shadow frame (it carries the pool's light)
         if (far_qp_) { vkCmdResetQueryPool(cmd_, far_qp_, 0, 6); vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, far_qp_, 4); far_ts_pending_ = true; ts_flash_ = mesh_ && mesh_->far_valid && mesh_->far_lt[0] > 0.0f; }
         sun_prepare();   // SKYO_VR_SUN_OCCLUDE / SKYO_VR_FLARE_SIZE / SKYO_VR_FLARE_STRENGTH (nothing when all are at their off values)
@@ -1592,6 +1597,7 @@ private:
             else if (sphere_now()) record_sphere_eye(e);
             else if (mesh_ && mesh_->hud && panel_active() && !hud_.quad) record_present_eye(panel_vp_[e], cockpit_now_);
             if (!flat_) record_dash_eye(e);   // B10: the dash tiles and the virtual stick (nothing unless SKYO_VR_DASH / SKYO_VR_VSTICK and first person)
+            ovl_record_eye(e);   // B69: the PC OPTIONS menu board
             vkCmdEndRenderPass(cmd_);
         }
         if (gamma_path_ == 2) {   // PF2 copy path: our UNORM image into the swapchain image, byte for byte (same-size formats; no conversion in a copy)
@@ -3705,7 +3711,7 @@ private:
     bool thrbar_fp_hidden() {
         static const bool show_fp = env_num("SKYO_VR_THRBAR_FP", 0.0) != 0.0;
         const bool fp = mesh_ && !stale_ && mesh_->mode_valid && (mesh_->mode == 2 || dash_anymode_) && mesh_->fl_known && mesh_->fl;
-        const bool hide = fp && !show_fp;
+        const bool hide = fp && !show_fp && !nocock_now_;   // B67: UFOs in first person keep the throttle bar on the HUD
         static int last = -1;
         if (mesh_ && static_cast<int>(hide) != last) {
             last = hide;
@@ -3775,7 +3781,7 @@ private:
     bool dash_on_ = false, vstick_on_ = false, dash_depth_ = false, dash_anymode_ = false, dash_log_ = false, dash_ready_ = false;
     bool dash_planes_ = true, dash_world_ = true;   // B21: SKYO_VR_DASH_PLANES (default 1; 0 = the [plane N] sections are ignored: one shared layout) / SKYO_VR_DASH_WORLD (default 1; 0 = the dash and controls keep their size at any world size)
     int dash_sec_ = 0;                              // B21: the ini section of the current aircraft: N, or 1000 + N = [plane N oldseat] (old seat, SKYO_VR_SEAT_V2=0)
-    bool dash_now_ = false, vstick_now_ = false, pedal_flip_ = false;   // pedal_flip_: SKYO_VR_PEDAL_FLIP=1 = the old toe-down pedals (B11)
+    bool dash_now_ = false, vstick_now_ = false, pedal_flip_ = false, nocock_now_ = false;   // pedal_flip_: SKYO_VR_PEDAL_FLIP=1 = the old toe-down pedals (B11)
     int dash_last_state_ = -1, dash_plane_logged_ = -2;
     SkyoVrDash dash_val_{};
     VkBuffer ctl_vb_ = VK_NULL_HANDLE;
@@ -3959,8 +3965,13 @@ private:
             dash_sec_ = (ac == 4 || ac == 7 || ac == 8) && dash_val_.seat_kind != 2 ? 1000 + ac : ac;
         }
         const bool fp = mesh_ && !stale_ && mesh_->mode_valid && (mesh_->mode == 2 || dash_anymode_) && mesh_->fl_known && mesh_->fl;
-        dash_now_ = dash_on_ && sphere_layout_ && fp && sphere_now();
-        vstick_now_ = vstick_on_ && fp && dash_val_.valid;
+        nocock_now_ = fp && dash_val_.valid && dash_val_.nocockpit;   // B67: UFOs: no controls, no dash (the tiles stay on the sphere)
+        {   // B67: one line when the UFO rule starts or stops hiding the cockpit controls
+            static int nc_last = -1;
+            if (mesh_ && static_cast<int>(nocock_now_) != nc_last) { nc_last = nocock_now_; std::fprintf(stderr, "[skyo-vr] UFO first person: virtual stick, throttle, pedals and dash %s at field %llu (SKYO_VR_UFO_NOCOCKPIT=0 = as before); gauges on the HUD sphere\n", nocock_now_ ? "HIDDEN" : "allowed", static_cast<unsigned long long>(mesh_->field)); }
+        }
+        dash_now_ = dash_on_ && sphere_layout_ && fp && sphere_now() && !nocock_now_;
+        vstick_now_ = vstick_on_ && fp && dash_val_.valid && !nocock_now_;
         if (dash_now_) ++dash_shown_;
         if (vstick_now_) ++vstick_shown_;
         const int st = (dash_now_ ? 1 : 0) | (vstick_now_ ? 2 : 0);
@@ -4220,7 +4231,7 @@ private:
         std::fprintf(stderr, "[skyo-vr] HUD quad layer swapchain: %ux%u, format %d, %zu images\n", kPanelW, kPanelH, int(format_), quad_images_.size());
     }
 
-    bool panel_active() const { return hud_.on && mesh_ && mesh_->hud && panel_ready_ && !stale_; }
+    bool panel_active() const { return hud_.on && mesh_ && mesh_->hud && panel_ready_ && !stale_ && !ovl_menu_open(); }   // (B69: the PC OPTIONS menu replaces the HUD while it is open)
 
     void push_draw(const DrawKey &k, std::uint32_t kind_bits, PushConstants &pc, std::uint32_t &cur_pipe, std::uint32_t &cur_smp, VkDescriptorSet &cur_set, bool panel_draw) {
         const std::uint32_t pk = k.blend | (std::uint32_t(k.depth_test) << 3) | (std::uint32_t(k.depth_write) << 4) | (std::uint32_t(k.color_write) << 5) | kind_bits;
@@ -4320,6 +4331,7 @@ private:
     // The panel: the HUD prims (or the whole flat picture) into the panel image; with `dump` the image is copied to the read-back buffer.
     void record_panel(bool dump) {
         if (!hud_.on || !mesh_ || !mesh_->hud) return;
+        ovl_prepare();   // B69: the hint
         const auto t0 = Clock::now();
         if (panel_qp_) { vkCmdResetQueryPool(cmd_, panel_qp_, 0, 2); vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, panel_qp_, 0); }
         VkClearValue cv[2] = {};
@@ -4371,6 +4383,9 @@ private:
                 }
             }
         }
+        vkCmdSetScissor(cmd_, 0, 1, &sc);
+        ovl_record_panel_pass();   // B69: the hint "SELECT: PC OPTIONS" in the panel picture
+        ovl_panel_hint_ = ovl_have_ && ovl_mode_ == 1;
         vkCmdEndRenderPass(cmd_);
         tiles_valid_ = false;
         if (!tile_img_.empty() && sphere_layout_ && mesh_->flight && !fullscreen_now() && !mesh_->verts.empty()) {   // B22: one picture per tile, only the prims that belong to that tile's element
@@ -4707,7 +4722,7 @@ private:
                 bool changed = false;
                 feed(changed);
                 update_stale(changed);
-                if (hud_.on && mesh_ && mesh_->hud && (changed || !panel_ready_)) record_panel(false);
+                if (hud_.on && mesh_ && mesh_->hud && (changed || !panel_ready_ || ovl_panel_stale())) record_panel(false);
                 std::array<std::uint32_t, 2> img{};
                 const auto t_a0 = Clock::now();
                 for (int e = 0; e < 2; ++e) {
@@ -4725,6 +4740,7 @@ private:
                 const Mat4 cock_model = cockpit_now_ ? cockpit_model(mul(local_from_mesh_, lock4())) : identity();
                 const Mat4 a4 = anchor4();   // the mesh's vertices are in the STEERED game camera's frame; a4 takes them to the un-steered (anchor) frame
                 smooth_frame(static_cast<double>(now_ns()) + sm_dpred_ms_ * 1e6);   // SKYO_VR_SMOOTH: sm_active_ + the correction D for this display frame
+                if (ovl_preview_now()) sm_active_ = false;   // B69: the frozen preview picture is not predicted
                 std::array<Mat4, 2> view_own, view_sh, view_tr;
                 double hole = 0;
                 for (int e = 0; e < 2; ++e) {
@@ -4995,7 +5011,7 @@ private:
                 sea2_force_t_ = (static_cast<double>(burst_t_field) + static_cast<double>(burst_n)) / 59.94;
             }
             update_stale(changed);
-            if (hud_.on && mesh_ && mesh_->hud && (changed || !panel_ready_)) {   // (a dump frame is always a changed frame: the panel of the dumped field is read back)
+            if (hud_.on && mesh_ && mesh_->hud && (changed || !panel_ready_ || ovl_panel_stale())) {   // (a dump frame is always a changed frame: the panel of the dumped field is read back)
                 const bool panel_dump = changed && !dump_dir_.empty() && want_dump && !burst_now;
                 record_panel(panel_dump);
                 panel_dump_now = panel_dump;
@@ -5014,6 +5030,7 @@ private:
             const Mat4 head = mul(translation(px + burst_step[0] * bk, py + burst_step[1] * bk, pz + burst_step[2] * bk), mul(rot_y(cur_yaw * d2r), rot_x(cur_pitch * d2r)));
             const Mat4 a4 = anchor4();
             smooth_frame(static_cast<double>(now_ns()) + sm_dpred_ms_ * 1e6);   // SKYO_VR_SMOOTH (offscreen: the display time is now + SKYO_VR_SMOOTH_DPRED_MS)
+            if (ovl_preview_now()) sm_active_ = false;   // B69
             cockpit_frame_begin();
             const Mat4 cock_model = cockpit_now_ ? cockpit_model(lock4()) : identity();
             std::array<Mat4, 2> proj, view, sky, view_own, view_sh, view_tr;
@@ -5036,12 +5053,15 @@ private:
             note_hole(hole);
             head_yaw_deg_ = -cur_yaw, head_pitch_deg_ = cur_pitch;
             if (mesh_) age_fields_.add(static_cast<double>(g.newest_field.load() - mesh_->field));
-            record_eyes({0, 0}, proj, view, sky, want_dump || time_dump || want_cov, sm_active_ ? &view_own : nullptr, sm_active_ ? &view_sh : nullptr, sm_active_ ? &view_tr : nullptr);
+            const std::uint64_t ovl_dump_ver = skyo::opt::g_version.load();
+            const bool ovl_dump_now = !dump_dir_.empty() && skyo::opt::enabled() && std::getenv("SKYO_PC_OPTIONS_DUMP") && skyo::opt::wanted() && ovl_dump_ver != ovl_dump_ver_;   // B69 (test only): a picture of every change of what the PC OPTIONS menu shows
+            record_eyes({0, 0}, proj, view, sky, want_dump || time_dump || want_cov || ovl_dump_now, sm_active_ ? &view_own : nullptr, sm_active_ ? &view_sh : nullptr, sm_active_ ? &view_tr : nullptr);
             end_submit();
             vk_check(vkQueueWaitIdle(queue_), "vkQueueWaitIdle");
             record_ms_.add(ms_between(t0, Clock::now()));
             note_mesh_used(0.0);
             ++frames_, ++frame_no;
+            if (ovl_dump_now) { ovl_dump_ver_ = ovl_dump_ver; write_ppm(ovl_dump_ver, skyo::opt::g_open.load() ? "optmenu" : "opthint"); }
             if (want_cov) {
                 const double f = 0.5 * (clear_fraction(0, mesh_->bg_rgba) + clear_fraction(1, mesh_->bg_rgba));
                 cov_sum_ += f, cov_max_ = std::max(cov_max_, f), ++cov_n_;
@@ -5080,6 +5100,7 @@ private:
 
 #include "vr_flat_render.inc"   // SKYO_FLAT members: window swapchain, flat camera, HUD placement, hand-over, test output
 #include "vr_landing_render.inc"   // SKYO_LANDING_GUIDE: the landing guide's plates
+#include "vr_options_gpu.inc"   // B69: the PC OPTIONS menu: picture, draw calls, live settings (docs\PC_OPTIONS.md)
     // ---------------------------------------------------------------------------------------- SKYO_VR_SMOOTH_TEST (offscreen proof 2, docs\SMOOTH_MOTION.md)
     // For each listed field A (meshes A and A + 1 kept by the builder): mesh A drawn normally, mesh A + 1 drawn with D set exactly to the camera of field A, the same head pose; the two pictures
     // are compared (pixel differences, a difference image) and the own-aircraft classifier is scored against the prims that are fixed in the un-steered camera frame between the two fields.

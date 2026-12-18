@@ -22,7 +22,8 @@ param([string]$Run = ("run_" + (Get-Date -Format "yyyy-MM-dd_HH-mm")), [switch]$
 $root = Split-Path -Parent $PSScriptRoot
 $proj = if (Test-Path -LiteralPath (Join-Path $root "external\ps2-native-recomp")) { $root } else { (Resolve-Path (Join-Path $root "..\..")).Path }   # a git worktree under <project>\build\: the runtime, data and saves live in the project
 $game = Join-Path $proj "external\ps2-native-recomp"
-if (($Build -like "*shadow*" -or $Build -like "*light*" -or ($Build -like "*menu*" -or $Build -match "fix|ufo|sports")) -and (Test-Path -LiteralPath (Join-Path $proj "build\wt_shadow_pnr\build\native-$Build\ps2run.exe"))) { $game = Join-Path $proj "build\wt_shadow_pnr" }   # the shadow build lives in its own runtime copy (it needs the land tag patch the main one does not have)
+$isBeta = ($Build -like "*beta*")   # B69: skyo_beta
+if (($isBeta -or $Build -like "*shadow*" -or $Build -like "*light*" -or ($Build -like "*menu*" -or $Build -match "fix|ufo|sports")) -and (Test-Path -LiteralPath (Join-Path $proj "build\wt_shadow_pnr\build\native-$Build\ps2run.exe"))) { $game = Join-Path $proj "build\wt_shadow_pnr" }   # the shadow build lives in its own runtime copy (it needs the land tag patch the main one does not have)
 $out  = Join-Path $proj "build\vr_owner\$Run"
 $outBase = $out; $runN = 1; while (Test-Path -LiteralPath $out) { $runN++; $out = "${outBase}_$runN" }   # B63: never write into an existing run folder: _2, _3 ...
 if ($runN -gt 1) { Write-Host "The run folder name '$Run' already exists: using '${Run}_$runN' (logs: $out)." -ForegroundColor Yellow }
@@ -79,6 +80,17 @@ if ($full -and -not $old) {   # the shadow test build: our own land (the ring fi
     $settings["SKYO_VR_FARLAND_FILE"] = $ringFile
     if ($NoShadows) { $settings["SKYO_VR_SHADOW_START"] = "0" }
 }
+if ($isBeta) { $settings["SKYO_VR_FARLAND_FILE"] = $ringFile; if ($NoLanding) { $settings["SKYO_LANDING_GUIDE"] = "0" } }   # B69: the beta: built-in defaults and the settings file; only our own land's ring file is named here
+if ($isBeta) {   # B69 (docs\PC_OPTIONS.md): the beta names have every feature built in as a default (vr_bridge.cpp) and a settings file (saves\skyo_settings.ini, written by the in-game PC OPTIONS menu); the switches below only turn one off for this run
+    if ($NoOpenWorld) { $settings["SKYO_OPEN_WORLD"] = "0" }
+    if ($NoShadows) { $settings["SKYO_VR_SHADOW_START"] = "0" }
+    if ($NoLightning) { $settings["SKYO_LIGHTNING"] = "0" }
+    if ($NoHighFlight) { $settings["SKYO_FLIGHT_CEILING"] = "0" }
+    if ($NoUfoLook) { $settings["SKYO_UFO_LOOK"] = "0"; $settings["SKYO_UFO_GLOW"] = "0" }
+    if ($NoUfoGlow) { $settings["SKYO_UFO_GLOW"] = "0" }
+    if ($NoDensityHold) { $settings["SKYO_FLIGHT_DENSITY_HOLD"] = "0" }
+    if ($NoSportsModel) { $settings["SKYO_SPORTS_MODEL"] = "0" }
+}
 if ($NoSharpMenus) { $settings["SKYO_VR_MENU_FOG"] = "0" }   # docs\MENUS.md
 if (($Build -like "*menu*" -or $Build -match "fix|ufo|sports") -and -not $old) { $settings["SKYO_FLIGHT_CEILING"] = $(if ($NoHighFlight) { "0" } elseif (($Build -like "*ufo*" -or $Build -like "*sports*")) { "30000" } else { "15000" }) }   # docs\ALTITUDE.md: Free Flight without the 3000 m engine fade-out; -NoHighFlight = the game's own limit
 if (($Build -like "*ufo*" -or $Build -like "*sports*")) {   # B63 (docs\UFO_LOOK.md, docs\ALTITUDE.md): the UFO look B with the propulsion glow, and the air density held at its minimum above 15.4 km in Free Flight (ceiling 30000 m above)
@@ -100,7 +112,7 @@ $files = @(
     @{ Path = (Join-Path $game "games\$Build\disc.iso");           What = "the disc image (games\$Build\disc.iso)";                  Fix = "It is a link to your Sky Odyssey disc image; the build step makes it." },
     @{ Path = (Join-Path $game "games\$Build\patches.txt");        What = "the patch list (games\$Build\patches.txt)";               Fix = "Build it first: see docs\MAIN_BUILD.md." },
     @{ Path = (Join-Path $proj "build\farland\farland.bin");       What = "the far-land data (build\farland\farland.bin)";           Fix = "Make it with: python tools\farland\build_farland.py" },
-    @{ Path = $(if (($Build -like "*shadow*" -or $Build -like "*light*" -or ($Build -like "*menu*" -or $Build -match "fix|ufo|sports"))) { $ringFile } else { Join-Path $proj "build\farland\farland.bin" }); What = "the land data of this build (the ring file for the shadow build)"; Fix = "Make it with: python tools\farland\build_farland.py --split-skirts --out build\farland\farland_ring.bin" },
+    @{ Path = $(if ($isBeta -or ($Build -like "*shadow*" -or $Build -like "*light*" -or ($Build -like "*menu*" -or $Build -match "fix|ufo|sports"))) { $ringFile } else { Join-Path $proj "build\farland\farland.bin" }); What = "the land data of this build (the ring file for the shadow build)"; Fix = "Make it with: python tools\farland\build_farland.py --split-skirts --out build\farland\farland_ring.bin" },
     @{ Path = (Join-Path $proj "build\farland\farobj.bin");        What = "the far-object data (build\farland\farobj.bin)";          Fix = "Make it with: python tools\farland\build_farobj.py" },
     @{ Path = $savePath;                                           What = "the save card ($savePath)";                                Fix = "Copy your save card to that place." }
 )

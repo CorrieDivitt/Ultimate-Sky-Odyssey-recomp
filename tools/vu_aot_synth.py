@@ -2,10 +2,14 @@
 from SLUS_201.34 .vutext, at E-bit program starts + MSCAL targets + entries recorded in earlier runs, and report how recorded
 entries relate to static starts. Read-only on the ELF and the recording dirs; writes only <outdir>. vurecomp recomputes VU1 keys
 from content, so the key in the file name is a placeholder (the group number).
-Usage: python -I tools/vu_aot_synth.py extracted/disc/SLUS_201.34 <outdir> <recorded vu1 dir>...  (see docs/AOT_COVERAGE.md)"""
+Usage: python -I tools/vu_aot_synth.py extracted/disc/SLUS_201.34 <outdir> <recorded vu1 dir>... [--entries=tools/vu_aot_entries.txt]  (see docs/AOT_COVERAGE.md)"""
 # For each VU1 overlay group: E-bit program starts, and how recorded entries relate to them.
 import struct, sys, os, glob
-elf, outdir, dirs = sys.argv[1], sys.argv[2], sys.argv[3:]
+# B68: optional --entries=FILE: lines 'group entry-hex' (group 1/2/4..., entry = micro-memory byte offset): extra JR-target entries that play recorded
+# (tools/vu_aot_entries.txt, offsets only), synthesized like recorded ones; a plain boot exploration records only part of them.
+extra = [a for a in sys.argv[1:] if a.startswith('--entries=')]
+argv = [a for a in sys.argv[1:] if not a.startswith('--entries=')]
+elf, outdir, dirs = argv[0], argv[1], argv[2:]
 d=open(elf,'rb').read()
 shoff,=struct.unpack_from('<I',d,0x20); shnum,shstrndx=struct.unpack_from('<HH',d,0x30)
 secs=[list(struct.unpack_from('<6I',d,shoff+40*i)) for i in range(shnum)]
@@ -32,6 +36,10 @@ for dd in dirs:
         # which group explains the reachable region best: compare 0x0..0x880 window
         best=max(groups,key=lambda g: sum(1 for k in range(0,16384,8) if b[k:k+8]==imgs[g][k:k+8] and any(b[k:k+8])))
         rec.setdefault(best,set()).add(e)
+for a in extra:
+    for ln in open(a[len('--entries='):]):
+        ln=ln.split('#')[0].split()
+        if len(ln)==2: rec.setdefault(int(ln[0]),set()).add(int(ln[1],16))
 os.makedirs(outdir,exist_ok=True)
 total=0
 for g,m in imgs.items():

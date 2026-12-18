@@ -567,6 +567,7 @@
         if (m && m->field != flat_last_gate_field_) {
             flat_last_gate_field_ = m->field;
             gate_->mesh(m->field, m->flight_known, m->flight);
+            ovl_note_mesh(*m);   // B69 (log only)
             menu_newest_menu_ = m->flight_known && !m->flight && m->hud;   // B60: the newest non-flight mesh is the menu picture's candidate
             if (menu_newest_menu_) menu_cand_ = m;
             const bool fl = m->flight_known && m->flight;
@@ -708,9 +709,10 @@
                         }
                 }
             }
-            const bool ours = go.show == flat::Gate::kOurs && mesh_;
+            bool ours = go.show == flat::Gate::kOurs && mesh_;
             flat_sides_poll();
-            const bool menu_show = flat_menu_step(go.show == flat::Gate::kOurs);   // B60: ours = our own menu picture (SKYO_FLAT_MENU3D)
+            bool menu_show = flat_menu_step(go.show == flat::Gate::kOurs);   // B60: ours = our own menu picture (SKYO_FLAT_MENU3D)
+            if (skyo::opt::enabled()) { if (skyo::opt::g_open.load()) ovl_flat_force(ours, menu_show); else ovl_preview_picked_ = false; }   // B69: the PC OPTIONS menu is open: the frozen flight picture behind it, or our menu picture on black
 
             // ---- the picture
             const flat::Rect full{0, 0, static_cast<int>(sc_ext_.width), static_cast<int>(sc_ext_.height)};
@@ -765,6 +767,7 @@
                 proj[0] = projection(fov, 0.05f, host_far_plane());
                 const Mat4 a4 = anchor4();
                 smooth_frame(static_cast<double>(now_ns()) + sm_dpred_ms_ * 1e6);   // SKYO_VR_SMOOTH (flat3): the world at the present's time; sm_active_ / sm_D_ / the own aircraft's and the shadow's matrices
+                if (ovl_preview_now()) sm_active_ = false;   // B69: the frozen preview picture is not predicted
                 view[0] = a4, sky[0] = view[0], view_own[0] = view_sh[0] = view_tr[0] = a4;
                 if (sm_active_) {
                     view[0] = mul(sm_D_, a4), sky[0] = mul(sm_Drot_, a4);

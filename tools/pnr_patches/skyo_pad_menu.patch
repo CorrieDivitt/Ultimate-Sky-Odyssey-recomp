@@ -1,0 +1,19 @@
+diff --git a/runtime/src/system.cpp b/runtime/src/system.cpp
+--- a/runtime/src/system.cpp
++++ b/runtime/src/system.cpp
+@@ -66,6 +66,7 @@
+ namespace ps2 { void skyo_camlog_vblank(std::uint64_t frame); }  // SKYO_CAMLOG / SKYO_CAME_YAW (memory.cpp)
+ #ifdef SKYO_VR_BUILD
+ #include "vr_bridge.h"  // SKYO_VR slice step 2: skyo_vr_vblank (our head-steering words, Sky Odyssey repository src\vr)
++extern "C" unsigned skyo_vr_pad_menu(std::uint16_t *buttons2, std::uint8_t *axes2) __attribute__((weak));   // B69: PC OPTIONS menu (src\vr\vr_options.h); weak: a bridge without the menu does not define it
+ #endif
+ namespace ps2 {
+ 
+@@ -294,6 +295,7 @@
+     }
+ #ifdef SKYO_VR_BUILD
+     skyo_vr_pad_filter(&pads[0].buttons, pads[0].axes, g_frames);   // only the copy the game gets (apply is the host's / the replay's: a replay holds the port's state only on its event frames)   // SKYO_VR: the right stick / L3 are ours (camera, world size); the game gets neutral (src\vr\vr_bridge.cpp)
++    if (skyo_vr_pad_menu) apply |= skyo_vr_pad_menu(&pads[1].buttons, pads[1].axes);   // B69: port 2 neutral while the menu is open, and the ports it needs handed over even when the host changed nothing (the filter above only reaches the game on dirty frames)
+ #endif
+     for (int p = 0; p < 2; ++p) {
+         if (!(apply & (1u << p))) continue;

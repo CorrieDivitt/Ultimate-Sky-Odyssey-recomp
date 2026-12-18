@@ -381,6 +381,7 @@
         const int W = static_cast<int>(eyes_[0].w), H = static_cast<int>(eyes_[0].h);
         const flat::Rect box = flat::fit_rect(W, H, 4.0 / 3.0);
         flat_sides_prepare();
+        ovl_prepare();   // B69: the PC OPTIONS bitmap
         VkClearValue cv[2] = {};
         cv[0].color = {{0.0f, 0.0f, 0.0f, 1.0f}};
         cv[1].depthStencil = {0.0f, 0};
@@ -404,6 +405,7 @@
             flat_quad_vp(cx, static_cast<float>(box.y) + 0.5f * static_cast<float>(box.h), static_cast<float>(box.w), static_cast<float>(box.h), pc.vp);
             vkCmdPushConstants(cmd_, layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
             vkCmdDraw(cmd_, 6, 1, 3, 0);
+            ovl_record_box(box);   // B69: the PC OPTIONS menu board (the hint is in the menu picture itself)
         }
         vkCmdEndRenderPass(cmd_);
         flat_barrier(eyes_[0].images[0], VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,

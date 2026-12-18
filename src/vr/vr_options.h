@@ -1,0 +1,705 @@
+// Sky Odyssey PC port: the in-game PC OPTIONS menu (B69, docs\PC_OPTIONS.md). Header only; own code (the font bitmaps in vr_optfont.h are from Arimo, SIL OFL 1.1, src\vr\fonts).
+// What is here: (1) the settings file saves\skyo_settings.ini (read before every other reader in vr_bridge.cpp apply_default_env, written when the menu closes), (2) the menu state and its pad
+// input (called first in skyo_vr_pad_filter: while the menu is open the game gets a neutral pad), (3) the game's context (pause / Options page) read at the vblank, (4) the picture of the menu
+// and of the hint "SELECT: PC OPTIONS", composed on the CPU into one RGBA bitmap that the renderer draws as a quad (vr_render.cpp, vr_flat_render.inc).
+// Switches: SKYO_PC_OPTIONS=0 = no menu, no hint, no settings file read (the old behaviour exactly); SKYO_SETTINGS_FILE=<path> | none; SKYO_PC_OPTIONS_LOG=1 = a line per state change (test).
+#ifndef SKYO_VR_OPTIONS_H
+#define SKYO_VR_OPTIONS_H
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <mutex>
+#include <set>
+#include <string>
+#include <vector>
+
+#include "vr_optfont.h"
+
+#ifdef _WIN32
+extern "C" __declspec(dllimport) short __stdcall GetAsyncKeyState(int vKey);
+#endif
+
+namespace skyo {
+namespace opt {
+
+inline const char *envs(const char *n) { const char *v = std::getenv(n); return v && *v ? v : nullptr; }
+inline bool env_is0(const char *n) { const char *v = envs(n); return v && v[0] == '0' && !v[1]; }
+inline bool enabled() { static const bool v = !env_is0("SKYO_PC_OPTIONS"); return v; }   // SKYO_PC_OPTIONS=0: nothing of this file does anything
+inline bool log_on() { static const bool v = envs("SKYO_PC_OPTIONS_LOG") != nullptr; return v; }
+inline bool flat_mode() { const char *v = envs("SKYO_FLAT"); return v && !(v[0] == '0' && !v[1]); }
+inline void put_env(const char *n, const char *v) {
+#ifdef _WIN32
+    _putenv_s(n, v);
+#else
+    setenv(n, v, 1);
+#endif
+}
+
+// ---- live overrides: the old readers (vr_landing.h, vr_ufo.h, vr_sports.h, vr_bridge.cpp) are static-const reads of the environment; they ask live() first. -1 = the menu never set it.
+enum LiveId { L_OPENWORLD, L_CEILING, L_DENSITY, L_UFOLOOK, L_UFOGLOW, L_SPORTS, L_LIGHTNING, L_COUNT };
+struct LiveTable { std::atomic<int> v[L_COUNT]; LiveTable() { for (auto &x : v) x.store(-1); } };
+inline LiveTable &live_table() { static LiveTable t; return t; }
+inline int live(LiveId id) { return live_table().v[id].load(std::memory_order_relaxed); }
+inline void set_live(LiveId id, int x) { live_table().v[id].store(x, std::memory_order_relaxed); }
+
+// ---- the settings file ---------------------------------------------------------------------------------------------------------------------------------------------------------
+struct FileData {
+    std::string path;                                           // empty = no file (SKYO_SETTINGS_FILE=none, SKYO_PC_OPTIONS=0, or no memory card path known)
+    std::vector<std::pair<std::string, std::pair<std::string, std::string>>> entries;   // (section, (key, value)) in file order
+    std::set<std::string> from_file;                            // env names that got their value from the file at start (not from the real environment)
+    int applied = 0;
+    bool loaded = false;
+};
+inline FileData &fd() { static FileData d; return d; }
+inline std::string trim(std::string s) {
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n')) s.pop_back();
+    size_t i = 0;
+    while (i < s.size() && (s[i] == ' ' || s[i] == '\t')) ++i;
+    return s.substr(i);
+}
+// default path: saves\skyo_settings.ini = beside the memory card of the command line (where keys.ini and skyo_landing_guide.ini live); SKYO_SETTINGS_FILE overrides, "none" = no file
+inline std::string settings_path(const std::string &memcard_dir) {
+    if (const char *e = envs("SKYO_SETTINGS_FILE")) return !std::strcmp(e, "none") ? std::string() : std::string(e);
+    return memcard_dir.empty() ? std::string() : memcard_dir + "skyo_settings.ini";
+}
+inline bool parse_file(const std::string &path, FileData &d) {
+    std::FILE *f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
+    char line[1024];
+    std::string sect = "common";
+    while (std::fgets(line, sizeof line, f)) {
+        std::string s = trim(line);
+        if (s.empty() || s[0] == '#' || s[0] == ';') continue;
+        if (s[0] == '[') { const size_t e = s.find(']'); if (e != std::string::npos) sect = trim(s.substr(1, e - 1)); continue; }
+        const size_t eq = s.find('=');
+        if (eq == std::string::npos) continue;
+        d.entries.push_back({sect, {trim(s.substr(0, eq)), trim(s.substr(eq + 1))}});
+    }
+    std::fclose(f);
+    return true;
+}
+// Called at the very start of apply_default_env: the file's [common] and [flat] / [vr] values for every name that the real environment does not set. Returns the number applied.
+inline int load_settings(const std::string &memcard_dir, bool flat) {
+    FileData &d = fd();
+    if (!enabled()) return 0;
+    d.path = settings_path(memcard_dir);
+    if (d.path.empty()) return 0;
+    if (!parse_file(d.path, d)) { std::fprintf(stderr, "[skyo-settings] settings file %s: not there yet (made when the PC OPTIONS menu is closed)\n", d.path.c_str()); return 0; }
+    d.loaded = true;
+    const char *mode = flat ? "flat" : "vr";
+    for (int pass = 0; pass < 2; ++pass)   // [common] first, then the mode's own section (it wins)
+        for (const auto &e : d.entries) {
+            if (e.first != (pass ? mode : "common")) continue;
+            const std::string &k = e.second.first, &v = e.second.second;
+            if (k.empty() || v.empty()) continue;
+            const bool real_env = envs(k.c_str()) && !d.from_file.count(k);
+            if (real_env) continue;
+            put_env(k.c_str(), v.c_str());
+            if (!d.from_file.count(k)) ++d.applied;
+            d.from_file.insert(k);
+        }
+    std::fprintf(stderr, "[skyo-settings] settings file %s: %d value(s) applied (section [common] and [%s]; a variable set in the environment wins over the file)\n", d.path.c_str(), d.applied, mode);
+    return d.applied;
+}
+inline const char *src_tag(const char *name) { return fd().from_file.count(name) ? "(file)" : "(env)"; }
+inline std::string file_summary() {   // every value that came from the settings file, in the effective-settings line (the lines above mark the ones of the built-in tables)
+    FileData &d = fd();
+    if (!d.loaded) return d.path.empty() ? std::string(" | settings file: none") : " | settings file " + d.path + ": not there yet";
+    std::string r = " | settings file " + d.path + ": ";
+    for (const std::string &k : d.from_file) r += k + "=" + (std::getenv(k.c_str()) ? std::getenv(k.c_str()) : "?") + "(file) ";
+    return r;
+}
+
+// ---- the menu's items --------------------------------------------------------------------------------------------------------------------------------------------------------------
+enum Kind { kChoice = 0, kNumber = 1, kAction = 2, kClockSpeed = 3 };   // kAction and above are never written to the settings file
+// B71 TIME OF DAY (SKYO_CLOCK_CTL, vr_bridge.cpp, docs\GAME_CLOCK.md): the clock is per flight and is NOT saved. The bridge publishes its state here at every vblank; the menu sends the same events as the keys.
+inline std::atomic<bool> g_clk_on{false};     // SKYO_CLOCK_CTL is on (the page is shown only then)
+inline std::atomic<int> g_clk_active{0};      // 1 = our clock runs (a key or a row was used); 0 = the mission's own clock
+inline std::atomic<int> g_clk_idx{1};         // speed step 0..4 = stop, 1x, 60x, 600x, 3600x
+inline std::atomic<int> g_clk_sec{0};         // the time of day now (seconds)
+inline void (*g_clock_cmd)(int ev) = nullptr; // 1 faster (Page Up), 2 slower (Page Down), 3 one hour later (Insert), 4 the mission's own time (Delete)
+enum When { kLive = 0, kOnResume = 1, kAfterRestart = 2, kAtSelect = 3 };
+struct Choice { const char *val, *label; };
+struct Item {
+    const char *key, *sect, *label;
+    Kind kind;
+    std::vector<Choice> ch;
+    double lo = 0, hi = 0, step = 0;
+    int decimals = 2;
+    const char *def = "";   // the value when neither environment nor file nor built-in default set it
+    When when = kLive;
+    const char *help = "";
+    bool needs_pack = false;
+};
+struct Page { const char *name; std::vector<int> items; bool flat = true, vr = true, clk = false; };
+
+struct Model {
+    std::vector<Item> items;
+    std::vector<Page> pages;
+    std::vector<std::string> val;
+    bool flat = false;
+    Model() {
+        flat = flat_mode();
+        auto C = [&](const char *key, const char *sect, const char *label, std::vector<Choice> ch, const char *def, When w, const char *help) {
+            Item it; it.key = key, it.sect = sect, it.label = label, it.kind = kChoice, it.ch = std::move(ch), it.def = def, it.when = w, it.help = help;
+            items.push_back(std::move(it)); return static_cast<int>(items.size()) - 1;
+        };
+        auto N = [&](const char *key, const char *sect, const char *label, double lo, double hi, double step, int dec, const char *def, When w, const char *help) {
+            Item it; it.key = key, it.sect = sect, it.label = label, it.kind = kNumber, it.lo = lo, it.hi = hi, it.step = step, it.decimals = dec, it.def = def, it.when = w, it.help = help;
+            items.push_back(std::move(it)); return static_cast<int>(items.size()) - 1;
+        };
+        auto A = [&](const char *key, const char *label, const char *help) {
+            Item it; it.key = key, it.sect = "none", it.label = label, it.kind = kAction, it.help = help;
+            items.push_back(std::move(it)); return static_cast<int>(items.size()) - 1;
+        };
+        const std::vector<Choice> offon = {{"0", "OFF"}, {"1", "ON"}};
+        Page aids{"FLIGHT AIDS", {}}, pic{"PICTURE", {}}, view{"VIEW", {}, true, false}, vrp{"VR", {}, false, true}, tod{"TIME OF DAY", {}, true, true, true};
+        aids.items = {
+            C("SKYO_LANDING_GUIDE", "common", "LANDING GUIDE", {{"off", "OFF"}, {"trial", "TRIAL"}, {"any", "ANY"}}, "off", kLive, "Glowing plates in the air that lead down to the runway. ANY: every runway. TRIAL: the trial's rules."),
+            C("SKYO_OPEN_WORLD", "common", "OPEN WORLD", offon, "0", kLive, "Free Flight: the aircraft is no longer turned back at the edge of the game's areas."),
+            C("SKYO_FLIGHT_CEILING", "common", "HIGH FLIGHT", {{"0", "OFF"}, {"15000", "15 KM"}, {"30000", "30 KM"}}, "0", kLive, "Free Flight: the engine keeps its power above 3000 m (15 or 30 km ceiling)."),
+            C("SKYO_SPORTS_MODEL", "common", "SPORTS MODEL", offon, "0", kAfterRestart, "The extra UFO at the end of the Select Aircraft list (Free Flight)."),
+        };
+        pic.items = {
+            C("SKYO_VR_SHADOW_START", "common", "SHADOWS", offon, "1", kLive, "Sun shadows of the land and the aircraft."),
+            C("SKYO_LIGHTNING", "common", "LIGHTNING", {{"0", "OFF"}, {"reduced", "LOW"}, {"full", "FULL"}}, "0", kLive, "Storm lightning lights the land and the clouds."),
+            C("SKYO_VR_TEXPACK_START", "common", "TEXTURE PACKS", offon, "1", kLive, "Sharper textures from the texture packs (docs\\TEXPACK.md)."),
+            C("SKYO_VR_SMOOTH", "common", "SMOOTH MOTION", offon, "0", kLive, "The picture is drawn at your screen's rate, not the game's 60 fields a second."),
+            C("SKYO_UFO_LOOK", "common", "UFO LOOK", {{"0", "OFF"}, {"2", "ON"}}, "0", kOnResume, "Round shiny silver and gold UFOs. Applies to the next picture of the flight."),
+            C("SKYO_UFO_GLOW", "common", "UFO GLOW", offon, "0", kLive, "The blue glow under the UFOs' engines."),
+        };
+        view.items = {
+            N("SKYO_FLAT_FOV", "flat", "FIELD OF VIEW", 0.60, 1.80, 0.05, 2, "1.00", kLive, "Width of the view. 1.00 is the game's own angle."),
+            N("SKYO_FLAT_SCALE", "flat", "RENDER SCALE", 0.50, 2.00, 0.25, 2, "1.00", kLive, "Picture size against the window. Above 1 is sharper but slower."),
+            N("SKYO_FLAT_HUD_SCALE", "flat", "HUD SIZE", 0.40, 1.60, 0.05, 2, "1.00", kLive, "Size of the instruments."),
+            C("SKYO_FLAT_HUD_SAFE", "flat", "HUD WIDTH", {{"16:9", "16:9"}, {"21:9", "21:9"}, {"0", "EDGE"}}, "0", kLive, "How far apart the instruments sit. EDGE: at the window's edges."),
+            C("SKYO_FLAT_SIDES", "flat", "SIDES", {{"black", "BLACK"}, {"edge", "EDGE"}, {"blur", "BLUR"}, {"auto", "AUTO"}}, "edge", kLive, "What fills the sides of the 4:3 menu pictures."),
+            C("SKYO_FLAT_VSYNC", "flat", "VSYNC", offon, "1", kLive, "Locks the picture to the screen's refresh."),
+        };
+        vrp.items = {
+            N("SKYO_VR_HUD_DIST", "vr", "HUD DISTANCE", 0.8, 4.0, 0.1, 1, "1.8", kLive, "How far in front of you the instruments hang (metres)."),
+            N("SKYO_VR_HUD_SIZE", "vr", "HUD SIZE", 0.8, 4.0, 0.1, 1, "1.8", kLive, "Width of the instrument panel (metres)."),
+            N("SKYO_VR_SCALE", "vr", "WORLD SCALE", 0.50, 2.00, 0.05, 2, "1.25", kLive, "Size of the world. Larger makes everything feel bigger."),
+            C("SKYO_VR_HIDE_PARTS", "vr", "HIDE COCKPIT PARTS", {{"2", "OFF"}, {"1", "ON"}}, "2", kOnResume, "First person: hides frame, glass, propeller and struts. Applies from the next camera of the flight."),
+            C("SKYO_VR_HORIZON_LOCK", "vr", "HORIZON LOCK", offon, "0", kLive, "First person: keeps the horizon level while the aircraft rolls."),
+        };
+        for (Item &it : items) if (!std::strcmp(it.key, "SKYO_VR_TEXPACK_START")) it.needs_pack = true;
+        const int recentre = A("RECENTRE", "RECENTRE", "Takes your present head position and direction as straight ahead.");
+        vrp.items.push_back(recentre);
+        {   // B71: the time of day rows send the same events as Page Up / Page Down / Insert / Delete (vr_bridge.cpp clock_vblank)
+            Item cs; cs.key = "CLOCK_SPEED", cs.sect = "none", cs.label = "CLOCK SPEED", cs.kind = kClockSpeed;
+            cs.help = "Speed of the time of day: STOP, 1X, 60X, 600X, 3600X. Also Page Up / Page Down while flying.";
+            items.push_back(std::move(cs));
+            tod.items.push_back(static_cast<int>(items.size()) - 1);
+            tod.items.push_back(A("CLOCK_HOUR", "ONE HOUR LATER", "Moves the time of day on by one hour. Also Insert while flying."));
+            tod.items.push_back(A("CLOCK_MISSION", "MISSION TIME", "Back to the mission's own time of day. Also Delete while flying."));
+        }
+        pages = {aids, pic, view, vrp, tod};
+        val.assign(items.size(), std::string());
+        for (size_t i = 0; i < items.size(); ++i) {
+            const char *e = items[i].kind >= kAction ? nullptr : envs(items[i].key);
+            val[i] = e ? e : items[i].def;
+        }
+        normalise();
+    }
+    // texture packs and smoothing live under other env names: their start values come from the real settings
+    void normalise() {
+        for (size_t i = 0; i < items.size(); ++i) {
+            Item &it = items[i];
+            if (it.kind == kChoice) {
+                bool ok = false;
+                for (const Choice &c : it.ch) if (val[i] == c.val) ok = true;
+                if (!ok) {   // a value the menu does not list (e.g. SKYO_LIGHTNING=1, SKYO_VR_SMOOTH=2): the nearest known meaning
+                    if (!std::strcmp(it.key, "SKYO_LIGHTNING") && val[i] != "0") val[i] = "full";
+                    else if (!std::strcmp(it.key, "SKYO_LANDING_GUIDE") && (val[i] == "1" || val[i] == "on" || val[i] == "anyplane")) val[i] = "any";
+                    else if (!std::strcmp(it.key, "SKYO_UFO_LOOK") && val[i] != "0") val[i] = "2";
+                    else if (!std::strcmp(it.key, "SKYO_FLAT_HUD_SAFE")) val[i] = (val[i] == "16:9" || val[i] == "21:9") ? val[i] : "0";
+                    else if (!std::strcmp(it.key, "SKYO_FLIGHT_CEILING")) val[i] = std::atof(val[i].c_str()) >= 20000 ? "30000" : std::atof(val[i].c_str()) > 3000 ? "15000" : "0";
+                    else if (it.ch.size() == 2 && it.ch[0].val[0] == '0') val[i] = (val[i] == "0" || val[i] == "off") ? "0" : "1";
+                    else val[i] = it.def;
+                }
+            } else if (it.kind == kNumber) {
+                double x = std::atof(val[i].c_str());
+                if (!(x == x)) x = std::atof(it.def);
+                x = std::min(it.hi, std::max(it.lo, x));
+                char b[32]; std::snprintf(b, sizeof b, "%.*f", it.decimals, x);
+                val[i] = b;
+            }
+        }
+    }
+    bool page_visible(const Page &p) const { return (flat ? p.flat : p.vr) && (!p.clk || g_clk_on.load()); }
+};
+
+// ---- the live state ----------------------------------------------------------------------------------------------------------------------------------------------------------------
+enum Ctx { kCtxNone = 0, kCtxPause = 1, kCtxOptions = 2 };
+struct State {
+    std::mutex m;
+    Model model;
+    bool open = false;
+    int page = -1;                  // -1 = the top list (pages), otherwise the page index in model.pages
+    int cur = 0;                    // the cursor in the current list
+    int top = 0;                    // first row shown (lists longer than the screen)
+    int ctx_at_open = kCtxNone;
+    bool dirty_file = false;
+    std::set<std::string> touched;           // keys changed in the menu (only these are written to the file)
+    std::vector<std::string> changed_keys;   // changed since the renderer / bridge last looked (consumed by take_changes)
+    std::string toast;              // the last action line (test logs)
+    int recentre_req = 0;
+    std::uint64_t opened_frame = 0;
+};
+inline State &st() { static State s; return s; }
+// the bridge (vr_bridge.cpp) applies the items that live there (open world, ceiling, lightning, landing guide, view lock ...) at once, from the pad filter's thread
+inline void (*g_bridge_apply)(const char *key, const char *val) = nullptr;
+inline std::atomic<bool> g_have_packs{false};            // the texture packs exist (set by the renderer): the menu shows the item only then
+inline std::atomic<std::uint64_t> g_version{1};          // any change of what the menu shows
+inline std::atomic<bool> g_open{false};                  // the menu is open (read by the renderers)
+inline std::atomic<int> g_ctx{kCtxNone};                 // the game's state, from the vblank (EE thread)
+inline std::atomic<int> g_preview{0};                    // 1: open from the pause: the renderers draw the frozen flight picture behind the menu
+inline std::atomic<bool> g_options_page{false};          // the newest non-flight mesh draws the game's OPTIONS banner (set by the renderer)
+constexpr std::uint64_t kOptionsBannerTex = 0x32a4943ab1d78b7eull;   // texture hash of the OPTIONS banner of the Options page (observed in the panel draws of the page; a fingerprint, no game data)
+inline std::atomic<bool> g_hint{false};                  // the hint "SELECT: PC OPTIONS" is wanted (closed menu, pause or Options page)
+inline std::atomic<std::uint64_t> g_close_count{0};
+
+inline bool hint_wanted() { return enabled() && !g_open.load() && g_ctx.load() != kCtxNone; }
+inline bool wanted() { return enabled() && (g_open.load() || hint_wanted()); }
+
+// ---- writing the file ------------------------------------------------------------------------------------------------------------------------------------------------------------
+inline bool save_file() {   // temp file, then rename (a crash never leaves half a file)
+    FileData &d = fd();
+    State &s = st();
+    if (d.path.empty()) { if (log_on()) std::fprintf(stderr, "[skyo-options] no settings file path: nothing saved\n"); return false; }
+    std::vector<std::pair<std::string, std::pair<std::string, std::string>>> out = d.entries;
+    auto setkv = [&](const std::string &sect, const std::string &k, const std::string &v) {
+        for (auto &e : out) if (e.first == sect && e.second.first == k) { e.second.second = v; return; }
+        out.push_back({sect, {k, v}});
+    };
+    for (size_t i = 0; i < s.model.items.size(); ++i) {
+        const Item &it = s.model.items[i];
+        if (it.kind >= kAction) continue;
+        if (!s.touched.count(it.key)) continue;   // only what was changed in the menu is written (the rest stays the built-in default or the environment's)
+        if (!s.model.flat && !std::strcmp(it.sect, "flat")) continue;
+        if (s.model.flat && !std::strcmp(it.sect, "vr")) continue;
+        setkv(it.sect, it.key, s.model.val[i]);
+    }
+    std::string tmp = d.path + ".tmp";
+    std::FILE *f = std::fopen(tmp.c_str(), "wb");
+    if (!f) { std::fprintf(stderr, "[skyo-options] cannot write %s\n", tmp.c_str()); return false; }
+    std::fprintf(f, "# Sky Odyssey PC port: settings written by the in-game PC OPTIONS menu (SELECT in the pause screen or on the game's Options page).\n"
+                    "# Keys are the environment variable names; a variable of the same name set in the environment wins over this file. [common] counts for both builds, [flat] / [vr] for that build only.\n");
+    for (const char *sect : {"common", "flat", "vr"}) {
+        bool head = false;
+        for (const auto &e : out) {
+            if (e.first != sect) continue;
+            if (!head) { std::fprintf(f, "\n[%s]\n", sect); head = true; }
+            std::fprintf(f, "%s=%s\n", e.second.first.c_str(), e.second.second.c_str());
+        }
+    }
+    for (const auto &e : out)   // sections of other names are kept as they were
+        if (e.first != "common" && e.first != "flat" && e.first != "vr") std::fprintf(f, "\n[%s]\n%s=%s\n", e.first.c_str(), e.second.first.c_str(), e.second.second.c_str());
+    std::fclose(f);
+#ifdef _WIN32
+    std::remove(d.path.c_str());
+#endif
+    if (std::rename(tmp.c_str(), d.path.c_str()) != 0) { std::fprintf(stderr, "[skyo-options] cannot rename %s to %s\n", tmp.c_str(), d.path.c_str()); return false; }
+    d.entries = out;
+    std::fprintf(stderr, "[skyo-options] settings saved to %s\n", d.path.c_str());
+    return true;
+}
+
+// ---- changing a value ------------------------------------------------------------------------------------------------------------------------------------------------------------
+inline const Item &cur_item(State &s) {
+    static Item none;
+    if (s.page < 0) return none;
+    const Page &p = s.model.pages[static_cast<size_t>(s.page)];
+    return s.cur >= 0 && s.cur < static_cast<int>(p.items.size()) ? s.model.items[static_cast<size_t>(p.items[static_cast<size_t>(s.cur)])] : none;
+}
+inline void note_change(State &s, int idx) {
+    const Item &it = s.model.items[static_cast<size_t>(idx)];
+    s.changed_keys.push_back(it.key);
+    s.touched.insert(it.key);
+    s.dirty_file = true;
+    if (it.kind < kAction) put_env(it.key, s.model.val[static_cast<size_t>(idx)].c_str());
+    // follow-ups: the ceiling carries the air density hold with it (above 15.4 km), as the launchers did
+    if (!std::strcmp(it.key, "SKYO_FLIGHT_CEILING")) put_env("SKYO_FLIGHT_DENSITY_HOLD", std::atof(s.model.val[static_cast<size_t>(idx)].c_str()) >= 30000 ? "1" : "0");
+    if (g_bridge_apply && it.kind < kAction) g_bridge_apply(it.key, s.model.val[static_cast<size_t>(idx)].c_str());
+    g_version.fetch_add(1);
+    std::fprintf(stderr, "[skyo-options] %s = %s (%s)\n", it.key, s.model.val[static_cast<size_t>(idx)].c_str(), it.when == kLive ? "shown at once" : it.when == kOnResume ? "applies on resume" : it.when == kAtSelect ? "applies at aircraft select" : "applies after restart");
+}
+inline void change_value(State &s, int idx, int dir) {   // dir -1 / +1
+    Item &it = s.model.items[static_cast<size_t>(idx)];
+    std::string &v = s.model.val[static_cast<size_t>(idx)];
+    if (it.kind == kChoice) {
+        int k = 0;
+        for (size_t i = 0; i < it.ch.size(); ++i) if (v == it.ch[i].val) k = static_cast<int>(i);
+        k = (k + dir + static_cast<int>(it.ch.size())) % static_cast<int>(it.ch.size());
+        v = it.ch[static_cast<size_t>(k)].val;
+    } else if (it.kind == kNumber) {
+        double x = std::atof(v.c_str());
+        x = std::round((x + dir * it.step) / it.step) * it.step;
+        x = std::min(it.hi, std::max(it.lo, x));
+        char b[32]; std::snprintf(b, sizeof b, "%.*f", it.decimals, x);
+        v = b;
+    } else return;
+    note_change(s, idx);
+}
+inline std::vector<std::string> take_changes() {
+    State &s = st();
+    std::lock_guard<std::mutex> l(s.m);
+    std::vector<std::string> r;
+    r.swap(s.changed_keys);
+    return r;
+}
+inline std::string value_of(const char *key) {
+    State &s = st();
+    std::lock_guard<std::mutex> l(s.m);
+    for (size_t i = 0; i < s.model.items.size(); ++i) if (!std::strcmp(s.model.items[i].key, key)) return s.model.val[i];
+    return std::string();
+}
+inline int take_recentre() { State &s = st(); std::lock_guard<std::mutex> l(s.m); const int r = s.recentre_req; s.recentre_req = 0; return r; }
+
+// ---- list geometry (shared by the input and the picture) -----------------------------------------------------------------------------------------------------------
+constexpr int kRows = 8;   // rows that fit between the banner and the help bar
+inline std::vector<int> visible_pages(const Model &m) {
+    std::vector<int> r;
+    for (size_t i = 0; i < m.pages.size(); ++i) if (m.page_visible(m.pages[i])) r.push_back(static_cast<int>(i));
+    return r;
+}
+// the rows of the current list: top list = the pages and EXIT (-2 = EXIT); inside a page = its items and BACK (-3)
+inline std::vector<int> rows_of(State &s) {
+    std::vector<int> r;
+    if (s.page < 0) { for (int p : visible_pages(s.model)) r.push_back(1000 + p); r.push_back(-2); }
+    else { for (int i : s.model.pages[static_cast<size_t>(s.page)].items) if (!(s.model.items[static_cast<size_t>(i)].needs_pack && !g_have_packs.load())) r.push_back(i); r.push_back(-3); }
+    return r;
+}
+
+// ---- opening and closing -----------------------------------------------------------------------------------------------------------------------------------------------------
+inline void do_open(int ctx, std::uint64_t frame) {
+    State &s = st();
+    {
+        std::lock_guard<std::mutex> l(s.m);
+        s.open = true, s.page = -1, s.cur = 0, s.top = 0, s.ctx_at_open = ctx, s.opened_frame = frame;
+        s.model.normalise();
+    }
+    g_preview.store(ctx == kCtxPause ? 1 : 0);
+    g_open.store(true);
+    g_version.fetch_add(1);
+    std::fprintf(stderr, "[skyo-options] PC OPTIONS opened at game frame %llu from the %s (flight preview %s)\n", static_cast<unsigned long long>(frame), ctx == kCtxPause ? "pause screen" : "Options page", ctx == kCtxPause ? "on" : "off");
+}
+inline void do_close(std::uint64_t frame) {
+    State &s = st();
+    bool dirty;
+    {
+        std::lock_guard<std::mutex> l(s.m);
+        s.open = false, dirty = s.dirty_file;
+        s.dirty_file = false;
+    }
+    g_open.store(false);
+    g_preview.store(0);
+    if (dirty) save_file();
+    g_close_count.fetch_add(1);
+    g_version.fetch_add(1);
+    std::fprintf(stderr, "[skyo-options] PC OPTIONS closed at game frame %llu%s\n", static_cast<unsigned long long>(frame), dirty ? " (settings saved)" : " (nothing changed)");
+}
+
+// ---- the pad (host bit layout: SELECT 1, L3 2, R3 4, START 8, UP 0x10, RIGHT 0x20, DOWN 0x40, LEFT 0x80, L2 0x100, R2 0x200, L1 0x400, R1 0x800, TRIANGLE 0x1000, CIRCLE 0x2000, CROSS 0x4000, SQUARE 0x8000)
+constexpr std::uint16_t kSelect = 0x1, kStart = 0x8, kUp = 0x10, kRight = 0x20, kDown = 0x40, kLeft = 0x80, kTri = 0x1000, kCircle = 0x2000, kCross = 0x4000;
+struct PadMem { std::uint16_t prev = 0; bool block = false; int rep_t = 0; std::uint16_t rep_b = 0; };
+inline PadMem &padmem() { static PadMem p; return p; }
+// Returns true when the menu took the pad: the buttons are zero and the sticks centred for the game. Called first in skyo_vr_pad_filter, on the EE thread, once per game frame.
+inline bool pad(std::uint16_t *buttons, std::uint8_t *axes, std::uint64_t frame) {
+    if (!enabled()) return false;
+    State &s = st();
+    PadMem &pm = padmem();
+    std::uint16_t b = *buttons;
+    // the left stick works as the D-pad (a HOTAS stick has no hat in some set-ups): beyond 55 % of the travel
+    if (g_open.load()) {
+        const int lx = static_cast<int>(axes[2]) - 128, ly = static_cast<int>(axes[3]) - 128;
+        if (lx < -70) b |= kLeft;
+        if (lx > 70) b |= kRight;
+        if (ly < -70) b |= kUp;
+        if (ly > 70) b |= kDown;
+    }
+    const std::uint16_t edge = static_cast<std::uint16_t>(b & ~pm.prev);
+    const int ctx = g_ctx.load();
+    bool consumed = false;
+    if (!g_open.load()) {
+        if (pm.block) {   // after closing: nothing reaches the game until every button is let go
+            if (*buttons == 0) pm.block = false;
+            else consumed = true;
+        } else if ((edge & kSelect) && ctx != kCtxNone && !(b & kStart)) {
+            do_open(ctx, frame);
+            consumed = true;
+        }
+    }
+    if (g_open.load() && !consumed) consumed = true;
+    if (consumed && g_open.load()) {
+        std::lock_guard<std::mutex> l(s.m);
+        // auto repeat of Left / Right (value) and Up / Down (list): first after 22 frames, then every 5
+        std::uint16_t rb = static_cast<std::uint16_t>(b & (kUp | kDown | kLeft | kRight));
+        std::uint16_t act = edge;
+        if (rb && rb == pm.rep_b) { if (++pm.rep_t >= 22 && (pm.rep_t - 22) % 5 == 0) act = static_cast<std::uint16_t>(act | rb); }
+        else pm.rep_b = rb, pm.rep_t = 0;
+        const bool opened_now = frame == s.opened_frame;
+        if (opened_now) act = 0;
+        std::vector<int> rows = rows_of(s);
+        const int n = static_cast<int>(rows.size());
+        bool closing = false;
+        auto leave_page = [&]() { const int from = s.page; s.page = -1; s.cur = 0; s.top = 0; const std::vector<int> vp = visible_pages(s.model); for (size_t i = 0; i < vp.size(); ++i) if (vp[i] == from) s.cur = static_cast<int>(i); g_version.fetch_add(1); };   // back to the list with the cursor on the page just left
+        if (act & kUp) { s.cur = (s.cur + n - 1) % n; g_version.fetch_add(1); }
+        if (act & kDown) { s.cur = (s.cur + 1) % n; g_version.fetch_add(1); }
+        if (s.cur < s.top) s.top = s.cur;
+        if (s.cur >= s.top + kRows) s.top = s.cur - kRows + 1;
+        if (n <= kRows) s.top = 0;
+        const int row = s.cur >= 0 && s.cur < n ? rows[static_cast<size_t>(s.cur)] : -2;
+        if (row >= 0 && row < 1000) {   // an item
+            Item &it = s.model.items[static_cast<size_t>(row)];
+            auto clk = [&](int e, const char *what) {
+                if (s.ctx_at_open == kCtxPause && g_clock_cmd) { g_clock_cmd(e); std::fprintf(stderr, "[skyo-options] TIME OF DAY: %s (sent to the clock control; it is applied when the flight resumes)\n", what); }
+                else std::fprintf(stderr, "[skyo-options] TIME OF DAY: %s ignored (the menu was not opened from the pause screen of a flight)\n", what);
+            };
+            if (it.kind == kClockSpeed) { if (act & kLeft) clk(2, "slower"); if (act & (kRight | kCross)) clk(1, "faster"); }
+            else if (!std::strcmp(it.key, "CLOCK_HOUR")) { if (act & kCross) clk(3, "one hour later"); }
+            else if (!std::strcmp(it.key, "CLOCK_MISSION")) { if (act & kCross) clk(4, "back to the mission's own time"); }
+            else if (it.kind == kAction) { if (act & (kCross | kRight | kLeft)) { if (!std::strcmp(it.key, "RECENTRE")) { s.recentre_req = 1; std::fprintf(stderr, "[skyo-options] RECENTRE chosen\n"); g_version.fetch_add(1); } } }
+            else {
+                if (act & kLeft) change_value(s, row, -1);
+                if (act & (kRight | kCross)) change_value(s, row, +1);
+            }
+        } else if (row >= 1000) {       // a page of the top list
+            if (act & (kCross | kRight)) { s.page = row - 1000; s.cur = 0; s.top = 0; g_version.fetch_add(1); }
+        } else if (row == -2) {         // EXIT
+            if (act & kCross) closing = true;
+        } else if (row == -3) {         // BACK
+            if (act & kCross) leave_page();
+        }
+        if (act & kTri) { if (s.page >= 0) leave_page(); else closing = true; }
+        if (edge & kSelect && !opened_now) closing = true;
+        if (closing) { s.m.unlock(); do_close(frame); s.m.lock(); pm.block = true; }
+    }
+    pm.prev = b;
+    if (consumed) {
+        *buttons = 0;
+        axes[0] = axes[1] = axes[2] = axes[3] = 0x80;
+        return true;
+    }
+    return false;
+}
+
+// port 2 (a second pad can reach the game: host\window.cpp poll_port(1)): neutral while the menu is open or closing; returns the ports the runtime must hand over this frame (bit 0 = port 1 forced, bit 1 = port 2)
+inline unsigned pad2(std::uint16_t *buttons2, std::uint8_t *axes2) {
+    if (!enabled()) return 0;
+    if (!(g_open.load() || padmem().block)) return 0;
+    *buttons2 = 0;
+    axes2[0] = axes2[1] = axes2[2] = axes2[3] = 0x80;
+    return 3u;
+}
+
+// ---- the game's context, read at the vblank on the EE thread -----------------------------------------------------------------------------------------------------------
+// the modal pause loops (0x12FE20, 0x12FB38, 0x12F8A0) set 0x282E8C and 0x283F48; the stage word 0x282EA4 is 10 on the game's Options page (the help text picker 0x1136C8)
+inline void note_game(const std::uint8_t *ram, std::uint64_t frame) {
+    if (!enabled()) return;
+    auto rd = [&](std::uint32_t a) { std::uint32_t v; std::memcpy(&v, ram + a, 4); return v; };
+    const std::uint32_t w8c = rd(0x282E8C), w48 = rd(0x283F48), scr = rd(0x282EA4), mode = rd(0x283F7C);
+    int c = kCtxNone;
+    if (w8c == 1 && w48 != 0) c = kCtxPause;
+    else if (g_options_page.load() && w48 == 0 && w8c == 0) c = kCtxOptions;
+    if (g_open.load()) c = std::max(c, st().ctx_at_open);   // while the menu is open the context stays what it was
+    static int last = -1;
+    static std::uint32_t l8c = ~0u, l48 = ~0u, lsc = ~0u, lmo = ~0u;
+    if (log_on() && (c != last || w8c != l8c || w48 != l48 || scr != lsc || mode != lmo)) {
+        std::fprintf(stderr, "[skyo-options] game state at vblank %llu: 0x282E8C=%u 0x283F48=%u stage 0x282EA4=%u mode 0x283F7C=%u -> context %s\n", static_cast<unsigned long long>(frame), w8c, w48, scr, mode, c == kCtxPause ? "PAUSE" : c == kCtxOptions ? "OPTIONS PAGE" : "none");
+        last = c, l8c = w8c, l48 = w48, lsc = scr, lmo = mode;
+    }
+    if (c != g_ctx.load()) g_version.fetch_add(1);
+    g_ctx.store(c);
+}
+
+// ---- the picture: one RGBA bitmap (straight alpha) of the 4:3 box, composed on the CPU ----------------------------------------------------------------------------------
+constexpr int kW = 1280, kH = 960;
+struct Canvas {
+    int w = kW, h = kH;
+    std::vector<std::uint8_t> px;
+    Canvas() : px(static_cast<size_t>(kW) * kH * 4, 0) {}
+    void clear() { std::fill(px.begin(), px.end(), static_cast<std::uint8_t>(0)); }
+    inline void blend(int x, int y, int r, int g, int b, float a) {   // source over, straight alpha
+        if (x < 0 || y < 0 || x >= w || y >= h || a <= 0.0f) return;
+        std::uint8_t *p = &px[(static_cast<size_t>(y) * w + x) * 4];
+        const float da = p[3] / 255.0f, oa = a + da * (1.0f - a);
+        if (oa <= 0.0f) return;
+        for (int c = 0; c < 3; ++c) { const float s = c == 0 ? r : c == 1 ? g : b; p[c] = static_cast<std::uint8_t>(std::min(255.0f, (s * a + p[c] * da * (1.0f - a)) / oa + 0.5f)); }
+        p[3] = static_cast<std::uint8_t>(std::min(255.0f, oa * 255.0f + 0.5f));
+    }
+    void rect(int x0, int y0, int x1, int y1, int r, int g, int b, float a) { for (int y = std::max(0, y0); y < std::min(h, y1); ++y) for (int x = std::max(0, x0); x < std::min(w, x1); ++x) blend(x, y, r, g, b, a); }
+    void rrect(int x0, int y0, int x1, int y1, int rad, int r, int g, int b, float a) {   // rounded corners, 1 px soft edge
+        for (int y = std::max(0, y0); y < std::min(h, y1); ++y)
+            for (int x = std::max(0, x0); x < std::min(w, x1); ++x) {
+                const float cx = x + 0.5f < x0 + rad ? x0 + rad : x + 0.5f > x1 - rad ? x1 - rad : x + 0.5f, cy = y + 0.5f < y0 + rad ? y0 + rad : y + 0.5f > y1 - rad ? y1 - rad : y + 0.5f;
+                const float d = std::sqrt((x + 0.5f - cx) * (x + 0.5f - cx) + (y + 0.5f - cy) * (y + 0.5f - cy));
+                const float cov = std::min(1.0f, std::max(0.0f, rad - d + 0.5f));
+                blend(x, y, r, g, b, a * cov);
+            }
+    }
+    // text: sx / sy scale the atlas bitmaps (bold 46 px, light 34 px); (x, base) = the pen's start on the baseline; returns the pen's end
+    int text(const OptFont &f, const char *s, int x, int base, float sx, float sy, int r, int g, int b, float a, float track = 0.0f) {
+        float pen = static_cast<float>(x);
+        for (const char *c = s; *c; ++c) {
+            const int ci = static_cast<unsigned char>(*c) - 32;
+            if (ci < 0 || ci >= 95) continue;
+            const OptGlyph &gl = f.g[ci];
+            if (gl.w > 0) {
+                const float gx0 = pen + gl.x0 * sx, gy0 = base + gl.y0 * sy, gx1 = gx0 + gl.w * sx, gy1 = gy0 + gl.h * sy;
+                for (int y = static_cast<int>(std::floor(gy0)); y < static_cast<int>(std::ceil(gy1)); ++y)
+                    for (int xx = static_cast<int>(std::floor(gx0)); xx < static_cast<int>(std::ceil(gx1)); ++xx) {
+                        const float u = (xx + 0.5f - gx0) / sx - 0.5f, v = (y + 0.5f - gy0) / sy - 0.5f;   // source texel centre
+                        const int u0 = static_cast<int>(std::floor(u)), v0 = static_cast<int>(std::floor(v));
+                        const float fu = u - u0, fv = v - v0;
+                        auto at = [&](int uu, int vv) -> float { if (uu < 0 || vv < 0 || uu >= gl.w || vv >= gl.h) return 0.0f; return f.bits[gl.off + vv * gl.w + uu] / 255.0f; };
+                        const float cov = at(u0, v0) * (1 - fu) * (1 - fv) + at(u0 + 1, v0) * fu * (1 - fv) + at(u0, v0 + 1) * (1 - fu) * fv + at(u0 + 1, v0 + 1) * fu * fv;
+                        if (cov > 0.002f) blend(xx, y, r, g, b, a * cov);
+                    }
+            }
+            pen += gl.adv * sx + track;
+        }
+        return static_cast<int>(pen);
+    }
+    int width(const OptFont &f, const char *s, float sx, float track = 0.0f) const {
+        float pen = 0;
+        for (const char *c = s; *c; ++c) { const int ci = static_cast<unsigned char>(*c) - 32; if (ci >= 0 && ci < 95) pen += f.g[ci].adv * sx + track; }
+        return static_cast<int>(pen);
+    }
+};
+
+inline const char *when_text(int w) {
+    return w == kLive ? "Shown at once." : w == kOnResume ? "Applies on resume: the next picture of the flight." : w == kAtSelect ? "Applies at the next aircraft select." : "Applies after a restart.";
+}
+inline const char *clk_speed_name(int i) { static const char *n[5] = {"STOP", "1X", "60X", "600X", "3600X"}; return n[i < 0 ? 0 : i > 4 ? 4 : i]; }
+inline std::string clk_hhmm() { const int t = g_clk_sec.load(); char b[16]; std::snprintf(b, sizeof b, "%02d:%02d", (t / 3600) % 24, (t / 60) % 60); return b; }
+inline std::string shown_value(const Item &it, const std::string &v) {
+    if (it.kind == kChoice) { for (const Choice &c : it.ch) if (v == c.val) return c.label; return v; }
+    return v;
+}
+// Draws the menu (open) or the hint (closed). full = no flight picture behind: the whole box is black (the game's own Options page look). Returns the "have something" flag.
+inline bool compose(Canvas &cv, bool full) {
+    State &s = st();
+    cv.clear();
+    const int ctx = g_ctx.load();
+    const bool open = g_open.load();
+    if (!open) {
+        if (!hint_wanted()) return false;
+        // the hint chip: top, centred a little left (the pause picture's time and gauges sit at the corners)
+        const char *t = "SELECT: PC OPTIONS";
+        const int tw = cv.width(kFontBold, t, 0.62f * 1.05f);
+        const int cx = 560, y0 = 8;
+        cv.rrect(cx - tw / 2 - 22, y0, cx + tw / 2 + 22, y0 + 50, 10, 0, 0, 0, 0.62f);
+        cv.text(kFontBold, t, cx - tw / 2 + 2, y0 + 37, 0.62f * 1.05f, 0.62f * 1.1f, 0, 0, 0, 0.8f);
+        cv.text(kFontBold, t, cx - tw / 2, y0 + 35, 0.62f * 1.05f, 0.62f * 1.1f, 235, 235, 235, 1.0f);
+        (void)ctx;
+        return true;
+    }
+    std::lock_guard<std::mutex> l(s.m);
+    const bool preview = !full;
+    // the veil: black behind the list (a flight picture shows through on the right), whole box black without a preview
+    if (full) cv.rect(0, 0, kW, kH, 0, 0, 0, 1.0f);
+    else { cv.rect(0, 98, kW, 835, 0, 0, 0, 0.62f); }
+    // banner: a steel bar, darker to the right, as the game's OPTIONS banner
+    const int by = 98;   // the banner sits at 10 % of the page's height, as the game's
+    for (int x = 0; x < kW; ++x) {
+        const float t = static_cast<float>(x) / kW;
+        const int r = static_cast<int>(143 + (77 - 143) * t), g = static_cast<int>(164 + (90 - 164) * t), b = static_cast<int>(179 + (107 - 179) * t);
+        cv.rect(x, by, x + 1, by + 56, r, g, b, 1.0f);
+    }
+    cv.rect(0, by, kW, by + 4, 40, 48, 60, 1.0f);
+    cv.rect(0, by + 52, kW, by + 56, 190, 205, 220, 0.8f);
+    const char *title = s.page < 0 ? "PC OPTIONS" : s.model.pages[static_cast<size_t>(s.page)].name;
+    {
+        const float sx = 0.98f, sy = 1.05f;
+        const int tw = cv.width(kFontBold, title, sx);
+        const int x = kW - 40 - tw, base = by + 44;
+        for (int dy = -2; dy <= 2; ++dy) for (int dx = -2; dx <= 2; ++dx) if (dx || dy) cv.text(kFontBold, title, x + dx, base + dy, sx, sy, 214, 226, 238, 0.9f);
+        cv.text(kFontBold, title, x, base, sx, sy, 52, 104, 170, 1.0f);
+    }
+    // the list
+    std::vector<int> rows = rows_of(s);
+    const int n = static_cast<int>(rows.size());
+    const float lsx = 1.02f, lsy = 1.08f;
+    for (int i = 0; i < std::min(n - s.top, kRows); ++i) {
+        const int ri = s.top + i;
+        const int row = rows[static_cast<size_t>(ri)];
+        const bool sel = ri == s.cur;
+        const int base = 332 + i * 68;
+        const int cr = sel ? 244 : 104, cg = sel ? 244 : 104, cb = sel ? 244 : 108;
+        const char *label = row >= 1000 ? s.model.pages[static_cast<size_t>(row - 1000)].name : row == -2 ? "EXIT" : row == -3 ? "BACK" : s.model.items[static_cast<size_t>(row)].label;
+        cv.text(kFontBold, label, 226, base + 2, lsx, lsy, 0, 0, 0, 0.6f);
+        cv.text(kFontBold, label, 224, base, lsx, lsy, cr, cg, cb, 1.0f);
+        if (row >= 0 && row < 1000) {
+            const Item &it = s.model.items[static_cast<size_t>(row)];
+            const std::string &v = s.model.val[static_cast<size_t>(row)];
+            const float vs = 0.9f;
+            if (it.kind == kChoice) {
+                int total = 0;
+                for (const Choice &c : it.ch) total += cv.width(kFontBold, c.label, vs * 1.02f) + 30;
+                if (total <= 360) {
+                    int x = 860;
+                    for (const Choice &c : it.ch) {
+                        const bool on = v == c.val;
+                        cv.text(kFontBold, c.label, x, base, vs * 1.02f, vs * 1.08f, on ? 244 : 78, on ? 244 : 78, on ? 244 : 82, 1.0f);
+                        x += cv.width(kFontBold, c.label, vs * 1.02f) + 30;
+                    }
+                } else {
+                    const std::string sv = shown_value(it, v);
+                    cv.text(kFontBold, "<", 860, base, vs, vs * 1.08f, 104, 104, 108, 1.0f);
+                    cv.text(kFontBold, sv.c_str(), 900, base, vs * 1.02f, vs * 1.08f, 244, 244, 244, 1.0f);
+                    cv.text(kFontBold, ">", 900 + cv.width(kFontBold, sv.c_str(), vs * 1.02f) + 14, base, vs, vs * 1.08f, 104, 104, 108, 1.0f);
+                }
+            } else if (it.kind == kNumber) {
+                cv.text(kFontBold, "<", 860, base, vs, vs * 1.08f, 104, 104, 108, 1.0f);
+                cv.text(kFontBold, v.c_str(), 912, base, vs * 1.02f, vs * 1.08f, sel ? 244 : 130, sel ? 244 : 130, sel ? 244 : 134, 1.0f);
+                cv.text(kFontBold, ">", 1040, base, vs, vs * 1.08f, 104, 104, 108, 1.0f);
+            } else if (it.kind == kClockSpeed) {
+                const bool ok = s.ctx_at_open == kCtxPause;
+                const std::string sv = !ok ? "-" : g_clk_active.load() ? clk_speed_name(g_clk_idx.load()) : "MISSION";
+                cv.text(kFontBold, "<", 860, base, vs, vs * 1.08f, 104, 104, 108, 1.0f);
+                cv.text(kFontBold, sv.c_str(), 900, base, vs * 1.02f, vs * 1.08f, sel ? 244 : 130, sel ? 244 : 130, sel ? 244 : 134, 1.0f);
+                const int ax = 900 + cv.width(kFontBold, sv.c_str(), vs * 1.02f) + 14;
+                cv.text(kFontBold, ">", ax, base, vs, vs * 1.08f, 104, 104, 108, 1.0f);
+                if (ok) { const std::string tm = clk_hhmm(); cv.text(kFontBold, tm.c_str(), ax + 56, base, 0.7f, 0.76f, 140, 170, 160, 1.0f); }
+            } else {
+                cv.text(kFontBold, "(PRESS CROSS)", 860, base, 0.6f, 0.66f, 104, 104, 108, 1.0f);
+            }
+        }
+    }
+    if (s.top > 0) cv.text(kFontBold, "^", 150, 332, 1.0f, 1.0f, 120, 120, 124, 1.0f);
+    if (s.top + kRows < n) cv.text(kFontBold, "v", 150, 332 + (kRows - 1) * 68, 1.0f, 1.0f, 120, 120, 124, 1.0f);
+    // the help bar: dark teal, rounded, centred light text; a second line says when the change takes effect
+    cv.rrect(69, 845, 1211, 925, 12, 16, 48, 48, 0.94f);
+    cv.rrect(71, 847, 1209, 923, 10, 22, 60, 60, 0.35f);
+    {
+        std::string l1, l2;
+        const int row = s.cur >= 0 && s.cur < n ? rows[static_cast<size_t>(s.cur)] : -2;
+        if (row >= 0 && row < 1000) { const Item &it = s.model.items[static_cast<size_t>(row)]; l1 = it.help; l2 = it.kind == kAction ? "Press CROSS." : when_text(it.when);
+            if (it.kind == kClockSpeed || !std::strncmp(it.key, "CLOCK_", 6)) l2 = s.ctx_at_open != kCtxPause ? "Open this menu from the pause screen of a flight." : it.kind == kClockSpeed ? "Shown when you resume. LEFT / RIGHT changes it." : "Shown when you resume. Press CROSS."; }
+        else if (row >= 1000) { l1 = std::string("Settings: ") + s.model.pages[static_cast<size_t>(row - 1000)].name + "."; l2 = "Press CROSS."; }
+        else if (row == -2) { l1 = "Save the settings and go back to the game."; l2 = "Press CROSS (or SELECT / TRIANGLE)."; }
+        else { l1 = "Back to the list of pages."; l2 = ""; }
+        float k = 1.0f;
+        while (cv.width(kFontLight, l1.c_str(), k, 1.0f) > 1100 && k > 0.55f) k -= 0.05f;
+        cv.text(kFontLight, l1.c_str(), 640 - cv.width(kFontLight, l1.c_str(), k, 1.0f) / 2, 882, k, k, 226, 232, 232, 1.0f, 1.0f);
+        if (!l2.empty()) cv.text(kFontLight, l2.c_str(), 640 - cv.width(kFontLight, l2.c_str(), 0.8f, 1.0f) / 2, 912, 0.8f, 0.8f, 150, 200, 190, 1.0f, 1.0f);
+    }
+    {
+        const char *g = "UP / DOWN: choose    LEFT / RIGHT: change    CROSS: enter    TRIANGLE: back    SELECT: save and close";
+        cv.text(kFontLight, g, 640 - cv.width(kFontLight, g, 0.62f, 0.6f) / 2, 952, 0.62f, 0.62f, 128, 132, 136, 1.0f, 0.6f);
+    }
+    (void)preview;
+    return true;
+}
+
+}  // namespace opt
+}  // namespace skyo
+#endif

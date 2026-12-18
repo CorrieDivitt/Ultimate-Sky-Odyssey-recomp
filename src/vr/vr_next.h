@@ -54,3 +54,9 @@
 #define SKYO_SEA2_BUILD 0
 #endif
 #define SKYO_SEA2_BUILD_ON (SKYO_SEA2_BUILD != 0)
+// B69 SKYO_BETA_BUILD (docs\PC_OPTIONS.md): 1 = the game name skyo_beta (VR), 2 = skyo_flat_beta (flat), 0 = every other name. The beta names have the shipped feature set as built-in defaults (vr_bridge.cpp kBetaDefaults),
+// which the settings file (saves\skyo_settings.ini) and the environment override, and they look for their small settings files in saves\ instead of the working directory.
+#ifndef SKYO_BETA_BUILD
+#define SKYO_BETA_BUILD 0
+#endif
+#define SKYO_BETA_BUILD_ON (SKYO_BETA_BUILD != 0)
