@@ -23,9 +23,111 @@ Known faults and what comes next: [docs/STATUS.md](docs/STATUS.md).
 | You want to | Read |
 | --- | --- |
 | Build and run it | [docs/BUILDING.md](docs/BUILDING.md) |
+| Find the keys and buttons | [Controls](#controls), below |
 | Help | [CONTRIBUTING.md](CONTRIBUTING.md) |
 | See what is broken or planned | [docs/STATUS.md](docs/STATUS.md) |
 | Learn how the game works inside | [docs/README.md](docs/README.md) |
+
+## Controls
+
+The game's own controls are unchanged: the pad, the keyboard and the HOTAS all do what the original game does. This chapter lists only what the port adds. VR means the SteamVR build (`skyo_beta`), flat means the window build (`skyo_flat_beta`).
+
+PC OPTIONS is the port's own settings menu, drawn in the game's style. Each added key or button has a setting that turns it off.
+
+### Keyboard
+
+The keyboard plays the game's pad through `saves\keys.ini` (written the first time you start; edit it to change keys). The runtime's defaults:
+
+| Keys | Pad button |
+| --- | --- |
+| Arrow keys | D-pad |
+| W A S D | Left stick (fly) |
+| I J K L | Right stick (the camera) |
+| Space, Enter | Cross |
+| E | Circle |
+| Left mouse button | Square |
+| Right mouse button | Triangle |
+| Left Shift / F | L1 / R1 |
+| Q / R | L2 / R2 |
+| X / C | L3 / R3 |
+| Esc | Start |
+| Tab, Backspace | Select |
+
+Keys the port adds:
+
+| Key | What it does | Where |
+| --- | --- | --- |
+| Tab | Opens PC OPTIONS (the same as Select) | Pause screen, and the game's Options page; flat and VR |
+| F9 | Recentres the view on where you sit now (Shift + F9 is the runtime's problem report, not a recentre) | VR |
+| F3 | Horizon lock on / off | VR, first-person flight only |
+| F4 | Pitch lock on / off | VR, first-person flight only |
+| F7 | Hides or shows the cockpit parts (frame, glass, propeller, struts) | VR, first-person flight |
+| F6 | Smooth motion: off, then interpolate, then extrapolate, then off again | Flight; flat and VR |
+| Shift + F6 | Smooth motion in the outside views (chase and the others) on / off. Off by default in VR, on in flat | Flight; flat and VR |
+| F12 | Landing guide on / off (remembered between runs) | Flight; flat and VR |
+| Shift + F10 | Sun shadows on / off | Flat and VR |
+| F10 | Texture packs on / off (only does something if you built the texture packs) | Flat and VR |
+| Shift + F8 | Lightning light on / off | Flat and VR |
+| Home | New look (birds, rain, new sea) all on / all off, to compare with the original | Flight; flat and VR |
+| End | New sea on / off on its own (needs the far-land file) | Flight; flat and VR |
+| Page Up / Page Down | Day-night clock faster / slower: stopped, 1x, 60x, 600x, 3600x | Flight; flat and VR |
+| Insert | Jumps the clock one hour later | Flight; flat and VR |
+| Delete | Back to the mission's own time | Flight; flat and VR |
+| I J K L | The right-stick camera (see Gamepad) | Flight; flat and VR |
+| Scroll Lock | Changes what is drawn in the side bars of a wide window: black, edge, blur, auto | Flat, menus only |
+
+Notes:
+- F3, F4, F6, F7, F9, F10, F12, Home, End and Shift + F8 are read even when the game window is not in front. The clock keys need the window in front in flat; in VR any window will do.
+- The runtime keeps its own F1 (quick menu), F2 (picture look) and F11 (full screen; flat is borderless).
+- Page Up, Page Down, Insert and Delete also have rows on the PC OPTIONS page TIME OF DAY.
+
+### Gamepad
+
+The game's own buttons are unchanged. The port adds the following.
+
+| Button | What it does | Where |
+| --- | --- | --- |
+| Select | Opens PC OPTIONS (up / down move, left / right change a value, Cross enters, Triangle goes back, Select closes and saves). Everywhere else Select is still the game's | Pause screen, and the game's Options page; flat and VR |
+| Right stick, flat | Outside views: left / right orbits round the aircraft, up / down moves the camera up / down. First person: looks around, and goes back straight ahead when you let go | Flight; flat |
+| Right stick, VR | Chase and front views: left / right moves the camera down / up (right = up), up / down = distance (up = closer). First person: up / down moves your eye forward / back (about half a metre), left / right moves it down / up | Flight; VR |
+| L3 held + right stick up / down | Flat: camera distance. VR: world size, from half to double (up = bigger) | Flight |
+| L3 held + right stick left / right | VR: moves the fog edge in and out. Flat: orbits as normal | Flight |
+| R3 (click) | Puts the camera back to the game's own view (flat) or to the default distance, height and eye position (VR). Not while L3 is held | Flight |
+| L3 (short press) | Hides or shows the cockpit parts | VR, first-person flight. Holding L3 for the chords or the stick does not trigger it |
+| L3 held + D-pad left | Horizon lock on / off | VR, first-person flight |
+| L3 held + D-pad right | Pitch lock on / off | VR, first-person flight |
+| L3 held + D-pad up | Smooth motion: off, interpolate, extrapolate | First-person flight |
+| L3 held + D-pad down | New look (birds, rain, new sea) all on / all off | Flight; flat and VR |
+| R2 / L2 | Sports Model: straight up / straight down (100 m/s). The game does not see these two buttons while the Sports Model flies | Free Flight, Sports Model only |
+| Hold L2 for 2 s, then tap R2 | Sports Model warp drive: charge while L2 is held, then R2 lifts you 15,240 m (50,000 ft) in about 2 seconds | Free Flight, Sports Model only, on the ground or on the sea (within 3 m of it). Lifting more than 10 m, or letting go of L2 early or for more than 3 s, cancels |
+
+The Sports Model is the extra entry after the last UFO on the Select Aircraft screen. Zero throttle makes it hover.
+
+### HOTAS (Thrustmaster T.Flight Hotas X)
+
+On by default; set `SKYO_HOTAS=0` to turn it off. The mapping is in `config\hotas.ini`, which the game re-reads about once a second, so you can edit it while the game runs (button numbers are the Windows ones, as in `joy.cpl`: 1 to 12).
+
+| Control | What it does |
+| --- | --- |
+| Stick | Roll (left / right) and pitch (push forward = nose down) |
+| Throttle lever | Sets the game's throttle directly (full forward = 100). Flight only |
+| Twist | Rudder: past 40 % holds R1 (right) or L1 (left) |
+| Hat (flight) | The right stick: the camera, as in the Gamepad tables |
+| Hat (menus) | D-pad |
+| Button 1 | Circle in flight, Cross (confirm) in menus |
+| Button 2 | Airbrake (L1 and R1 together) |
+| Button 3 | Landing gear (Triangle) |
+| Button 4 | L3: a short press hides or shows the cockpit parts (VR); held with the hat it is world size and fog edge (VR) or camera distance (flat) |
+| Button 5 | Horizon lock (VR, first-person flight only; nothing in menus) |
+| Button 6 | Pitch lock (VR, first-person flight only; nothing in menus) |
+| Button 7 | Recentre the VR view, like F9 |
+| Button 8 | Select: opens PC OPTIONS in the pause screen and on the Options page |
+| Button 9 | L2 |
+| Button 10 | R2 |
+| Button 11 | Select (the same as button 8) |
+| Button 12 | Start (pause) |
+
+In Free Flight with the Sports Model, buttons 9 and 10 are the down and up of the Sports Model, and the warp is button 9 held for 2 seconds, then a tap of button 10.
 
 ## Folders
 
