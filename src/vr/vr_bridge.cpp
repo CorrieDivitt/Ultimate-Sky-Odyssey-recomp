@@ -10,6 +10,7 @@
 #include "vr_next.h"
 #include "vr_mesh.h"
 #include "vr_landing.h"   // SKYO_LANDING_GUIDE (docs\LANDING_GUIDE.md)
+#include "vr_sports.h"    // B65 SKYO_SPORTS_MODEL (docs\SPORTS_MODEL.md)
 
 #include <algorithm>
 #include <cmath>
@@ -1647,6 +1648,7 @@ extern "C" int64_t skyo_vr_eye_hook(int phase, uint8_t *ram, uint32_t record, Sk
     const bool hand = allmodes() && steer_enabled();   // all-views steering: the cave words stay 0 (the game's LookAt makes the exact unsteered matrices), the head angles are applied here after the build
     if (phase == 0) {
         skyo::landing::tick(ram, g_frame);   // SKYO_LANDING_GUIDE: the guide's rules, once per game frame (nothing unless the switch is on)
+        skyo::sports::flight_step(ram, g_frame);   // B65 SKYO_SPORTS_MODEL: the Sports Model's attitude and velocity, once per game step (nothing unless the switch is on)
         g_used_a = hand ? g_req_a : 0.0f, g_used_b = hand ? g_req_b : 0.0f;
         g_used_fwd = 0.0f, g_used_seatfwd = 0.0f, g_used_up = 0.0f, g_used_seatup = 0.0f;
         rig_offset_eye(ram, record, terrain, ctx);
@@ -1687,6 +1689,8 @@ extern "C" int64_t skyo_vr_eye_hook(int phase, uint8_t *ram, uint32_t record, Sk
 }
 
 extern "C" int skyo_vr_in_flight() { return skyovr::g_fl_state; }   // SKYO_HOTAS
+extern "C" float skyo_vr_speed_cap() { return skyo::sports::g_speed_cap.load(); }   // B66
+extern "C" void skyo_vr_request_recentre() { skyovr::g.recentre_req.store(1); std::fprintf(stderr, "[skyo-vr] recentre requested by a HOTAS button (same as F9)\n"); }   // B66
 
 // ---- SKYO_FLAT (docs\FLAT_MODE.md): the runtime's host code and GS thread talk to the flat renderer through these
 extern "C" int skyo_flat_enabled(void) { return skyovr::flat::Settings::get().on ? 1 : 0; }
@@ -2123,6 +2127,7 @@ extern "C" int skyo_vr_pad_filter(uint16_t *buttons, uint8_t *axes, uint64_t fra
     int vl_sw = vl_pad(buttons, frame);   // B25: view lock presses (L3 + D-pad), first person only
     vl_sw |= smooth_pad(buttons, frame);   // SKYO_VR_SMOOTH: F6 / L3 + D-pad up
     vl_sw |= pic_pad(buttons, frame);   // docs\NEXT_BUILD.md: Home / End / L3 + D-pad down
+    vl_sw |= skyo::sports::pad(buttons, axes, frame);   // B65 SKYO_SPORTS_MODEL: the list entry, R2 / L2 and the stick for the Sports Model
     if (!hp_on()) { const int r0 = pad_filter_inner(buttons, axes, frame); return r0 | vl_sw; }
     static bool l3_last = false, moved = false, key_last = false, init = false;
     static std::uint64_t l3_from = 0;
@@ -2433,7 +2438,7 @@ void lightning_vblank(std::uint64_t frame, std::uint8_t *ram) {
     if (a >= R + F + 4.0) { L.cur_valid = false; return; }
     L.out[0] = static_cast<float>(std::min(1.0, env) * L.strength), L.out[1] = static_cast<float>(L.x), L.out[2] = static_cast<float>(L.z), L.out[3] = static_cast<float>(L.ytop), L.out[4] = static_cast<float>(L.ybot), L.out[5] = L.vertical ? 1.0f : 2.0f, L.out[6] = static_cast<float>(a);
 }
-struct FarRec { std::uint32_t gmode = 0; std::int32_t aircraft = -1; float rpm = 0.0f; std::uint64_t frame = ~0ull; double eye[3] = {}; bool own_ok = false; double apos[3] = {}; float att[9] = {}; std::int32_t wanted[9] = {}, resident[9] = {}; float light[28] = {}; float lt[12] = {}; std::uint8_t obj[9 * 0x400] = {}; };
+struct FarRec { std::uint32_t gmode = 0; std::int32_t aircraft = -1; float rpm = 0.0f; std::uint32_t sports = 0; std::uint64_t frame = ~0ull; double eye[3] = {}; bool own_ok = false; double apos[3] = {}; float att[9] = {}; std::int32_t wanted[9] = {}, resident[9] = {}; float light[28] = {}; float lt[12] = {}; std::uint8_t obj[9 * 0x400] = {}; };
 std::mutex g_far_m;
 FarRec g_far_ring[8];
 std::uint64_t g_far_reuse = 0;
@@ -2458,7 +2463,7 @@ void far_land_vblank(std::uint64_t frame, std::uint8_t *ram) {
     for (int i = 0; i < 12; ++i) r.light[i] = rd<float>(ram, 0x57A640u + 4u * i);   // SKYO_VR_FARLAND_LIGHT (docs\FAR_TEX.md): L matrix rows q0..q2 (+ the discarded 4th row words of q3 are not read)
     for (int i = 0; i < 12; ++i) r.light[12 + i] = rd<float>(ram, 0x57A050u + 4u * i);
     for (int i = 0; i < 4; ++i) r.light[24 + i] = rd<float>(ram, 0x57A080u + 4u * i);
-    r.aircraft = rd<std::int32_t>(ram, 0x283F24u), r.gmode = rd<std::uint32_t>(ram, 0x283F7Cu), r.rpm = rd<float>(ram, 0x3765C4u);   // B63 (docs\UFO_LOOK.md): read only
+    r.aircraft = rd<std::int32_t>(ram, 0x283F24u), r.gmode = rd<std::uint32_t>(ram, 0x283F7Cu), r.rpm = rd<float>(ram, 0x3765C4u), r.sports = skyo::sports::g_look.load() ? 1u : 0u;   // B63 (docs\UFO_LOOK.md): read only; B65: the Sports Model look
     if (farobj_requested()) {   // SKYO_VR_FAROBJ: the spawn flags and the actors holding them, in the SAME vblank as the ring words (docs\OBJECT_POPIN.md O6)
         for (int s = 0; s < 9; ++s) {
             if (r.wanted[s] < 0 || r.wanted[s] != r.resident[s]) continue;
@@ -2584,6 +2589,7 @@ extern "C" void skyo_vr_vblank(uint64_t frame, uint8_t *ram) {
     g_frame = frame;
     skyo::landing::detail::ceiling::tick(ram, frame);   // SKYO_FLIGHT_CEILING (docs\ALTITUDE.md): nothing unless the switch is set
     skyo::landing::detail::density::tick(ram, frame);   // SKYO_FLIGHT_DENSITY_HOLD (B63, docs\ALTITUDE.md): nothing unless the switch is set
+    skyo::sports::vblank(ram, frame);   // B65 SKYO_SPORTS_MODEL: select screen, restore on leaving Free Flight (nothing unless the switch is set)
     { static const bool lg = (skyo::landing::mode(), true); (void)lg; }   // SKYO_LANDING_GUIDE: the switch state in the log at start
     if (skyovr::dash_enabled() || skyovr::vstick_enabled()) dash_vblank(frame, ram);
     {   // SKYO_VR_GAME_NEAR=<game m> (test, default unset = the game's 1.0; docs\SHOW_PLANE.md): the game's near-plane float 0x28349C (read by its projection setup
@@ -2772,7 +2778,7 @@ extern "C" void skyo_vr_fill_steer(SkyoVrCamera *cam) {
         if (f.frame != ~0ull && (f.frame == cf || fp != &g_far_ring[cf & 7u])) {
             cam->far_valid = 1;
             if (f.own_ok && !cam->far_reused) cam->own_valid = 1, std::memcpy(cam->own_pos, f.apos, sizeof f.apos), std::memcpy(cam->own_att, f.att, sizeof f.att);
-            cam->ufo_valid = 1, cam->aircraft = f.aircraft, cam->game_mode = f.gmode, cam->rpm = f.rpm;   // B63
+            cam->ufo_valid = 1, cam->aircraft = f.aircraft, cam->game_mode = f.gmode, cam->rpm = f.rpm, cam->sports = f.sports;   // B63; B65
             std::memcpy(cam->far_eye, f.eye, sizeof f.eye), std::memcpy(cam->far_wanted, f.wanted, sizeof f.wanted), std::memcpy(cam->far_resident, f.resident, sizeof f.resident), std::memcpy(cam->far_light, f.light, sizeof f.light), std::memcpy(cam->far_lt, f.lt, sizeof f.lt), std::memcpy(cam->far_obj, f.obj, sizeof f.obj);
         }
     }

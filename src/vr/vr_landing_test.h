@@ -24,6 +24,8 @@
 #include <string>
 #include <thread>
 
+#include "vr_sports.h"   // B65: the `sin` / `sports` / `dump` commands
+
 namespace skyo {
 namespace landing {
 namespace test {
@@ -124,6 +126,30 @@ inline void worker(std::string path) {
             const std::uint32_t ad = static_cast<std::uint32_t>(std::strtoul(a2.c_str(), nullptr, 16));
             if (v.find('.') != std::string::npos) { const float fv = static_cast<float>(std::atof(v.c_str())); std::uint32_t w; std::memcpy(&w, &fv, 4); w32(ad, w); }
             else w32(ad, static_cast<std::uint32_t>(std::strtoul(v.c_str(), nullptr, 0)));
+        } else if (c == "sin") {   // B65 TEST: `sin <lx> <ly> <up 0..1> <down 0..1>` = the Sports Model's inputs (stick -1..1, ly > 0 = pulled back); `sin off` = the pad again
+            std::string a;
+            is >> a;
+            if (a == "off") sports::g_test.on = false;
+            else {
+                const double lx = std::atof(a.c_str());
+                double ly = 0, up = 0, dn = 0;
+                is >> ly >> up >> dn;
+                sports::g_test.lx = static_cast<float>(lx), sports::g_test.ly = static_cast<float>(ly), sports::g_test.up = static_cast<float>(up), sports::g_test.dn = static_cast<float>(dn), sports::g_test.on = true;
+            }
+        } else if (c == "sports") {   // B65 TEST: `sports 0|1` sets the host flag
+            int v = 0;
+            is >> v;
+            sports::g_flag = v != 0;
+        } else if (c == "dump") {   // B65 TEST: `dump <hex address> <length>`: the bytes and their ASCII on stderr
+            std::string a;
+            std::uint32_t n = 64;
+            is >> a >> n;
+            const std::uint32_t ad = static_cast<std::uint32_t>(std::strtoul(a.c_str(), nullptr, 16));
+            for (std::uint32_t o = 0; o < n; o += 32) {
+                char hx[100] = {}, as[40] = {};
+                for (std::uint32_t i = 0; i < 32 && o + i < n; ++i) { const unsigned char b = g_ram[ad + o + i]; std::snprintf(hx + i * 3, 4, "%02x ", b); as[i] = (b >= 32 && b < 127) ? static_cast<char>(b) : '.'; }
+                std::fprintf(stderr, "[skyo-test] dump %06x: %s |%s|\n", ad + o, hx, as);
+            }
         } else if (c == "cam") {
             int n = 1;
             is >> n;

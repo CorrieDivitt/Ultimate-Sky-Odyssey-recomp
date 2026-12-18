@@ -141,6 +141,8 @@ struct Pose {
     M3 Ra = m3_identity();       // aircraft body -> world axes (columns: side, down, nose)
     bool eligible() const { return ok && flight && (mode == 2 || (outside_on() && mode <= 3 && own_ok)); }
 };
+// B66: a bigger "cut" distance while the Sports Model flies (set by vr_sports.h; 0 = none): at 800 m/s one field moves 13.3 m, over the 8 m cut. Other aircraft never set it.
+inline std::atomic<double> &jump_extra() { static std::atomic<double> a{0.0}; return a; }
 inline M3 o_from(const PoseIn &in) {
     M3 G;
     for (int i = 0; i < 3; ++i)
@@ -210,6 +212,7 @@ public:
             p.Ra = m3_t(A);
         }
         std::uint32_t s = 0;
+        const double jump_m = std::max(cfg.jump_m, jump_extra().load(std::memory_order_relaxed));   // B66
         if (!in.ok) s |= kSnapInvalid;
         if (in.ok && !in.own_ok && p.mode <= 3 && p.mode != 2 && p.flight) s |= kSnapNoOwn;   // an outside view needs the aircraft's pose
         if (in.eye_reused) s |= kSnapReuse;
@@ -224,11 +227,11 @@ public:
             if (std::fabs(p.seat_fwd - last_.seat_fwd) > cfg.seat_eps_m || std::fabs(p.seat_up - last_.seat_up) > cfg.seat_eps_m) s |= kSnapSeat;
             if (p.ok && last_.ok) {
                 const double dx = p.eye[0] - last_.eye[0], dy = p.eye[1] - last_.eye[1], dz = p.eye[2] - last_.eye[2];
-                if (std::sqrt(dx * dx + dy * dy + dz * dz) > cfg.jump_m || m3_angle_deg(last_.O, p.O) > cfg.jump_deg) s |= kSnapJump;
+                if (std::sqrt(dx * dx + dy * dy + dz * dz) > jump_m || m3_angle_deg(last_.O, p.O) > cfg.jump_deg) s |= kSnapJump;
             }
             if (p.mode != 2 && last_.mode != 2 && p.own_ok && last_.own_ok) {   // outside views only: the first-person method does not use the aircraft's pose
                 const double dx = p.apos[0] - last_.apos[0], dy = p.apos[1] - last_.apos[1], dz = p.apos[2] - last_.apos[2];
-                if (std::sqrt(dx * dx + dy * dy + dz * dz) > cfg.jump_m || m3_angle_deg(last_.Ra, p.Ra) > cfg.jump_deg) s |= kSnapOwnJump;
+                if (std::sqrt(dx * dx + dy * dy + dz * dz) > jump_m || m3_angle_deg(last_.Ra, p.Ra) > cfg.jump_deg) s |= kSnapOwnJump;
             }
         }
         p.snap = s;

@@ -1,0 +1,12 @@
+gametitle=Sky Odyssey (USA) (SLUS-20134)
+
+// Sky Odyssey VR B66 (docs\SPORTS_MODEL.md): the flight model's body-velocity clamp. At 0x155910 the routine limits the three floats at P+0x470 (body-axis velocity) to +-600.0 m/s per axis;
+// that was found to cap the Sports Model at 600 m/s whatever our world velocity said. Two edits (checked on the ELF: the only branches into the two pairs go to 0x155910 itself, the start):
+//   0x155910 / 0x155914   `lui at,0x4416 ; mtc1 at,f2` (f2 = +600.0)      ->  `addiu v1,zero,0xE3 ; syscall`   (v1 is rewritten by the `addiu v1,zero,2` at 0x15591C)
+//   0x155924 / 0x155928   `lui at,0xC416 ; mtc1 at,f1` (f1 = -600.0, in the loop)  ->  `neg.s f1,f2 ; nop`
+// The runtime (tools\pnr_patches\skyo_speed_cap.patch, kernel.cpp) answers 0xE3 with f2 = 600.0 (the game's own) unless the Sports Model flies, then the model's larger limit
+// (src\vr\vr_sports.h SKYO_SPORTS_SPEEDCAP, default on). Without SKYO_VR it is always 600.0: the game is unchanged. Applied to the ELF BEFORE the translation.
+patch=1,EE,00155910,word,240300E3
+patch=1,EE,00155914,word,0000000C
+patch=1,EE,00155924,word,46001047
+patch=1,EE,00155928,word,00000000

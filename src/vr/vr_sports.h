@@ -1,0 +1,374 @@
+// B65 (docs\SPORTS_MODEL.md "Built (B65)"): the Sports Model, a third UFO for Free Flight. Own code; nothing here is taken from the game's code or data
+// beyond the addresses of the words it reads and writes (SLUS_201.34 1.10, found in I64).
+//
+// What it is: a host flag "Sports Model on" while the game's own choice stays the silver UFO (index 9). While the flag is on, in Free Flight (game mode word 4) only, our code
+// once per game step (a) holds the aircraft's mass at 1e30 and weight at 0 (every force vanishes: no gravity, lift, drag, wind, thrust), (b) zeroes the game's stick gains so the
+// game adds nothing to the angles, (c) writes the aircraft's attitude and its world velocity from a small model of our own. The game then moves the plane itself, so its collision,
+// crash, landing contact, HUD speed, engine sound input (rpm), camera and land streaming all keep working.
+// Controls: throttle (the game's own throttle word, Square / Cross or a HOTAS lever) = wanted speed along the nose, 0 = hover; left stick = turn and pitch; R2 = straight up, L2 = straight down.
+//
+// Switches (environment; the launchers of the *sports builds set SKYO_SPORTS_MODEL=1):
+//   SKYO_SPORTS_MODEL=0|1    0 / unset = nothing at all (exactly the build without this feature)
+//   SKYO_SPORTS_LIST=0|1     (default 1) the virtual list entry after the last UFO on the Select Aircraft screen; 0 = the flag cannot be set (except by SKYO_SPORTS_FORCE=1)
+//   SKYO_SPORTS_FORCE=1      TEST / fallback: the flag is on whenever the choice is the silver UFO (no list entry needed)
+//   SKYO_SPORTS_UPDOWN=0|1   (default 1) R2 = up, L2 = down, taken from the game (R2 / L2 are the HUD buttons) while the Sports Model flies; 0 = no vertical control, the pad is left alone
+//   SKYO_SPORTS_WATER=0|1    (default 1) over the sea keep at least 1 m above it (the game crashes a plane that touches the water)
+//   SKYO_SPORTS_LIFTOFF=0|1  (default 1) on the ground with the throttle up it lifts off by itself (3 m/s up): the game does not let a plane that rests on the ground move sideways
+//   SKYO_SPORTS_NAME=0|1     (default 1) the name "SPORTS MODEL" in the Select Aircraft screen's name box
+//   SKYO_SPORTS_COMFORT=0|1  (default 0) gentler: acceleration 20 m/s2, turn 30 deg/s, bank 10 deg, vertical 25 m/s
+//   SKYO_SPORTS_VMAX=<m/s>   (B66 default 800 = 2,880 km/h; 10..1000)
+//   SKYO_SPORTS_ACCEL=<m/s2> (B66 default 120)    SKYO_SPORTS_VERT=<m/s> (B66 default 100)
+//   SKYO_SPORTS_JUMP=<m>     (B66 default auto = 1.7 x one field at the top speed + 2; 0 = leave the VR smoothing's 8 m cut alone) the cut distance of the VR smoothing while this model flies
+//   SKYO_SPORTS_SPEEDCAP=0|1 (B66 default 1) the game's flight model clamps the body-axis velocity at +-600 m/s (0x155910); the speed_cave pnach of the *sports builds asks us for that limit (system call 0xE3):
+//                            1 = 1.3 x the top speed while the Sports Model flies (600.0 always otherwise), 0 = 600.0 always (the top speed is then 600 m/s)
+//   SKYO_SPORTS_SHAPE=0|1    (B66 default 1; read in vr_ufo.h) 1 = our own smooth saucer, 0 = the B65 look (the silver hull, satin)
+//   SKYO_SPORTS_LOG=<n>      TEST: one log line every n game steps while it flies
+#ifndef SKYO_VR_SPORTS_H
+#define SKYO_VR_SPORTS_H
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+#include "vr_smooth.h"   // B66: the cut distance while the Sports Model flies
+
+namespace skyo {
+namespace sports {
+
+constexpr std::uint32_t kPlane = 0x283F24, kMode = 0x283F7C, kStep = 0x283FA0, kAuto = 0x283F10, kSel = 0x282F60;
+constexpr std::uint32_t kP = 0x375FA0;   // the aircraft's block
+constexpr std::uint32_t kA = 0x457210;   // the aircraft's actor (+0x10 world velocity, +0x30 position)
+constexpr std::uint32_t kMass = kP + 0x5EC, kWeight = kP + 0x73C, kGain = kP + 0x500, kCrash = kP + 0x730, kThrottle = kP + 0x620, kHag = kP + 0x5C4, kAng = kP + 0x4B0, kPosY = kP + 0x558;
+constexpr std::uint32_t kVel = kA + 0x10, kNose = kA + 0xD0;
+constexpr std::uint32_t kOwnSilver = 0x3840FC, kOwnGold = 0x3840FD;   // owned bytes (& 0x80): save base 0x382580 + 0x1B7C / 0x1B7D
+
+inline bool env_flag(const char *n, bool def) {
+    const char *e = std::getenv(n);
+    if (!e || !*e) return def;
+    return std::strcmp(e, "0") != 0 && std::strcmp(e, "off") != 0;
+}
+inline double env_num(const char *n, double def) {
+    const char *e = std::getenv(n);
+    return (e && *e) ? std::atof(e) : def;
+}
+inline bool enabled() {
+    static const bool v = [] {
+        const bool r = env_flag("SKYO_SPORTS_MODEL", false);
+        if (r)
+            std::fprintf(stderr, "[skyo-sports] SKYO_SPORTS_MODEL ON: list entry %s (SKYO_SPORTS_LIST), name %s (SKYO_SPORTS_NAME), R2 / L2 up / down %s (SKYO_SPORTS_UPDOWN), water floor %s (SKYO_SPORTS_WATER), comfort %s (SKYO_SPORTS_COMFORT), force %s (SKYO_SPORTS_FORCE)\n",
+                         env_flag("SKYO_SPORTS_LIST", true) ? "on" : "off", env_flag("SKYO_SPORTS_NAME", true) ? "on" : "off", env_flag("SKYO_SPORTS_UPDOWN", true) ? "on" : "off", env_flag("SKYO_SPORTS_WATER", true) ? "on" : "off",
+                         env_flag("SKYO_SPORTS_COMFORT", false) ? "on" : "off", env_flag("SKYO_SPORTS_FORCE", false) ? "on" : "off");
+        else std::fprintf(stderr, "[skyo-sports] SKYO_SPORTS_MODEL off: nothing is read, written or drawn\n");
+        return r;
+    }();
+    return v;
+}
+
+struct Cfg {
+    bool list, name, updown, water, comfort, force_flag, liftoff;
+    double vmax, accel, vert, turn_dps, bank_deg, pitch_dps, jump_m;
+    int log_every;
+};
+inline const Cfg &cfg() {
+    static const Cfg c = [] {
+        Cfg r{};
+        r.list = env_flag("SKYO_SPORTS_LIST", true), r.name = env_flag("SKYO_SPORTS_NAME", true), r.updown = env_flag("SKYO_SPORTS_UPDOWN", true), r.water = env_flag("SKYO_SPORTS_WATER", true), r.liftoff = env_flag("SKYO_SPORTS_LIFTOFF", true);
+        r.comfort = env_flag("SKYO_SPORTS_COMFORT", false), r.force_flag = env_flag("SKYO_SPORTS_FORCE", false);
+        r.vmax = env_num("SKYO_SPORTS_VMAX", 800.0);
+        if (r.vmax > 1000.0) r.vmax = 1000.0;   // B66: was 470 (the VR smoothing's cut of 8 m per field); the cut distance is raised while this model flies (SKYO_SPORTS_JUMP)
+        if (r.vmax < 10.0) r.vmax = 10.0;
+        r.accel = env_num("SKYO_SPORTS_ACCEL", r.comfort ? 20.0 : 120.0);
+        r.vert = env_num("SKYO_SPORTS_VERT", r.comfort ? 25.0 : 100.0);
+        r.jump_m = env_num("SKYO_SPORTS_JUMP", -1.0);
+        if (r.jump_m < 0.0) r.jump_m = r.vmax / 60.0 * 1.7 + 2.0;
+        r.turn_dps = r.comfort ? 30.0 : 60.0, r.bank_deg = r.comfort ? 10.0 : 30.0, r.pitch_dps = r.comfort ? 25.0 : 45.0;
+        r.log_every = static_cast<int>(env_num("SKYO_SPORTS_LOG", 0.0));
+        return r;
+    }();
+    return c;
+}
+
+// ---- state shared between the pad filter, the vblank and the camera build (all on the emulated EE thread; atomics for the renderer side)
+inline std::atomic<float> g_speed_cap{600.0f};   // B66: the answer to the flight model's clamp question (kernel.cpp system call 0xE3 -> skyo_vr_speed_cap)
+inline std::atomic<bool> g_flag{false};        // "Sports Model on" (the choice word stays 9)
+inline std::atomic<bool> g_look{false};        // flag && Free Flight && aircraft 9: the renderer draws the Sports look
+inline std::atomic<bool> g_fly{false};         // the same, and the model is flying it (R2 / L2 are ours)
+inline std::atomic<bool> g_sel_up{false};      // the Select Aircraft screen is up (its counter 0x282F60 moved lately)
+inline std::atomic<std::uint64_t> g_pend_until{0};   // frame up to which a choice move we asked the game for may still be on its way
+inline std::atomic<bool> g_name_off{false};    // Cross / Triangle pressed on the select screen: the name box goes back to the game's text at once
+inline std::uint8_t *g_ram = nullptr;
+// TEST: inputs set by the test script (vr_landing_test.h `sin`): used instead of the pad's while set
+struct TestIn { std::atomic<bool> on{false}; std::atomic<float> lx{0}, ly{0}, up{0}, dn{0}; };
+inline TestIn g_test;
+struct PadIn { std::atomic<float> lx{0}, ly{0}, up{0}, dn{0}; };
+inline PadIn g_pad;
+
+inline std::uint32_t ld32(const std::uint8_t *r, std::uint32_t a) { std::uint32_t v; std::memcpy(&v, r + a, 4); return v; }
+inline void st32(std::uint8_t *r, std::uint32_t a, std::uint32_t v) { std::memcpy(r + a, &v, 4); }
+inline float ldf(const std::uint8_t *r, std::uint32_t a) { float v; std::memcpy(&v, r + a, 4); return v; }
+inline void stf(std::uint8_t *r, std::uint32_t a, float v) { std::memcpy(r + a, &v, 4); }
+inline std::int64_t ld64(const std::uint8_t *r, std::uint32_t a) { std::int64_t v; std::memcpy(&v, r + a, 8); return v; }
+
+// ---- the model's state
+struct Model {
+    bool act = false;               // holding the aircraft
+    bool inited = false;
+    std::uint32_t last_step = 0;
+    double yaw = 0, pitch = 0, roll = 0;   // degrees (heading: atan2(nose.x, nose.z); pitch up positive)
+    double yaw_rate = 0, pitch_rate = 0;   // eased, deg/s
+    double spd = 0, vz = 0;                // m/s along the nose, m/s straight up
+    float orig_mass = 0, orig_weight = 0, orig_gain[3] = {};
+    bool have_orig = false;
+    std::uint64_t steps = 0, held_since = 0;
+    double real_max = 0;   // B66 log: the fastest real speed seen
+    int miss_max = 0;      // B66 log: most ring chunks missing at one step
+    std::uint64_t miss_sum = 0;
+    double dmax_nose = 0;   // largest angle between the nose the game reports and the one our angles predict (log)
+    bool crash_logged = false;
+};
+inline Model M;
+
+inline double wrap_deg(double d) { while (d > 180.0) d -= 360.0; while (d < -180.0) d += 360.0; return d; }
+inline double deg_of(std::int32_t w) { return static_cast<double>(static_cast<std::int16_t>(static_cast<std::uint16_t>(w & 0xFFFF))) * 360.0 / 65536.0; }
+inline std::int32_t word_of(double deg) { return static_cast<std::int32_t>(std::lround(wrap_deg(deg) * 65536.0 / 360.0)); }
+inline double dz(double v, double d) { const double a = std::fabs(v); return a <= d ? 0.0 : std::copysign((a - d) / (1.0 - d), v); }
+
+inline void nose_of(double yaw_deg, double pitch_deg, double out[3]) {   // world axes of the game: x, y DOWN, z; heading 0 = +z
+    const double r = 3.14159265358979 / 180.0, cy = std::cos(yaw_deg * r), sy = std::sin(yaw_deg * r), cp = std::cos(pitch_deg * r), sp = std::sin(pitch_deg * r);
+    out[0] = sy * cp, out[1] = -sp, out[2] = cy * cp;
+}
+
+inline void release(std::uint8_t *ram, const char *why, std::uint64_t frame) {
+    if (!M.act) return;
+    if (M.have_orig) {
+        stf(ram, kMass, M.orig_mass), stf(ram, kWeight, M.orig_weight);
+        for (int i = 0; i < 3; ++i) stf(ram, kGain + 4u * static_cast<std::uint32_t>(i), M.orig_gain[i]);
+    }
+    std::fprintf(stderr, "[skyo-sports] vblank/step %llu: released (%s): mass %.4g, weight %.4g and the three stick gains put back after %llu steps held\n", static_cast<unsigned long long>(frame), why, static_cast<double>(M.orig_mass), static_cast<double>(M.orig_weight), static_cast<unsigned long long>(M.steps));
+    M.act = false, M.inited = false, M.steps = 0;
+    g_fly = false;
+    skyovr::smooth::jump_extra() = 0.0;   // B66: the VR smoothing's cut distance back to its own
+    g_speed_cap = 600.0f;                 // B66: the game's own clamp again
+}
+
+// once per game step, from the flight loop's camera build (skyo_vr_eye_hook phase 0): the aircraft's step has just run; the next one has not.
+inline void flight_step(std::uint8_t *ram, std::uint64_t frame) {
+    if (!enabled() || !ram) return;
+    const Cfg &c = cfg();
+    const std::uint32_t mode = ld32(ram, kMode), plane = ld32(ram, kPlane), step = ld32(ram, kStep);
+    const bool want = g_flag.load() && mode == 4 && plane == 9;
+    if (!want) { release(ram, mode != 4 ? "not Free Flight" : plane != 9 ? "another aircraft" : "Sports Model off", frame); return; }
+    if (ld32(ram, kCrash) != 0) { if (M.act) release(ram, "crashed: the game's own crash takes over", frame); return; }
+    if (ld32(ram, kAuto) != 0) { if (M.act) release(ram, "edge autopilot: the game flies", frame); return; }
+    if (M.act && step < M.last_step) { std::fprintf(stderr, "[skyo-sports] step counter went back (%u -> %u): a new flight; starting again\n", M.last_step, step); M.act = false, M.inited = false; }
+    if (step == M.last_step && M.act) return;   // paused or no new step
+    const std::uint32_t n_steps = (M.act && M.last_step && step > M.last_step) ? std::min<std::uint32_t>(step - M.last_step, 4u) : 1u;
+    const double dt = static_cast<double>(n_steps) / 60.0;
+    M.last_step = step;
+    // ---- take hold
+    if (!M.act) {
+        const float m = ldf(ram, kMass), w = ldf(ram, kWeight);
+        if (m < 1e20f) { M.orig_mass = m, M.orig_weight = w; for (int i = 0; i < 3; ++i) M.orig_gain[i] = ldf(ram, kGain + 4u * static_cast<std::uint32_t>(i)); M.have_orig = true; }
+        if (!M.have_orig) return;
+        M.yaw = deg_of(static_cast<std::int32_t>(ld32(ram, kAng + 4))), M.pitch = deg_of(static_cast<std::int32_t>(ld32(ram, kAng))), M.roll = deg_of(static_cast<std::int32_t>(ld32(ram, kAng + 8)));
+        float v[3];
+        for (int i = 0; i < 3; ++i) v[i] = ldf(ram, kVel + 4u * static_cast<std::uint32_t>(i));
+        double f[3];
+        nose_of(M.yaw, M.pitch, f);
+        M.spd = std::max(0.0, std::min(c.vmax, static_cast<double>(v[0]) * f[0] + v[1] * f[1] + v[2] * f[2])), M.vz = 0.0, M.yaw_rate = M.pitch_rate = 0.0;
+        M.act = true, M.steps = 0, M.real_max = 0.0, M.miss_max = 0, M.miss_sum = 0;
+        g_fly = true;
+        if (env_flag("SKYO_SPORTS_SPEEDCAP", true)) { g_speed_cap = static_cast<float>(std::max(600.0, c.vmax * 1.3)); std::fprintf(stderr, "[skyo-sports] body-velocity clamp answer (system call 0xE3 of the speed_cave) raised from 600.0 to %.0f m/s while the Sports Model flies\n", static_cast<double>(g_speed_cap.load())); }
+        if (c.jump_m > 0.0) { skyovr::smooth::jump_extra() = c.jump_m; std::fprintf(stderr, "[skyo-sports] VR smoothing cut distance raised to %.1f m per field while the Sports Model flies (default 8; top speed %.0f m/s = %.1f m per field)\n", c.jump_m, c.vmax, c.vmax / 60.0); }
+        std::fprintf(stderr, "[skyo-sports] step %u (frame %llu): Free Flight, silver UFO, Sports flag on: taking hold (orig mass %.4g weight %.4g gains %.4g %.4g %.4g; heading %.1f pitch %.1f roll %.1f, speed %.1f m/s)\n", step, static_cast<unsigned long long>(frame),
+                     static_cast<double>(M.orig_mass), static_cast<double>(M.orig_weight), static_cast<double>(M.orig_gain[0]), static_cast<double>(M.orig_gain[1]), static_cast<double>(M.orig_gain[2]), M.yaw, M.pitch, M.roll, M.spd);
+    }
+    ++M.steps;
+    // ---- hold: mass, weight, the game's stick gains
+    stf(ram, kMass, 1e30f), stf(ram, kWeight, 0.0f);
+    for (int i = 0; i < 3; ++i) stf(ram, kGain + 4u * static_cast<std::uint32_t>(i), 0.0f);
+    // ---- check once in a while: the nose the game reports vs the one our angles gave last step (finds a wrong sign convention)
+    {
+        float nz[3];
+        for (int i = 0; i < 3; ++i) nz[i] = ldf(ram, kNose + 4u * static_cast<std::uint32_t>(i));
+        double f[3];
+        nose_of(M.yaw, M.pitch, f);
+        const double d = f[0] * nz[0] + f[1] * nz[1] + f[2] * nz[2];
+        const double a = std::acos(std::max(-1.0, std::min(1.0, d))) * 180.0 / 3.14159265358979;
+        if (M.steps > 2 && a > M.dmax_nose) M.dmax_nose = a;
+        if (M.steps == 30) std::fprintf(stderr, "[skyo-sports] nose check: after 30 steps the game's nose differs from ours by at most %.2f degrees%s\n", M.dmax_nose, M.dmax_nose > 3.0 ? " (WARNING: angle convention)" : "");
+    }
+    // ---- inputs
+    double lx, ly, up, dn;
+    if (g_test.on.load()) lx = g_test.lx.load(), ly = g_test.ly.load(), up = g_test.up.load(), dn = g_test.dn.load();
+    else lx = g_pad.lx.load(), ly = g_pad.ly.load(), up = g_pad.up.load(), dn = g_pad.dn.load();
+    if (!c.updown) up = dn = 0.0;
+    lx = dz(lx, 0.10), ly = dz(ly, 0.10);   // ly > 0: stick pulled back = nose up (the game's convention: forward = nose down)
+    const double thr = std::max(0.0, std::min(100.0, static_cast<double>(ldf(ram, kThrottle))));
+    // ---- the model
+    const double tau = 0.18, k = 1.0 - std::exp(-dt / tau);
+    M.yaw_rate += (lx * c.turn_dps - M.yaw_rate) * k;
+    M.pitch_rate += (ly * c.pitch_dps - M.pitch_rate) * k;
+    M.yaw = wrap_deg(M.yaw + M.yaw_rate * dt);
+    M.pitch = std::max(-85.0, std::min(85.0, M.pitch + M.pitch_rate * dt));
+    const double roll_want = (M.yaw_rate / c.turn_dps) * c.bank_deg;
+    M.roll += (roll_want - M.roll) * (1.0 - std::exp(-dt / 0.25));
+    const double tspd = thr / 100.0 * c.vmax;
+    M.spd += std::max(-c.accel * dt, std::min(c.accel * dt, tspd - M.spd));
+    const double tvz = (up - dn) * c.vert;
+    M.vz += std::max(-c.accel * dt, std::min(c.accel * dt, tvz - M.vz));
+    double f[3];
+    nose_of(M.yaw, M.pitch, f);
+    double vel[3] = {f[0] * M.spd, f[1] * M.spd - M.vz, f[2] * M.spd};   // y is down
+    // ---- on the ground (land) with speed wanted: lift off at 3 m/s (the game keeps a plane that rests on the ground from moving sideways)
+    bool lift = false;
+    {
+        const std::uint32_t gnd = ld32(ram, kP + 0x634);
+        if (c.liftoff && M.spd > 0.5 && (gnd != 0 || ldf(ram, kHag) < 1.3f) && ((-static_cast<double>(ld64(ram, kPosY)) / 32768.0) - static_cast<double>(ldf(ram, kHag))) >= 0.5 && -vel[1] < 3.0) vel[1] = -3.0, lift = true;
+    }
+    // ---- over the sea: at least 1 m above it
+    const double alt = -static_cast<double>(ld64(ram, kPosY)) / 32768.0, hag = static_cast<double>(ldf(ram, kHag));
+    const bool sea = (alt - hag) < 0.5;   // the ground under it is at or below the sea
+    bool floor_on = false;
+    if (c.water && sea) {
+        const double up_v = -vel[1];   // m/s upward
+        const double need = (1.0 - alt) * 60.0 / static_cast<double>(n_steps);   // the climb that brings it to 1 m in one step
+        if (up_v * dt + alt < 1.0) { vel[1] = -std::max(up_v, std::min(need, 60.0)), floor_on = true; }
+    }
+    // ---- write: angles (pitch, yaw, roll words), velocity (A+0x10..), the throttle is the player's
+    st32(ram, kAng, static_cast<std::uint32_t>(word_of(M.pitch))), st32(ram, kAng + 4, static_cast<std::uint32_t>(word_of(M.yaw))), st32(ram, kAng + 8, static_cast<std::uint32_t>(word_of(M.roll)));
+    double real = 0.0;   // B66: the speed the game really made last step (its world velocity word is recomputed from the position change at the end of every step)
+    for (int i = 0; i < 3; ++i) { const double rv = static_cast<double>(ldf(ram, kVel + 4u * static_cast<std::uint32_t>(i))); real += rv * rv; }
+    real = std::sqrt(real);
+    if (M.steps > 2 && real > M.real_max) M.real_max = real;
+    int miss = 0;   // B66 log: ring chunks the game wants but has not loaded (far land streaming at speed): wanted 0x57AC80, resident 0x585CC0, 9 words each (z << 8 | x, -1 = none)
+    for (std::uint32_t i = 0; i < 9; ++i) { const std::int32_t wv = static_cast<std::int32_t>(ld32(ram, 0x57AC80u + 4u * i)), rv = static_cast<std::int32_t>(ld32(ram, 0x585CC0u + 4u * i)); if (wv >= 0 && wv != rv) ++miss; }
+    if (miss > M.miss_max) M.miss_max = miss;
+    M.miss_sum += static_cast<std::uint64_t>(miss);
+    for (int i = 0; i < 3; ++i) stf(ram, kVel + 4u * static_cast<std::uint32_t>(i), static_cast<float>(vel[i]));
+    if (c.log_every > 0 && (M.steps % static_cast<std::uint64_t>(c.log_every)) == 0) {
+        std::fprintf(stderr, "[skyo-sports] step %u: thr %.0f spd %.1f vz %.1f | heading %.1f pitch %.1f roll %.1f | alt %.2f hag %.2f %s%s | real last step %.1f (max %.1f) | ring chunks missing %d (max %d, mean %.2f) | rpm %.0f kmh %.0f crash %u\n", step, thr, M.spd, M.vz, M.yaw, M.pitch, M.roll, alt, hag, sea ? "SEA" : "land", floor_on ? " floor" : (lift ? " liftoff" : ""), real, M.real_max, miss, M.miss_max, static_cast<double>(M.miss_sum) / static_cast<double>(std::max<std::uint64_t>(1, M.steps)),
+                     static_cast<double>(ldf(ram, kP + 0x624)), static_cast<double>(ldf(ram, kP + 0x610)), ld32(ram, kCrash));
+    }
+}
+
+// ---- the select screen's name box (docs\SPORTS_MODEL.md "Name"): filled in by name_vblank once the place is known
+inline void name_vblank(std::uint8_t *ram, std::uint64_t frame);
+
+// every vblank
+inline void vblank(std::uint8_t *ram, std::uint64_t frame) {
+    if (!enabled() || !ram) return;
+    g_ram = ram;
+    const Cfg &c = cfg();
+    const std::uint32_t mode = ld32(ram, kMode), plane = ld32(ram, kPlane), sel = ld32(ram, kSel);
+    static std::uint32_t last_sel = 0xFFFFFFFFu;
+    static std::uint64_t sel_frame = 0, last_frame_log = 0;
+    static bool ever = false;
+    if (sel != last_sel) { last_sel = sel, sel_frame = frame, ever = true; }
+    const bool up = ever && frame - sel_frame < 8;
+    if (up != g_sel_up.load()) {
+        if (!up) g_name_off = false;
+        std::fprintf(stderr, "[skyo-sports] vblank %llu: Select Aircraft screen %s (choice %u, game mode %u, silver owned %d, gold owned %d, flag %d)\n", static_cast<unsigned long long>(frame), up ? "UP" : "gone", plane, mode, (ram[kOwnSilver] & 0x80) ? 1 : 0, (ram[kOwnGold] & 0x80) ? 1 : 0, g_flag.load() ? 1 : 0);
+        g_sel_up = up;
+    }
+    if (c.force_flag) g_flag = (plane == 9);
+    else if (plane != 9 && g_flag.load() && frame >= g_pend_until.load()) { g_flag = false; std::fprintf(stderr, "[skyo-sports] vblank %llu: the choice is %u: Sports flag off\n", static_cast<unsigned long long>(frame), plane); }
+    const bool look = g_flag.load() && mode == 4 && plane == 9;
+    g_look = look;
+    // restore as early as possible when the flight is left (the earliest vblank that sees it): mass and weight must never stay at 1e30 outside Free Flight (I64 r1)
+    if (M.act && !(look && ld32(ram, kCrash) == 0 && ld32(ram, kAuto) == 0)) release(ram, mode != 4 ? "left Free Flight (vblank)" : plane != 9 ? "another aircraft (vblank)" : !g_flag.load() ? "flag off (vblank)" : "crash or autopilot (vblank)", frame);
+    if (up && env_flag("SKYO_SPORTS_SELDIAG", false)) {   // TEST: what the select screen holds (the place of the name strings)
+        static std::uint32_t last_choice = 0xFFFFFFFFu;
+        static int scans = 0;
+        if (plane != last_choice) {
+            last_choice = plane;
+            std::fprintf(stderr, "[skyo-sports] seldiag vblank %llu: choice word %u flag %d; 0x28463C = %08x, text box 0x54D0E0: ", static_cast<unsigned long long>(frame), plane, g_flag.load() ? 1 : 0, ld32(ram, 0x28463C));
+            for (int i = 0; i < 48; ++i) std::fputc((ram[0x54D0E0 + i] >= 32 && ram[0x54D0E0 + i] < 127) ? ram[0x54D0E0 + i] : '.', stderr);
+            std::fputc('\n', stderr);
+            auto hx = [&](const char *what, std::uint32_t a, int n) { std::fprintf(stderr, "[skyo-sports] seldiag %s %08x:", what, a); for (int i = 0; i < n; ++i) std::fprintf(stderr, " %02x", ram[a + static_cast<std::uint32_t>(i)]); std::fputc('\n', stderr); };
+            hx("record name", 0x3825F0u + plane * 0xE4u, 48);
+            hx("text box", 0x54D0E0u, 64);
+            hx("table at 0x28463C", ld32(ram, 0x28463C) & 0x1FFFFFFu, 128);
+            hx("0x54D0E0 - 0x40", 0x54D0A0u, 64);
+        }
+        if (scans < 1 && frame - sel_frame > 3) {
+            ++scans;
+            for (std::uint32_t a = 0; a + 16 < 0x2000000u; a += 1)
+                if (!std::memcmp(ram + a, "TYPE SILVER", 11) || !std::memcmp(ram + a, "TYPE GOLD", 9)) {
+                    std::fprintf(stderr, "[skyo-sports] seldiag: string at %06x: ", a);
+                    for (int i = -24; i < 40; ++i) std::fputc((ram[a + i] >= 32 && ram[a + i] < 127) ? ram[a + i] : '.', stderr);
+                    std::fputc('\n', stderr);
+                }
+        }
+    }
+    if (c.name) name_vblank(ram, frame);   // puts "SPORTS MODEL" into the name box while the entry is shown, and the game's text back at once when it is not
+    (void)last_frame_log;
+}
+
+// ---- the pad filter (skyo_vr_pad_filter): the inputs, R2 / L2 taken from the game while it flies, and the list entry
+// returns 1 when the bytes changed
+inline int pad(std::uint16_t *buttons, std::uint8_t *axes, std::uint64_t frame) {
+    if (!enabled()) return 0;
+    const Cfg &c = cfg();
+    static std::uint16_t prev = 0;
+    const std::uint16_t b = *buttons;
+    g_pad.lx = (static_cast<int>(axes[2]) - 128) / 127.0f, g_pad.ly = (static_cast<int>(axes[3]) - 128) / 127.0f;
+    g_pad.up = (b & 0x200) ? 1.0f : 0.0f, g_pad.dn = (b & 0x100) ? 1.0f : 0.0f;
+    int changed = 0;
+    // a swallowed (1) or turned (2: Right becomes Left, Left becomes Right) button stays so until it is let go: the game polls the pad a few frames after the edge
+    static int sw_r = 0, sw_l = 0;
+    {
+        std::uint16_t nb = *buttons;
+        const int mr = (b & 0x20) ? sw_r : 0, ml = (b & 0x80) ? sw_l : 0;
+        if (!(b & 0x20)) sw_r = 0;
+        if (!(b & 0x80)) sw_l = 0;
+        if (mr) { nb = static_cast<std::uint16_t>(nb & ~0x20u); if (mr == 2) nb = static_cast<std::uint16_t>(nb | 0x80u); }
+        if (ml) { nb = static_cast<std::uint16_t>(nb & ~0x80u); if (ml == 2) nb = static_cast<std::uint16_t>(nb | 0x20u); }
+        if (nb != *buttons) *buttons = nb, changed = 1;
+    }
+    if (c.updown && g_fly.load() && (b & 0x300)) { *buttons = static_cast<std::uint16_t>(*buttons & ~0x300u), changed = 1; }   // the game never sees L2 / R2 while the Sports Model flies (they are its HUD buttons)
+    if (c.list && g_sel_up.load() && g_ram && !c.force_flag) {
+        std::uint8_t *ram = g_ram;
+        const bool silver = (ram[kOwnSilver] & 0x80) != 0, gold = (ram[kOwnGold] & 0x80) != 0;
+        const std::uint32_t ch = ld32(ram, kPlane);
+        const bool r_edge = (b & 0x20) && !(prev & 0x20), l_edge = (b & 0x80) && !(prev & 0x80);
+        if ((r_edge || l_edge) && env_flag("SKYO_SPORTS_SELDIAG", false)) std::fprintf(stderr, "[skyo-sports] seldiag frame %llu: pad %s pressed, choice %u flag %d\n", static_cast<unsigned long long>(frame), r_edge ? "RIGHT" : "LEFT", ch, g_flag.load() ? 1 : 0);
+        if (((b & 0x4000) && !(prev & 0x4000)) || ((b & 0x1000) && !(prev & 0x1000))) g_name_off = true;   // Cross (confirm) / Triangle (cancel): the screen is being left
+        if (!silver) { g_flag = false; }
+        else {
+            const std::uint32_t top = gold ? 10u : 9u;
+            const bool pending = frame < g_pend_until.load();   // the game is still moving the choice the way we asked
+            if (g_flag.load()) {
+                if (ch != 9 && !pending) { g_flag = false; }
+                else if (r_edge) { *buttons = static_cast<std::uint16_t>(*buttons & ~0x20u), changed = 1, sw_r = 1; std::fprintf(stderr, "[skyo-sports] frame %llu: Right at the Sports Model: the end of the list, press swallowed\n", static_cast<unsigned long long>(frame)); }
+                else if (l_edge) {
+                    g_flag = false;
+                    if (top == 10) {   // the game moves 9 -> 10 itself (its preview model changes with it): our Left becomes its Right
+                        *buttons = static_cast<std::uint16_t>((*buttons & ~0x80u) | 0x20u), changed = 1, sw_l = 2;
+                        g_pend_until = frame + 40;
+                    } else *buttons = static_cast<std::uint16_t>(*buttons & ~0x80u), changed = 1, sw_l = 1;
+                    std::fprintf(stderr, "[skyo-sports] frame %llu: Left at the Sports Model: back to %s (flag off%s)\n", static_cast<unsigned long long>(frame), top == 10 ? "the gold UFO" : "the silver UFO", top == 10 ? ", the game gets a Right" : "");
+                }
+            } else if (r_edge && ch == top) {
+                g_flag = true;
+                if (top == 10) {   // the game moves 10 -> 9 itself (silver's preview model): our Right becomes its Left
+                    *buttons = static_cast<std::uint16_t>((*buttons & ~0x20u) | 0x80u), changed = 1, sw_r = 2;
+                    g_pend_until = frame + 40;
+                } else *buttons = static_cast<std::uint16_t>(*buttons & ~0x20u), changed = 1, sw_r = 1;
+                std::fprintf(stderr, "[skyo-sports] frame %llu: Right after the last UFO (choice %u): the Sports Model entry (flag on%s)\n", static_cast<unsigned long long>(frame), ch, top == 10 ? ", the game gets a Left: 10 -> 9, silver's preview" : "");
+            }
+        }
+    }
+    prev = b;
+    return changed;
+}
+
+}  // namespace sports
+}  // namespace skyo
+
+#include "vr_sports_name.h"
+#endif

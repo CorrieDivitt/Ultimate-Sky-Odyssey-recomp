@@ -1251,7 +1251,7 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
     const bool ufo_try = ufo::look() > 0 && own_on && cam && cam->ufo_valid && (cam->aircraft == 9 || cam->aircraft == 10) && flight && cam->mode_valid;
     const bool ufo_fp = ufo_try && cam->mode == 2;   // first person: the hull (and the underneath) of the game are left out, nothing replaces them
     struct UfoHold { Vertex v[3]; DrawKey key; std::uint8_t own; };
-    std::vector<UfoHold> ufo_hold;
+    std::vector<UfoHold> ufo_hold, ufo_x;   // ufo_x (B66): the silver's untextured own prims (120 window triangles + 11 aliens), left out while the Sports Model's own saucer is drawn
     std::vector<ufo::Tri3> ufo_p2, ufo_p1;
     std::vector<std::uint8_t> ufo_is2;
     std::uint64_t ufo_cloud = 0;
@@ -1627,6 +1627,14 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
             ++e;
         }
         if (ufo_diag_mode == 2 && own == 1 && !sky && !k.tme && (tex0 & 0x3FFF) == 0x1A40) continue;   // B64 test: leave out the own untextured TBP 1A40 prims (FAULT 38)
+        if (ufo_try && cam->sports != 0 && cam->aircraft == 9 && own == 1 && !sky && !k.tme && (tex0 & 0x3FFF) == 0x1A40 && nv == 3 && ufo::sports_shape()) {   // B66: the silver's windows and aliens (untextured, 1,330 triangles) are not part of the Sports Model
+            if (ufo_fp) { ++ufo_fp_dropped; continue; }
+            UfoHold h;
+            for (int i = 0; i < 3; ++i) h.v[i] = out_v[i];
+            h.key = k, h.own = own;
+            ufo_x.push_back(h);
+            continue;
+        }
         if (ufo_try && own == 1 && !sky && k.tme && ((tex0 & 0x3FFF) == 0x2710 || (tex0 & 0x3FFF) == 0x1A40) && (ufo_fp || nv == 3)) {   // B63: held back (see above)
             const bool pass2 = (tex0 & 0x3FFF) == 0x2710;
             if (ufo_fp) { ++ufo_fp_dropped; continue; }
@@ -1690,15 +1698,21 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
             if (out.far_valid) up[0] = -out.far_m[3], up[1] = out.far_m[4], up[2] = out.far_m[5];
             std::vector<std::uint8_t> giveback;
             std::string why;
-            if (ufo::build(ufo_p2, ufo_p1, cam->aircraft, up, static_cast<double>(scale), true, out.ufo, giveback, why)) {
+            if (ufo::build(ufo_p2, ufo_p1, cam->aircraft, up, static_cast<double>(scale), true, out.ufo, giveback, why, cam->sports != 0)) {   // B65: sports = the Sports Model look (kind 3)
                 out.ufo.cloud_tex = ufo_cloud, out.ufo.rpm = cam->rpm;
+                if (!out.ufo.shape_own) for (const UfoHold &h : ufo_x) readd(h);   // B66: not our own saucer (SKYO_SPORTS_SHAPE=0 or no ring found): the game's windows stay
+                if (out.ufo.kind == 3) std::fill(giveback.begin(), giveback.end(), std::uint8_t(0));   // B65: the Sports Model has no black floor disc: the hull's own underside shows
                 std::size_t i1 = 0;
                 for (std::size_t i = 0; i < ufo_hold.size(); ++i) if (!ufo_is2[i]) { if (giveback[i1]) readd(ufo_hold[i]); ++i1; }
-                if (++ufo_n_ok == 1 || ufo_n_ok % 3000 == 0) std::fprintf(stderr, "[skyo-ufo] field %llu: UFO look takes over: aircraft %d (%s), hull %zu triangles (from %zu), %d balls (%zu triangles), %zu floor triangles left to the game, rebuilt in %.2f ms, %llu fields so far\n", static_cast<unsigned long long>(out.field), cam->aircraft, cam->aircraft == 9 ? "silver" : "gold", out.ufo.hull.size() / 3, ufo_p2.size(), out.ufo.nballs, out.ufo.balls.size() / 3, static_cast<std::size_t>(std::count(giveback.begin(), giveback.end(), std::uint8_t(1))), static_cast<double>(out.ufo.build_ms), static_cast<unsigned long long>(ufo_n_ok));
+                if (++ufo_n_ok == 1 || ufo_n_ok % 3000 == 0) std::fprintf(stderr, "[skyo-ufo] field %llu: UFO look takes over: aircraft %d (%s), hull %zu triangles (from %zu), %d balls (%zu triangles), %zu floor triangles left to the game, rebuilt in %.2f ms, %llu fields so far\n", static_cast<unsigned long long>(out.field), cam->aircraft, out.ufo.kind == 3 ? "SPORTS MODEL" : cam->aircraft == 9 ? "silver" : "gold", out.ufo.hull.size() / 3, ufo_p2.size(), out.ufo.nballs, out.ufo.balls.size() / 3, static_cast<std::size_t>(std::count(giveback.begin(), giveback.end(), std::uint8_t(1))), static_cast<double>(out.ufo.build_ms), static_cast<unsigned long long>(ufo_n_ok));
             } else {
                 out.ufo.valid = false;
-                for (const UfoHold &h : ufo_hold) readd(h);
-                if (why != ufo_last_why || ++ufo_n_fail % 3000 == 0) { ufo_last_why = why; std::fprintf(stderr, "[skyo-ufo] field %llu: UFO look NOT used, the game's own draw stays: %s (%llu such fields)\n", static_cast<unsigned long long>(out.field), why.c_str(), static_cast<unsigned long long>(ufo_n_fail)); }
+                const bool drop_game = cam->sports != 0 && cam->aircraft == 9 && ufo::sports_shape();   // B66: the Sports Model never shows the game's silver, not even when the hull cannot be fitted (a field with most of the craft clipped)
+                if (!drop_game) {
+                    for (const UfoHold &h : ufo_hold) readd(h);
+                    for (const UfoHold &h : ufo_x) readd(h);
+                }
+                if (why != ufo_last_why || ++ufo_n_fail % 3000 == 0) { ufo_last_why = why; std::fprintf(stderr, "[skyo-ufo] field %llu: UFO look NOT used, %s: %s (%llu such fields)\n", static_cast<unsigned long long>(out.field), drop_game ? "the Sports Model's craft is left out in this field (the game's silver is not drawn either)" : "the game's own draw stays", why.c_str(), static_cast<unsigned long long>(ufo_n_fail)); }
             }
         }
     }

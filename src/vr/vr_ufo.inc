@@ -231,7 +231,7 @@
         }
         u[44] = ufo_glow_ ? ufo_g_ : 0.0f, u[45] = ufo_glow_ ? ufo_halo_k_ : 0.0f, u[46] = ufo_glow_ ? ufo_hull_k_ : 0.0f; u[47] = ufo_debug_;   // B64: SKYO_UFO_DEBUG (test only)
         for (int i = 0; i < ud.nballs && i < 8; ++i) for (int k = 0; k < 4; ++k) u[48 + i * 4 + k] = ud.ball[i][k];
-        u[80] = static_cast<float>(ud.nballs), u[81] = 3.2f, u[82] = 0.0f, u[83] = ud.kind == 2 ? 2.0f : 1.0f;
+        u[80] = static_cast<float>(ud.nballs), u[81] = 3.2f, u[82] = 0.0f, u[83] = ud.kind == 3 ? 3.0f : ud.kind == 2 ? 2.0f : 1.0f;   // B65: 3 = the Sports Model
         std::uint64_t ctex = ud.cloud_tex;
         VkDescriptorSet tset = white_.set;
         auto it = ctex ? tex_.find(ctex) : tex_.end();

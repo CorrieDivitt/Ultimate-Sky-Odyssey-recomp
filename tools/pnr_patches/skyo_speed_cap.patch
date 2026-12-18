@@ -1,0 +1,17 @@
+--- a/runtime/src/kernel.cpp
++++ b/runtime/src/kernel.cpp
+@@ -1161,6 +1161,14 @@
+                 std::memcpy(&c.f[12], &x, 4);
+             }
+         }
++        return;
++    }
++    // Sky Odyssey B66 (docs\SPORTS_MODEL.md): the flight model's body-velocity clamp (0x155910: +-600 m/s per axis). The pnach tools\pnr_patches\speed_cave replaces `lui at,0x4416 ; mtc1 at,f2` by
++    // `li v1,0xE3 ; syscall` and `lui at,0xC416 ; mtc1 at,f1` by `neg.s f1,f2`. This answers 0xE3 with f2 = the limit: 600.0 (the game's own) unless the Sports Model flies, then its own larger one.
++    if (n == 0xE3u) {
++        float x = 600.0f;
++        if (skyo_vr_enabled()) x = skyo_vr_speed_cap();
++        std::memcpy(&c.f[2], &x, 4);
+         return;
+     }
+     if (n == 0xE0u || n == 0xE1u) {
