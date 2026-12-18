@@ -25,6 +25,7 @@
 //   B67: SKYO_SPORTS_VMAX default 1600 (5,760 km/h; up to 5000), SKYO_SPORTS_ACCEL default 5400 m/s2 (0 to top speed in about 0.3 s)
 //   SKYO_SPORTS_CAMFOLLOW=0|1|2 (B67 default 1 = vertical only; 2 = all axes, test) the game's lagging chase camera (mode 0) keeps its smoothed point (0x44FBB0) moving WITH the craft's own motion, so the craft stays near the centre when it
 //                            climbs or dives; 0 = the game's lag as before
+//   SKYO_SPORTS_CAMSPEED=0|1 (B72 default 1) the part of the game's chase-point speed term that is not along the nose is taken out again, so R2 / L2 (straight up / down) no longer swing the camera in front of the craft; 0 = the game's own term (CAMFOLLOW=0 also turns it off)
 //   SKYO_SPORTS_SWEEP=0|1    (B67 default 1) swept ground check: the game tests collision at the end point of a step only (27 m at 1600 m/s); our code asks the game's own terrain test at up to 8 points
 //                            along the step and, when one is under the ground, shortens the step so that it ends there (the game then crashes it as it would have)
 //   SKYO_SPORTS_WARP=0|1     (B67 default 1) warp drive: on the ground / at the sea floor (height above ground <= 3 m) hold L2 for 2 s = charge (the ring of light brightens), it stays charged while L2 is held and 3 s
@@ -77,6 +78,7 @@ inline bool enabled() {
 
 struct Cfg {
     bool list, name, updown, water, comfort, force_flag, liftoff, warp, sweep;
+    bool camspeed;   // B72: the chase point's speed term only counts the speed along the nose (default on while camfollow > 0)
     int camfollow;   // B67: 0 = off, 1 = the vertical lag only (default), 2 = all three axes (test: puts the camera AHEAD of a fast craft, the game's speed term pushes it forward)
     double vmax, accel, vert, turn_dps, bank_deg, pitch_dps, jump_m;
     int log_every;
@@ -95,7 +97,7 @@ inline const Cfg &cfg() {
         if (r.jump_m < 0.0) r.jump_m = r.vmax / 60.0 * 1.7 + 2.0;
         r.turn_dps = r.comfort ? 30.0 : 60.0, r.bank_deg = r.comfort ? 10.0 : 30.0, r.pitch_dps = r.comfort ? 25.0 : 45.0;
         r.sweep = env_flag("SKYO_SPORTS_SWEEP", true);
-        r.camfollow = static_cast<int>(env_num("SKYO_SPORTS_CAMFOLLOW", 1.0)), r.warp = env_flag("SKYO_SPORTS_WARP", true);
+        r.camfollow = static_cast<int>(env_num("SKYO_SPORTS_CAMFOLLOW", 1.0)), r.warp = env_flag("SKYO_SPORTS_WARP", true), r.camspeed = env_flag("SKYO_SPORTS_CAMSPEED", true);
         r.log_every = static_cast<int>(env_num("SKYO_SPORTS_LOG", 0.0));
         return r;
     }();
@@ -366,6 +368,24 @@ inline void flight_step(std::uint8_t *ram, std::uint64_t frame, TerrainFn terrai
             std::memcpy(ram + kCamS + 8u * i, &v, 8);
         }
     } else if (c.camfollow > 0) {
+        // B72 SKYO_SPORTS_CAMSPEED: the game's wanted camera place is local (0, .., -12 + P+0x614 * gp-0x6874) with P+0x614 = |velocity| (O: generated code 0x1E1DF8). A craft that only climbs or dives at 100 m/s
+        // is not moving ahead, yet the term (0.3 m per m/s) put the chase point 18 m IN FRONT of it, looking back at it, and R2 / L2 swung the camera round it. The point moves 1/f12 of the way to its wanted place per step
+        // (f12 = float at gp-0x5E9C = 0x2836D4), so the part of the term that is not along the nose is taken out again: point -= g * (|v| - max(0, v . nose)) * nose / f12.
+        // Level flight along the nose: nothing changes. The game rewrites P+0x614 itself after our hook, so the point is what has to be corrected.
+        if (c.camspeed) {
+            const double sp = std::sqrt(vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2]), along = std::max(0.0, vel[0] * f[0] + vel[1] * f[1] + vel[2] * f[2]);
+            const double g = static_cast<double>(ldf(ram, 0x282CFC)), f12 = static_cast<double>(ldf(ram, 0x2836D4));
+            static bool said = false;
+            if (!said) { said = true; std::fprintf(stderr, "[skyo-sports] CAMSPEED active at step %u: chase point speed term g %.3f m per m/s, point easing 1/%.1f per step; only the speed along the nose pulls the camera ahead (SKYO_SPORTS_CAMSPEED=0 off, SKYO_SPORTS_CAMFOLLOW=0 off with the vertical follow)\n", step, g, f12); }
+            if (g > 0.0 && g < 5.0 && f12 >= 1.0 && f12 < 1000.0 && sp > along) {
+                const double e = g * (sp - along) / f12 * 32768.0;
+                for (std::uint32_t i = 0; i < 3; ++i) {
+                    std::int64_t v = ld64(ram, kCamS + 8u * i);
+                    v -= static_cast<std::int64_t>(std::llround(e * f[i]));
+                    std::memcpy(ram + kCamS + 8u * i, &v, 8);
+                }
+            }
+        }
         for (std::uint32_t i = 0; i < 3; ++i) {
             if (c.camfollow == 1 && i != 1) continue;   // vertical only: at speed the game's own camera sits ahead of the craft by its speed term and behind by its lag; the two nearly cancel, so only the vertical lag is taken out
             std::int64_t v = ld64(ram, kCamS + 8u * i);
