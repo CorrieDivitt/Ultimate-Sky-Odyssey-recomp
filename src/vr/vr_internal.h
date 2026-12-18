@@ -48,6 +48,7 @@ struct Shared {
     // ---- slice step 2: head steering (vr_bridge.cpp skyo_vr_vblank on the EE thread; the renderer thread publishes `head`)
     std::mutex steer_m;                            // guards head and the stats below
     HeadSample head;                               // newest head orientation sample (published by the XR loop or the offscreen fake head)
+    std::atomic<int> recentre_req{0};              // B66: 1 = recentre the view (HOTAS button mapped to 'recentre', skyo_vr_request_recentre); the renderer takes it like F9
     std::atomic<int> steer_ready{0};               // 1 once the renderer has a reference (recentre) for the steering angles
     std::atomic<float> game_fov_h{0}, game_fov_v{0};   // total angles (degrees) the game clip should cover; 0 = not known yet
     std::atomic<float> lead_ms{0};                 // the lead the steering was asked for (ms between writing the words and showing the field)

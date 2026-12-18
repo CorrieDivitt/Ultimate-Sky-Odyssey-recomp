@@ -1689,6 +1689,8 @@ extern "C" int64_t skyo_vr_eye_hook(int phase, uint8_t *ram, uint32_t record, Sk
 }
 
 extern "C" int skyo_vr_in_flight() { return skyovr::g_fl_state; }   // SKYO_HOTAS
+extern "C" float skyo_vr_speed_cap() { return skyo::sports::g_speed_cap.load(); }   // B66
+extern "C" void skyo_vr_request_recentre() { skyovr::g.recentre_req.store(1); std::fprintf(stderr, "[skyo-vr] recentre requested by a HOTAS button (same as F9)\n"); }   // B66
 
 // ---- SKYO_FLAT (docs\FLAT_MODE.md): the runtime's host code and GS thread talk to the flat renderer through these
 extern "C" int skyo_flat_enabled(void) { return skyovr::flat::Settings::get().on ? 1 : 0; }

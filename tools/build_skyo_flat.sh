@@ -48,5 +48,8 @@ fi
 # the same code caves as the VR build: head-steering cave (it also carries the widened clip words) and the far cave (docs/FAR_BUILD.md)
 # SKYO_MINIMAP_PNACH=1: the minimap palette clamp (tools/pnr_patches/minimap_cave, docs/ALTITUDE.md): needs the runtime patch skyo_minimap_clamp.patch (kernel.cpp system call 0xE2)
 MM=(); [ "${SKYO_MINIMAP_PNACH:-0}" = 1 ] && MM=(--pnach "$ROOT/tools/pnr_patches/minimap_cave/SLUS-20134_CD213E68.pnach")
+# B66: the body-velocity clamp cave (tools/pnr_patches/speed_cave, runtime patch skyo_speed_cap.patch): the *sports builds (or SKYO_SPEED_PNACH=1)
+[ "${SKYO_SPEED_PNACH:-0}" = 1 ] || case "$GAME" in *sports*) SKYO_SPEED_PNACH=1;; esac
+[ "${SKYO_SPEED_PNACH:-0}" = 1 ] && MM+=(--pnach "$ROOT/tools/pnr_patches/speed_cave/SLUS-20134_CD213E68.pnach")
 bash scripts/port.sh "$GAME" games/$GAME/disc.iso --native-only --no-explore \
   --pnach "$ROOT/tools/pnr_patches/steer_cave/SLUS-20134_CD213E68.pnach" --pnach "$ROOT/tools/pnr_patches/far_cave/SLUS-20134_CD213E68.pnach" "${MM[@]}"

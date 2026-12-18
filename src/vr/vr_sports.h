@@ -16,8 +16,12 @@
 //   SKYO_SPORTS_LIFTOFF=0|1  (default 1) on the ground with the throttle up it lifts off by itself (3 m/s up): the game does not let a plane that rests on the ground move sideways
 //   SKYO_SPORTS_NAME=0|1     (default 1) the name "SPORTS MODEL" in the Select Aircraft screen's name box
 //   SKYO_SPORTS_COMFORT=0|1  (default 0) gentler: acceleration 20 m/s2, turn 30 deg/s, bank 10 deg, vertical 25 m/s
-//   SKYO_SPORTS_VMAX=<m/s>   (default 400, at most 470 = the VR smoothing's cut: 8 m per field)
-//   SKYO_SPORTS_ACCEL=<m/s2> (default 60)    SKYO_SPORTS_VERT=<m/s> (default 50)
+//   SKYO_SPORTS_VMAX=<m/s>   (B66 default 800 = 2,880 km/h; 10..1000)
+//   SKYO_SPORTS_ACCEL=<m/s2> (B66 default 120)    SKYO_SPORTS_VERT=<m/s> (B66 default 100)
+//   SKYO_SPORTS_JUMP=<m>     (B66 default auto = 1.7 x one field at the top speed + 2; 0 = leave the VR smoothing's 8 m cut alone) the cut distance of the VR smoothing while this model flies
+//   SKYO_SPORTS_SPEEDCAP=0|1 (B66 default 1) the game's flight model clamps the body-axis velocity at +-600 m/s (0x155910); the speed_cave pnach of the *sports builds asks us for that limit (system call 0xE3):
+//                            1 = 1.3 x the top speed while the Sports Model flies (600.0 always otherwise), 0 = 600.0 always (the top speed is then 600 m/s)
+//   SKYO_SPORTS_SHAPE=0|1    (B66 default 1; read in vr_ufo.h) 1 = our own smooth saucer, 0 = the B65 look (the silver hull, satin)
 //   SKYO_SPORTS_LOG=<n>      TEST: one log line every n game steps while it flies
 #ifndef SKYO_VR_SPORTS_H
 #define SKYO_VR_SPORTS_H
@@ -29,6 +33,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+
+#include "vr_smooth.h"   // B66: the cut distance while the Sports Model flies
 
 namespace skyo {
 namespace sports {
@@ -64,7 +70,7 @@ inline bool enabled() {
 
 struct Cfg {
     bool list, name, updown, water, comfort, force_flag, liftoff;
-    double vmax, accel, vert, turn_dps, bank_deg, pitch_dps;
+    double vmax, accel, vert, turn_dps, bank_deg, pitch_dps, jump_m;
     int log_every;
 };
 inline const Cfg &cfg() {
@@ -72,11 +78,13 @@ inline const Cfg &cfg() {
         Cfg r{};
         r.list = env_flag("SKYO_SPORTS_LIST", true), r.name = env_flag("SKYO_SPORTS_NAME", true), r.updown = env_flag("SKYO_SPORTS_UPDOWN", true), r.water = env_flag("SKYO_SPORTS_WATER", true), r.liftoff = env_flag("SKYO_SPORTS_LIFTOFF", true);
         r.comfort = env_flag("SKYO_SPORTS_COMFORT", false), r.force_flag = env_flag("SKYO_SPORTS_FORCE", false);
-        r.vmax = env_num("SKYO_SPORTS_VMAX", 400.0);
-        if (r.vmax > 470.0) r.vmax = 470.0;   // the VR smoothing treats a camera move over 8 m per field (480 m/s) as a cut
+        r.vmax = env_num("SKYO_SPORTS_VMAX", 800.0);
+        if (r.vmax > 1000.0) r.vmax = 1000.0;   // B66: was 470 (the VR smoothing's cut of 8 m per field); the cut distance is raised while this model flies (SKYO_SPORTS_JUMP)
         if (r.vmax < 10.0) r.vmax = 10.0;
-        r.accel = env_num("SKYO_SPORTS_ACCEL", r.comfort ? 20.0 : 60.0);
-        r.vert = env_num("SKYO_SPORTS_VERT", r.comfort ? 25.0 : 50.0);
+        r.accel = env_num("SKYO_SPORTS_ACCEL", r.comfort ? 20.0 : 120.0);
+        r.vert = env_num("SKYO_SPORTS_VERT", r.comfort ? 25.0 : 100.0);
+        r.jump_m = env_num("SKYO_SPORTS_JUMP", -1.0);
+        if (r.jump_m < 0.0) r.jump_m = r.vmax / 60.0 * 1.7 + 2.0;
         r.turn_dps = r.comfort ? 30.0 : 60.0, r.bank_deg = r.comfort ? 10.0 : 30.0, r.pitch_dps = r.comfort ? 25.0 : 45.0;
         r.log_every = static_cast<int>(env_num("SKYO_SPORTS_LOG", 0.0));
         return r;
@@ -85,6 +93,7 @@ inline const Cfg &cfg() {
 }
 
 // ---- state shared between the pad filter, the vblank and the camera build (all on the emulated EE thread; atomics for the renderer side)
+inline std::atomic<float> g_speed_cap{600.0f};   // B66: the answer to the flight model's clamp question (kernel.cpp system call 0xE3 -> skyo_vr_speed_cap)
 inline std::atomic<bool> g_flag{false};        // "Sports Model on" (the choice word stays 9)
 inline std::atomic<bool> g_look{false};        // flag && Free Flight && aircraft 9: the renderer draws the Sports look
 inline std::atomic<bool> g_fly{false};         // the same, and the model is flying it (R2 / L2 are ours)
@@ -115,6 +124,9 @@ struct Model {
     float orig_mass = 0, orig_weight = 0, orig_gain[3] = {};
     bool have_orig = false;
     std::uint64_t steps = 0, held_since = 0;
+    double real_max = 0;   // B66 log: the fastest real speed seen
+    int miss_max = 0;      // B66 log: most ring chunks missing at one step
+    std::uint64_t miss_sum = 0;
     double dmax_nose = 0;   // largest angle between the nose the game reports and the one our angles predict (log)
     bool crash_logged = false;
 };
@@ -139,6 +151,8 @@ inline void release(std::uint8_t *ram, const char *why, std::uint64_t frame) {
     std::fprintf(stderr, "[skyo-sports] vblank/step %llu: released (%s): mass %.4g, weight %.4g and the three stick gains put back after %llu steps held\n", static_cast<unsigned long long>(frame), why, static_cast<double>(M.orig_mass), static_cast<double>(M.orig_weight), static_cast<unsigned long long>(M.steps));
     M.act = false, M.inited = false, M.steps = 0;
     g_fly = false;
+    skyovr::smooth::jump_extra() = 0.0;   // B66: the VR smoothing's cut distance back to its own
+    g_speed_cap = 600.0f;                 // B66: the game's own clamp again
 }
 
 // once per game step, from the flight loop's camera build (skyo_vr_eye_hook phase 0): the aircraft's step has just run; the next one has not.
@@ -166,8 +180,10 @@ inline void flight_step(std::uint8_t *ram, std::uint64_t frame) {
         double f[3];
         nose_of(M.yaw, M.pitch, f);
         M.spd = std::max(0.0, std::min(c.vmax, static_cast<double>(v[0]) * f[0] + v[1] * f[1] + v[2] * f[2])), M.vz = 0.0, M.yaw_rate = M.pitch_rate = 0.0;
-        M.act = true, M.steps = 0;
+        M.act = true, M.steps = 0, M.real_max = 0.0, M.miss_max = 0, M.miss_sum = 0;
         g_fly = true;
+        if (env_flag("SKYO_SPORTS_SPEEDCAP", true)) { g_speed_cap = static_cast<float>(std::max(600.0, c.vmax * 1.3)); std::fprintf(stderr, "[skyo-sports] body-velocity clamp answer (system call 0xE3 of the speed_cave) raised from 600.0 to %.0f m/s while the Sports Model flies\n", static_cast<double>(g_speed_cap.load())); }
+        if (c.jump_m > 0.0) { skyovr::smooth::jump_extra() = c.jump_m; std::fprintf(stderr, "[skyo-sports] VR smoothing cut distance raised to %.1f m per field while the Sports Model flies (default 8; top speed %.0f m/s = %.1f m per field)\n", c.jump_m, c.vmax, c.vmax / 60.0); }
         std::fprintf(stderr, "[skyo-sports] step %u (frame %llu): Free Flight, silver UFO, Sports flag on: taking hold (orig mass %.4g weight %.4g gains %.4g %.4g %.4g; heading %.1f pitch %.1f roll %.1f, speed %.1f m/s)\n", step, static_cast<unsigned long long>(frame),
                      static_cast<double>(M.orig_mass), static_cast<double>(M.orig_weight), static_cast<double>(M.orig_gain[0]), static_cast<double>(M.orig_gain[1]), static_cast<double>(M.orig_gain[2]), M.yaw, M.pitch, M.roll, M.spd);
     }
@@ -225,9 +241,17 @@ inline void flight_step(std::uint8_t *ram, std::uint64_t frame) {
     }
     // ---- write: angles (pitch, yaw, roll words), velocity (A+0x10..), the throttle is the player's
     st32(ram, kAng, static_cast<std::uint32_t>(word_of(M.pitch))), st32(ram, kAng + 4, static_cast<std::uint32_t>(word_of(M.yaw))), st32(ram, kAng + 8, static_cast<std::uint32_t>(word_of(M.roll)));
+    double real = 0.0;   // B66: the speed the game really made last step (its world velocity word is recomputed from the position change at the end of every step)
+    for (int i = 0; i < 3; ++i) { const double rv = static_cast<double>(ldf(ram, kVel + 4u * static_cast<std::uint32_t>(i))); real += rv * rv; }
+    real = std::sqrt(real);
+    if (M.steps > 2 && real > M.real_max) M.real_max = real;
+    int miss = 0;   // B66 log: ring chunks the game wants but has not loaded (far land streaming at speed): wanted 0x57AC80, resident 0x585CC0, 9 words each (z << 8 | x, -1 = none)
+    for (std::uint32_t i = 0; i < 9; ++i) { const std::int32_t wv = static_cast<std::int32_t>(ld32(ram, 0x57AC80u + 4u * i)), rv = static_cast<std::int32_t>(ld32(ram, 0x585CC0u + 4u * i)); if (wv >= 0 && wv != rv) ++miss; }
+    if (miss > M.miss_max) M.miss_max = miss;
+    M.miss_sum += static_cast<std::uint64_t>(miss);
     for (int i = 0; i < 3; ++i) stf(ram, kVel + 4u * static_cast<std::uint32_t>(i), static_cast<float>(vel[i]));
     if (c.log_every > 0 && (M.steps % static_cast<std::uint64_t>(c.log_every)) == 0) {
-        std::fprintf(stderr, "[skyo-sports] step %u: thr %.0f spd %.1f vz %.1f | heading %.1f pitch %.1f roll %.1f | alt %.2f hag %.2f %s%s | rpm %.0f kmh %.0f crash %u\n", step, thr, M.spd, M.vz, M.yaw, M.pitch, M.roll, alt, hag, sea ? "SEA" : "land", floor_on ? " floor" : (lift ? " liftoff" : ""),
+        std::fprintf(stderr, "[skyo-sports] step %u: thr %.0f spd %.1f vz %.1f | heading %.1f pitch %.1f roll %.1f | alt %.2f hag %.2f %s%s | real last step %.1f (max %.1f) | ring chunks missing %d (max %d, mean %.2f) | rpm %.0f kmh %.0f crash %u\n", step, thr, M.spd, M.vz, M.yaw, M.pitch, M.roll, alt, hag, sea ? "SEA" : "land", floor_on ? " floor" : (lift ? " liftoff" : ""), real, M.real_max, miss, M.miss_max, static_cast<double>(M.miss_sum) / static_cast<double>(std::max<std::uint64_t>(1, M.steps)),
                      static_cast<double>(ldf(ram, kP + 0x624)), static_cast<double>(ldf(ram, kP + 0x610)), ld32(ram, kCrash));
     }
 }

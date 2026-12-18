@@ -223,6 +223,7 @@ public:
         std::fprintf(stderr, "[skyo-vis] res %s -> %ux%u, msaa %u, aniso %.0f, lodbias %.2f, a2c %s, pipecache %s\n", (offscreen_ ? std::string("n/a (offscreen: SKYO_VR_OFF_W/H sets the size)") : [&] { char b[16]; std::snprintf(b, sizeof b, "%.2f", res_used_); return std::string(b); }()).c_str(), eyes_[0].w, eyes_[0].h, unsigned(samples_),
                      static_cast<double>(aniso_used_), static_cast<double>(lodbias_used_), a2c_on_ ? "on" : "off", pcache_ ? ("loaded " + std::to_string(pcache_loaded_) + " bytes (" + pcache_path_ + ")").c_str() : "off");
         g.state = kRunning;
+        std::fprintf(stderr, "[skyo-vr] SKYO_VR_RECENTRE_FOLLOW %s: the reference-space change event (XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING) for LOCAL %s (only a headset session gets such events; offscreen and flat runs never do); a HOTAS recentre request (button mapped to recentre) is taken by the headset loop only\n", recentre_follow() ? "on" : "off", recentre_follow() ? "makes our view recentre as F9 does" : "is ignored");
         std::fprintf(stderr, "[skyo-vr] renderer ready: %s, eye image %ux%u, format %d (%s), MSAA %ux, Vulkan device %s\n", offscreen_ ? "offscreen" : "headset", eyes_[0].w, eyes_[0].h,
                      int(format_), srgb_ ? "sRGB, shader converts to linear" : "not sRGB, colours written as they are", unsigned(samples_), gpu_name_.c_str());
         if (flat_) loop_flat();
@@ -4547,12 +4548,21 @@ private:
                 stop_xr_ = true;
             } else if (ev.type == XR_TYPE_EVENT_DATA_USER_PRESENCE_CHANGED_EXT) {
                 recenter_at_ = Clock::now() + std::chrono::milliseconds(1200);
+            } else if (ev.type == XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING) {
+                // B66 SKYO_VR_RECENTRE_FOLLOW (default 1): SteamVR's own recentre re-zeroes the LOCAL space; our stored yaw (ref_yaw_) would then be stale and the world 180 degrees off (run57, I65)
+                const auto &rc = *reinterpret_cast<XrEventDataReferenceSpaceChangePending *>(&ev);
+                std::fprintf(stderr, "[skyo-vr] reference space change pending: type %d, change time %lld, pose valid %d%s\n", int(rc.referenceSpaceType), static_cast<long long>(rc.changeTime), int(rc.poseValid),
+                             rc.referenceSpaceType == XR_REFERENCE_SPACE_TYPE_LOCAL && recentre_follow() ? " (LOCAL: will recentre once the change time has passed)" : recentre_follow() ? " (not our space: ignored)" : " (SKYO_VR_RECENTRE_FOLLOW=0: ignored)");
+                if (rc.referenceSpaceType == XR_REFERENCE_SPACE_TYPE_LOCAL && recentre_follow()) follow_time_ = rc.changeTime, follow_pending_ = true;
             }
             ev = {XR_TYPE_EVENT_DATA_BUFFER};
         }
     }
     Clock::time_point recenter_at_{};
     bool f9_down_ = false, recenter_now_ = false, stop_xr_ = false;
+    bool follow_pending_ = false;   // B66: a LOCAL space change is announced; follow_time_ = its change time
+    XrTime follow_time_ = 0;
+    static bool recentre_follow() { static const bool on = [] { const char *v = std::getenv("SKYO_VR_RECENTRE_FOLLOW"); return !(v && v[0] == '0' && !v[1]); }(); return on; }
 
     void recentre(XrTime time) {
         XrSpaceLocation loc{XR_TYPE_SPACE_LOCATION};
@@ -4665,6 +4675,11 @@ private:
                 const bool f9 = (GetAsyncKeyState(VK_F9) & 0x8000) != 0 && !(GetAsyncKeyState(VK_SHIFT) & 0x8000);   // Shift+F9 = the runtime's problem report (host\window.cpp)
                 if (f9 && !f9_down_) recenter_now_ = true;
                 f9_down_ = f9;
+                if (g.recentre_req.exchange(0) != 0) { recenter_now_ = true; std::fprintf(stderr, "[skyo-vr] recentre: HOTAS button (same path as F9)\n"); }   // B66
+                if (follow_pending_ && pose_ok && fs.predictedDisplayTime >= follow_time_) {   // B66 SKYO_VR_RECENTRE_FOLLOW
+                    follow_pending_ = false, recenter_now_ = true;
+                    std::fprintf(stderr, "[skyo-vr] recentre: the runtime re-zeroed the LOCAL space (change time reached), our reference follows (same path as F9)\n");
+                }
                 if (pose_ok && (recenter_now_ || (recenter_at_ != Clock::time_point{} && Clock::now() >= recenter_at_))) {
                     recentre(fs.predictedDisplayTime);
                     recenter_now_ = false;

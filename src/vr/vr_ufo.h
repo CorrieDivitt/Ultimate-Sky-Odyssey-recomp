@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -44,6 +45,17 @@ inline bool glow_on() {
         const char *e = std::getenv("SKYO_UFO_GLOW");
         const bool r = e && *e && std::strcmp(e, "0") != 0;
         std::fprintf(stderr, "[skyo-ufo] SKYO_UFO_GLOW %d (0 = no propulsion glow)\n", r ? 1 : 0);
+        return r;
+    }();
+    return v;
+}
+
+// B66 SKYO_SPORTS_SHAPE = 0 | 1 (default 1): the Sports Model's own smooth saucer (a body of revolution from a profile curve of our own, no windows, no band, no dome); 0 = the B65 look (the silver hull, satin)
+inline bool sports_shape() {
+    static const bool v = [] {
+        const char *e = std::getenv("SKYO_SPORTS_SHAPE");
+        const bool r = !(e && *e && std::strcmp(e, "0") == 0);
+        std::fprintf(stderr, "[skyo-ufo] SKYO_SPORTS_SHAPE %d (1 = the Sports Model's own saucer shape, 0 = the silver hull in satin)\n", r ? 1 : 0);
         return r;
     }();
     return v;
@@ -185,8 +197,11 @@ inline bool build(const std::vector<Tri3> &p2, const std::vector<Tri3> &p1, int 
     out.nballs = 0;
     Counts ex;
     if (!expected(aircraft, ex)) { why = "aircraft word is not 9 or 10"; return false; }
-    if (static_cast<int>(p2.size()) != ex.p2) { why = "pass-2 triangle count " + std::to_string(p2.size()) + " (expected " + std::to_string(ex.p2) + ")"; return false; }
-    if (static_cast<int>(p1.size()) != ex.p1 && !(aircraft == 10 && static_cast<int>(p1.size()) == ex.p1 + 56)) { why = "pass-1 triangle count " + std::to_string(p1.size()) + " (expected " + std::to_string(ex.p1) + ")"; return false; }
+    // B66: the Sports Model's own saucer needs only the silver hull's axis, centre and the ring's height from the game's prims, so a head turn that makes the game clip a part of the silver (VR steering: the plane
+    // partly outside the game's picture) must not bring the silver back: such a field is accepted from 70 % of the hull's triangles.
+    const bool tolr = sports && aircraft == 9 && sports_shape();
+    if (tolr ? (static_cast<int>(p2.size()) < ex.p2 * 7 / 10 || static_cast<int>(p2.size()) > ex.p2) : static_cast<int>(p2.size()) != ex.p2) { why = "pass-2 triangle count " + std::to_string(p2.size()) + " (expected " + std::to_string(ex.p2) + ")"; return false; }
+    if (!tolr && static_cast<int>(p1.size()) != ex.p1 && !(aircraft == 10 && static_cast<int>(p1.size()) == ex.p1 + 56)) { why = "pass-1 triangle count " + std::to_string(p1.size()) + " (expected " + std::to_string(ex.p1) + ")"; return false; }
     const double tol = 0.006 * scale;
     std::vector<const Tri3 *> all;
     all.reserve(p2.size() + p1.size());
@@ -238,7 +253,7 @@ inline bool build(const std::vector<Tri3> &p2, const std::vector<Tri3> &p1, int 
         if (fit_sphere(c.pts, c.c, c.r, c.rms) && c.r > 0.3 * scale && c.r < 2.0 * scale && c.rms < 0.03 * scale) c.ball = true, ++nb;
         if (!c.ball) for (std::size_t t : c.tris) giveback[t] = 1;
     }
-    if (nb != ex.balls) { why = "found " + std::to_string(nb) + " round balls (expected " + std::to_string(ex.balls) + ") among " + std::to_string(comps.size()) + " parts under the hull ("; for (const Comp &c : comps) why += std::to_string(c.tris.size()) + (c.ball ? "b " : "f "); why += "triangles each)"; giveback.clear(); return false; }
+    if (!tolr && nb != ex.balls) { why = "found " + std::to_string(nb) + " round balls (expected " + std::to_string(ex.balls) + ") among " + std::to_string(comps.size()) + " parts under the hull ("; for (const Comp &c : comps) why += std::to_string(c.tris.size()) + (c.ball ? "b " : "f "); why += "triangles each)"; giveback.clear(); return false; }
 
     // ---- the axis: the smallest-variance direction of the hull's (welded) vertices
     std::vector<int> hull_ids;
@@ -260,7 +275,7 @@ inline bool build(const std::vector<Tri3> &p2, const std::vector<Tri3> &p1, int 
     int imin = 0;
     for (int i = 1; i < 3; ++i) if (ev[i] < ev[imin]) imin = i;
     const int ia = (imin + 1) % 3, ib = (imin + 2) % 3;
-    if (!(ev[imin] < 0.75 * std::min(ev[ia], ev[ib])) || std::fabs(ev[ia] - ev[ib]) > 0.1 * std::max(ev[ia], ev[ib])) {
+    if (!(ev[imin] < 0.75 * std::min(ev[ia], ev[ib])) || std::fabs(ev[ia] - ev[ib]) > (tolr ? 0.45 : 0.1) * std::max(ev[ia], ev[ib])) {
         char b[160];
         std::snprintf(b, sizeof b, "the hull is not a shape turned round an axis (variances %.3f %.3f %.3f)", ev[0], ev[1], ev[2]);
         why = b;
@@ -272,6 +287,35 @@ inline bool build(const std::vector<Tri3> &p2, const std::vector<Tri3> &p1, int 
     if (up_hint && ax.x * up_hint[0] + ax.y * up_hint[1] + ax.z * up_hint[2] < 0) ax = ax * -1.0;
     const V3 e1 = norm(cross(ax, std::fabs(ax.x) < 0.9 ? V3(1, 0, 0) : V3(0, 1, 0)));
     const V3 e2 = cross(ax, e1);
+    if (tolr) {   // B66: the lateral centre of a possibly clipped hull: a circle (Kasa fit) through the outermost vertices, seen along the axis
+        std::vector<double> A, Bq, Rq;
+        for (int id : hull_ids) { const V3 q = w.pos[static_cast<std::size_t>(id)] - cen; const double a = dot(q, e1), b = dot(q, e2); A.push_back(a), Bq.push_back(b), Rq.push_back(std::sqrt(a * a + b * b)); }
+        std::vector<double> rs = Rq;
+        std::sort(rs.begin(), rs.end());
+        const double rcut = rs[rs.size() * 8 / 10];
+        double M[3][4] = {};
+        int nrim = 0;
+        for (std::size_t i = 0; i < A.size(); ++i) {
+            if (Rq[i] < rcut) continue;
+            ++nrim;
+            const double v[3] = {A[i], Bq[i], 1.0}, y = -(A[i] * A[i] + Bq[i] * Bq[i]);
+            for (int r = 0; r < 3; ++r) { for (int c = 0; c < 3; ++c) M[r][c] += v[r] * v[c]; M[r][3] += v[r] * y; }
+        }
+        bool okc = nrim >= 12;
+        for (int i = 0; i < 3 && okc; ++i) {
+            int piv = i;
+            for (int k = i + 1; k < 3; ++k) if (std::fabs(M[k][i]) > std::fabs(M[piv][i])) piv = k;
+            if (std::fabs(M[piv][i]) < 1e-9) { okc = false; break; }
+            if (piv != i) for (int j = 0; j < 4; ++j) std::swap(M[i][j], M[piv][j]);
+            for (int k = i + 1; k < 3; ++k) { const double f = M[k][i] / M[i][i]; for (int j = i; j < 4; ++j) M[k][j] -= f * M[i][j]; }
+        }
+        if (okc) {
+            double sol[3];
+            for (int i = 2; i >= 0; --i) { double a = M[i][3]; for (int j = i + 1; j < 3; ++j) a -= M[i][j] * sol[j]; sol[i] = a / M[i][i]; }
+            const double x0 = -0.5 * sol[0], y0 = -0.5 * sol[1];
+            if (std::isfinite(x0) && std::isfinite(y0) && std::fabs(x0) < 3.0 * scale && std::fabs(y0) < 3.0 * scale) cen = cen + e1 * x0 + e2 * y0;
+        }
+    }
     auto cyl = [&](const V3 &p, double &r, double &th, double &h) {
         const V3 q = p - cen;
         const double a = dot(q, e1), b = dot(q, e2);
@@ -279,6 +323,9 @@ inline bool build(const std::vector<Tri3> &p2, const std::vector<Tri3> &p1, int 
     };
     const double pole = 0.03 * scale;
 
+    bool ring_ok = false;   // B66: the ring of light was made (from the balls, or in a clipped field from the last good field's ring)
+    V3 ring_c;   // B66: the Sports Model's ring of light: its centre, radius and tube radius (from the silver balls' places)
+    double ring_r = 0, ring_rt = 0;
     // ---- the balls: every triangle cut 3 x 3, the points pushed onto the fitted sphere
     {
         int bi = 0;
@@ -311,14 +358,26 @@ inline bool build(const std::vector<Tri3> &p2, const std::vector<Tri3> &p1, int 
         }
         out.nballs = bi;
         if (bi) csum = csum * (1.0 / bi);
-        if (sports && bi > 0 && aircraft == 9) {   // B65: the Sports Model's ring of light replaces the balls' spheres: a torus round the axis through the balls' centres (the balls' data stay for the halo and the hull light)
+        static std::mutex ring_m;   // B66: the ring's size and height from the last field with balls (units of `scale`), for a field in which the game clipped them
+        static bool ring_have = false;
+        static double ring_h_s = 0, ring_r_s = 0, ring_rb_s = 0;
+        if (sports && aircraft == 9 && (bi > 0 || (tolr && [&] { std::lock_guard<std::mutex> l(ring_m); return ring_have; }()))) {   // B65: the Sports Model's ring of light replaces the balls' spheres: a torus round the axis through the balls' centres (the balls' data stay for the halo and the hull light)
             double rr = 0, rb = 0;
-            for (int i = 0; i < bi; ++i) {
-                const V3 d = V3(out.ball[i][0], out.ball[i][1], out.ball[i][2]) - csum;
-                const V3 pr = d - ax * dot(d, ax);
-                rr += len(pr), rb += out.ball[i][3];
+            if (bi > 0) {
+                if (tolr) csum = cen + ax * dot(csum - cen, ax);   // B66: on the hull's axis (the lateral centre is the circle fit's: the balls may be clipped)
+                for (int i = 0; i < bi; ++i) {
+                    const V3 d = V3(out.ball[i][0], out.ball[i][1], out.ball[i][2]) - csum;
+                    const V3 pr = d - ax * dot(d, ax);
+                    rr += len(pr), rb += out.ball[i][3];
+                }
+                rr /= bi, rb /= bi;
+                if (tolr && bi >= 2) { std::lock_guard<std::mutex> l(ring_m); ring_have = true, ring_h_s = dot(csum - cen, ax) / scale, ring_r_s = rr / scale, ring_rb_s = rb / scale; }
+            } else {
+                std::lock_guard<std::mutex> l(ring_m);
+                csum = cen + ax * (ring_h_s * scale), rr = ring_r_s * scale, rb = ring_rb_s * scale;
             }
-            rr /= bi, rb /= bi;
+            ring_ok = true;
+            ring_c = csum, ring_r = rr, ring_rt = std::max(0.04 * scale, 0.22 * rb);
             const V3 t1 = norm(cross(ax, std::fabs(ax.x) < 0.9 ? V3(1, 0, 0) : V3(0, 1, 0)));
             const V3 t2 = cross(ax, t1);
             const double rt = std::max(0.04 * scale, 0.22 * rb);
@@ -345,7 +404,64 @@ inline bool build(const std::vector<Tri3> &p2, const std::vector<Tri3> &p1, int 
         out.axis[0] = static_cast<float>(ax.x), out.axis[1] = static_cast<float>(ax.y), out.axis[2] = static_cast<float>(ax.z);
     }
 
-    if (want_hull) {
+    const bool own_shape = sports && aircraft == 9 && sports_shape() && ring_ok;
+    if (want_hull && own_shape) {
+        // B66: the Sports Model's own saucer: a surface of revolution about the silver's axis and centre, from a profile curve of our own (r, h in metres for a saucer 10 m across; scaled to the silver's footprint).
+        // Nothing of the game's hull is used except its axis, its footprint radius, the height of the ring of light and the game's cloud-picture offset.
+        double rmax = 0, hlo = 1e9, hhi = -1e9, ub = 0, vb = 0;
+        for (int id : hull_ids) { double r, th, h; cyl(w.pos[static_cast<std::size_t>(id)], r, th, h); rmax = std::max(rmax, r), hlo = std::min(hlo, h), hhi = std::max(hhi, h); }
+        for (const Tri3 &t : p2) for (int k = 0; k < 3; ++k) ub += t.uv[k][0], vb += t.uv[k][1];
+        ub /= 3.0 * static_cast<double>(p2.size()), vb /= 3.0 * static_cast<double>(p2.size());
+        const double k = rmax / 5.0;   // the profile below is for a radius of 5
+        struct P2 { double r, h; };
+        std::vector<P2> pf = {   // from the middle of the underside out to the rim and back over the top to the middle of the crown (control points; smoothed below)
+            {0.0, 0.17}, {1.2, 0.16}, {2.6, 0.12}, {3.8, 0.08}, {4.5, 0.05}, {4.8, 0.06},
+            {4.97, 0.12}, {5.0, 0.20}, {4.96, 0.27}, {4.80, 0.31},
+            {4.4, 0.37}, {4.0, 0.52}, {3.5, 0.78}, {3.0, 1.08}, {2.5, 1.40}, {2.0, 1.68}, {1.5, 1.90}, {1.0, 2.05}, {0.5, 2.13}, {0.0, 2.15}};
+        for (int it = 0; it < 3; ++it) {   // Chaikin corner cutting, the two ends on the axis stay
+            std::vector<P2> q;
+            q.push_back(pf.front());
+            for (std::size_t i = 0; i + 1 < pf.size(); ++i) {
+                q.push_back({0.75 * pf[i].r + 0.25 * pf[i + 1].r, 0.75 * pf[i].h + 0.25 * pf[i + 1].h});
+                q.push_back({0.25 * pf[i].r + 0.75 * pf[i + 1].r, 0.25 * pf[i].h + 0.75 * pf[i + 1].h});
+            }
+            q.push_back(pf.back());
+            pf.swap(q);
+        }
+        // height: the ring's plane (the balls' centres) sits half a tube radius under the underside at the ring's radius
+        const double hc = dot(ring_c - cen, ax);
+        double h_at_ring = pf.front().h;
+        for (std::size_t i = 0; i + 1 < pf.size() && pf[i].r <= pf[i + 1].r; ++i) if (pf[i].r <= ring_r / k && ring_r / k <= pf[i + 1].r) { const double f = (ring_r / k - pf[i].r) / std::max(1e-9, pf[i + 1].r - pf[i].r); h_at_ring = pf[i].h + f * (pf[i + 1].h - pf[i].h); break; }
+        const double y0 = hc + 0.5 * ring_rt - h_at_ring * k;
+        const int NA = 96;
+        const std::size_t np = pf.size();
+        std::vector<double> nr(np), nh(np);
+        for (std::size_t i = 0; i < np; ++i) {   // outward normal of the profile (radial, axial): the curve runs out along the underside and back along the top
+            const P2 &a = pf[i > 0 ? i - 1 : 0], &b = pf[i + 1 < np ? i + 1 : np - 1];
+            const double dr = b.r - a.r, dh = b.h - a.h, l = std::sqrt(dr * dr + dh * dh);
+            nr[i] = l > 1e-12 ? dh / l : 0.0, nh[i] = l > 1e-12 ? -dr / l : 1.0;
+        }
+        nr[0] = 0.0, nh[0] = -1.0, nr[np - 1] = 0.0, nh[np - 1] = 1.0;
+        out.hull.reserve(static_cast<std::size_t>(NA) * (np - 1) * 6);
+        auto sv = [&](int ia, std::size_t i) {
+            const double th = 6.28318530717959 * (ia % NA) / NA, ca = std::cos(th), sa = std::sin(th);
+            const V3 er = e1 * ca + e2 * sa;
+            const V3 p = cen + ax * (y0 + pf[i].h * k) + er * (pf[i].r * k);
+            const V3 n = norm(er * nr[i] + ax * nh[i]);
+            UfoVertex v;
+            v.x = static_cast<float>(p.x), v.y = static_cast<float>(p.y), v.z = static_cast<float>(p.z), v.nx = static_cast<float>(n.x), v.ny = static_cast<float>(n.y), v.nz = static_cast<float>(n.z);
+            v.u = static_cast<float>(ub + 0.5 * dot(n, e2)), v.v = static_cast<float>(vb + 0.5 * dot(n, e1));
+            return v;
+        };
+        for (int ia = 0; ia < NA; ++ia)
+            for (std::size_t i = 0; i + 1 < np; ++i) {
+                out.hull.push_back(sv(ia, i)), out.hull.push_back(sv(ia + 1, i)), out.hull.push_back(sv(ia, i + 1));
+                out.hull.push_back(sv(ia + 1, i)), out.hull.push_back(sv(ia + 1, i + 1)), out.hull.push_back(sv(ia, i + 1));
+            }
+        static bool lg = false;
+        if (!lg) { lg = true; std::fprintf(stderr, "[skyo-ufo] Sports Model own saucer: %zu triangles (profile %zu points x %d), radius %.3f, height %.3f above the rim, the silver hull spans h %.2f..%.2f (radius %.3f), ring at h %.3f, bottom at h %.3f; nothing of the game's hull, windows, band or dome is drawn\n", out.hull.size() / 3, np, NA, rmax, 2.15 * k, hlo, hhi, rmax, hc, y0 + 0.05 * k); }
+    }
+    if (want_hull && !own_shape) {
         // per unique vertex: cylindrical coordinates
         const std::size_t nu = w.pos.size();
         std::vector<double> R(nu), TH(nu), H(nu);
@@ -446,6 +562,7 @@ inline bool build(const std::vector<Tri3> &p2, const std::vector<Tri3> &p1, int 
             std::fprintf(stderr, "[skyo-ufo] hull built: %zu triangles from %zu (aircraft %d), axis %.3f %.3f %.3f, variances %.3f %.3f %.3f, %d of %zu face normals turned outward\n", out.hull.size() / 3, n2, aircraft, ax.x, ax.y, ax.z, ev[imin], ev[ia], ev[ib], flipped, n2);
         }
     }
+    out.shape_own = want_hull && own_shape;
     out.kind = aircraft == 9 ? (sports ? 3 : 1) : 2;
     out.valid = true;
     out.build_ms = static_cast<float>(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());

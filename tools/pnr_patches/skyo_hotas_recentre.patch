@@ -1,0 +1,93 @@
+diff --git a/host/window.cpp b/host/window.cpp
+index 924e6a6..78b332a 100644
+--- a/host/window.cpp
++++ b/host/window.cpp
+@@ -808,6 +808,7 @@ struct HotasCfg {
+     std::uint16_t btn_menu[32] = {};   // what it sends outside flight (menus, pause, state unknown); equals btn[] unless 'flight:x menu:y'
+     std::uint16_t hat[4] = {kUp, kRight, kDown, kLeft};
+     std::uint16_t rock_neg = 0, rock_pos = 0;
++    std::uint32_t recentre = 0;   // B66: bit i = button i+1 (Windows number minus 1) is mapped to 'recentre' = the VR view recentre, the same as F9 (not a pad button)
+     bool hat_rs_flight = true, hat_rs_menu = false;   // hat = flight:rightstick menu:dpad: the hat moves the right stick (VR camera) instead of the D-pad
+ };
+ HotasCfg g_hcfg;
+@@ -856,7 +857,7 @@ const char *kHotasDefaultIni =
+     "#   throttle -> lever; the host presses Square/Cross until the game's throttle (0..100) equals the lever (full forward = 100). Flight only.\n"
+     "#   twist -> rudder: past twist_threshold hold R1 (right) / L1 (left).  rocker -> unused unless rocker_neg / rocker_pos name a button.\n"
+     "# Buttons: 'buttonN = name' where N is the Windows number (joy.cpl, 1-based); SDL index = N-1. Names: select l3 r3 start up right down left\n"
+-    "#   l2 r2 l1 r1 triangle circle cross square, airbrake (= L1+R1 together), gear (= triangle), none.\n"
++    "#   l2 r2 l1 r1 triangle circle cross square, airbrake (= L1+R1 together), gear (= triangle), recentre (B66: the VR view recentre, as F9), none.\n"
+     "#   horizon_lock / pitch_lock (B25, VR first person view lock) = L3 + D-pad left / right together: use the context form 'flight:horizon_lock menu:none'.\n"
+     "#   Context form: 'buttonN = flight:<name> menu:<name>' sends the first in flight (the game's flight loop is running) and the second in menus, hangar,\n"
+     "#   briefing, PAUSE and when the state is unknown. 'circle_flight_cross_menu' = 'flight:circle menu:cross' (trigger: Circle in flight, Cross = confirm in menus).\n"
+@@ -879,7 +880,7 @@ const char *kHotasDefaultIni =
+     "# button4 = none\n"
+     "# button5 = none\n"
+     "# button6 = none\n"
+-    "# button7 = none\n"
++    "# button7 = recentre\n"
+     "# button8 = none\n"
+     "button9 = l2\n"
+     "button10 = r2\n"
+@@ -941,7 +942,8 @@ void hotas_load(bool first) {
+             const std::string lv = h_lower(v);
+             std::uint16_t mm = 0;
+             ok = n >= 1 && n <= 32;
+-            if (ok && lv == "circle_flight_cross_menu") m = kCircle, mm = kCross;
++            if (ok && lv == "recentre") { c.recentre |= 1u << (n - 1); m = mm = 0; }   // B66: 'button7 = recentre'
++            else if (ok && lv == "circle_flight_cross_menu") m = kCircle, mm = kCross;
+             else if (ok && lv.rfind("flight:", 0) == 0) {   // flight:<name> menu:<name>
+                 const auto mp = lv.find("menu:");
+                 ok = mp != std::string::npos && h_button_name(h_trim(lv.substr(7, mp - 7)), m) && h_button_name(h_trim(lv.substr(mp + 5)), mm);
+@@ -978,6 +980,11 @@ void hotas_load(bool first) {
+             std::fprintf(stderr, "[hotas] button%d is context-dependent: flight sends mask 0x%04X, menu/pause/unknown sends mask 0x%04X (Circle=0x2000 Cross=0x4000)\n", i + 1, c.btn[i], c.btn_menu[i]);
+         }
+     }
++    if (c.recentre) {
++        std::string l;
++        for (int i = 0; i < 32; ++i) if (c.recentre & (1u << i)) l += (l.empty() ? "" : ", ") + std::to_string(i + 1);
++        std::fprintf(stderr, "[hotas] button %s = recentre (the VR view recentre, the same as F9; Windows numbering)\n", l.c_str());
++    }
+     std::fprintf(stderr, "[hotas] hat: flight -> %s, menu/pause -> %s\n", c.hat_rs_flight ? "RIGHT STICK (camera)" : "D-pad", c.hat_rs_menu ? "RIGHT STICK (camera)" : "D-pad");
+     std::fprintf(stderr, "[hotas] mapping %s from %s (%d bad lines): stick_x %d stick_y %d throttle %d%s twist %d%s (threshold %.2f) rocker %d, %d buttons mapped (context-dependent: %d), throttle lag %d frames\n",
+                  first ? "loaded" : "RELOADED", g_hotas_ini.c_str(), bad, c.sx.idx, c.sy.idx, c.thr.idx, c.thr.invert ? " inverted" : "", c.twist.idx, c.twist.invert ? " inverted" : "", c.twist_thr,
+@@ -1058,6 +1065,12 @@ void hotas_apply(std::uint16_t &pressed, std::uint8_t &lx, std::uint8_t &ly, std
+         const int nb = std::min(32, SDL_JoystickNumButtons(g_hjoy));
+         for (int i = 0; i < nb; ++i)
+             if (SDL_JoystickGetButton(g_hjoy, i)) { raw_buttons |= 1u << i; add |= in_flight ? c.btn[i] : c.btn_menu[i]; }
++        {   // B66: a button mapped to 'recentre': one request per press
++            static Uint32 prev_rc = 0;
++            const Uint32 rc = raw_buttons & c.recentre;
++            if (rc & ~prev_rc) { std::fprintf(stderr, "[hotas] recentre button pressed (frame %llu)\n", static_cast<unsigned long long>(ps2::frames_run())); ps2::skyo_request_recentre(); }
++            prev_rc = rc;
++        }
+         if (SDL_JoystickNumHats(g_hjoy) > 0) {
+             hat = SDL_JoystickGetHat(g_hjoy, 0);
+             if (in_flight ? c.hat_rs_flight : c.hat_rs_menu) {   // right stick, full deflection (up = low byte, like the pad); the larger deflection wins
+diff --git a/runtime/include/ps2/system.hpp b/runtime/include/ps2/system.hpp
+index 6b9438d..4097c0a 100644
+--- a/runtime/include/ps2/system.hpp
++++ b/runtime/include/ps2/system.hpp
+@@ -183,6 +183,7 @@ std::uint64_t frames_run();
+ // SKYO_HOTAS: read-only peek at guest RAM (aligned 32-bit word; a benign race with the emulation thread) and the VR bridge's flight state (1 flight, 0 not, -1 unknown)
+ std::uint32_t read_guest_u32(std::uint32_t addr);
+ int skyo_flight_state();
++void skyo_request_recentre();   // B66: a HOTAS button mapped to 'recentre' (host\window.cpp): the VR view recentre, as F9 (src\vr\vr_bridge.cpp); nothing in builds without the VR renderer
+ // SKYO_FLAT (the flat-screen build, docs\FLAT_MODE.md): our own Vulkan renderer owns the window's swapchain and PNR hands over its finished picture. All of this does nothing in the VR build.
+ bool skyo_flat_on();
+ void skyo_flat_start_size(int &width, int &height);                                              // the window's size at start (SKYO_FLAT_W / SKYO_FLAT_H)
+diff --git a/runtime/src/system.cpp b/runtime/src/system.cpp
+index 5df3f4f..349f412 100644
+--- a/runtime/src/system.cpp
++++ b/runtime/src/system.cpp
+@@ -1635,6 +1635,11 @@ int skyo_flight_state() {
+     return -1;
+ #endif
+ }
++void skyo_request_recentre() {
++#ifdef SKYO_VR_BUILD
++    skyo_vr_request_recentre();
++#endif
++}
+ bool skyo_flat_on() {
+ #ifdef SKYO_VR_BUILD
+     return skyo_flat_enabled() != 0;

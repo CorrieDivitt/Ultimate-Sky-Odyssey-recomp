@@ -143,6 +143,10 @@ int skyo_flat_picture_in(const uint32_t *rgba, uint32_t w, uint32_t h, uint32_t 
 int skyo_flat_skip3d(uint64_t field);                                                    // GS thread, once per field: 1 = the GS emulation may skip this field's world prims (always 1 outside the flat build)
 // SKYO_HOTAS: 1 = the last classified field was a flight field, 0 = menu / hangar / pause, -1 = not known (HUD path off or nothing classified yet)
 int skyo_vr_in_flight();
+// B66: a HOTAS button mapped to `recentre` (host\window.cpp) asks for the same recentre as F9 (renderer thread takes it; nothing happens without a headset session)
+void skyo_vr_request_recentre();
+// B66: the flight model's body-velocity clamp (+-600 m/s per axis at 0x155910), asked by the speed_cave pnach through system call 0xE3 (kernel.cpp): 600.0 unless the Sports Model flies
+float skyo_vr_speed_cap();
 // B24 SKYO_VR_HIDE_PARTS: the first-person hide-parts view (docs\COCKPIT_PARTS.md). The renderer reads `hide = frame glass ...` of each [plane N] section of the dash ini and hands the bit mask per aircraft over;
 // skyo_vr_hide_part_bit returns the bit of a part name (frame 1, glass 2, propeller 4, struts 8) or 0 for an unknown name.
 unsigned skyo_vr_hide_part_bit(const char *name);
