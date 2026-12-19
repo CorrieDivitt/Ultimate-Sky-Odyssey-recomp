@@ -8,10 +8,11 @@
 # Keep this file plain ASCII: Windows PowerShell 5.1 reads a file without a byte order mark in the ANSI code page.
 #
 # Test mode without a window:
-#   -NoGui -Action Status | Check -Iso <file> | Settings | Launch | Play | Report     (Play with -Hidden: no window, muted, ends after -Frames frames, log checked)
+#   -NoGui -Action Status | Check -Iso <file> | Settings | Launch | Play | Report | Install     (Play with -Hidden: no window, muted, ends after -Frames frames, log checked;
+#   Install runs build_beta.ps1 in the console with the same options as the Install button: -NoFarLand = far land unticked, -RemoveTools = tools box ticked)
 param(
     [switch]$NoGui,
-    [ValidateSet('Status', 'Check', 'Settings', 'Launch', 'Play', 'Report')][string]$Action = 'Status',
+    [ValidateSet('Status', 'Check', 'Settings', 'Launch', 'Play', 'Report', 'Install')][string]$Action = 'Status',
     [string]$Root = '',
     [string]$Iso = '',
     [ValidateSet('vr', 'flat')][string]$Mode = '',
@@ -22,7 +23,9 @@ param(
     [switch]$NoLightning,
     [string]$Resolution = '',
     [switch]$Hidden,
-    [int]$Frames = 900
+    [switch]$NoFarLand,
+    [switch]$RemoveTools,
+    [int]$Frames = 240
 )
 Set-StrictMode -Version 2
 $ErrorActionPreference = 'Stop'
@@ -38,7 +41,7 @@ $CardFile = Join-Path $Root 'saves\skyo_card.ps2'
 
 # ------------------------------------------------------------------ the launcher's own little memory (disc path, last choices)
 function Read-State {
-    $s = @{ iso = ''; play = 'flat'; fullscreen = '0'; build = 'both' }
+    $s = @{ iso = ''; play = 'flat'; fullscreen = '0'; build = 'both'; far = '1'; rmtools = '0' }
     if (Test-Path -LiteralPath $StateFile) {
         foreach ($l in (Get-Content -LiteralPath $StateFile)) { $i = $l.IndexOf('='); if ($i -gt 0) { $s[$l.Substring(0, $i)] = $l.Substring($i + 1) } }
     }
@@ -84,7 +87,7 @@ function Start-Play($c, [string]$mode, [bool]$fullscreen, [bool]$hidden, [int]$f
     $st = Get-InstallState $Root
     $exe = if ($mode -eq 'vr') { $st.VrExe } else { $st.FlatExe }
     if (-not (Test-Path -LiteralPath $exe)) { throw "The $mode program is not installed yet. Press 'Install' first." }
-    if (-not $st.DataBuilt) { throw 'The far-land data is missing (build\farland). Press Install again to finish the installation.' }
+    # B88: the far land is optional; without it the game runs (far land OFF, no shadows / cliff faces / SMART mist; the landing guide needs only the terrain heights)
     Save-Choices $c
     $created = Ensure-Card $CardFile
     $out = Join-Path $Root ('runs\' + (Get-Date -Format 'yyyy-MM-dd_HH-mm-ss') + '_' + $mode)
@@ -98,6 +101,15 @@ function Start-Play($c, [string]$mode, [bool]$fullscreen, [bool]$hidden, [int]$f
     Set-Content -LiteralPath (Join-Path $out 'launch.txt') -Value (Hide-Private ($desc -join "`r`n"))
     $p = Start-GameProcess $launch
     @{ Process = $p; Launch = $launch; Out = $out; Desc = $desc }
+}
+
+# B88: the arguments of build_beta.ps1 for the Install button (and -NoGui -Action Install)
+function Get-InstallArgs([string]$iso, [string]$build, [bool]$far, [bool]$rmTools, [bool]$forApp) {
+    $a = "-NoProfile -ExecutionPolicy Bypass -File `"$PSScriptRoot\build_beta.ps1`" -Root `"$Root`" -Iso `"$iso`" -Build $build"
+    if ($forApp) { $a += ' -ForApp' }
+    if (-not $far) { $a += ' -NoFarLand' }
+    if ($rmTools) { $a += ' -RemoveTools' }
+    $a
 }
 
 function Get-Latest-Version { (Get-VersionInfo $Root).Describe }
@@ -119,7 +131,8 @@ if ($NoGui) {
             Write-Host "version        : $(Get-Latest-Version)"
             Write-Host "VR built       : $($st.VrBuilt)"
             Write-Host "flat built     : $($st.FlatBuilt)"
-            Write-Host "data built     : $($st.DataBuilt)"
+            Write-Host "far land built : $($st.FarBuilt)   (ring file, scenery, sea-level cliffs)"
+            Write-Host "terrain heights: $($st.HeightsBuilt)"
             $rt = Get-OpenXrRuntimes
             Write-Host "SteamVR runtime: $(if ($rt.SteamVr) { $rt.SteamVr } else { '(not found)' })"
             Write-Host "active runtime : $(if ($rt.Active) { $rt.Active } else { '(none registered)' })"
@@ -155,6 +168,14 @@ if ($NoGui) {
             }
         }
         'Report' { $z = New-BugReport $Root ''; Write-Host $z }
+        'Install' {
+            $b = if ($Mode -eq 'vr') { 'vr' } elseif ($Mode -eq 'flat') { 'flat' } else { $state.build }
+            $isoArg = if ($Iso) { $Iso } else { $state.iso }
+            $argl = Get-InstallArgs $isoArg $b (-not $NoFarLand) ([bool]$RemoveTools) $false
+            Write-Host "powershell.exe $argl"
+            $p = Start-Process -PassThru -Wait -NoNewWindow -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -ArgumentList $argl
+            exit $p.ExitCode
+        }
     }
     exit 0
 }
@@ -182,7 +203,7 @@ function New-Ctl($type, $parent, [int]$x, [int]$y, [int]$w, [int]$h, [string]$te
 
 $form = New-Object Windows.Forms.Form
 $form.Text = "Sky Odyssey beta  ($(Get-Latest-Version))"
-$form.ClientSize = New-Object Drawing.Size(700, 700)
+$form.ClientSize = New-Object Drawing.Size(700, 746)
 $form.StartPosition = 'CenterScreen'
 $form.FormBorderStyle = 'FixedSingle'
 $form.MaximizeBox = $false
@@ -197,7 +218,7 @@ $btnBrowse = New-Ctl Windows.Forms.Button $g1 560 22 108 27 'Browse...'
 $lblIso = New-Ctl Windows.Forms.Label $g1 12 54 656 34 'Not checked yet.'
 
 # 2. install ---------------------------------------------------------
-$g2 = New-Ctl Windows.Forms.GroupBox $form 10 106 680 232 '2. Install on this PC (builds the game from your disc; the first time takes 10 to 60 minutes)'
+$g2 = New-Ctl Windows.Forms.GroupBox $form 10 106 680 278 '2. Install on this PC (builds the game from your disc; the first time takes 10 to 60 minutes)'
 $pnBuild = New-Ctl Windows.Forms.Panel $g2 6 20 400 28
 $rbBoth = New-Ctl Windows.Forms.RadioButton $pnBuild 6 4 150 22 'VR and flat'
 $rbVrB = New-Ctl Windows.Forms.RadioButton $pnBuild 162 4 100 22 'VR only'
@@ -205,14 +226,17 @@ $rbFlatB = New-Ctl Windows.Forms.RadioButton $pnBuild 268 4 120 22 'Flat only'
 $btnInstall = New-Ctl Windows.Forms.Button $g2 480 20 90 28 'Install'
 $btnCancel = New-Ctl Windows.Forms.Button $g2 578 20 90 28 'Cancel'
 $btnCancel.Enabled = $false
-$bar = New-Ctl Windows.Forms.ProgressBar $g2 12 56 656 16
-$lblStep = New-Ctl Windows.Forms.Label $g2 12 76 656 18 ''
-$txtLog = New-Ctl Windows.Forms.TextBox $g2 12 98 656 100
+$chkFar = New-Ctl Windows.Forms.CheckBox $g2 12 52 460 22 'Far land (recommended, about 0.7 GB, a few minutes)'
+$btnFar = New-Ctl Windows.Forms.Button $g2 480 50 188 26 'Build far land'
+$chkTools = New-Ctl Windows.Forms.CheckBox $g2 12 76 660 22 'Remove build tools after install (saves about 0.9 GB; updating downloads them again)'
+$bar = New-Ctl Windows.Forms.ProgressBar $g2 12 102 656 16
+$lblStep = New-Ctl Windows.Forms.Label $g2 12 122 656 18 ''
+$txtLog = New-Ctl Windows.Forms.TextBox $g2 12 144 656 100
 $txtLog.Multiline = $true; $txtLog.ReadOnly = $true; $txtLog.ScrollBars = 'Vertical'; $txtLog.Font = New-Object Drawing.Font('Consolas', 8)
-$lblBuilt = New-Ctl Windows.Forms.Label $g2 12 204 656 22 ''
+$lblBuilt = New-Ctl Windows.Forms.Label $g2 12 250 656 22 ''
 
 # 3. settings --------------------------------------------------------
-$g3 = New-Ctl Windows.Forms.GroupBox $form 10 344 680 224 '3. Settings (saved in saves\skyo_settings.ini when you press Play)'
+$g3 = New-Ctl Windows.Forms.GroupBox $form 10 390 680 224 '3. Settings (saved in saves\skyo_settings.ini when you press Play)'
 $lblWhat = New-Ctl Windows.Forms.Label $g3 12 26 80 20 'Play:'
 $pnPlay = New-Ctl Windows.Forms.Panel $g3 90 22 400 26   # radio buttons that belong together sit in their own panel
 $rbPlayVr = New-Ctl Windows.Forms.RadioButton $pnPlay 6 2 160 22 'VR (headset)'
@@ -234,11 +258,11 @@ $chkLight = New-Ctl Windows.Forms.CheckBox $g3 96 176 500 22 'Lightning light (S
 $lblIni = New-Ctl Windows.Forms.Label $g3 12 200 656 20 ''
 
 # 4. play ------------------------------------------------------------
-$btnPlay = New-Ctl Windows.Forms.Button $form 10 576 220 44 'Play'
+$btnPlay = New-Ctl Windows.Forms.Button $form 10 622 220 44 'Play'
 $btnPlay.Font = New-Object Drawing.Font('Segoe UI', 12, [Drawing.FontStyle]::Bold)
-$btnReport = New-Ctl Windows.Forms.Button $form 240 576 220 44 'Make bug report'
-$btnFolder = New-Ctl Windows.Forms.Button $form 470 576 220 44 'Open install folder'
-$lblStatus = New-Ctl Windows.Forms.Label $form 10 630 680 60 ''
+$btnReport = New-Ctl Windows.Forms.Button $form 240 622 220 44 'Make bug report'
+$btnFolder = New-Ctl Windows.Forms.Button $form 470 622 220 44 'Open install folder'
+$lblStatus = New-Ctl Windows.Forms.Label $form 10 676 680 60 ''
 $lblStatus.AutoSize = $false
 
 $rt = Get-OpenXrRuntimes
@@ -248,12 +272,16 @@ $rt = Get-OpenXrRuntimes
 function Set-Status([string]$text) { $lblStatus.Text = $text; $form.Update() }
 function Refresh-Built {
     $st = Get-InstallState $Root
-    $lblBuilt.Text = ("Installed:  VR {0},  flat {1},  far-land data {2}.   Version stamp: build\beta\version.txt" -f $(if ($st.VrBuilt) { 'yes' } else { 'no' }), $(if ($st.FlatBuilt) { 'yes' } else { 'no' }), $(if ($st.DataBuilt) { 'yes' } else { 'no' }))
+    $lblBuilt.Text = ("Installed:  VR {0},  flat {1},  far land {2}.   Version stamp: build\beta\version.txt" -f $(if ($st.VrBuilt) { 'yes' } else { 'no' }), $(if ($st.FlatBuilt) { 'yes' } else { 'no' }), $(if ($st.FarBuilt) { 'yes' } else { 'no (the game runs without it)' }))
     $busy = ($null -ne $Child) -or ($null -ne $Game -and -not $Game.Process.HasExited)
     $rbPlayVr.Enabled = $st.VrBuilt; $rbPlayFlat.Enabled = $st.FlatBuilt
     $can = ($rbPlayVr.Checked -and $st.VrBuilt) -or ($rbPlayFlat.Checked -and $st.FlatBuilt)
-    $btnPlay.Enabled = ($can -and $st.DataBuilt -and -not $busy)
+    $btnPlay.Enabled = ($can -and -not $busy)   # B88: no far-land gate: Play works without it
     $btnInstall.Enabled = ($null -eq $Child)
+    $btnFar.Visible = (($st.VrBuilt -or $st.FlatBuilt) -and -not $st.FarBuilt)   # B88: add the far land later
+    $btnFar.Enabled = ($null -eq $Child)
+    $chkShadows.Enabled = ($st.FarBuilt -or -not ($st.VrBuilt -or $st.FlatBuilt))   # B88: sun shadows of the land need the far land
+    $chkShadows.Text = $(if ($chkShadows.Enabled) { 'Sun shadows of the land (a bit slower; Shift+F10 in flight)' } else { 'Sun shadows of the land (needs the far land: press Build far land)' })
     $isFlat = $rbPlayFlat.Checked
     foreach ($c in @($pnWin, $cmbRes, $lblFlat, $lblRes)) { $c.Enabled = $isFlat }
     foreach ($c in @($cmbRt, $lblVr)) { $c.Enabled = -not $isFlat }
@@ -273,6 +301,7 @@ function Read-Choices {
 
 $txtIso.Text = $State.iso
 if (-not $txtIso.Text -and (Test-Path -LiteralPath (Join-Path $Root ('gamefiles\' + $Beta.IsoName)))) { $txtIso.Text = Join-Path $Root ('gamefiles\' + $Beta.IsoName) }   # an installed copy
+$chkFar.Checked = ($State.far -ne '0'); $chkTools.Checked = ($State.rmtools -eq '1')
 switch ($State.build) { 'vr' { $rbVrB.Checked = $true } 'flat' { $rbFlatB.Checked = $true } default { $rbBoth.Checked = $true } }
 if ($State.play -eq 'vr') { $rbPlayVr.Checked = $true } else { $rbPlayFlat.Checked = $true }
 if ($State.fullscreen -eq '1') { $rbFull.Checked = $true } else { $rbWin.Checked = $true }
@@ -331,19 +360,21 @@ function Stop-Child($ch) {
     foreach ($e in @(Get-Event -ErrorAction SilentlyContinue | Where-Object { $_.SourceIdentifier -like "$($ch.Id).*" })) { Remove-Event -EventIdentifier $e.EventIdentifier -ErrorAction SilentlyContinue }
 }
 
-$btnInstall.Add_Click({
+function Start-Install([bool]$farOverride = $false) {
     if (-not (Check-Iso)) { return }
+    if ($farOverride) { $chkFar.Checked = $true }
     $b = if ($rbVrB.Checked) { 'vr' } elseif ($rbFlatB.Checked) { 'flat' } else { 'both' }
-    $State.build = $b; Save-State $State
+    $State.build = $b; $State.far = $(if ($chkFar.Checked) { '1' } else { '0' }); $State.rmtools = $(if ($chkTools.Checked) { '1' } else { '0' }); Save-State $State
     $txtLog.Clear(); $bar.Value = 0; $lblStep.Text = 'Starting...'
     $ps = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
-    $isoArg = $State.iso
-    $args_ = "-NoProfile -ExecutionPolicy Bypass -File `"$PSScriptRoot\build_beta.ps1`" -Root `"$Root`" -Iso `"$isoArg`" -Build $b -ForApp"
+    $args_ = Get-InstallArgs $State.iso $b $chkFar.Checked $chkTools.Checked $true
     $script:Child = Start-Child $ps $args_
     $btnCancel.Enabled = $true
     Refresh-Built
     Set-Status 'Installing. You can leave this window open and do something else; it takes a while the first time.'
-})
+}
+$btnInstall.Add_Click({ Start-Install $false })
+$btnFar.Add_Click({ Start-Install $true })   # B88: the same install with the far land ticked: finished steps are skipped, only the far land is made
 $btnCancel.Add_Click({
     Stop-Child $script:Child; $script:Child = $null
     $btnCancel.Enabled = $false
@@ -423,6 +454,7 @@ Refresh-Built
 Set-Status $(if ((Get-InstallState $Root).VrBuilt -or (Get-InstallState $Root).FlatBuilt) { 'Ready. Choose your settings and press Play.' } else { 'First time here: choose your disc image, then press Install.' })
 if ($env:SKYO_BETA_GUITEST) {   # test hook: the window is built and filled, but never shown
     Write-Host ("GUITEST: form '{0}' built with {1} controls; Play enabled={2}; Install enabled={3}; iso box='{4}'; runtime choices={5}; status='{6}'" -f $form.Text, $form.Controls.Count, $btnPlay.Enabled, $btnInstall.Enabled, $txtIso.Text, $cmbRt.Items.Count, $lblStatus.Text)
+    Write-Host ("GUITEST: far land box={0} remove-tools box={1} Build-far-land button visible={2} shadows enabled={3}" -f $chkFar.Checked, $chkTools.Checked, $btnFar.Visible, $chkShadows.Enabled)
     Write-Host ("GUITEST: settings boxes: hotas={0} shadows={1} lightning={2} runtime='{3}' resolution='{4}' play={5}" -f $chkHotas.Checked, $chkShadows.Checked, $chkLight.Checked, $cmbRt.Text, $cmbRes.Text, $(if ($rbPlayVr.Checked) { 'vr' } else { 'flat' }))
     if ($env:SKYO_BETA_GUITEST -like '*.png') { $form.Show(); $form.Location = New-Object Drawing.Point(-3000, -3000); $bmp = New-Object Drawing.Bitmap($form.Width, $form.Height); $form.DrawToBitmap($bmp, (New-Object Drawing.Rectangle(0, 0, $form.Width, $form.Height))); $bmp.Save($env:SKYO_BETA_GUITEST); Write-Host "GUITEST: picture $env:SKYO_BETA_GUITEST" }
     $timer.Stop(); $form.Dispose(); exit 0

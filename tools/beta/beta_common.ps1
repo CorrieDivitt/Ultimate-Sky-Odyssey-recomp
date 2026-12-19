@@ -194,7 +194,12 @@ function Get-InstallState([string]$root) {
     }
     $s.VrBuilt   = (Test-Path -LiteralPath $s.VrExe) -and (Test-Path -LiteralPath (Join-Path $pnr "games\$($Beta.VrGame)\patches.txt"))
     $s.FlatBuilt = (Test-Path -LiteralPath $s.FlatExe) -and (Test-Path -LiteralPath (Join-Path $pnr "games\$($Beta.FlatGame)\patches.txt"))
-    $s.DataBuilt = (Test-Path -LiteralPath $s.Farland) -and (Test-Path -LiteralPath (Join-Path $root 'build\farland\farland.bin')) -and (Test-Path -LiteralPath (Join-Path $root 'build\farland\farobj.bin'))
+    # B88: the far land = the ring file, the scenery and the sea-level cliffs (farland.bin is no longer made); the terrain heights (landing guide) are separate and always made
+    $fd = Join-Path $root 'build\farland'
+    $ne = { param($f) (Test-Path -LiteralPath $f) -and ((Get-Item -LiteralPath $f).Length -gt 0) }
+    $s.FarBuilt = (& $ne $s.Farland) -and (& $ne (Join-Path $fd 'farobj.bin')) -and (& $ne (Join-Path $fd 'farland_seaskirt.bin'))
+    $s.HeightsBuilt = (& $ne (Join-Path $fd 'heightmap.bin'))
+    $s.DataBuilt = $s.FarBuilt
     $s
 }
 
@@ -332,7 +337,7 @@ function New-BugReport([string]$root, [string]$outDir) {
         $rt = Get-OpenXrRuntimes
         $info.Add("OpenXR active runtime: $($rt.Active)"); $info.Add("SteamVR runtime found: $($rt.SteamVr)")
         $st = Get-InstallState $root
-        $info.Add("VR build present: $($st.VrBuilt); flat build present: $($st.FlatBuilt); data present: $($st.DataBuilt)")
+        $info.Add("VR build present: $($st.VrBuilt); flat build present: $($st.FlatBuilt); far land present: $($st.FarBuilt); terrain heights present: $($st.HeightsBuilt)")
         $info.Add("game reads saves\skyo_settings.ini: $(Test-GameReadsSettingsFile $root)")
         [IO.File]::WriteAllText((Join-Path $tmp 'info.txt'), (Hide-Private ($info -join "`r`n")))
         if (Test-Path -LiteralPath $st.Ini) { [IO.File]::WriteAllText((Join-Path $tmp 'skyo_settings.ini'), (Hide-Private ([IO.File]::ReadAllText($st.Ini)))) }

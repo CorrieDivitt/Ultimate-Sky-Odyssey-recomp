@@ -2160,6 +2160,11 @@ private:
                      static_cast<unsigned long long>(tv), static_cast<unsigned long long>(ti / 3), skyo::opt::smart_skirts_on() ? "ON" : "off");
     }
 
+    // B88: no usable far land file (the launcher's far-land tick was off): the PC OPTIONS menu hides SHADOWS, CLIFF FACES and the SMART step (SKYO_OPT_FAR_HIDE=0 keeps them)
+    void far_missing_note() {
+        skyo::opt::g_far_missing = true;
+        std::fprintf(stderr, "[skyo-far] no far land: PC OPTIONS %s SHADOWS, CLIFF FACES and the DRAW DISTANCE step SMART (they need the far land; SKYO_OPT_FAR_HIDE=0 shows them anyway)\n", skyo::opt::far_hidden() ? "hides" : "keeps");
+    }
     void create_farland() {
         if (!farland_requested()) { std::fprintf(stderr, "[skyo-far] SKYO_VR_FARLAND off (not set or 0): far land not loaded, old behaviour\n"); return; }
         far_l0_ = static_cast<float>(env_num("SKYO_VR_FARLAND_L0", 20000.0)), far_l1_ = static_cast<float>(env_num("SKYO_VR_FARLAND_L1", 45000.0));
@@ -2168,11 +2173,12 @@ private:
         far_budget_ = static_cast<VkDeviceSize>(env_num("SKYO_VR_FARLAND_UPLOAD_MB", 12.0) * 1048576.0);
         const std::string path = far_file_path();
         far_file_ = std::fopen(path.c_str(), "rb");
-        if (!far_file_) { std::fprintf(stderr, "[skyo-far] FARLAND: file %s not found (SKYO_VR_FARLAND_FILE; build it with tools\\farland\\build_farland.py): far land OFF\n", path.c_str()); return; }
+        if (!far_file_) { std::fprintf(stderr, "[skyo-far] FARLAND: file %s not found (SKYO_VR_FARLAND_FILE; build it with tools\\farland\\build_farland.py): far land OFF\n", path.c_str()); far_missing_note(); return; }
         std::uint8_t hdr[32] = {};
         if (std::fread(hdr, 1, 32, far_file_) != 32 || std::memcmp(hdr, "SKFL", 4) || (rd32(hdr + 4) != 2 && rd32(hdr + 4) != 3) || !rd32(hdr + 8)) {
             std::fprintf(stderr, "[skyo-far] FARLAND: %s is not a version 2 / 3 farland file (rebuild it with tools\\farland\\build_farland.py): far land OFF\n", path.c_str());
             std::fclose(far_file_), far_file_ = nullptr;
+            far_missing_note();
             return;
         }
         const std::uint32_t n = rd32(hdr + 8), ntex = rd32(hdr + 12);
@@ -2182,6 +2188,7 @@ private:
         if (std::fread(tt.data(), 1, tt.size(), far_file_) != tt.size() || std::fread(dir.data(), 1, dir.size(), far_file_) != dir.size() || (far_ver_ == 3 && std::fread(oddt.data(), 1, oddt.size(), far_file_) != oddt.size())) {
             std::fprintf(stderr, "[skyo-far] FARLAND: %s is truncated: far land OFF\n", path.c_str());
             std::fclose(far_file_), far_file_ = nullptr;
+            far_missing_note();
             return;
         }
         far_tex_.resize(ntex);

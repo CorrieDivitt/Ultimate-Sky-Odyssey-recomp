@@ -7,9 +7,14 @@
 # -Build <b>     both (default), vr or flat: which programs to build
 # -Root <dir>    the install folder (default: the folder that holds tools\)
 # -NoSelfTest    skip the hidden start at the end
-# -Redo <id>     forget one step and do it again (ids are printed in the log: iso portable extract pnr vulkan openxr numpy setup aot synth farland build-vr build-flat)
+# -Redo <id>     forget one step and do it again (ids are printed in the log: iso portable extract pnr vulkan openxr numpy setup aot synth farland heights build-vr build-flat)
 # -Force         do every step again
 # -ForApp        also print "@beta ..." lines for the launcher window
+# -NoFarLand     B88: skip the far land (about 0.7 GB, a few minutes: far terrain, scenery, sea-level cliffs). The game still runs without it; only the
+#                terrain heights for the landing guide are made (they are cheap). Run again WITHOUT this switch to add the far land later.
+# -KeepExtracted B88: keep the unpacked disc files (extracted\, about 0.6 GB; by default they are deleted after a successful install and unpacked again if a step needs them)
+# -KeepIntermediates  B88: keep the build leftovers (generated code, object files, the vector-program explorer's build; about 0.5 GB). A rebuild makes them again.
+# -RemoveTools   B88: after a successful install delete llvm-mingw, CMake and MinGit (about 0.9 GB); the next Install / update downloads them again if a step needs them
 #
 # No administrator rights are needed. Everything lands inside the install folder (external\, extracted\, gamefiles\, build\, saves\).
 # Resumable: every finished step leaves a marker in build\beta\state; run the script again after an error (or after closing it) and it
@@ -26,7 +31,11 @@ param(
     [switch]$NoSelfTest,
     [string]$Redo = '',
     [switch]$Force,
-    [switch]$ForApp
+    [switch]$ForApp,
+    [switch]$NoFarLand,
+    [switch]$KeepExtracted,
+    [switch]$KeepIntermediates,
+    [switch]$RemoveTools
 )
 
 Set-StrictMode -Version 2
@@ -48,9 +57,12 @@ $PyDeps = Join-Path $Root 'external\pydeps'
 $Dl = Join-Path $Root 'external\_download'
 $IsoDest = Join-Path $Root ('gamefiles\' + $Beta.IsoName)
 $Disc = Join-Path $Root 'extracted\disc'
+$DiscFiles = @('SLUS_201.34', 'SO.MPD', 'EDAT\OBJ.AMD', 'EDAT\IMAGE.AIM')   # B88: the only disc files a step reads (the ISO itself is read by port.sh and the game)
 New-Item -ItemType Directory -Force -Path $LogDir, $StateDir | Out-Null
 $LogFile = Join-Path $LogDir ('build_' + (Get-Date -Format 'yyyy-MM-dd_HH-mm-ss') + '.log')
 $script:IsoMd5 = ''
+$CleanedFlag = Join-Path $StateDir 'extracted.cleaned'     # B88: the unpacked disc files were deleted after a successful install
+$ToolsGoneFlag = Join-Path $StateDir 'tools.removed'        # B88: llvm-mingw, cmake and mingit were deleted after a successful install
 
 # ------------------------------------------------------------------ output and log
 function Say([string]$text) {
@@ -152,6 +164,12 @@ function Get-FilesHash([string[]]$paths) {
     }
     -join ($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($sb.ToString())) | ForEach-Object { $_.ToString('x2') })
 }
+function Get-FolderBytes([string]$dir) {
+    # all files below $dir except disc images (they are hard links of the player's own file on the same drive: no extra space)
+    $sum = 0L
+    foreach ($f in [IO.Directory]::EnumerateFiles($dir, '*', [IO.SearchOption]::AllDirectories)) { if (-not $f.EndsWith('.iso', [StringComparison]::OrdinalIgnoreCase)) { try { $sum += ([IO.FileInfo]$f).Length } catch { } } }
+    $sum
+}
 function Test-FilesNonEmpty([string[]]$files) { foreach ($f in $files) { if (-not (Test-Path -LiteralPath $f) -or (Get-Item -LiteralPath $f).Length -le 0) { return $false } }; $true }
 
 # ------------------------------------------------------------------ the steps
@@ -205,24 +223,38 @@ Add-Step 'portable' 'Download the build tools (llvm-mingw, CMake, Ninja, Python,
 } {
     $a = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $PSScriptRoot 'vendor\portable.ps1'), '-Dir', $Tools)
     if ($ForApp) { $a += '-ForApp' }
+    Remove-Item -LiteralPath $ToolsGoneFlag -ErrorAction SilentlyContinue
     Invoke-ToolOk 'The tool download' "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" $a
 }
 
 # 3. the disc files -----------------------------------------------------
-Add-Step 'extract' 'Unpack the disc image (files of the disc go to extracted\disc)' {
-    $s = Get-Item -LiteralPath $IsoDest -ErrorAction SilentlyContinue
-    if ($s) { "$($s.Length)|$($s.LastWriteTimeUtc.Ticks)" } else { 'none' }
-} {
+# B88: only the four files the later steps read are unpacked (SLUS_201.34 for the vector programs, SO.MPD + OBJ.AMD + IMAGE.AIM for the far land);
+# extracted\ is deleted after a successful install (-KeepExtracted keeps it) and unpacked again by Ensure-Disc when a step needs it.
+function Test-DiscFiles {
+    foreach ($f in $DiscFiles) { if (-not (Test-Path -LiteralPath (Join-Path $Disc $f))) { return $false } }
     $slus = Join-Path $Disc 'SLUS_201.34'
-    (Test-Path -LiteralPath $slus) -and (Test-Path -LiteralPath (Join-Path $Disc 'SO.MPD')) -and
-        ((Get-FileHash -LiteralPath $slus -Algorithm MD5).Hash.ToLowerInvariant() -eq $Beta.SlusMd5)
-} {
+    (Get-FileHash -LiteralPath $slus -Algorithm MD5).Hash.ToLowerInvariant() -eq $Beta.SlusMd5
+}
+function Invoke-Extract {
     if (Test-Path -LiteralPath $Disc) { Remove-Item -LiteralPath $Disc -Recurse -Force }
     New-Item -ItemType Directory -Force -Path $Disc | Out-Null
-    Invoke-ToolOk 'Unpacking the disc image' "$Tools\python\python.exe" @('-I', (Join-Path $Root 'tools\iso_extract.py'), $IsoDest, $Disc, (Join-Path $Root 'extracted\disc_listing.tsv'))
+    Invoke-ToolOk 'Unpacking the disc image' "$Tools\python\python.exe" @('-I', (Join-Path $Root 'tools\iso_extract.py'), $IsoDest, $Disc, (Join-Path $Root 'extracted\disc_listing.tsv'), '--only', (($DiscFiles | ForEach-Object { $_ -replace '\\', '/' }) -join ','))
+    foreach ($f in $DiscFiles) { if (-not (Test-Path -LiteralPath (Join-Path $Disc $f))) { Fail "The disc image does not hold $f." } }
     $m = (Get-FileHash -LiteralPath (Join-Path $Disc 'SLUS_201.34') -Algorithm MD5).Hash.ToLowerInvariant()
     if ($m -ne $Beta.SlusMd5) { Fail "SLUS_201.34 on the disc has MD5 $m, expected $($Beta.SlusMd5): this is not the USA release 1.10." }
     Say "  game program SLUS_201.34 verified (MD5 $m)"
+    Remove-Item -LiteralPath $CleanedFlag -ErrorAction SilentlyContinue
+}
+function Ensure-Disc {
+    if (-not (Test-DiscFiles)) { Say '  the unpacked disc files are gone (deleted after the last install); unpacking them again'; Invoke-Extract }
+}
+Add-Step 'extract' 'Unpack the files this build needs from the disc image (extracted\disc)' {
+    $s = Get-Item -LiteralPath $IsoDest -ErrorAction SilentlyContinue
+    if ($s) { "$($s.Length)|$($s.LastWriteTimeUtc.Ticks)" } else { 'none' }
+} {
+    (Test-Path -LiteralPath $CleanedFlag) -or (Test-DiscFiles)
+} {
+    Invoke-Extract
 }
 
 # 4. the recompiler with our patches ---------------------------------------
@@ -340,7 +372,7 @@ Add-Step 'setup' 'Recompiler set-up (graphics and window libraries, the translat
 
 # 9. translate the game, record the vector programs -------------------------------------
 Add-Step 'aot' 'Translate the game program and record its vector programs (about 5 minutes)' {
-    (Get-FileHash -LiteralPath (Join-Path $Disc 'SLUS_201.34') -Algorithm MD5).Hash
+    $Beta.SlusMd5.ToUpperInvariant()   # B88: the pinned MD5 of SLUS_201.34 (verified when it is unpacked); the file itself may be gone
 } {
     (Test-Path -LiteralPath (Join-Path $Pnr 'games\skyo_aot\disc.iso')) -and (Test-Path -LiteralPath (Join-Path $Pnr 'games\skyo_aot\vu1')) -and
         (@(Get-ChildItem -LiteralPath (Join-Path $Pnr 'games\skyo_aot\vu1') -ErrorAction SilentlyContinue).Count -gt 10)
@@ -361,6 +393,7 @@ Add-Step 'synth' 'Make the vector programs that exploring cannot reach' {
 } {
     $false   # no output of its own to test: the marker (with its key) decides
 } {
+    Ensure-Disc
     $vu1 = Join-Path $Pnr 'games\skyo_aot\vu1'
     $a = @('-I', (Join-Path $Root 'tools\vu_aot_synth.py'), (Join-Path $Disc 'SLUS_201.34'), $vu1, $vu1)
     $e = Join-Path $Root 'tools\vu_aot_entries.txt'
@@ -370,18 +403,48 @@ Add-Step 'synth' 'Make the vector programs that exploring cannot reach' {
 }
 
 # 10. far land and scenery ------------------------------------------------------------
+# B88: farland.bin (the same data as the ring file, without the split-off skirts) is no longer built: the terrain heights come from farland_ring.bin
+# (byte-identical result). With -NoFarLand only the heights are made, from a heights-only temporary file (no albedo maps: much faster).
 $FarDir = Join-Path $Root 'build\farland'
-Add-Step 'farland' 'Far land, scenery and terrain heights (numpy)' {
-    Get-FilesHash @((Join-Path $Root 'tools\farland'))
-} {
-    Test-FilesNonEmpty @((Join-Path $FarDir 'farland.bin'), (Join-Path $FarDir 'farland_ring.bin'), (Join-Path $FarDir 'farobj.bin'), (Join-Path $FarDir 'heightmap.bin'))
-} {
-    New-Item -ItemType Directory -Force -Path $FarDir | Out-Null
-    $py = "$Tools\python\python.exe"; $T = Join-Path $Root 'tools\farland'
-    Invoke-ToolOk 'far land' $py @((Join-Path $T 'build_farland.py'), '--mpd', (Join-Path $Disc 'SO.MPD'), '--out', (Join-Path $FarDir 'farland.bin')) $Root -Quiet
-    Invoke-ToolOk 'far land ring' $py @((Join-Path $T 'build_farland.py'), '--mpd', (Join-Path $Disc 'SO.MPD'), '--split-skirts', '--out', (Join-Path $FarDir 'farland_ring.bin')) $Root -Quiet
-    Invoke-ToolOk 'scenery' $py @((Join-Path $T 'build_farobj.py'), '--mpd', (Join-Path $Disc 'SO.MPD'), '--amd', (Join-Path $Disc 'EDAT\OBJ.AMD'), '--aim', (Join-Path $Disc 'EDAT\IMAGE.AIM'), '--out', (Join-Path $FarDir 'farobj.bin')) $Root -Quiet
-    Invoke-ToolOk 'terrain heights' $py @((Join-Path $T 'build_heightmap.py'), '--far', (Join-Path $FarDir 'farland.bin'), '--out', (Join-Path $FarDir 'heightmap.bin')) $Root -Quiet
+function Invoke-Far([string]$what, [string[]]$argv) {
+    $t = Get-Date
+    Invoke-ToolOk $what "$Tools\python\python.exe" $argv $Root -Quiet
+    Say ("  {0}: {1} s" -f $what, [int]((Get-Date) - $t).TotalSeconds)
+}
+if (-not $NoFarLand) {
+    Add-Step 'farland' 'Far land, scenery, sea-level cliffs and terrain heights (numpy; about 0.7 GB)' {
+        Get-FilesHash @((Join-Path $Root 'tools\farland'))
+    } {
+        Test-FilesNonEmpty @((Join-Path $FarDir 'farland_ring.bin'), (Join-Path $FarDir 'farobj.bin'), (Join-Path $FarDir 'farland_seaskirt.bin'), (Join-Path $FarDir 'heightmap.bin'))
+    } {
+        Ensure-Disc
+        New-Item -ItemType Directory -Force -Path $FarDir | Out-Null
+        $T = Join-Path $Root 'tools\farland'
+        $old = Join-Path $FarDir 'farland.bin'
+        if (Test-Path -LiteralPath $old) { Say '  removing farland.bin of an older install (no longer used)'; Remove-Item -LiteralPath $old -Force }
+        $ring = Join-Path $FarDir 'farland_ring.bin'
+        Invoke-Far 'far land' @((Join-Path $T 'build_farland.py'), '--mpd', (Join-Path $Disc 'SO.MPD'), '--split-skirts', '--out', $ring)
+        Invoke-Far 'scenery' @((Join-Path $T 'build_farobj.py'), '--mpd', (Join-Path $Disc 'SO.MPD'), '--amd', (Join-Path $Disc 'EDAT\OBJ.AMD'), '--aim', (Join-Path $Disc 'EDAT\IMAGE.AIM'), '--out', (Join-Path $FarDir 'farobj.bin'))
+        Invoke-Far 'sea-level cliffs' @((Join-Path $T 'build_seaskirt.py'), '--ring', $ring, '--out', (Join-Path $FarDir 'farland_seaskirt.bin'))
+        Invoke-Far 'terrain heights' @((Join-Path $T 'build_heightmap.py'), '--far', $ring, '--out', (Join-Path $FarDir 'heightmap.bin'))
+    }
+}
+else {
+    Add-Step 'heights' 'Terrain heights for the landing guide (far land skipped: numpy)' {
+        Get-FilesHash @((Join-Path $Root 'tools\farland'))
+    } {
+        Test-FilesNonEmpty @((Join-Path $FarDir 'heightmap.bin'))
+    } {
+        Ensure-Disc
+        New-Item -ItemType Directory -Force -Path $FarDir | Out-Null
+        $T = Join-Path $Root 'tools\farland'
+        $tmp = Join-Path $FarDir 'heights_only.tmp'
+        try {
+            Invoke-Far 'terrain mesh (no textures baked)' @((Join-Path $T 'build_farland.py'), '--mpd', (Join-Path $Disc 'SO.MPD'), '--split-skirts', '--heights-only', '--out', $tmp)
+            Invoke-Far 'terrain heights' @((Join-Path $T 'build_heightmap.py'), '--far', $tmp, '--out', (Join-Path $FarDir 'heightmap.bin'))
+        }
+        finally { Remove-Item -LiteralPath $tmp, "$tmp.tex.tmp" -Force -ErrorAction SilentlyContinue }
+    }
 }
 
 # 11/12. the programs ---------------------------------------------------------------
@@ -452,13 +515,29 @@ try {
     $total = $Steps.Count + $selfN
     $n = 0
     $timings = New-Object 'Collections.Generic.List[string]'
+    # B88: a step is done when its marker holds the same input key and its outputs are still there
+    function Test-StepDone($st) {
+        $mk = Join-Path $StateDir "$($st.Id).ok"
+        $k = [string](& $st.Key)
+        if (-not $Force -and (Test-Path -LiteralPath $mk) -and ((Get-Content -LiteralPath $mk -Raw).Trim() -eq $k)) {
+            if ($st.Id -in @('synth', 'stamp') -or (& $st.Sentinel)) { return $true }
+        }
+        $false
+    }
+    # B88: the tools removed after the last install (-RemoveTools) are fetched again only when a step that uses them has to run
+    function Test-ToolsNeeded {
+        foreach ($st in $Steps) {
+            if ($st.Id -in @('pnr', 'vulkan', 'openxr', 'setup', 'aot', 'synth', 'build-vr', 'build-flat') -and -not (Test-StepDone $st)) { return $true }
+        }
+        $false
+    }
     foreach ($s in $Steps) {
         $n++
         $marker = Join-Path $StateDir "$($s.Id).ok"
         $key = [string](& $s.Key)
-        $done = $false
-        if (-not $Force -and (Test-Path -LiteralPath $marker) -and ((Get-Content -LiteralPath $marker -Raw).Trim() -eq $key)) {
-            if ($s.Id -in @('synth', 'stamp') -or (& $s.Sentinel)) { $done = $true }
+        $done = Test-StepDone $s
+        if (-not $done -and $s.Id -eq 'portable' -and (Test-Path -LiteralPath $ToolsGoneFlag) -and -not (Test-ToolsNeeded)) {
+            $done = $true; Say '  (llvm-mingw, CMake and MinGit were removed after the last install; nothing needs them now, so they stay off)'
         }
         if ($ForApp) { Say "@beta step $n $total $($s.Id)" }
         if ($done) { Say "[BETA $n/$total] $($s.Title): already done"; continue }
@@ -485,6 +564,33 @@ try {
             if ($rc -ne 0) { Fail "The flat self-test failed (exit code $rc). See above and the log: $LogFile" }
         }
     }
+    # B88: clean up after a successful install (each part has its own switch)
+    $tc = Get-Date
+    $before = Get-FolderBytes $Root
+    if (-not $KeepExtracted) {
+        if (Test-Path -LiteralPath (Join-Path $Root 'extracted')) { Remove-Item -LiteralPath (Join-Path $Root 'extracted') -Recurse -Force }
+        Set-Content -LiteralPath $CleanedFlag -Value 'the unpacked disc files were deleted after a successful install' -Encoding ASCII
+        Say 'Deleted extracted\ (the disc files are unpacked again if a step needs them; -KeepExtracted keeps them).'
+    }
+    if (-not $KeepIntermediates) {
+        $del = New-Object 'Collections.Generic.List[string]'
+        foreach ($d in @('generated', 'build\native-skyo_aot', 'games\skyo_aot\shots', 'games\skyo_aot\explore_ram.bin')) { $del.Add((Join-Path $Pnr $d)) }
+        foreach ($g in @($Beta.VrGame, $Beta.FlatGame)) {
+            $del.Add((Join-Path $Pnr "games\$g\shots"))
+            $bd = Join-Path $Pnr "build\native-$g"
+            if (Test-Path -LiteralPath $bd) { foreach ($f in @(Get-ChildItem -LiteralPath $bd -Force | Where-Object { $_.Name -eq 'CMakeFiles' -or $_.Extension -in @('.a', '.cpp', '.ninja', '.cmake') -or $_.Name -in @('CMakeCache.txt', 'ninja.log') })) { $del.Add($f.FullName) } }
+        }
+        foreach ($f in @(Get-ChildItem -LiteralPath $Dl -Force -ErrorAction SilentlyContinue)) { $del.Add($f.FullName) }
+        foreach ($d in $del) { if (Test-Path -LiteralPath $d) { Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue } }
+        Say 'Deleted the build leftovers (generated code, object files, downloads; -KeepIntermediates keeps them). A rebuild makes them again.'
+    }
+    if ($RemoveTools) {
+        foreach ($t in @('llvm-mingw', 'cmake', 'mingit')) { $d = Join-Path $Tools $t; if (Test-Path -LiteralPath $d) { Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue } }
+        Set-Content -LiteralPath $ToolsGoneFlag -Value 'llvm-mingw, cmake and mingit were deleted after a successful install' -Encoding ASCII
+        Say 'Deleted the build tools llvm-mingw, cmake and mingit (Install / update downloads them again when needed).'
+    }
+    $after = Get-FolderBytes $Root
+    Say ("Clean-up took {0:N0} s. Install folder (the disc image link not counted): {1:N2} GB before, {2:N2} GB now." -f ((Get-Date) - $tc).TotalSeconds, ($before / 1GB), ($after / 1GB))
     Say ''
     Say ("ALL DONE in {0:N0} s. Start the launcher: tools\beta\SkyOdysseyBeta.cmd" -f ((Get-Date) - $started).TotalSeconds)
     if ($timings.Count -gt 0) { foreach ($t in $timings) { Say "  $t" } }

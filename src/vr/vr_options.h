@@ -78,6 +78,8 @@ inline int part_switch(const char *n) { const char *e = envs(n); if (!e) return 
 // B83 (owner decision 2026-12-19b): the cliff faces are their own PC OPTIONS row (CLIFF FACES, default OFF), no longer a part of SMART. The row sets SKYO_FAR_SKIRT_SEA (menu / settings file); SKYO_OPT_CLIFF=0 hides the row.
 // A SKYO_FAR_SKIRT_SEA set in the real environment overrides the row (the row is then not shown). kSmartSkirtDefault is unused since B83.
 inline bool smart_skirts_on() { return part_switch("SKYO_FAR_SKIRT_SEA") > 0; }
+inline std::atomic<bool> g_far_missing{false};            // B88: the renderer found no far land file (build\farland\farland_ring.bin): SHADOWS, CLIFF FACES and the SMART step are hidden, MAX's help line says so. SKYO_OPT_FAR_HIDE=0 keeps them
+inline bool far_hidden() { static const bool keep = env_is0("SKYO_OPT_FAR_HIDE"); return !keep && g_far_missing.load(); }   // B88
 inline bool cliff_row_on() { return !env_is0("SKYO_OPT_CLIFF") && enabled() && view_on(); }
 inline bool cliff_env_forced() { return envs("SKYO_FAR_SKIRT_SEA") && !fd_from_file_cliff(); }
 // the data file is loaded at the start unless the real environment says 0 (a 0 from the settings file still loads it: the row can switch it on later)
@@ -180,6 +182,7 @@ struct Item {
     When when = kLive;
     const char *help = "";
     bool needs_pack = false;
+    bool needs_far = false;       // B88: the row is hidden while the far land file is missing (g_far_missing; the launcher's far-land tick was off)
     bool needs_step = false;      // B79: the row is decided by the game or the mesh build: shown at once only through the live pause mesh (g_live_ok), else on resume
 };
 struct Page { const char *name; std::vector<int> items; bool flat = true, vr = true, clk = false, view = false; };
@@ -255,6 +258,7 @@ struct Model {
             C("SKYO_VR_HORIZON_LOCK", "vr", "HORIZON LOCK", offon, "0", kOnResume, "First person: keeps the horizon level while the aircraft rolls."),
         };
         for (Item &it : items) if (!std::strcmp(it.key, "SKYO_VR_TEXPACK_START")) it.needs_pack = true;
+        for (Item &it : items) for (const char *k : {"SKYO_VR_SHADOW_START", "SKYO_FAR_SKIRT_SEA"}) if (!std::strcmp(it.key, k)) it.needs_far = true;   // B88
         // B79: the rows the game's code or the mesh build decides (SKYO_OPT_LIVE): through the live pause mesh they show at once behind the open menu (help line, g_live_ok); `when` stays what happens without it. Which of them really work is in docs\PC_OPTIONS.md "B79".
         for (Item &it : items) for (const char *k : {"SKYO_UFO_LOOK", "SKYO_FAR"}) if (!std::strcmp(it.key, k)) it.needs_step = true;
         const int recentre = A("RECENTRE", "RECENTRE", "Takes your present head position and direction as straight ahead.");
@@ -274,6 +278,15 @@ struct Model {
             val[i] = e ? e : items[i].def;
         }
         normalise();
+    }
+    // B88: no far land file: DRAW DISTANCE loses its SMART step (the mist map and the cliff faces are far-land files) and MAX's help line says what MAX is then (guess: the game's own land only)
+    void apply_far_missing(bool missing) {
+        if (!missing) return;
+        for (Item &it : items) {
+            if (std::strcmp(it.key, "SKYO_FAR")) continue;
+            for (size_t k = 0; k < it.ch.size(); ++k) if (!std::strcmp(it.ch[k].val, "smart")) { it.ch.erase(it.ch.begin() + static_cast<std::ptrdiff_t>(k)); break; }
+            it.help = "How far the world is drawn. STOCK: the game's own. MAX: the game's own land only: the far land is not installed (launcher: Build far land).";
+        }
     }
     // texture packs and smoothing live under other env names: their start values come from the real settings
     void normalise() {
@@ -460,7 +473,7 @@ inline std::vector<int> visible_pages(const Model &m) {
 inline std::vector<int> rows_of(State &s) {
     std::vector<int> r;
     if (s.page < 0) { for (int p : visible_pages(s.model)) r.push_back(1000 + p); r.push_back(-2); }
-    else { for (int i : s.model.pages[static_cast<size_t>(s.page)].items) if (!(s.model.items[static_cast<size_t>(i)].needs_pack && !g_have_packs.load())) r.push_back(i); r.push_back(-3); }
+    else { for (int i : s.model.pages[static_cast<size_t>(s.page)].items) if (!(s.model.items[static_cast<size_t>(i)].needs_pack && !g_have_packs.load()) && !(s.model.items[static_cast<size_t>(i)].needs_far && far_hidden())) r.push_back(i); r.push_back(-3); }
     return r;
 }
 
@@ -470,6 +483,7 @@ inline void do_open(int ctx, std::uint64_t frame) {
     {
         std::lock_guard<std::mutex> l(s.m);
         s.open = true, s.page = -1, s.cur = 0, s.top = 0, s.ctx_at_open = ctx, s.opened_frame = frame;
+        s.model.apply_far_missing(far_hidden());
         s.model.normalise();
     }
     g_preview.store(ctx == kCtxPause ? 1 : 0);
