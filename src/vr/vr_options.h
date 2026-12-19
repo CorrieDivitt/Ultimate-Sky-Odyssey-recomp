@@ -38,6 +38,8 @@ inline bool view_on() { static const bool v = !env_is0("SKYO_OPT_VIEW"); return 
 inline bool view_own_on() { static const bool v = !env_is0("SKYO_OPT_VIEW_OWN"); return v; }
 // B76: SKYO_FOG_MODEL (default 1; 0 = exactly the B75 fog and DISTANCE page): ONE fog function from the distance of every pixel (docs\FOG.md "B76"); needs the DISTANCE page and our own passes (SKYO_OPT_VIEW, SKYO_OPT_VIEW_OWN)
 inline bool fog_model_on() { static const bool v = !env_is0("SKYO_FOG_MODEL") && !env_is0("SKYO_OPT_VIEW") && !env_is0("SKYO_OPT_VIEW_OWN"); return v; }
+// B77: SKYO_FOG_OWN_LIVE (default 1; 0 = as B76): while the fog model is in charge, the fog curve baked into a mesh at its build (own_fog_a / own_fog_b, B75) is NOT used by our own passes: FOG = OFF takes effect on a held picture at once
+inline bool fog_own_live_on() { static const bool v = !env_is0("SKYO_FOG_OWN_LIVE"); return v; }
 inline bool flat_mode() { const char *v = envs("SKYO_FLAT"); return v && !(v[0] == '0' && !v[1]); }
 inline void put_env(const char *n, const char *v) {
 #ifdef _WIN32
@@ -284,6 +286,14 @@ inline std::atomic<bool> g_options_page{false};          // the newest non-fligh
 constexpr std::uint64_t kOptionsBannerTex = 0x32a4943ab1d78b7eull;   // texture hash of the OPTIONS banner of the Options page (observed in the panel draws of the page; a fingerprint, no game data)
 inline std::atomic<bool> g_hint{false};                  // the hint "SELECT: PC OPTIONS" is wanted (closed menu, pause or Options page)
 inline std::atomic<std::uint64_t> g_close_count{0};
+inline std::atomic<std::uint64_t> g_field{0};                // B77: the newest game vblank seen by note_game (for log lines)
+// B77: where a change happens, for the log: "field N, PC OPTIONS open|closed, context pause|options page|none"
+inline std::string where_text() {
+    char b[120];
+    const int c = g_ctx.load();
+    std::snprintf(b, sizeof b, "field %llu, PC OPTIONS %s, context %s", static_cast<unsigned long long>(g_field.load()), g_open.load() ? "OPEN" : "closed", c == kCtxPause ? "pause" : c == kCtxOptions ? "options page" : "flight / none");
+    return b;
+}
 
 inline bool hint_wanted() { return enabled() && !g_open.load() && g_ctx.load() != kCtxNone; }
 inline bool wanted() { return enabled() && (g_open.load() || hint_wanted()); }
@@ -348,7 +358,7 @@ inline void note_change(State &s, int idx) {
     if (!std::strcmp(it.key, "SKYO_FLIGHT_CEILING")) put_env("SKYO_FLIGHT_DENSITY_HOLD", std::atof(s.model.val[static_cast<size_t>(idx)].c_str()) >= 30000 ? "1" : "0");
     if (g_bridge_apply && it.kind < kAction) g_bridge_apply(it.key, s.model.val[static_cast<size_t>(idx)].c_str());
     g_version.fetch_add(1);
-    std::fprintf(stderr, "[skyo-options] %s = %s (%s)\n", it.key, s.model.val[static_cast<size_t>(idx)].c_str(), it.when == kLive ? "shown at once" : it.when == kOnResume ? "applies on resume" : it.when == kAtSelect ? "applies at aircraft select" : "applies after restart");
+    std::fprintf(stderr, "[skyo-options] %s = %s (%s) | %s\n", it.key, s.model.val[static_cast<size_t>(idx)].c_str(), it.when == kLive ? "shown at once" : it.when == kOnResume ? "applies on resume" : it.when == kAtSelect ? "applies at aircraft select" : "applies after restart", where_text().c_str());
 }
 inline void change_value(State &s, int idx, int dir) {   // dir -1 / +1
     Item &it = s.model.items[static_cast<size_t>(idx)];
@@ -522,6 +532,7 @@ inline unsigned pad2(std::uint16_t *buttons2, std::uint8_t *axes2) {
 // ---- the game's context, read at the vblank on the EE thread -----------------------------------------------------------------------------------------------------------
 // the modal pause loops (0x12FE20, 0x12FB38, 0x12F8A0) set 0x282E8C and 0x283F48; the stage word 0x282EA4 is 10 on the game's Options page (the help text picker 0x1136C8)
 inline void note_game(const std::uint8_t *ram, std::uint64_t frame) {
+    g_field.store(frame);
     if (!enabled()) return;
     auto rd = [&](std::uint32_t a) { std::uint32_t v; std::memcpy(&v, ram + a, 4); return v; };
     const std::uint32_t w8c = rd(0x282E8C), w48 = rd(0x283F48), scr = rd(0x282EA4), mode = rd(0x283F7C);

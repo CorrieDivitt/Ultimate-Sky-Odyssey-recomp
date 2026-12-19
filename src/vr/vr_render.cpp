@@ -2236,7 +2236,7 @@ private:
         if (ms.own_fog_col_ok) ov_col_ = ms.own_fog_col & 0xFFFFFFu, ov_col_seen_ = true;
         else if (!ov_col_seen_ && ms.has_bg) ov_col_ = ms.bg_rgba & 0xFFFFFFu;
         const bool on = skyo::opt::view_on() && skyo::opt::view_own_on();
-        if (on && ms.own_fog_b > 0.0f) f[0] = ms.own_fog_a, f[1] = ms.own_fog_b;
+        if (on && ms.own_fog_b > 0.0f && !(skyo::opt::fog_model_on() && skyo::opt::fog_own_live_on())) f[0] = ms.own_fog_a, f[1] = ms.own_fog_b;   // B77: SKYO_FOG_OWN_LIVE: with the fog model the baked curve of a held mesh is ignored (FOG = OFF acts at once)
         if (on) f[2] = own_limit_m();
         std::uint32_t colbits = ov_col_;
         if (on) {   // B76: SKYO_FOG_MODEL=1 and FOG = ON: the one fog function, live (not from the mesh): a, b, and the limit where the clear share is 0 (a hard cut: bit 24 of the colour word = no 20 % fade)
@@ -2248,10 +2248,10 @@ private:
         const float st = fog && f[0] < 1.0f ? f[1] / (1.0f - f[0]) : 0.0f, en = fog && f[0] < 0.0f ? -f[1] / f[0] : 0.0f;
         static int s_fog = -1, s_st = -1, s_en = -1; static float s_lim = -1.0f; static std::uint32_t s_col = ~0u; static int nlog = 0;
         const int qs = static_cast<int>(st / 250.0f), qe = static_cast<int>(en / 250.0f);
-        if ((s_fog != (fog ? 1 : 0) || s_lim != f[2] || (fog && (s_st != qs || s_en != qe)) || s_col != ov_col_) && nlog < 40) {
+        if ((s_fog != (fog ? 1 : 0) || s_lim != f[2] || (fog && (s_st != qs || s_en != qe)) || s_col != ov_col_) && (nlog < 40 || !(std::getenv("SKYO_FOG_LOG_CAP") && std::getenv("SKYO_FOG_LOG_CAP")[0] == '1'))) {   // B77: every change is logged (SKYO_FOG_LOG_CAP=1: the old cap of 40)
             s_fog = fog ? 1 : 0, s_lim = f[2], s_st = qs, s_en = qe, s_col = ov_col_, ++nlog;
-            if (fog) std::fprintf(stderr, "[skyo-vr] own-pass fog ON range %.0f..%.0f m, colour %u,%u,%u; draw limit %.0f m (0 = none)%s\n", static_cast<double>(st), static_cast<double>(en), ov_col_ & 255u, (ov_col_ >> 8) & 255u, (ov_col_ >> 16) & 255u, static_cast<double>(f[2]), on ? "" : " (SKYO_OPT_VIEW_OWN=0 / page off: ignored)");
-            else std::fprintf(stderr, "[skyo-vr] own-pass fog OFF, colour %u,%u,%u; draw limit %.0f m (0 = none)%s\n", ov_col_ & 255u, (ov_col_ >> 8) & 255u, (ov_col_ >> 16) & 255u, static_cast<double>(f[2]), on ? "" : " (SKYO_OPT_VIEW_OWN=0 / page off: ignored)");
+            if (fog) std::fprintf(stderr, "[skyo-vr] own-pass fog ON [%s] range %.0f..%.0f m, colour %u,%u,%u; draw limit %.0f m (0 = none)%s\n", skyo::opt::where_text().c_str(), static_cast<double>(st), static_cast<double>(en), ov_col_ & 255u, (ov_col_ >> 8) & 255u, (ov_col_ >> 16) & 255u, static_cast<double>(f[2]), on ? "" : " (SKYO_OPT_VIEW_OWN=0 / page off: ignored)");
+            else std::fprintf(stderr, "[skyo-vr] own-pass fog OFF [%s], colour %u,%u,%u; draw limit %.0f m (0 = none)%s\n", skyo::opt::where_text().c_str(), ov_col_ & 255u, (ov_col_ >> 8) & 255u, (ov_col_ >> 16) & 255u, static_cast<double>(f[2]), on ? "" : " (SKYO_OPT_VIEW_OWN=0 / page off: ignored)");
         }
     }
     float fo_bias_ = 3e-4f, fo_dist_ = 40000.0f, fo_t144_ = 2000.0f;   // fo_t144_: SKYO_VR_FAROBJ_T144 (m)

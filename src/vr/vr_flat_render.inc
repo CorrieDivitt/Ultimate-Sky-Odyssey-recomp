@@ -719,7 +719,8 @@
             if (flat_hold_max_ < 0) { const char *e = std::getenv("SKYO_FLAT_HOLD_MAX"); flat_hold_max_ = e ? std::max(0, std::atoi(e)) : 60; if (const char *m = std::getenv("SKYO_FLAT_HOLD_MS")) flat_hold_ms_ = std::max(0, std::atoi(m)); std::fprintf(stderr, "[skyo-flat] hold of the last good picture (B62): at most %d ms and %d presents in a row (SKYO_FLAT_HOLD_MS, SKYO_FLAT_HOLD_MAX; 0 = off)\n", flat_hold_ms_, flat_hold_max_); }
             bool hold = false;
             {
-                const bool has3d = mesh_ && (!mesh_->world.empty() || !mesh_->sky.empty() || !mesh_->land_game.empty());
+                static const bool hold_sky = !skyo::opt::env_is0("SKYO_FLAT_HOLD_SKY");   // B77 (FAULT 38b): SKYO_FLAT_HOLD_SKY=0 = as B76. A valid own craft (Sports / UFO hull, drawn by us, not in `world`) is content: a climb with sky only is a real picture, not a field for the hold
+                const bool has3d = mesh_ && (!mesh_->world.empty() || !mesh_->sky.empty() || !mesh_->land_game.empty() || (hold_sky && mesh_->ufo.valid));
                 const bool bare_ours = ours && !has3d;   // our picture of a flight mesh the game drew without any world: HUD on black
                 const bool early_pnr = go.show == flat::Gate::kPnr && !menu_show && gate_->flight_run() > 0 && mesh_ && mesh_->flight && mesh_->flight_known;   // the game is in flight, ours not ready: PNR's picture has no 3D here
                 const int cat = bare_ours ? 1 : early_pnr ? 2 : 0;
