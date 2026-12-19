@@ -23,6 +23,7 @@
 #include <vector>
 
 namespace skyovr {
+static bool g_fitlen_armed = true;   // B84: the FIT_LEN line has not been written in this pause entry yet
 static bool g_nofit_armed = true;   // B83: the NO-FIT log line has not been written in this pause entry yet
 float skyo_far_m();   // vr_bridge.cpp
 std::atomic<float> g_fog_k{0.03f}, g_fog_near{0.0f};
@@ -729,12 +730,102 @@ std::uint64_t pause_sig(const std::uint8_t *rec) {
     mix(regs[0] & 0x1FFull), mix(regs[2] & 0x3FFFFFFFFull), mix(regs[5]), mix(regs[6]), mix(rec[5]), mix(rec[4]);
     return h;
 }
+// B84: a decoded 2D record (for SKYO_PAUSE_NOFIT_DIFF: what pause_sig hashes, plus its place and colour)
+struct PDesc { std::uint8_t path, type, tme, abe, fst, nv; std::uint32_t tbp, psm, rgba; std::uint64_t alpha, test, sig; int x0, y0, x1, y1; };
+PDesc pause_desc(const std::uint8_t *rec) {
+    std::uint64_t regs[13];
+    std::memcpy(regs, rec + 8, sizeof regs);
+    PDesc d{};
+    d.path = rec[4], d.nv = rec[5], d.type = static_cast<std::uint8_t>(regs[0] & 7), d.tme = (regs[0] >> 4) & 1, d.abe = (regs[0] >> 6) & 1, d.fst = (regs[0] >> 8) & 1;
+    d.tbp = static_cast<std::uint32_t>(regs[2] & 0x3FFF), d.psm = static_cast<std::uint32_t>((regs[2] >> 20) & 0x3F), d.alpha = regs[5], d.test = regs[6], d.sig = pause_sig(rec);
+    const int nv = std::min<int>(rec[5], 3);
+    d.x0 = d.y0 = 1 << 30, d.x1 = d.y1 = -(1 << 30);
+    for (int i = 0; i < nv; ++i) {
+        const RecVert v = read_vert(rec, i);
+        const int x = static_cast<int>(v.x) / 16, y = static_cast<int>(v.y) / 16;
+        d.x0 = std::min(d.x0, x), d.x1 = std::max(d.x1, x), d.y0 = std::min(d.y0, y), d.y1 = std::max(d.y1, y);
+        if (i == 0) d.rgba = v.rgba;
+    }
+    if (nv == 0) d.x0 = d.y0 = d.x1 = d.y1 = 0;
+    return d;
+}
+std::string pdesc_str(const PDesc &d) {
+    char b[240];
+    std::snprintf(b, sizeof b, "p%u t%u tme%u abe%u fst%u nv%u tbp=%x psm=%x al=%llx te=%llx x[%d..%d] y[%d..%d] rgba=%08x sig=%016llx", d.path, d.type, d.tme, d.abe, d.fst, d.nv, d.tbp, d.psm,
+                  static_cast<unsigned long long>(d.alpha), static_cast<unsigned long long>(d.test), d.x0, d.x1, d.y0, d.y1, d.rgba, static_cast<unsigned long long>(d.sig));
+    return b;
+}
+struct FlightMeta { std::uint64_t field = 0; std::uint32_t last_p1 = 0, p1n = 0, main_fbp = 0; bool valid = false; };
 struct PauseSigs {
     std::mutex m;
     std::deque<std::vector<std::uint64_t>> flight;   // the 2D signature sequences (after the last PATH1 prim, main buffer) of the last flight meshes
+    std::deque<std::vector<PDesc>> flightd;          // B84: the same, decoded (parallel to `flight`; filled while SKYO_PAUSE_NOFIT_DIFF is on)
+    FlightMeta fmeta;                                // B84: last_p1 / p1n / main_fbp of the newest flight field
+    std::vector<std::uint64_t> ui_sigs;              // B84: the pause-UI signatures of the last successful ENTER (rule fit without FIT_LEN)
+    std::vector<PDesc> ui_desc;
 };
 PauseSigs &pause_sigs() { static PauseSigs s; return s; }
 struct PauseRange { std::uint32_t r, v0, v1; std::uint64_t sig; bool dim; };
+// B84 (SKYO_PAUSE_NOFIT_DIFF): the first no-fit field of a pause entry: why does no stored flight HUD sequence fit the pause tail? Decoded, not hashed. Called with ps.m held.
+static void nofit_diff(std::uint64_t field, PauseSigs &ps, const std::vector<std::uint64_t> &tail, const std::vector<PDesc> &td, std::uint32_t last_p1, std::uint32_t p1n, std::uint32_t main_fbp) {
+    static bool dumped = false;
+    const std::size_t n2d = tail.size(), ne = ps.flight.size();
+    std::FILE *df = nullptr;
+    if (!dumped) {
+        dumped = true;
+        std::string dir;
+        if (const char *e = std::getenv("SKYO_RUN_DIR")) dir = e;
+        else if (const char *e2 = std::getenv("SKYO_VR_STEER_LOG")) { dir = e2; const std::size_t k = dir.find_last_of("\\/"); dir = k == std::string::npos ? std::string() : dir.substr(0, k); }
+        const std::string path = (dir.empty() ? std::string() : dir + "\\") + "pause_nofit_dump.txt";
+        df = std::fopen(path.c_str(), "w");
+        std::fprintf(stderr, "[skyo-pause] NOFIT_DIFF dump -> %s (%s)\n", path.c_str(), df ? "writing" : "CANNOT OPEN");
+    }
+    auto seq = [&](const char *name, const std::vector<PDesc> &v) {
+        if (!df) return;
+        std::fprintf(df, "== %s: %zu prims\n", name, v.size());
+        for (std::size_t i = 0; i < v.size(); ++i) std::fprintf(df, "%3zu %s\n", i, pdesc_str(v[i]).c_str());
+    };
+    const FlightMeta &fm = ps.fmeta;
+    std::fprintf(stderr, "[skyo-pause] NOFIT_DIFF field %llu: pause last_p1=%u p1n=%u main_fbp=%x | newest flight field %llu last_p1=%u p1n=%u main_fbp=%x (valid=%d) | tail_len=%zu stored=%zu ui_sigs=%zu\n",
+                 static_cast<unsigned long long>(field), last_p1, p1n, main_fbp, static_cast<unsigned long long>(fm.field), fm.last_p1, fm.p1n, fm.main_fbp, fm.valid ? 1 : 0, n2d, ne, ps.ui_sigs.size());
+    if (df) std::fprintf(df, "pause field %llu last_p1=%u p1n=%u main_fbp=%x | newest flight field %llu last_p1=%u p1n=%u main_fbp=%x\n", static_cast<unsigned long long>(field), last_p1, p1n, main_fbp, static_cast<unsigned long long>(fm.field), fm.last_p1, fm.p1n, fm.main_fbp);
+    // the tail against stored entry N-1 and against the remembered pause UI
+    if (ne) {
+        const std::vector<std::uint64_t> &nm1 = ps.flight.back();
+        std::fprintf(stderr, "[skyo-pause] NOFIT_DIFF tail == entry N-1 exactly: %s (N-1 len %zu)\n", nm1 == tail ? "YES" : "no", nm1.size());
+    }
+    std::size_t k = 0;
+    while (k < ps.ui_sigs.size() && k < n2d && ps.ui_sigs[ps.ui_sigs.size() - 1 - k] == tail[n2d - 1 - k]) ++k;
+    std::fprintf(stderr, "[skyo-pause] NOFIT_DIFF last-k tail sigs matching the remembered pause-UI sigs (last ENTER, %zu prims): k=%zu\n", ps.ui_sigs.size(), k);
+    for (std::size_t e = 0; e < ne; ++e) {
+        const std::vector<std::uint64_t> &f = ps.flight[e];
+        const std::vector<PDesc> &fd = ps.flightd[e];
+        std::size_t mi = 0;
+        while (mi < f.size() && mi < n2d && f[mi] == tail[mi]) ++mi;
+        const bool is_ui = f.size() >= n2d;
+        std::string a = mi < fd.size() ? pdesc_str(fd[mi]) : "(end)", b = mi < n2d ? pdesc_str(td[mi]) : "(end)";
+        std::fprintf(stderr, "[skyo-pause] NOFIT_DIFF entry %zu/%zu len=%zu%s first mismatch idx=%zu\n    stored: %s\n    pause : %s\n", e, ne, f.size(), is_ui ? " (>= tail: already carries pause UI)" : "", mi, a.c_str(), b.c_str());
+    }
+    // +-5 prims around the first mismatch: the newest stored entry that is shorter than the tail (the HUD), on stderr; every entry in the dump
+    for (std::size_t e = ne; e-- > 0;) {
+        const std::vector<std::uint64_t> &f = ps.flight[e];
+        if (f.empty() || f.size() >= n2d) continue;
+        std::size_t mi = 0;
+        while (mi < f.size() && mi < n2d && f[mi] == tail[mi]) ++mi;
+        const std::size_t lo = mi > 5 ? mi - 5 : 0;
+        for (std::size_t i = lo; i <= mi + 5; ++i) {
+            const std::string a = i < f.size() ? pdesc_str(ps.flightd[e][i]) : "(end)", b = i < n2d ? pdesc_str(td[i]) : "(end)";
+            std::fprintf(stderr, "    [%zu] %c stored: %s\n          %c pause : %s\n", i, i == mi ? '*' : ' ', a.c_str(), i == mi ? '*' : ' ', b.c_str());
+        }
+        break;
+    }
+    if (df) {
+        seq("PAUSE TAIL", td);
+        for (std::size_t e = 0; e < ne; ++e) { char nm[64]; std::snprintf(nm, sizeof nm, "STORED FLIGHT ENTRY %zu of %zu (oldest first)", e, ne); seq(nm, ps.flightd[e]); }
+        seq("REMEMBERED PAUSE UI (last successful ENTER)", ps.ui_desc);
+        std::fclose(df);
+    }
+}
 // is this record the pause's dim sprite: an untextured sprite, black, blended with alpha < 128, covering the whole field (>= 600 x 200 px)?
 bool pause_dim_prim(const std::uint8_t *rec, std::uint8_t *alpha) {
     std::uint64_t regs[13];
@@ -1230,6 +1321,8 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
     bool have_p1 = false;
     std::vector<std::uint64_t> pz_sig;       // B78: this field's 2D signature sequence (flight: the HUD; non-flight: the whole tail after the last PATH1 prim)
     std::vector<PauseRange> pz_rng;          // B78: the vertex range each tail prim took in `panel` (non-flight fields only)
+    std::vector<PDesc> pz_desc;              // B84: the same sequence, decoded (SKYO_PAUSE_NOFIT_DIFF)
+    const bool pz_dec = skyo::opt::pause_nofit_diff();
     if (hud) {
         out.hud = true, out.flight = flight, out.flight_known = cam && cam->flight_valid;
         std::uint32_t cnt[0x200] = {};
@@ -1346,10 +1439,12 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
                     std::uint8_t da = 0;
                     if (pause_dim_prim(rec, &da)) pr.dim = true, out.pause_dim_a = da;
                     pz_rng.push_back(pr), pz_sig.push_back(pr.sig);
+                    if (pz_dec) pz_desc.push_back(pause_desc(rec));
                 }
                 continue;
             } else if (r != first_idx && (!have_p1 || r > last_p1) && !(lbq.on && lbq.hud_cut >= 0 && live_hud_n++ >= static_cast<std::uint32_t>(lbq.hud_cut))) {   // (B79: a live pause build keeps only the flight HUD's part of the 2D tail)
                 if (pause_try && have_p1) pz_sig.push_back(pause_sig(rec));   // B78: the flight HUD's structure, for the pause rule
+                if (pause_try && have_p1 && pz_dec) pz_desc.push_back(pause_desc(rec));
                 const bool fl = flare_world() && is_flare_prim(rec);
                 if (fd) dump_post_prim(fd, rec, r, fl);
                 if (fl) add_panel_prim(out, rec, false, &fxf);
@@ -1972,7 +2067,15 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
         std::lock_guard<std::mutex> lk(ps.m);
         if (flight) {
             g_nofit_armed = true;   // B83: a flight field ends the pause entry
-            if (have_p1) { ps.flight.push_back(pz_sig); if (ps.flight.size() > 8) ps.flight.pop_front(); }
+            g_fitlen_armed = true;
+            if (have_p1) {
+                ps.flight.push_back(pz_sig); if (ps.flight.size() > 8) ps.flight.pop_front();
+                if (pz_dec) {
+                    pz_desc.resize(pz_sig.size());   // (always equal; a safety)
+                    ps.flightd.push_back(pz_desc); if (ps.flightd.size() > 8) ps.flightd.pop_front();
+                    ps.fmeta.field = out.field, ps.fmeta.last_p1 = last_p1, ps.fmeta.p1n = p1n, ps.fmeta.main_fbp = main_fbp, ps.fmeta.valid = true;
+                }
+            }
         } else {
             const std::size_t n2d = pz_rng.size();
             out.pause_n2d = static_cast<std::uint32_t>(n2d);
@@ -1986,6 +2089,20 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
                 for (std::size_t i = 0; i < f.size() && pre; ++i) pre = f[i] == pz_sig[i];
                 if (pre && f.size() < best) best = f.size();
             }
+            const char *fitlen_via = nullptr;
+            std::size_t fitlen_hud = 0;
+            if (best > n2d && skyo::opt::pause_fit_len() && !ps.flight.empty()) {   // B84 (SKYO_PAUSE_FIT_LEN): no prefix: the newest stored HUD length, if the rest of the tail is what the pause UI looked like before
+                std::size_t L = 0;
+                for (auto it = ps.flight.rbegin(); it != ps.flight.rend(); ++it) if (!it->empty() && it->size() < n2d) { L = it->size(); break; }
+                if (L > 0) {
+                    const std::vector<std::uint64_t> &last = ps.flight.back();
+                    bool m1 = last.size() > L && last.size() - L == n2d - L;
+                    for (std::size_t i = L; m1 && i < n2d; ++i) m1 = last[i] == pz_sig[i];
+                    bool m2 = !ps.ui_sigs.empty() && ps.ui_sigs.size() == n2d - L;
+                    for (std::size_t i = 0; m2 && i < ps.ui_sigs.size(); ++i) m2 = ps.ui_sigs[i] == pz_sig[L + i];
+                    if (m1 || m2) best = L, fitlen_via = m1 ? "n-1" : "ui_sigs", fitlen_hud = L;
+                }
+            }
             const std::size_t from = best <= n2d ? best : 0;   // a dim sprite inside the HUD itself (a full-field black one is there in a mission HUD too) does not count
             for (std::size_t i = from; i < n2d; ++i) if (pz_rng[i].dim) { dimi = i; break; }
             if (dimi < n2d && best <= n2d) {   // rule A: a dim sprite after the HUD: the pause UI is everything after it
@@ -1995,6 +2112,13 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
             }
             if (ui0 < n2d && n2d - ui0 <= 64 && ui0 > 0) {
                 out.pause_valid = true, out.pause_nui = static_cast<std::uint32_t>(n2d - ui0);
+                if (fitlen_via) {
+                    if (g_fitlen_armed) { g_fitlen_armed = false; std::fprintf(stderr, "[skyo-pause] FIT_LEN applied hud=%zu ui=%zu via=%s field %llu\n", fitlen_hud, n2d - ui0, fitlen_via, static_cast<unsigned long long>(out.field)); }
+                } else if (pz_dec) {   // B84: remember the pause UI of a normal fit
+                    ps.ui_sigs.assign(pz_sig.begin() + ui0, pz_sig.begin() + n2d);
+                    pz_desc.resize(n2d);
+                    ps.ui_desc.assign(pz_desc.begin() + ui0, pz_desc.begin() + n2d);
+                }
                 std::vector<std::pair<std::uint32_t, std::uint32_t>> ui, dm;
                 for (std::size_t i = ui0; i < n2d; ++i) if (pz_rng[i].v1 > pz_rng[i].v0) ui.push_back({pz_rng[i].v0, pz_rng[i].v1});
                 if (dimi < n2d) dm.push_back({pz_rng[dimi].v0, pz_rng[dimi].v1});
@@ -2019,7 +2143,8 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
                     std::fprintf(stderr, "[skyo-pause] NO-FIT field %llu reason=%s hud_len=%s%zu tail_len=%zu rule=%s dim_at=%s%zu ui0=%zu ui=%zu PATH1=%u nofit_fields_total=%llu lengths=[", static_cast<unsigned long long>(out.field), why,
                                  best <= n2d ? "" : "none/", best <= n2d ? best : static_cast<std::size_t>(0), n2d, how, dimi < n2d ? "" : "none/", dimi < n2d ? dimi : static_cast<std::size_t>(0), ui0, ui0 <= n2d ? n2d - ui0 : static_cast<std::size_t>(0), p1n, static_cast<unsigned long long>(nofit_n));
                     for (std::size_t i = 0; i < ps.flight.size(); ++i) std::fprintf(stderr, "%s%zu", i ? "," : "", ps.flight[i].size());
-                    std::fprintf(stderr, "]\n"); } }
+                    std::fprintf(stderr, "]\n");
+                    if (pz_dec && pz_desc.size() == n2d && ps.flightd.size() == ps.flight.size()) nofit_diff(out.field, ps, pz_sig, pz_desc, last_p1, p1n, main_fbp); } }
             }
             static std::uint64_t last_log = 0;
             static bool last_ok = false;

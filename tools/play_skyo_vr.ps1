@@ -144,6 +144,7 @@ if (Get-Process ps2run -ErrorAction SilentlyContinue) {
 }
 
 New-Item -ItemType Directory -Force $out | Out-Null
+$env:SKYO_RUN_DIR = $out   # B84: the game writes pause_nofit_dump.txt here (SKYO_PAUSE_NOFIT_DIFF)
 Set-Location $game
 $card = if ($Save) { '"' + $savePath + '"' } else { "../../saves/skyo_owner.ps2" }
 Write-Host "Starting Sky Odyssey VR ($Build). Logs: $out"

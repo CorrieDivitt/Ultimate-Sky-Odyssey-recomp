@@ -46,6 +46,8 @@ inline bool fog_row_shown() { return !fog_model_on() || fog_row_on(); }   // wit
 // B78: SKYO_PAUSE_OURS (default 1; 0 = the pause screen exactly as before): the game's pause is shown in our look (the held flight frame, full width) with only the pause's own 2D on top
 inline bool pause_ours_on() { static const bool v = !env_is0("SKYO_PAUSE_OURS") && enabled(); return v; }
 inline bool pause_nofit_log() { static const bool v = !env_is0("SKYO_PAUSE_NOFIT_LOG"); return v; }   // B83: always-on, once per pause entry: the pause field the HUD-signature rule found no fit for (FAULT 40); 0 = silent
+inline bool pause_nofit_diff() { static const bool v = !env_is0("SKYO_PAUSE_NOFIT_DIFF"); return v; }   // B84: on the first no-fit field of a pause entry, the decoded difference to the stored flight HUD sequences (+ pause_nofit_dump.txt); 0 = off
+inline bool pause_fit_len() { static const bool v = !env_is0("SKYO_PAUSE_FIT_LEN"); return v; }   // B84: no prefix fits: take the newest stored HUD length when the rest of the tail matches stored entry N-1 or the remembered pause-UI signatures; 0 = as B83
 inline bool pause_log() { static const bool v = envs("SKYO_PAUSE_LOG") != nullptr; return v; }   // test: the pause rule's result per mesh
 // B79: SKYO_OPT_LIVE (default 1; 0 = the menu rows act as before B79: on resume): while the menu is open over a paused flight, a change of a row that the game's code or the mesh build decides (TIME OF DAY, UFO LOOK, WORLD SCALE, ...)
 // makes the renderer take the next field of the game's pause as the held background (the pause redraws the frozen scene every field, vr_mesh.cpp / vr_bridge.cpp "live pause mesh") and, for TIME OF DAY, lets the game's light function run once in the pause (cave + system call 0xE4)
