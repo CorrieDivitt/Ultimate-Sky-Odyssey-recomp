@@ -2574,6 +2574,7 @@ void far_vblank(std::uint64_t frame, std::uint8_t *ram) {
     }
     if ((far_m > 0.0f || skyo::opt::live(skyo::opt::L_FAR) >= 0) && cave) {   // after a menu change back to STOCK the stock values are written again (2000 m)
         float fm = far_m > 0.0f ? far_m : 2000.0f;
+        float fm_chunk = fm;   // B87: the value written to the terrain chunk range 0x225748 (= fm unless SKYO_FAR_ALT_CAP_MODE=terrain)
         {   // B86 EXPERIMENT (SKYO_FAR_ALT_CAP=<metres>, default unset = off; SKYO_FAR_ALT_FROM=<altitude m> default 6000): above that altitude (float 0x3766D4, game metres) the game's OWN far word is capped at the cap value (our far land still draws beyond),
             // to test whether the game's prims per frame and the half rate drop at height. 500 m hysteresis; the state is logged at each change.
             static const float cap = env_f("SKYO_FAR_ALT_CAP", 0.0f), from = env_f("SKYO_FAR_ALT_FROM", 6000.0f);
@@ -2586,11 +2587,18 @@ void far_vblank(std::uint64_t frame, std::uint8_t *ram) {
                     capped = want;
                     std::fprintf(stderr, "[skyo-far] SKYO_FAR_ALT_CAP: field %llu: altitude %.0f m (threshold %.0f m): the game's far word is now %.0f m%s (SKYO_FAR_ALT_CAP unset = off)\n", static_cast<unsigned long long>(frame), static_cast<double>(alt), static_cast<double>(from), static_cast<double>(capped ? std::min(fm, cap) : fm), capped ? " (CAPPED)" : " (uncapped)");
                 }
-                if (capped) fm = std::min(fm, cap);
+                if (capped) {
+                    // B87: SKYO_FAR_ALT_CAP_MODE=terrain (default unset = the whole cap): only the terrain chunk range 0x225748 takes the cap; the far word 0x225744 and the VU0 words stay at the draw distance
+                    static const bool terrain_only = [] { const char *m = std::getenv("SKYO_FAR_ALT_CAP_MODE"); return m && std::strcmp(m, "terrain") == 0; }();
+                    static bool said_mode = false;
+                    if (!said_mode) { said_mode = true; std::fprintf(stderr, "[skyo-far] SKYO_FAR_ALT_CAP_MODE=%s: %s\n", terrain_only ? "terrain" : "(unset)", terrain_only ? "only the terrain chunk range 0x225748 is capped; far word and VU0 words stay at the draw distance" : "the far word, the chunk range and the VU0 words are all capped"); }
+                    fm_chunk = std::min(fm, cap);
+                    if (!terrain_only) fm = fm_chunk;
+                }
             }
         }
         wr<float>(ram, 0x225744, fm);                                             // far base, read by 0x1B1768 (far = base - 10 * visibility)
-        wr<std::uint32_t>(ram, 0x225748, static_cast<std::uint32_t>(fm) << 16);    // terrain chunk range (stock 2000 << 16)
+        wr<std::uint32_t>(ram, 0x225748, static_cast<std::uint32_t>(fm_chunk) << 16);    // terrain chunk range (stock 2000 << 16)
         if (far_vu0()) {
             wr<float>(ram, 0x22DA78, fm), wr<float>(ram, 0x22DC40, fm);         // VU0 micro-program: the "2000.0" limit (two LOI words)
             wr<float>(ram, 0x22DCF0, fm + 1000.0f);                                // the "rejected" marker (stock 3000.0) must stay above far
