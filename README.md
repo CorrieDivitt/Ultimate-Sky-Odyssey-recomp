@@ -2,7 +2,7 @@
 
 Sky Odyssey (PS2, 2000, USA release `SLUS_201.34`) as a native Windows PC port, for a normal screen and for VR. The game's code is recompiled to a PC program, and our own Vulkan renderer draws the 3D world.
 
-This is work in progress. There is no ready-made download: you build it on your PC from your own disc.
+This is work in progress. Please consider it experimental for the time being.
 
 **You need your own copy of the game.** This repository holds no disc image, game files, recompiled game code or game pictures, and it never will. Please don't ask for them or post them here.
 
