@@ -69,3 +69,9 @@
 - Mist map: `SKYO_FOG_SMART=1|0` (unset = on under SMART only if kSmartFogDefault; it is false). Data `farland_smartfog.bin` (`SKYO_FOG_SMART_FILE`), built by `tools/farland/build_smartfog.py`. World-position driven (shader include `smartfog.glsl`), not eye distance.
 - Log: `[skyo-smart] DRAW DISTANCE SMART | map skirts to the sea: ON | mist map: off`.
 - Test aid: script command `snap <n> <label>`.
+
+## B81: gap closing after B80
+- DRAW DISTANCE row, save and read-back checked in a hidden flat run (30 KM -> SMART -> MAX -> back, saved, restart reads SMART; SKYO_OPT_SMART=0 hides the step and a saved "smart" falls back to MAX). The row's help text was cut off at the box edge (it was too long); shortened.
+- Skirt altitude gate: the hard gate at SKYO_FAR_SKIRT_ALT (1500 m eye height) popped a whole slab into view (west wall, 1480 m vs 1520 m). Now the faces fade in over `SKYO_FAR_SKIRT_BAND` metres above it (default 500; 0 = the B80 hard gate): far.frag / far_sh.frag multiply the alpha by `pc.org.w` (0 = off, only the skirt draw sets it); the plain face is drawn blended while fading.
+- B79 and B80 VR pictures of the low a1 scene (both eyes, yaw 0 and 25) are pixel-identical: the grey rock slab at the right edge (a rock buttress in the map's own geometry near x 29 km, z 152 km) and the lighter rectangle in the sky (not traced; cloud sprite layer, U) are B79 behaviour, not SMART.
+- Flat noise: B79 against B79 differs in about 10 000 pixels (sea animation, max 25 of 255, and +-1 elsewhere); B80 and B81 against B79 are within that.

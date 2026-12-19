@@ -74,6 +74,7 @@ void main() {
     c = min(c, vec3(255.0));
     if (pc.fog.x < 1.0 || pc.fog.y > 0.0 || pc.fog.z > 0.0) c = own_fog(c, length(rel));
     { const uint fc2 = floatBitsToUint(pc.fog.w); c = smart_fog_apply(c, rel, vec3(float(fc2 & 255u), float((fc2 >> 8) & 255u), float((fc2 >> 16) & 255u))); }   // B80: SMART mist
+    if (pc.org.w > 0.0) a *= pc.org.w;   // B81: the SMART skirt fade (org.w is 0 everywhere else)
     a = min(a, 255.0);
     vec3 o = clamp(c / 255.0, 0.0, 1.0);
     if (pc.q.x > 0.5) o = to_linear(o);

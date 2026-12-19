@@ -217,7 +217,7 @@ struct Model {
             dd_choices.push_back({"max", "MAX"});
             const int dd = C("SKYO_FAR", "common", "DRAW DISTANCE", dd_choices, "max", fm ? kLive : kOnResume,
                              fm ? (fog_row_shown() ? "How far the land, sea and objects are drawn, and where the fog ends (the game's own fog, stretched to this distance). MAX: the whole far land (fog ends at 30 km). Needs the beta's far-distance build."
-                                    : "How far the land, sea and objects are drawn; the last fifth fades into the haze. STOCK: the game's own distance and fog. MAX: the whole far land. SMART: as MAX, plus a clean-up of the map's worst edges. Needs the beta's far-distance build.")
+                                    : "How far the world is drawn. STOCK: the game's own. MAX: the whole far land. SMART: MAX plus cliff faces on cut map edges.")
                                 : "How far the land, sea and objects are drawn. MAX: as far as the game goes (the beta's 12 km for the game, the whole far land for us). Needs the beta's far-distance build.");
             const int ff = C("SKYO_VR_NO_FOG", "common", "FOG", {{"1", "OFF"}, {"0", "ON"}}, "1", fm ? kLive : kOnResume,
                              fm ? "ON: fog as in the original game, in proportion to the draw distance (weather makes it thicker). OFF: none." : "The haze in the distance. ON: the fog as the game draws it. OFF: none.");

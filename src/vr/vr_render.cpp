@@ -3507,7 +3507,10 @@ private:
         }
         land_ring_drawn_ = nring_own;
         static const double skirt_min_alt = env_num("SKYO_FAR_SKIRT_ALT", 1500.0);   // B80: below this eye height (m above the sea) the faces are not drawn: from low the cut looks like a natural cliff through the missing face (B80 pictures a1, b0); 0 = always
-        if (far_x_ready_ && !overlay && skyo::opt::smart_skirts_on() && -ms.far_eye[1] >= skirt_min_alt) {   // B80: the sea-level skirts (same LOD, culling, textures and passes as the chunk's own triangles)
+        static const double skirt_band = env_num("SKYO_FAR_SKIRT_BAND", 500.0);   // B81: the faces fade in over this many metres of eye height above SKYO_FAR_SKIRT_ALT (a hard gate popped a whole slab into view, B81 pictures); 0 = the B80 hard gate
+        const double skirt_eye_h = -ms.far_eye[1];
+        const float skirt_fade = skirt_band > 0.0 ? static_cast<float>(std::min(1.0, std::max(0.0, (skirt_eye_h - skirt_min_alt) / skirt_band))) : (skirt_eye_h >= skirt_min_alt ? 1.0f : 0.0f);
+        if (far_x_ready_ && !overlay && skyo::opt::smart_skirts_on() && skirt_fade > 0.0f) {   // B80: the sea-level skirts (same LOD, culling, textures and passes as the chunk's own triangles)
             const VkDeviceSize zx = 0;
             vkCmdBindVertexBuffers(cmd_, 0, 1, &far_xvb_, &zx);
             vkCmdBindIndexBuffer(cmd_, far_xib_, 0, VK_INDEX_TYPE_UINT32);
@@ -3545,7 +3548,7 @@ private:
                 const Mat4 vp = mul(proj, mul(view, M));
                 std::memcpy(fpc.vp, vp.m, sizeof fpc.vp);
                 fpc.q[1] = 0.0f, fpc.q[3] = 0.0f;
-                fpc.org[0] = static_cast<float>(tx), fpc.org[1] = static_cast<float>(ty), fpc.org[2] = static_cast<float>(tz), fpc.org[3] = 0.0f;
+                fpc.org[0] = static_cast<float>(tx), fpc.org[1] = static_cast<float>(ty), fpc.org[2] = static_cast<float>(tz), fpc.org[3] = skirt_fade < 1.0f ? skirt_fade : 0.0f;   // B81: org.w = the fade (far.frag multiplies the alpha by it; 0 = not faded)
                 auto bindx = [&](std::uint32_t pk, VkDescriptorSet set, std::uint32_t smp) {
                     if (pk != cur_pipe) { vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_for(pk)); cur_pipe = pk; }
                     if (set != cur_set) { vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, fl, 0, 1, &set, 0, nullptr); cur_set = set; }
@@ -3580,7 +3583,7 @@ private:
                     VkDescriptorSet set = white_.set;
                     std::uint32_t smp = 7;
                     fpc.q[2] = 0.0f, fpc.tint[0] = fpc.tint[1] = fpc.tint[2] = 1.0f, fpc.tint[3] = 0.0f;   // the plain face: the vertex colours are the mean albedo, no albedo-map streaks
-                    bindx(pk_opaque & dmask, set, smp);
+                    bindx((skirt_fade < 1.0f ? pk_alpha : pk_opaque) & dmask, set, smp);   // B81: while fading, the plain face is blended too
                     vkCmdPushConstants(cmd_, fl, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, fpc_size, &fpc);
                     vkCmdDrawIndexed(cmd_, XL.nidx, 1, XL.first, XL.voff, 0);
                     xtri += XL.nidx / 3;
