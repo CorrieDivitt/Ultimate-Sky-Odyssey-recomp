@@ -40,6 +40,12 @@ inline bool view_own_on() { static const bool v = !env_is0("SKYO_OPT_VIEW_OWN");
 inline bool fog_model_on() { static const bool v = !env_is0("SKYO_FOG_MODEL") && !env_is0("SKYO_OPT_VIEW") && !env_is0("SKYO_OPT_VIEW_OWN"); return v; }
 // B77: SKYO_FOG_OWN_LIVE (default 1; 0 = as B76): while the fog model is in charge, the fog curve baked into a mesh at its build (own_fog_a / own_fog_b, B75) is NOT used by our own passes: FOG = OFF takes effect on a held picture at once
 inline bool fog_own_live_on() { static const bool v = !env_is0("SKYO_FOG_OWN_LIVE"); return v; }
+// B78: SKYO_OPT_FOG_ROW (default 0; 1 = the FOG row is back on the DISTANCE page and FOG ON / OFF acts as in B77). Default: no FOG row; at every draw distance except STOCK there is no fog function (the draw limit ends in the soft fade of the own passes), at STOCK the original's fog (the B76 function with D = 2000); a saved FOG value is ignored.
+inline bool fog_row_on() { static const bool v = [] { const char *e = envs("SKYO_OPT_FOG_ROW"); return e && e[0] == '1'; }(); return v; }
+inline bool fog_row_shown() { return !fog_model_on() || fog_row_on(); }   // without the fog model (B75 paths) the row stays as it was
+// B78: SKYO_PAUSE_OURS (default 1; 0 = the pause screen exactly as before): the game's pause is shown in our look (the held flight frame, full width) with only the pause's own 2D on top
+inline bool pause_ours_on() { static const bool v = !env_is0("SKYO_PAUSE_OURS") && enabled(); return v; }
+inline bool pause_log() { static const bool v = envs("SKYO_PAUSE_LOG") != nullptr; return v; }   // test: the pause rule's result per mesh
 inline bool flat_mode() { const char *v = envs("SKYO_FLAT"); return v && !(v[0] == '0' && !v[1]); }
 inline void put_env(const char *n, const char *v) {
 #ifdef _WIN32
@@ -194,12 +200,13 @@ struct Model {
             // (the item stays in the table: an old saved value is still read, kept in the file and ignored by the fog)
             const bool fm = fog_model_on();
             const int dd = C("SKYO_FAR", "common", "DRAW DISTANCE", {{"0", "STOCK"}, {"4000", "4 KM"}, {"8000", "8 KM"}, {"12000", "12 KM"}, {"20000", "20 KM"}, {"30000", "30 KM"}, {"max", "MAX"}}, "max", fm ? kLive : kOnResume,
-                             fm ? "How far the land, sea and objects are drawn, and where the fog ends (the game's own fog, stretched to this distance). MAX: the whole far land (fog ends at 30 km). Needs the beta's far-distance build."
+                             fm ? (fog_row_shown() ? "How far the land, sea and objects are drawn, and where the fog ends (the game's own fog, stretched to this distance). MAX: the whole far land (fog ends at 30 km). Needs the beta's far-distance build."
+                                    : "How far the land, sea and objects are drawn; the last fifth fades into the haze. STOCK: the game's own distance and fog. MAX: the whole far land. Needs the beta's far-distance build.")
                                 : "How far the land, sea and objects are drawn. MAX: as far as the game goes (the beta's 12 km for the game, the whole far land for us). Needs the beta's far-distance build.");
             const int ff = C("SKYO_VR_NO_FOG", "common", "FOG", {{"1", "OFF"}, {"0", "ON"}}, "1", fm ? kLive : kOnResume,
                              fm ? "ON: fog as in the original game, in proportion to the draw distance (weather makes it thicker). OFF: none." : "The haze in the distance. ON: the fog as the game draws it. OFF: none.");
             const int fs = C("SKYO_VR_FOG_SCALE", "common", "FOG DENSITY", {{"0.5", "HEAVY"}, {"1", "NORMAL"}, {"2", "LIGHT"}, {"4", "THIN"}}, "1", kOnResume, "How far away the fog starts when FOG is ON. NORMAL: as the game draws it.");
-            dist.items = fm ? std::vector<int>{dd, ff} : std::vector<int>{dd, ff, fs};
+            dist.items = fm ? (fog_row_shown() ? std::vector<int>{dd, ff} : std::vector<int>{dd}) : std::vector<int>{dd, ff, fs};   // B78: no FOG row by default (SKYO_OPT_FOG_ROW=1 brings it back)
         }
         vrp.items = {
             N("SKYO_VR_HUD_DIST", "vr", "HUD DISTANCE", 0.8, 4.0, 0.1, 1, "1.8", kLive, "How far in front of you the instruments hang (metres)."),

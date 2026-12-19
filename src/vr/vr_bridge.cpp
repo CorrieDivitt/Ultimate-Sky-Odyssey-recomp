@@ -2333,6 +2333,8 @@ float fog_vis_now() {
 }  // namespace
 // B77: SKYO_FOG_LOG_CAP=1 brings back the old cap of 80 / 40 lines (default: every change is logged, no cap)
 static bool fog_log_uncapped() { static const bool v = !(std::getenv("SKYO_FOG_LOG_CAP") && std::getenv("SKYO_FOG_LOG_CAP")[0] == '1'); return v; }
+bool fog_row_hidden() { return !skyo::opt::fog_row_shown(); }
+bool fog_stock_step() { const float l = own_limit_m(); return l > 0.0f && l <= 2000.5f; }
 FogModel fog_model() {
     FogModel m;
     m.inv_scale = 1.0f / std::max(0.01f, world_scale());
@@ -2340,8 +2342,22 @@ FogModel fog_model() {
     static float last_d = -1.0f, last_vis = -100.0f;
     static int nlog = 0;
     const bool on = skyo::opt::fog_model_on();
-    const bool off = skyo::opt::live(skyo::opt::L_NOFOG) >= 0 ? skyo::opt::live(skyo::opt::L_NOFOG) != 0 : fog_off_now();
+    const bool row_hidden = on && fog_row_hidden();
+    // B78: with the FOG row hidden (default) the saved / env / menu FOG value is ignored: fog only at the STOCK step
+    const bool off = row_hidden ? !fog_stock_step() : (skyo::opt::live(skyo::opt::L_NOFOG) >= 0 ? skyo::opt::live(skyo::opt::L_NOFOG) != 0 : fog_off_now());
     const float lim = own_limit_m();
+    {   // B78: one line at the start and at every change of the draw distance or of the fog state, saying what is in effect and why
+        static float s_d = -2.0f; static int s_f = -1;
+        const int fe = (on && !off) ? 1 : 0;
+        if (s_d != lim || s_f != fe) {
+            s_d = lim, s_f = fe;
+            char dtxt[96]; if (lim > 0.0f) std::snprintf(dtxt, sizeof dtxt, "%.0f m%s", static_cast<double>(lim), lim <= 2000.5f ? " (STOCK)" : ""); else std::snprintf(dtxt, sizeof dtxt, "MAX (no limit of our own; the game's far word %.0f m)", static_cast<double>(kMaxGameFar));
+            const char *why = !on ? "the fog model is off (SKYO_FOG_MODEL=0 / page off): the B75 paths"
+                            : row_hidden ? (fe ? "STOCK step: the original game's fog (the fog function with D = 2000 m)" : "no fog function at this step (FOG row removed, SKYO_OPT_FOG_ROW=0; a saved FOG value is ignored); the draw limit ends in the soft fade of the last 20 % in our own passes (game meshes end at the game's own cut)")
+                            : (fe ? "FOG row on (SKYO_OPT_FOG_ROW=1): FOG = ON" : "FOG row on (SKYO_OPT_FOG_ROW=1): FOG = OFF");
+            std::fprintf(stderr, "[skyo-fog] B78 [%s] draw distance %s: fog %s: %s\n", skyo::opt::where_text().c_str(), dtxt, fe ? "IN EFFECT" : "NONE", why);
+        }
+    }
     const float D = lim > 0.0f ? lim : 30000.0f;   // MAX (no limit for our passes): the fog ends at 30 km
     const float vis = fog_vis_now();
     if (on && !off) {

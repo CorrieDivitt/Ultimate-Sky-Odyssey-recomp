@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <map>
 #include <mutex>
 #include <set>
@@ -205,6 +206,7 @@ bool fog_fix() {
 }
 // SKYO_VR_NO_FOG (default 1; 0 = FOG_FIX behaviour as before): every FGE prim that passes the same K*Z consistency check (not sky / cloud layer) gets F = 255 (no fog).
 bool no_fog() {
+    if (skyovr::fog_row_hidden()) return !skyovr::fog_stock_step();   // B78: the FOG row is removed: no fog except at the STOCK step (a saved FOG value is ignored)
     { const int lv = skyo::opt::live(skyo::opt::L_NOFOG); if (lv >= 0) return lv != 0; }   // B73: the PC OPTIONS menu (DISTANCE page)
     static const bool on = [] { const char *v = std::getenv("SKYO_VR_NO_FOG"); return !(v && v[0] == '0' && v[1] == 0); }();
     return on;
@@ -717,6 +719,35 @@ void add_panel_prim(Mesh &out, const std::uint8_t *rec, bool flat, const FlareXf
     route_prim(out, pi);
 }
 
+// B78 (SKYO_PAUSE_OURS): the structure of a 2D record (not its place, colour or texture content, which change from field to field): type, TME / ABE / FST, the texture's page and format (TEX0 bits 0-33), ALPHA, TEST, vertex count
+std::uint64_t pause_sig(const std::uint8_t *rec) {
+    std::uint64_t regs[13];
+    std::memcpy(regs, rec + 8, sizeof regs);
+    std::uint64_t h = 1469598103934665603ull;
+    auto mix = [&](std::uint64_t v) { h ^= v; h *= 1099511628211ull; };
+    mix(regs[0] & 0x1FFull), mix(regs[2] & 0x3FFFFFFFFull), mix(regs[5]), mix(regs[6]), mix(rec[5]), mix(rec[4]);
+    return h;
+}
+struct PauseSigs {
+    std::mutex m;
+    std::deque<std::vector<std::uint64_t>> flight;   // the 2D signature sequences (after the last PATH1 prim, main buffer) of the last flight meshes
+};
+PauseSigs &pause_sigs() { static PauseSigs s; return s; }
+struct PauseRange { std::uint32_t r, v0, v1; std::uint64_t sig; bool dim; };
+// is this record the pause's dim sprite: an untextured sprite, black, blended with alpha < 128, covering the whole field (>= 600 x 200 px)?
+bool pause_dim_prim(const std::uint8_t *rec, std::uint8_t *alpha) {
+    std::uint64_t regs[13];
+    std::memcpy(regs, rec + 8, sizeof regs);
+    const std::uint64_t attr = regs[0];
+    if ((attr & 7) != 6 || (attr & 0x10) || !(attr & 0x40) || rec[5] < 2) return false;   // sprite, untextured, ABE
+    const RecVert a = read_vert(rec, 0), b = read_vert(rec, 1);
+    const std::uint32_t w = b.x > a.x ? b.x - a.x : a.x - b.x, h = b.y > a.y ? b.y - a.y : a.y - b.y;
+    if (w < 600u * 16u || h < 200u * 16u) return false;
+    if ((b.rgba & 0xFFFFFFu) != 0 || (b.rgba >> 24) >= 128u) return false;
+    *alpha = static_cast<std::uint8_t>(b.rgba >> 24);
+    return true;
+}
+
 // B15: one post-PATH1 record as text (registers: TEX0 incl. CBP / CPSM / CSA, ALPHA, CLAMP, TEST, FRAME, ZBUF; per vertex x y z rgba s t q u v)
 void dump_post_prim(std::FILE *fd, const std::uint8_t *rec, std::uint32_t r, bool flare) {
     std::uint64_t regs[13];
@@ -1190,8 +1221,10 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
     // slice step 3: the HUD panel. Flight (or unknown) field: the PATH3 prims after the last PATH1 prim of the main FRAME; other fields: every record, flat.
     const bool hud = hud_enabled();
     const bool flight = !(hud && cam && cam->flight_valid && !cam->flight);
-    std::uint32_t main_fbp = 0, first_idx = ~0u, last_p1 = 0;
+    std::uint32_t main_fbp = 0, first_idx = ~0u, last_p1 = 0, p1n = 0;
     bool have_p1 = false;
+    std::vector<std::uint64_t> pz_sig;       // B78: this field's 2D signature sequence (flight: the HUD; non-flight: the whole tail after the last PATH1 prim)
+    std::vector<PauseRange> pz_rng;          // B78: the vertex range each tail prim took in `panel` (non-flight fields only)
     if (hud) {
         out.hud = true, out.flight = flight, out.flight_known = cam && cam->flight_valid;
         std::uint32_t cnt[0x200] = {};
@@ -1201,7 +1234,7 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
             std::memcpy(&magic, rec, 4);
             if (magic != 0x31504B53u || rec[6]) continue;
             if (first_idx == ~0u) first_idx = r;
-            if (rec[4] == 1) last_p1 = r, have_p1 = true;
+            if (rec[4] == 1) last_p1 = r, have_p1 = true, ++p1n;
             std::uint64_t fr;
             std::memcpy(&fr, rec + 8 + 8 * 7, 8);
             ++cnt[fr & 0x1ff];
@@ -1210,6 +1243,7 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
             if (cnt[i] > cnt[main_fbp]) main_fbp = i;
         if (cnt[0] > cnt[main_fbp]) main_fbp = 0;
     }
+    const bool pause_try = hud && skyo::opt::pause_ours_on() && (flight ? out.flight_known : (p1n >= 200 && have_p1));   // B78 (SKYO_PAUSE_OURS): flight fields keep their HUD's structure; a non-flight field with a frozen 3D scene is tested for the pause rule
     g_pend.clear(), g_logq.clear(), g_points_font = 0, g_letters_seen = false;   // HUD2: build state of the held-back prims
     std::FILE *pd = nullptr;
     {
@@ -1300,9 +1334,17 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
                 ++out.st.hud_other_fb;
                 if (!flight) continue;
             } else if (!flight) {   // menu / hangar / briefing / pause: the whole picture flat, no 3D
+                const std::uint32_t pv0 = static_cast<std::uint32_t>(out.verts.size());
                 add_panel_prim(out, rec, true);
+                if (pause_try && have_p1 && r > last_p1) {   // B78: a 2D record of the tail: its signature and the vertices it took
+                    PauseRange pr{r, pv0, static_cast<std::uint32_t>(out.verts.size()), pause_sig(rec), false};
+                    std::uint8_t da = 0;
+                    if (pause_dim_prim(rec, &da)) pr.dim = true, out.pause_dim_a = da;
+                    pz_rng.push_back(pr), pz_sig.push_back(pr.sig);
+                }
                 continue;
             } else if (r != first_idx && (!have_p1 || r > last_p1)) {
+                if (pause_try && have_p1) pz_sig.push_back(pause_sig(rec));   // B78: the flight HUD's structure, for the pause rule
                 const bool fl = flare_world() && is_flare_prim(rec);
                 if (fd) dump_post_prim(fd, rec, r, fl);
                 if (fl) add_panel_prim(out, rec, false, &fxf);
@@ -1920,6 +1962,56 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
     }
     if (hud && flight && !out.trick_group) settle_popup(out);
     if (hud && flight) add_fade_draws(out);
+    if (pause_try) {   // B78: the pause rule
+        PauseSigs &ps = pause_sigs();
+        std::lock_guard<std::mutex> lk(ps.m);
+        if (flight) {
+            if (have_p1) { ps.flight.push_back(pz_sig); if (ps.flight.size() > 8) ps.flight.pop_front(); }
+        } else {
+            const std::size_t n2d = pz_rng.size();
+            out.pause_n2d = static_cast<std::uint32_t>(n2d);
+            std::size_t ui0 = n2d, dimi = n2d, best = n2d + 1;
+            const char *how = "none";
+            // the flight HUD's structure: the shortest of the last flight fields' sequences that is a prefix of this tail (a flight field that already carries the first prims of the overlay is longer)
+            for (auto it = ps.flight.rbegin(); it != ps.flight.rend(); ++it) {
+                const std::vector<std::uint64_t> &f = *it;
+                if (f.empty() || f.size() >= n2d) continue;
+                bool pre = true;
+                for (std::size_t i = 0; i < f.size() && pre; ++i) pre = f[i] == pz_sig[i];
+                if (pre && f.size() < best) best = f.size();
+            }
+            const std::size_t from = best <= n2d ? best : 0;   // a dim sprite inside the HUD itself (a full-field black one is there in a mission HUD too) does not count
+            for (std::size_t i = from; i < n2d; ++i) if (pz_rng[i].dim) { dimi = i; break; }
+            if (dimi < n2d && best <= n2d) {   // rule A: a dim sprite after the HUD: the pause UI is everything after it
+                ui0 = dimi + 1, how = "A (after the dim sprite that follows the HUD)", out.pause_dim_found = true, out.pause_hud_n = static_cast<std::uint32_t>(best);
+            } else if (best <= n2d) {          // rule B: the 2D tail beyond the structure of the flight HUD
+                ui0 = best, how = "B (beyond the flight HUD's structure)", out.pause_hud_n = static_cast<std::uint32_t>(best);
+            }
+            if (ui0 < n2d && n2d - ui0 <= 64 && ui0 > 0) {
+                out.pause_valid = true, out.pause_nui = static_cast<std::uint32_t>(n2d - ui0);
+                std::vector<std::pair<std::uint32_t, std::uint32_t>> ui, dm;
+                for (std::size_t i = ui0; i < n2d; ++i) if (pz_rng[i].v1 > pz_rng[i].v0) ui.push_back({pz_rng[i].v0, pz_rng[i].v1});
+                if (dimi < n2d) dm.push_back({pz_rng[dimi].v0, pz_rng[dimi].v1});
+                auto slice = [&](const std::vector<std::pair<std::uint32_t, std::uint32_t>> &rg, std::vector<Draw> &dst) {
+                    for (const Draw &d : out.panel)
+                        for (const auto &r : rg) {
+                            const std::uint32_t lo = std::max(d.first, r.first), hi = std::min(d.first + d.count, r.second);
+                            if (lo < hi) { Draw s = d; s.first = lo, s.count = hi - lo; dst.push_back(s); }
+                        }
+                };
+                slice(ui, out.pause_ui), slice(dm, out.pause_dim);
+            }
+            static std::uint64_t last_log = 0;
+            static bool last_ok = false;
+            if (skyo::opt::pause_log() && (skyo::opt::g_ctx.load() == skyo::opt::kCtxPause || out.pause_valid) && (out.field >= last_log + 20 || last_ok != out.pause_valid)) {
+                last_log = out.field, last_ok = out.pause_valid;
+                std::fprintf(stderr, "[skyo-pause] mesh field %llu: PATH1 prims %u, 2D prims after the last one %zu, rule %s -> %s: HUD %u + pause UI %u prims (dim sprite %s, alpha 0x%02x); flight HUD structures kept %zu, lengths", static_cast<unsigned long long>(out.field), p1n, n2d, how, out.pause_valid ? "VALID" : "no rule applies (fallback to the game's picture)",
+                             out.pause_hud_n, out.pause_nui, out.pause_dim_found ? "FOUND" : "none", static_cast<unsigned>(out.pause_dim_a), ps.flight.size());
+                for (const auto &f : ps.flight) std::fprintf(stderr, " %zu", f.size());
+                std::fprintf(stderr, "\n");
+            }
+        }
+    }
     out.built_ns = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
 }
 

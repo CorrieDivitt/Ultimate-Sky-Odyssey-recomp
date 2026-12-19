@@ -711,7 +711,9 @@
             }
             bool ours = go.show == flat::Gate::kOurs && mesh_;
             flat_sides_poll();
-            bool menu_show = flat_menu_step(go.show == flat::Gate::kOurs);   // B60: ours = our own menu picture (SKYO_FLAT_MENU3D)
+            const bool pz_force = pz_step(go.show == flat::Gate::kOurs);   // B78 (SKYO_PAUSE_OURS): the game's pause in our look: the held flight frame, the pause UI on top
+            if (pz_force) ours = true;
+            bool menu_show = pz_force ? false : flat_menu_step(go.show == flat::Gate::kOurs);   // B60: ours = our own menu picture (SKYO_FLAT_MENU3D)
             if (skyo::opt::enabled()) { if (skyo::opt::g_open.load()) ovl_flat_force(ours, menu_show); else ovl_preview_picked_ = false; }   // B69: the PC OPTIONS menu is open: the frozen flight picture behind it, or our menu picture on black
 
             // ---- the picture
@@ -722,7 +724,7 @@
                 static const bool hold_sky = !skyo::opt::env_is0("SKYO_FLAT_HOLD_SKY");   // B77 (FAULT 38b): SKYO_FLAT_HOLD_SKY=0 = as B76. A valid own craft (Sports / UFO hull, drawn by us, not in `world`) is content: a climb with sky only is a real picture, not a field for the hold
                 const bool has3d = mesh_ && (!mesh_->world.empty() || !mesh_->sky.empty() || !mesh_->land_game.empty() || (hold_sky && mesh_->ufo.valid));
                 const bool bare_ours = ours && !has3d;   // our picture of a flight mesh the game drew without any world: HUD on black
-                const bool early_pnr = go.show == flat::Gate::kPnr && !menu_show && gate_->flight_run() > 0 && mesh_ && mesh_->flight && mesh_->flight_known;   // the game is in flight, ours not ready: PNR's picture has no 3D here
+                const bool early_pnr = !pz_force && go.show == flat::Gate::kPnr && !menu_show && gate_->flight_run() > 0 && mesh_ && mesh_->flight && mesh_->flight_known;   // the game is in flight, ours not ready: PNR's picture has no 3D here
                 const int cat = bare_ours ? 1 : early_pnr ? 2 : 0;
                 const double held_ms = flat_hold_n_ > 0 ? ms_between(flat_hold_t0_, Clock::now()) : 0.0;
                 const bool over = flat_hold_n_ >= flat_hold_max_ || held_ms >= flat_hold_ms_;
@@ -768,7 +770,7 @@
                 proj[0] = projection(fov, 0.05f, host_far_plane());
                 const Mat4 a4 = anchor4();
                 smooth_frame(static_cast<double>(now_ns()) + sm_dpred_ms_ * 1e6);   // SKYO_VR_SMOOTH (flat3): the world at the present's time; sm_active_ / sm_D_ / the own aircraft's and the shadow's matrices
-                if (ovl_preview_now()) sm_active_ = false;   // B69: the frozen preview picture is not predicted
+                if (ovl_preview_now() || pz_force) sm_active_ = false;   // B69: the frozen preview picture is not predicted (B78: nor the held pause picture)
                 view[0] = a4, sky[0] = view[0], view_own[0] = view_sh[0] = view_tr[0] = a4;
                 if (sm_active_) {
                     view[0] = mul(sm_D_, a4), sky[0] = mul(sm_Drot_, a4);

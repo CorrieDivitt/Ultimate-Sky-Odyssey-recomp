@@ -1375,7 +1375,7 @@ private:
             ps2::blk::Lock<std::mutex> l(g.m, "g.m");
             for (PendingTexture &t : g.textures) todo_.push_back(std::move(t));
             g.textures.clear();
-            if (!ovl_hold && g.latest && g.latest.get() != mesh_.get() && !(flat_ && !(g.latest->flight_known && g.latest->flight)) && !flat_skip_empty_mesh(*g.latest)) {   // flat: only flight meshes are ever drawn (the hand-over to PNR's picture is decided by the gate)
+            if (!ovl_hold && !pz_hold_feed() && g.latest && g.latest.get() != mesh_.get() && !(flat_ && !(g.latest->flight_known && g.latest->flight)) && !flat_skip_empty_mesh(*g.latest)) {   // flat: only flight meshes are ever drawn (the hand-over to PNR's picture is decided by the gate)
                 note_mesh_retired();
                 mesh_ = g.latest;
                 mesh_time_ = g.latest_time;
@@ -1595,7 +1595,7 @@ private:
                 }
                 if (mesh_->hud && !sun_use_) record_fade_eye();
             }
-            if (flat_) record_flat_hud();   // SKYO_FLAT: gauge tiles in screen space, anchored to the left / right edges (vr_flat_render.inc)
+            if (flat_) { record_flat_hud(); record_pause_ui(); }   // SKYO_FLAT: gauge tiles in screen space, anchored to the left / right edges (vr_flat_render.inc); B78: the game's pause UI over the held flight frame
             else if (sphere_now()) record_sphere_eye(e);
             else if (mesh_ && mesh_->hud && panel_active() && !hud_.quad) record_present_eye(panel_vp_[e], cockpit_now_);
             if (!flat_) record_dash_eye(e);   // B10: the dash tiles and the virtual stick (nothing unless SKYO_VR_DASH / SKYO_VR_VSTICK and first person)
@@ -3548,6 +3548,7 @@ private:
     std::vector<VkImage> tile_img_;
     std::vector<VkDeviceMemory> tile_mem_;
     std::vector<VkImageView> tile_view_, tile_sview_;   // tile_view_: level 0 (the framebuffer); tile_sview_: all levels (sampled by the eyes)
+    std::size_t tile_extra_ = 0;                        // B78: tile pictures at the end of the list that the flight's own tile passes do not draw (the menu / pause UI picture)
     std::uint32_t tile_mips_ = 1;                       // HUD2: mip levels of the tile pictures (> 1 at panel scale 2 / 3, SKYO_VR_HUD_PANEL_MIPS=0 = 1)
     std::vector<VkFramebuffer> tile_fb_;
     std::vector<VkDescriptorSet> tile_set_;
@@ -4129,7 +4130,8 @@ private:
             if (hud_.on) std::fprintf(stderr, "[skyo-vr] TILE_OWNER: OFF (%s): every tile shows whatever of the one shared panel picture lies in its rectangle\n", tile_owner() ? "panel layout" : "SKYO_VR_TILE_OWNER=0");
             return;
         }
-        const std::size_t n = std::min<std::size_t>(gauges_.size(), static_cast<std::size_t>(kMaxGauges)) + (flat_ ? 1 : 0);   // flat: one more picture, the "remainder": the prims no tile owns (owner 255)
+        tile_extra_ = flat_ && skyo::opt::pause_ours_on() ? 1 : 0;   // B78 (SKYO_PAUSE_OURS): one more picture, at the end: the menu pictures and the game's pause UI (so that the held flight HUD's remainder picture is not overwritten)
+        const std::size_t n = std::min<std::size_t>(gauges_.size(), static_cast<std::size_t>(kMaxGauges)) + (flat_ ? 1 : 0) + tile_extra_;   // flat: one more picture, the "remainder": the prims no tile owns (owner 255)
         tile_img_.assign(n, VK_NULL_HANDLE), tile_mem_.assign(n, VK_NULL_HANDLE), tile_view_.assign(n, VK_NULL_HANDLE), tile_sview_.assign(n, VK_NULL_HANDLE), tile_fb_.assign(n, VK_NULL_HANDLE), tile_set_.assign(n, VK_NULL_HANDLE);
         tile_mips_ = 1;
         if (hud_panel_scale() > 1 && env_num("SKYO_VR_HUD_PANEL_MIPS", 1.0) != 0.0) { std::uint32_t m = 1; while ((std::max(kPanelW, kPanelH) >> m) > 0) ++m; tile_mips_ = m; }   // HUD2: the tile pictures are minified in the eyes: a mip chain (made after each tile's pass) keeps them calm
@@ -4385,7 +4387,7 @@ private:
                 std::uint32_t cur_pipe = ~0u, cur_smp = ~0u;
                 VkDescriptorSet cur_set = VK_NULL_HANDLE;
                 VkRect2D cur_sc = sc;
-                for (const Draw &d : mesh_->panel) panel_draw(d, pc, cur_pipe, cur_smp, cur_set, cur_sc, sc);
+                for (const Draw &d : pz_ui_only_ ? mesh_->pause_ui : mesh_->panel) panel_draw(d, pc, cur_pipe, cur_smp, cur_set, cur_sc, sc);   // B78: pz_ui_only_ = the game's pause UI only
                 for (const Draw &d : mesh_->popup) panel_draw(d, pc, cur_pipe, cur_smp, cur_set, cur_sc, sc);   // B18: the pop-up prims (kept apart from the gauge prims; they lie in no gauge tile), into the panel image like the rest
                 if (!mesh_->banner.empty()) {   // B16: the level-start banner: on the sphere layout only inside the warning tile's rectangle (so its wipe does not show in the other tiles); the flat panel shows it whole
                     VkRect2D bs = sc;
@@ -4424,7 +4426,7 @@ private:
             const VkDeviceSize zero = 0;
             std::size_t pop_i = ~std::size_t(0), warn_i = ~std::size_t(0);
             for (std::size_t i = 0; i < gauges_.size(); ++i) { if (!std::strcmp(gauges_[i].name, "popup")) pop_i = i; if (!std::strcmp(gauges_[i].name, "warning")) warn_i = i; }
-            for (std::size_t i = 0; i < tile_fb_.size(); ++i) {
+            for (std::size_t i = 0; i + tile_extra_ < tile_fb_.size(); ++i) {
                 if (i < gauges_.size() && new_tile(gauges_[i].name) && !((mesh_->owner_mask >> i) & 1u)) continue;   // HUD2: no prims for this new tile in this field: no pass (the tile is not drawn either)
                 bi.framebuffer = tile_fb_[i];
                 vkCmdBeginRenderPass(cmd_, &bi, VK_SUBPASS_CONTENTS_INLINE);

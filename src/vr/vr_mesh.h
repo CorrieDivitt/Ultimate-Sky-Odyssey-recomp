@@ -17,6 +17,9 @@ namespace skyovr {
 extern std::atomic<float> g_fog_k, g_fog_near;
 // SKYO_VR_FOG_EDGE (default 1; 0 = NO_FOG / FOG_FIX exactly as before): our own distance fog, 0 up to START metres, linear to the full fog colour at END (game metres, view depth w).
 // SKYO_VR_FOG_START / _END override the defaults (0.6 / 0.97 x far, far = SKYO_FAR or 2000). Live: g_fog_start / g_fog_end (vr_bridge.cpp pad filter).
+// B78 (SKYO_OPT_FOG_ROW=0, default): the FOG row is gone. fog_row_hidden() = the row is not shown (the fog model is on and SKYO_OPT_FOG_ROW is not 1); then fog_stock_step() = the draw distance is the STOCK step (2000 m for our passes) = the only step with fog.
+bool fog_row_hidden();
+bool fog_stock_step();
 bool fog_off_now();                                 // B76: FOG = OFF now (the DISTANCE page row, else SKYO_VR_NO_FOG; the beta's default is OFF)
 bool fog_edge();                                    // false while the far land is drawn (it replaces the edge fog)
 // SKYO_VR_FARLAND (docs\FAR_LAND.md): far terrain drawn by our renderer from build\farland\farland.bin. requested = the switch (default 1 in the skyo_vf defaults); active = requested and the file loaded
@@ -180,6 +183,12 @@ struct Mesh {
     bool cp_seen = false, trick_group = false;   // HUD2 (build state / result): the "Checkpoint!" strips were seen in this field; the trick letters of this field were gathered into the pop-up group
     std::uint32_t owner_mask = 0;   // HUD2: bit i = a panel prim of this field is owned by gauge tile i (the new tiles are shown only when their bit is set)
     float popup_rect[4] = {};  // B18: bounding box of `popup` in the 960 x 672 picture (x0 y0 x1 y1)
+    // B78 (SKYO_PAUSE_OURS, docs\PC_OPTIONS.md "B78"): the game's pause screen in our look. Set only for a non-flight field that has a frozen 3D scene (PATH1 prims) and whose 2D tail (after the last PATH1 prim) splits by the pause rule:
+    // pause_ui = the pause's own 2D prims, pause_dim = the dim sprite (mission pause). Both are slices of `panel` (same vertices). pause_n2d = 2D prims after the last PATH1 prim, pause_nui = of those taken as pause UI.
+    bool pause_valid = false, pause_dim_found = false;
+    std::uint8_t pause_dim_a = 0;     // the dim sprite's alpha byte (PS2 scale, 128 = opaque)
+    std::uint32_t pause_n2d = 0, pause_nui = 0, pause_hud_n = 0;
+    std::vector<Draw> pause_ui, pause_dim;
     std::vector<Draw> fade;    // full-screen NDC triangles (additive, subtractive): the game's full-screen add / subtract sprite pair, applied to the world and the panel
     float fade_add[3] = {}, fade_sub[3] = {};
 

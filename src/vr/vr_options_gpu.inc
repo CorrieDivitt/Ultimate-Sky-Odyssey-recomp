@@ -194,6 +194,124 @@
         }
     }
 
+    // ---- B78 (SKYO_PAUSE_OURS, default 1; 0 = the game's pause as before), flat: the game's pause screen in our look.
+    // While the game's pause is up (context PAUSE, the newest non-flight mesh carries a valid pause rule, vr_mesh.cpp "pause rule") and PC OPTIONS is closed, the held flight picture (the one PC OPTIONS shows behind its menu: the flight mesh 4 fields before the first
+    // non-flight one) is presented in our look, full width, with our own HUD tiles; on top only the pause's own 2D prims (Mesh::pause_ui, taken live from the newest pause field, drawn into the menu picture and shown in the centred 4:3 box)
+    // and, in a mission pause, the dim sprite stretched over the whole window. It is kept after the unpause until the gate shows flight again (no 4:3 picture on either edge), and dropped at once when the game goes to another screen.
+    bool pz_active_ = false, pz_ui_ready_ = false, pz_ui_only_ = false, pz_fb_logged_ = false;
+    std::shared_ptr<const Mesh> pz_held_;
+    std::uint64_t pz_ui_field_ = ~0ull, pz_noctx_ = 0, pz_enter_present_ = 0, pz_ui_renders_ = 0, pz_shown_ = 0;
+    VkBuffer pz_vb_ = VK_NULL_HANDLE;
+    VkDeviceMemory pz_vb_mem_ = VK_NULL_HANDLE;
+    std::uint8_t *pz_vb_ptr_ = nullptr;
+    bool pz_hold_feed() const { return flat_ && pz_active_; }   // feed() keeps the held mesh while the pause is ours
+    bool pz_render_ui() {   // the pause UI of menu_cand_ into the last tile picture (the one extra picture); false = not possible now (a texture is not uploaded yet)
+        const Mesh &m = *menu_cand_;
+        for (const Draw &d : m.pause_ui) if (d.key.tme && !tex_.count(d.key.tex)) return false;
+        const auto t0 = Clock::now();
+        const VkDeviceSize need = std::max<VkDeviceSize>(m.verts.size() * sizeof(Vertex), 4096);
+        if (need > menu_vb_cap_) {
+            vkDeviceWaitIdle(dev_);
+            if (menu_vb_) vkDestroyBuffer(dev_, menu_vb_, nullptr), vkFreeMemory(dev_, menu_vb_mem_, nullptr);
+            menu_vb_cap_ = std::max<VkDeviceSize>(need * 2, 1u << 20);
+            make_buffer(menu_vb_cap_, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, menu_vb_, menu_vb_mem_, reinterpret_cast<void **>(&menu_vb_ptr_));
+        }
+        std::memcpy(menu_vb_ptr_, m.verts.data(), m.verts.size() * sizeof(Vertex));
+        std::shared_ptr<const Mesh> saved_mesh = mesh_;
+        VkBuffer saved_vb = vb_;
+        VkFramebuffer saved_fb = panel_fb_;
+        const bool saved_tiles = tiles_valid_;
+        const std::size_t k = tile_img_.size() - 1;
+        mesh_ = menu_cand_, vb_ = menu_vb_, panel_fb_ = tile_fb_[k];
+        pz_ui_only_ = true;
+        record_panel(false);
+        pz_ui_only_ = false;
+        mesh_ = saved_mesh, vb_ = saved_vb, panel_fb_ = saved_fb;
+        if (tile_mips_ > 1) make_tile_mips(k);
+        tiles_valid_ = saved_tiles;
+        ++pz_ui_renders_;
+        menu_rec_ms_.add(ms_between(t0, Clock::now()));
+        return true;
+    }
+    // once per present, after the gate decided (gate_ours_now: the gate shows flight). true = the pause is ours: present mesh_ (the held flight mesh) as flight.
+    bool pz_step(bool gate_ours_now) {
+        if (!flat_ || !skyo::opt::pause_ours_on() || tile_extra_ == 0 || !pz_vb_ptr_) return false;
+        const bool ctx_pause = skyo::opt::g_ctx.load() == skyo::opt::kCtxPause;
+        const bool cand_ok = menu_cand_ && menu_newest_menu_ && menu_cand_->pause_valid;
+        const std::uint64_t gf = g_flat.asked_field.load();
+        if (!pz_active_) {
+            if (!ctx_pause) { pz_fb_logged_ = false; return false; }
+            if (!cand_ok || flat_ring_m_.empty()) {
+                if (!pz_fb_logged_ && menu_cand_ && menu_newest_menu_) {
+                    pz_fb_logged_ = true;
+                    std::fprintf(stderr, "[skyo-pause] FALLBACK at GS field %llu (present %llu): the game's pause is up (context PAUSE) but %s: the game's own picture as before (SKYO_PAUSE_OURS=0 = always)\n", static_cast<unsigned long long>(gf), static_cast<unsigned long long>(flat_presents_),
+                                 flat_ring_m_.empty() ? "no flight picture was seen before it" : "the newest non-flight mesh has no pause rule (2D prims after the 3D scene: none or not matching the flight HUD / no dim sprite)");
+                }
+                return false;
+            }
+            std::shared_ptr<const Mesh> pick;
+            for (auto it = flat_ring_m_.rbegin(); it != flat_ring_m_.rend(); ++it) if (flat_first_nf_ == 0 || (*it)->field + 4 <= flat_first_nf_) { pick = *it; break; }
+            if (!pick) pick = flat_ring_m_.back();
+            if (!pick || pick->verts.empty()) return false;
+            pz_held_ = pick;
+            if (pick.get() != mesh_.get()) { mesh_ = pick; upload_mesh_vb(); }
+            pz_active_ = true, pz_noctx_ = 0, pz_ui_field_ = ~0ull, pz_ui_ready_ = false, pz_enter_present_ = flat_presents_, pz_shown_ = 0, pz_fb_logged_ = false;
+            menu_ours_ = false, menu_have_pic_ = false;
+            std::fprintf(stderr, "[skyo-pause] ENTER pause-ours: present %llu, GS field %llu; pause mesh field %llu: rule %s, %u prims after the 3D scene = %u of the flight HUD + %u pause UI, dim sprite %s; held flight mesh field %llu (first non-flight mesh %llu)\n", static_cast<unsigned long long>(flat_presents_), static_cast<unsigned long long>(gf),
+                         static_cast<unsigned long long>(menu_cand_->field), menu_cand_->pause_dim_found ? "A (after the dim sprite)" : "B (beyond the flight HUD's structure)", menu_cand_->pause_n2d, menu_cand_->pause_hud_n, menu_cand_->pause_nui, menu_cand_->pause_dim_found ? "FOUND" : "none", static_cast<unsigned long long>(pick->field), static_cast<unsigned long long>(flat_first_nf_));
+        } else {
+            if (ctx_pause) pz_noctx_ = 0; else ++pz_noctx_;
+            const char *why = nullptr;
+            if (!ctx_pause && gate_ours_now) why = "flight is back (the gate shows flight)";
+            else if (!ctx_pause && menu_newest_menu_ && !(menu_cand_ && menu_cand_->pause_valid)) why = "the game went to another screen";
+            else if (!ctx_pause && pz_noctx_ > 240) why = "240 presents without the pause context";
+            if (why) {
+                std::fprintf(stderr, "[skyo-pause] LEAVE pause-ours: present %llu, GS field %llu: %s; presented %llu pictures of it (%llu UI pictures drawn); held flight mesh field %llu\n", static_cast<unsigned long long>(flat_presents_), static_cast<unsigned long long>(gf), why, static_cast<unsigned long long>(flat_presents_ - pz_enter_present_),
+                             static_cast<unsigned long long>(pz_ui_renders_), static_cast<unsigned long long>(pz_held_ ? pz_held_->field : 0));
+                pz_active_ = false, pz_ui_ready_ = false, pz_held_.reset(), pz_ui_field_ = ~0ull;
+                menu_ours_ = false, menu_have_pic_ = false, ovl_preview_picked_ = false;
+                return false;
+            }
+        }
+        if (!skyo::opt::g_open.load() && pz_held_ && mesh_.get() != pz_held_.get()) { mesh_ = pz_held_; upload_mesh_vb(); flat_panel_field_ = ~0ull; }   // PC OPTIONS just closed (its own pick can differ): back to the held frame
+        if (ctx_pause && !skyo::opt::g_open.load() && cand_ok && menu_cand_->field != pz_ui_field_ && pz_render_ui()) pz_ui_field_ = menu_cand_->field;   // live from the newest pause field: the cursor moves
+        pz_ui_ready_ = ctx_pause && !skyo::opt::g_open.load() && pz_ui_field_ != ~0ull;
+        return mesh_ && !mesh_->verts.empty();
+    }
+    // inside the eye pass, after the HUD tiles: the dim sprite over the whole window (mission pause), then the pause UI picture in the centred 4:3 box
+    void record_pause_ui() {
+        if (!flat_ || !pz_active_ || !pz_ui_ready_ || !menu_cand_ || skyo::opt::g_open.load() || tile_extra_ == 0) return;
+        ++pz_shown_;
+        const int W = static_cast<int>(eyes_[0].w), H = static_cast<int>(eyes_[0].h);
+        const flat::Rect box = flat::fit_rect(W, H, 4.0 / 3.0);
+        const VkDeviceSize zero = 0;
+        if (menu_cand_->pause_dim_found && pz_vb_ptr_) {   // the game's dim sprite: black, alpha as sent (0x40 = 50 %), over the whole picture (the HUD under it too, as in the game); in a linear-light target the same darkening needs a larger alpha
+            float a = static_cast<float>(menu_cand_->pause_dim_a) / 128.0f;
+            if (srgb_) a = 1.0f - std::pow(std::max(0.0f, 1.0f - a), 2.2f);
+            const std::uint32_t col = static_cast<std::uint32_t>(std::min(128.0f, std::max(0.0f, a * 128.0f + 0.5f))) << 24;
+            const float xy[6][2] = {{-1, -1}, {1, -1}, {-1, 1}, {1, -1}, {1, 1}, {-1, 1}};
+            Vertex *ov = reinterpret_cast<Vertex *>(pz_vb_ptr_);
+            for (int i = 0; i < 6; ++i) ov[i] = Vertex{xy[i][0], xy[i][1], 0.0f, 0.0f, 0.0f, col, 1.0f};
+            vkCmdBindVertexBuffers(cmd_, 0, 1, &pz_vb_, &zero);
+            vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_for(1u << 5 | 1u));
+            vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, 1, &white_.set, 0, nullptr);
+            vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 1, 1, &smp_sets_[7], 0, nullptr);
+            PushConstants pc{};
+            pc.q[0] = srgb_ ? 1.0f : 0.0f, pc.q[2] = 2.0f;
+            vkCmdPushConstants(cmd_, layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
+            vkCmdDraw(cmd_, 6, 1, 0, 0);
+        }
+        vkCmdBindVertexBuffers(cmd_, 0, 1, &ov_vb_, &zero);
+        vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_for(1u << 5 | 1u << 10));
+        vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, 1, &tile_set_.back(), 0, nullptr);
+        vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 1, 1, &smp_sets_[7], 0, nullptr);
+        PushConstants pc{};
+        pc.q[0] = srgb_ ? 1.0f : 0.0f, pc.q[3] = 1.0f;
+        flat_quad_vp(static_cast<float>(box.x) + 0.5f * static_cast<float>(box.w), static_cast<float>(box.y) + 0.5f * static_cast<float>(box.h), static_cast<float>(box.w), static_cast<float>(box.h), pc.vp);
+        vkCmdPushConstants(cmd_, layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
+        vkCmdDraw(cmd_, 6, 1, 3, 0);
+    }
+
     // ---- live settings: the menu's changes (key = the environment's name) that belong to the renderer, applied at the start of a frame, before anything is drawn
     void ovl_apply_changes() {
         if (!skyo::opt::enabled()) return;
