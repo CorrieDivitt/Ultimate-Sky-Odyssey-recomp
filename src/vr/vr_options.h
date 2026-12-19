@@ -45,6 +45,7 @@ inline bool fog_row_on() { static const bool v = [] { const char *e = envs("SKYO
 inline bool fog_row_shown() { return !fog_model_on() || fog_row_on(); }   // without the fog model (B75 paths) the row stays as it was
 // B78: SKYO_PAUSE_OURS (default 1; 0 = the pause screen exactly as before): the game's pause is shown in our look (the held flight frame, full width) with only the pause's own 2D on top
 inline bool pause_ours_on() { static const bool v = !env_is0("SKYO_PAUSE_OURS") && enabled(); return v; }
+inline bool pause_nofit_log() { static const bool v = !env_is0("SKYO_PAUSE_NOFIT_LOG"); return v; }   // B83: always-on, once per pause entry: the pause field the HUD-signature rule found no fit for (FAULT 40); 0 = silent
 inline bool pause_log() { static const bool v = envs("SKYO_PAUSE_LOG") != nullptr; return v; }   // test: the pause rule's result per mesh
 // B79: SKYO_OPT_LIVE (default 1; 0 = the menu rows act as before B79: on resume): while the menu is open over a paused flight, a change of a row that the game's code or the mesh build decides (TIME OF DAY, UFO LOOK, WORLD SCALE, ...)
 // makes the renderer take the next field of the game's pause as the held background (the pause redraws the frozen scene every field, vr_mesh.cpp / vr_bridge.cpp "live pause mesh") and, for TIME OF DAY, lets the game's light function run once in the pause (cave + system call 0xE4)
@@ -64,6 +65,7 @@ struct LiveTable { std::atomic<int> v[L_COUNT]; LiveTable() { for (auto &x : v) 
 inline LiveTable &live_table() { static LiveTable t; return t; }
 inline int live(LiveId id) { return live_table().v[id].load(std::memory_order_relaxed); }
 inline void set_live(LiveId id, int x) { live_table().v[id].store(x, std::memory_order_relaxed); }
+inline bool fd_from_file_cliff();
 // B80: DRAW DISTANCE step SMART (between 30 KM and MAX): MAX's drawing distance plus the map clean-up (docs\FOG.md "B80"). SKYO_OPT_SMART=0 hides the step.
 // The two parts have their own switches: SKYO_FAR_SKIRT_SEA (cliff faces down to the sea on the cut walls) and SKYO_FOG_SMART (the generated mist map). Each: 1 = always on, 0 = always off, unset = on exactly while SMART is chosen
 // AND the part is one of SMART's defaults (kSmartSkirtDefault / kSmartFogDefault, chosen from the pictures, docs\FOG.md B80).
@@ -71,7 +73,13 @@ inline bool smart_step_on() { static const bool v = !env_is0("SKYO_OPT_SMART") &
 inline bool smart_selected() { const int l = live(L_SMART); if (l >= 0) return l != 0; static const bool e = [] { const char *v = envs("SKYO_FAR"); return v && !std::strcmp(v, "smart"); }(); return e && smart_step_on(); }
 constexpr bool kSmartSkirtDefault = false, kSmartFogDefault = true;   // B82 (owner: "smart was just a fog cover"): fog ON under SMART, skirts off (B80 had skirts on, fog off; SKYO_FAR_SKIRT_SEA=1 / SKYO_FOG_SMART=0 bring it back)
 inline int part_switch(const char *n) { const char *e = envs(n); if (!e) return -1; return (e[0] == '0' && !e[1]) ? 0 : 1; }
-inline bool smart_skirts_on() { const int s = part_switch("SKYO_FAR_SKIRT_SEA"); return s >= 0 ? s != 0 : (smart_selected() && kSmartSkirtDefault); }
+// B83 (owner decision 2026-12-19b): the cliff faces are their own PC OPTIONS row (CLIFF FACES, default OFF), no longer a part of SMART. The row sets SKYO_FAR_SKIRT_SEA (menu / settings file); SKYO_OPT_CLIFF=0 hides the row.
+// A SKYO_FAR_SKIRT_SEA set in the real environment overrides the row (the row is then not shown). kSmartSkirtDefault is unused since B83.
+inline bool smart_skirts_on() { return part_switch("SKYO_FAR_SKIRT_SEA") > 0; }
+inline bool cliff_row_on() { return !env_is0("SKYO_OPT_CLIFF") && enabled() && view_on(); }
+inline bool cliff_env_forced() { return envs("SKYO_FAR_SKIRT_SEA") && !fd_from_file_cliff(); }
+// the data file is loaded at the start unless the real environment says 0 (a 0 from the settings file still loads it: the row can switch it on later)
+inline bool cliff_data_wanted() { return part_switch("SKYO_FAR_SKIRT_SEA") != 0 || fd_from_file_cliff(); }
 // B82: SKYO_FOG_SMART_RAY (default 1; 0 = the B81 lookup at the surface point), SKYO_FOG_SMART_MAP (default 2 = farland_smartfog2.bin; 1 = the B80 map farland_smartfog.bin),
 // SKYO_FOG_SMART_STEPS (most ray steps, default 20), SKYO_FOG_SMART_K (1/m, default 0.004)
 inline bool smart_ray_on() { return part_switch("SKYO_FOG_SMART_RAY") != 0; }
@@ -140,6 +148,7 @@ inline int load_settings(const std::string &memcard_dir, bool flat) {
     std::fprintf(stderr, "[skyo-settings] settings file %s: %d value(s) applied (section [common] and [%s]; a variable set in the environment wins over the file)\n", d.path.c_str(), d.applied, mode);
     return d.applied;
 }
+inline bool fd_from_file_cliff() { return fd().from_file.count("SKYO_FAR_SKIRT_SEA") > 0; }
 inline const char *src_tag(const char *name) { return fd().from_file.count(name) ? "(file)" : "(env)"; }
 inline std::string file_summary() {   // every value that came from the settings file, in the effective-settings line (the lines above mark the ones of the built-in tables)
     FileData &d = fd();
@@ -229,7 +238,12 @@ struct Model {
             const int ff = C("SKYO_VR_NO_FOG", "common", "FOG", {{"1", "OFF"}, {"0", "ON"}}, "1", fm ? kLive : kOnResume,
                              fm ? "ON: fog as in the original game, in proportion to the draw distance (weather makes it thicker). OFF: none." : "The haze in the distance. ON: the fog as the game draws it. OFF: none.");
             const int fs = C("SKYO_VR_FOG_SCALE", "common", "FOG DENSITY", {{"0.5", "HEAVY"}, {"1", "NORMAL"}, {"2", "LIGHT"}, {"4", "THIN"}}, "1", kOnResume, "How far away the fog starts when FOG is ON. NORMAL: as the game draws it.");
-            dist.items = fm ? (fog_row_shown() ? std::vector<int>{dd, ff} : std::vector<int>{dd}) : std::vector<int>{dd, ff, fs};   // B78: no FOG row by default (SKYO_OPT_FOG_ROW=1 brings it back)
+            dist.items = fm ? (fog_row_shown() ? std::vector<int>{dd, ff} : std::vector<int>{dd}) : std::vector<int>{dd, ff, fs};
+            if (cliff_row_on() && !cliff_env_forced()) {   // B83: own row, independent of every other row (needs the far land and the skirt file; faces show only above 1.5 km and inside the draw distance)
+                const int cf = C("SKYO_FAR_SKIRT_SEA", "common", "CLIFF FACES", offon, "0", kOnResume, "Cliff faces on the far land's cut walls, seen from 1.5 km up. Needs DRAW DISTANCE 20 KM or more.");
+                items[static_cast<size_t>(cf)].needs_step = true;
+                dist.items.push_back(cf);
+            }   // B78: no FOG row by default (SKYO_OPT_FOG_ROW=1 brings it back)
         }
         vrp.items = {
             N("SKYO_VR_HUD_DIST", "vr", "HUD DISTANCE", 0.8, 4.0, 0.1, 1, "1.8", kLive, "How far in front of you the instruments hang (metres)."),

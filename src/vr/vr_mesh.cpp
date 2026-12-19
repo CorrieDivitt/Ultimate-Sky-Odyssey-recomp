@@ -23,6 +23,7 @@
 #include <vector>
 
 namespace skyovr {
+static bool g_nofit_armed = true;   // B83: the NO-FIT log line has not been written in this pause entry yet
 float skyo_far_m();   // vr_bridge.cpp
 std::atomic<float> g_fog_k{0.03f}, g_fog_near{0.0f};
 std::atomic<float> g_fog_start{0.0f}, g_fog_end{0.0f};
@@ -1970,6 +1971,7 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
         PauseSigs &ps = pause_sigs();
         std::lock_guard<std::mutex> lk(ps.m);
         if (flight) {
+            g_nofit_armed = true;   // B83: a flight field ends the pause entry
             if (have_p1) { ps.flight.push_back(pz_sig); if (ps.flight.size() > 8) ps.flight.pop_front(); }
         } else {
             const std::size_t n2d = pz_rng.size();
@@ -2005,6 +2007,20 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
                 };
                 slice(ui, out.pause_ui), slice(dm, out.pause_dim);
             }
+            {   // B83 (SKYO_PAUSE_NOFIT_LOG=0 = silent): a pause field with no fit leaves a trace, once per pause entry (the game's old screen shows in VR then, FAULT 40). The rule itself is unchanged.
+                bool &armed = g_nofit_armed;
+                static std::uint64_t nofit_n = 0;
+                const bool in_pause = skyo::opt::g_ctx.load() == skyo::opt::kCtxPause;
+                if (!in_pause) armed = true;
+                if (!out.pause_valid) { ++nofit_n; if (in_pause && armed && skyo::opt::pause_nofit_log()) {
+                    armed = false;
+                    const char *why = best > n2d ? (ps.flight.empty() ? "no prefix (no flight field seen before this pause)" : "no prefix (no flight HUD sequence is a proper prefix of the tail)")
+                                    : ui0 >= n2d ? "ui0>=tail (nothing after the HUD / dim sprite)" : ui0 == 0 ? "ui0=0" : n2d - ui0 > 64 ? "ui>64" : "other";
+                    std::fprintf(stderr, "[skyo-pause] NO-FIT field %llu reason=%s hud_len=%s%zu tail_len=%zu rule=%s dim_at=%s%zu ui0=%zu ui=%zu PATH1=%u nofit_fields_total=%llu lengths=[", static_cast<unsigned long long>(out.field), why,
+                                 best <= n2d ? "" : "none/", best <= n2d ? best : static_cast<std::size_t>(0), n2d, how, dimi < n2d ? "" : "none/", dimi < n2d ? dimi : static_cast<std::size_t>(0), ui0, ui0 <= n2d ? n2d - ui0 : static_cast<std::size_t>(0), p1n, static_cast<unsigned long long>(nofit_n));
+                    for (std::size_t i = 0; i < ps.flight.size(); ++i) std::fprintf(stderr, "%s%zu", i ? "," : "", ps.flight[i].size());
+                    std::fprintf(stderr, "]\n"); } }
+            }
             static std::uint64_t last_log = 0;
             static bool last_ok = false;
             if (skyo::opt::pause_log() && (skyo::opt::g_ctx.load() == skyo::opt::kCtxPause || out.pause_valid) && (out.field >= last_log + 20 || last_ok != out.pause_valid)) {
@@ -2015,6 +2031,10 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
                 std::fprintf(stderr, "\n");
             }
         }
+    }
+    else if (hud && !flight && skyo::opt::pause_ours_on() && skyo::opt::pause_nofit_log() && skyo::opt::g_ctx.load() == skyo::opt::kCtxPause) {   // B83: the rule was not even tried in a pause (once per pause entry)
+        if (g_nofit_armed) { g_nofit_armed = false;
+            std::fprintf(stderr, "[skyo-pause] NO-FIT field %llu reason=not tried (PATH1 prims %u < 200 or none seen: p1n>=200=%d have_p1=%d lbq.on=%d)\n", static_cast<unsigned long long>(out.field), p1n, p1n >= 200 ? 1 : 0, have_p1 ? 1 : 0, lbq.on ? 1 : 0); }
     }
     out.built_ns = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
 }

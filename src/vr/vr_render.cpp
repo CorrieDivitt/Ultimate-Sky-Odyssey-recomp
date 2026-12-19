@@ -2108,7 +2108,7 @@ private:
 
     // B80: the sea skirt extension file (next to the ring file, or SKYO_FAR_SKIRT_FILE). Missing file or a switch that is 0: nothing, with a log line.
     void create_far_ext(const std::string &ring_path) {
-        if (skyo::opt::part_switch("SKYO_FAR_SKIRT_SEA") == 0) { std::fprintf(stderr, "[skyo-smart] SKYO_FAR_SKIRT_SEA=0: sea-level skirts not loaded\n"); return; }
+        if (!skyo::opt::cliff_data_wanted()) { std::fprintf(stderr, "[skyo-smart] SKYO_FAR_SKIRT_SEA=0 in the environment: sea-level skirts not loaded\n"); return; }
         if (far_ver_ != 3) { std::fprintf(stderr, "[skyo-smart] sea-level skirts need the version 3 ring file: not loaded\n"); return; }
         std::string xp;
         if (const char *e = env("SKYO_FAR_SKIRT_FILE")) xp = e;
@@ -2150,7 +2150,7 @@ private:
             for (std::uint32_t k = 0; k < ng; ++k) far_xg_.push_back(XGroup{rd32(d.data() + go + 12ull * k), rd32(d.data() + go + 12ull * k + 4), rd32(d.data() + go + 12ull * k + 8)});
         }
         far_x_ready_ = nchunk > 0;
-        std::fprintf(stderr, "[skyo-smart] sea-level skirts loaded from %s: %u chunks, %llu vertices, %llu triangles (drawn only while SKYO_FAR_SKIRT_SEA=1 or DRAW DISTANCE = SMART with skirts among its parts; now %s)\n", xp.c_str(), nchunk,
+        std::fprintf(stderr, "[skyo-smart] sea-level skirts loaded from %s: %u chunks, %llu vertices, %llu triangles (drawn only while the CLIFF FACES row / SKYO_FAR_SKIRT_SEA is on; now %s)\n", xp.c_str(), nchunk,
                      static_cast<unsigned long long>(tv), static_cast<unsigned long long>(ti / 3), skyo::opt::smart_skirts_on() ? "ON" : "off");
     }
 
