@@ -2255,6 +2255,45 @@ float own_limit_m() {
     static const float v = [] { const char *e = std::getenv("SKYO_FAR"); if (!e || !*e || !std::strcmp(e, "max")) return 0.0f; const float f = env_f("SKYO_FAR", 0.0f); return f > 0.0f ? std::min(f, 30000.0f) : 2000.0f; }();
     return v;
 }
+// B76: SKYO_FOG_MODEL (default 1; 0 = B75). The ORIGINAL fog (game code 0x1B1700): vis = float 0x284310 (0..100), K = clamp((100 - vis) * 20 / 65536, 0.001, 0.03), far_s = 2000 - 10 * vis,
+// Z = 16777000 * (far_s - w) / (w * (far_s - 1)) (near 1), clear share = clamp(K * Z / 255), w = distance. Here w = d * 2000 / D (D = the chosen draw distance, 30000 for MAX), so every distance of the
+// original is stretched by D / 2000; the share is 0 at d = D * far_s / 2000 = the limit. K * Z = K * (B + A / w): share = clamp(kk * B + kk * A * (D / 2000) / d), kk = K / 255.
+std::atomic<float> g_fog_vis{0.0f};
+namespace {
+float fog_vis_now() {
+    static const float test = [] { const char *e = std::getenv("SKYO_FOG_TEST_VIS"); return e && *e ? static_cast<float>(std::atof(e)) : -1.0f; }();   // TEST ONLY (build checks): a fixed vis instead of the game's; never set in a shipped launcher
+    float v = test >= 0.0f ? test : g_fog_vis.load();
+    if (!(v >= 0.0f)) v = 0.0f;
+    return std::min(v, 100.0f);
+}
+}  // namespace
+FogModel fog_model() {
+    FogModel m;
+    m.inv_scale = 1.0f / std::max(0.01f, world_scale());
+    static int state = -1;
+    static float last_d = -1.0f, last_vis = -100.0f;
+    static int nlog = 0;
+    const bool on = skyo::opt::fog_model_on();
+    const bool off = skyo::opt::live(skyo::opt::L_NOFOG) >= 0 ? skyo::opt::live(skyo::opt::L_NOFOG) != 0 : fog_off_now();
+    const float lim = own_limit_m();
+    const float D = lim > 0.0f ? lim : 30000.0f;   // MAX (no limit for our passes): the fog ends at 30 km
+    const float vis = fog_vis_now();
+    if (on && !off) {
+        const float K = std::min(0.03f, std::max(0.001f, (100.0f - vis) * 20.0f / 65536.0f)), fs = 2000.0f - 10.0f * vis, kk = K / 255.0f;
+        const float A = 16777000.0f * fs / (fs - 1.0f), B = -16777000.0f / (fs - 1.0f);
+        m.active = true, m.a = kk * B, m.b = kk * A * (D / 2000.0f), m.limit = D * fs / 2000.0f;
+        if ((state != 1 || last_d != D || std::fabs(vis - last_vis) >= 5.0f) && nlog < 80) {
+            auto at = [&](float s) { return s > m.a ? m.b / (s - m.a) : 0.0f; };   // distance where the clear share is s
+            std::fprintf(stderr, "[skyo-fog] SKYO_FOG_MODEL=1 active: draw distance D %.0f m%s, vis %.1f%s (K %.5f, far %.0f m): fog starts (1%%) %.0f m, half %.0f m, full (99%%) %.0f m, nothing drawn beyond %.0f m\n", static_cast<double>(D), lim > 0.0f ? "" : " (MAX)", static_cast<double>(vis),
+                         std::getenv("SKYO_FOG_TEST_VIS") ? " (TEST OVERRIDE)" : "", static_cast<double>(K), static_cast<double>(fs), static_cast<double>(at(0.99f)), static_cast<double>(at(0.5f)), static_cast<double>(at(0.01f)), static_cast<double>(m.limit));
+            ++nlog, state = 1, last_d = D, last_vis = vis;
+        }
+    } else if (state != (on ? 0 : 2) && nlog < 80) {
+        std::fprintf(stderr, "[skyo-fog] %s\n", on ? "SKYO_FOG_MODEL=1, FOG = OFF: no fog from the model (the game's meshes get none; our passes keep the draw limit)" : "fog model off (SKYO_FOG_MODEL=0, or the DISTANCE page / own passes off): the B75 fog paths apply");
+        ++nlog, state = on ? 0 : 2, last_vis = -100.0f;
+    }
+    return m;
+}
 namespace {
 bool far_vu0() { static const bool on = env_on("SKYO_FAR_VU0", true); return on; }
 std::uint32_t fbits(float f) { std::uint32_t u; std::memcpy(&u, &f, 4); return u; }
@@ -2734,6 +2773,11 @@ extern "C" void skyo_vr_vblank(uint64_t frame, uint8_t *ram) {
         std::memcpy(&k, ram + 0x26E21C, 4);
         if (!(k >= 0.0005f && k <= 1.0f)) k = 0.03f;
         g_fog_k.store(k), g_fog_near.store(near_m);
+        {   // B76: the weather word (0 clear .. 100), read for the fog function
+            float vis = 0.0f;
+            std::memcpy(&vis, ram + 0x284310, 4);
+            g_fog_vis.store(vis >= 0.0f && vis <= 100.0f ? vis : 0.0f);
+        }
         static bool fl = false;
         if (!fl) {
             fl = true;

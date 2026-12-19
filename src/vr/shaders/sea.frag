@@ -143,10 +143,12 @@ void main() {
         float f = clamp(u.fogp.x + u.fogp.y / max(dist, 1.0), 0.0, 1.0);
         if (u.fogp.z > 0.0) {
             if (dist >= u.fogp.z) discard;
-            f *= clamp((u.fogp.z - dist) / (0.2 * u.fogp.z), 0.0, 1.0);
+            if ((floatBitsToUint(u.fogp.w) >> 24) == 0u) f *= clamp((u.fogp.z - dist) / (0.2 * u.fogp.z), 0.0, 1.0);   // B76: bit 24 = the fog function's own end: no extra fade
         }
         const uint fc = floatBitsToUint(u.fogp.w);
-        col = mix(to_linear(vec3(float(fc & 255u), float((fc >> 8) & 255u), float((fc >> 16) & 255u)) / 255.0), col, f);
+        const vec3 fcl = vec3(float(fc & 255u), float((fc >> 8) & 255u), float((fc >> 16) & 255u)) / 255.0;
+        if ((fc >> 24) != 0u) col = to_linear(mix(fcl, to_srgb(clamp(col, 0.0, 1.0)), f));   // B76: the fog function blends in gamma space like the GS and the game's meshes (world.frag), so land and sea fog match
+        else col = mix(to_linear(fcl), col, f);
     }
     outc = vec4(u.skyz.w > 0.5 ? col : to_srgb(clamp(col, 0.0, 1.0)), 1.0);
 }

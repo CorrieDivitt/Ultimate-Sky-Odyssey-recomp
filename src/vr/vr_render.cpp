@@ -114,8 +114,10 @@ struct PushConstants {
     float vp[16];
     std::uint32_t p[4];
     float q[4];
+    float fm[4];   // B76 (SKYO_FOG_MODEL): the one fog function for the game's own meshes (world.frag / world_sh.frag): clear share = clamp(fm.x + fm.y / d), d = |position| * fm.w game metres, discard at d >= fm.z; fm.y = 0: no fog
+    PushConstants() : vp{}, p{}, q{}, fm{1.0f, 0.0f, 0.0f, 1.0f} { const skyovr::FogModel m = skyovr::fog_model(); if (m.active) fm[0] = m.a, fm[1] = m.b, fm[2] = m.limit; fm[3] = m.inv_scale; }
 };
-static_assert(sizeof(PushConstants) == 96, "push constants");
+static_assert(sizeof(PushConstants) == 112, "push constants");
 
 [[noreturn]] void fail(const std::string &what) { throw std::runtime_error(what); }
 void vk_check(VkResult r, const char *what) {
@@ -2236,7 +2238,12 @@ private:
         const bool on = skyo::opt::view_on() && skyo::opt::view_own_on();
         if (on && ms.own_fog_b > 0.0f) f[0] = ms.own_fog_a, f[1] = ms.own_fog_b;
         if (on) f[2] = own_limit_m();
-        std::memcpy(&f[3], &ov_col_, 4);
+        std::uint32_t colbits = ov_col_;
+        if (on) {   // B76: SKYO_FOG_MODEL=1 and FOG = ON: the one fog function, live (not from the mesh): a, b, and the limit where the clear share is 0 (a hard cut: bit 24 of the colour word = no 20 % fade)
+            const skyovr::FogModel fmod = skyovr::fog_model();
+            if (fmod.active) f[0] = fmod.a, f[1] = fmod.b, f[2] = fmod.limit, colbits |= 1u << 24;
+        }
+        std::memcpy(&f[3], &colbits, 4);
         const bool fog = f[1] > 0.0f;
         const float st = fog && f[0] < 1.0f ? f[1] / (1.0f - f[0]) : 0.0f, en = fog && f[0] < 0.0f ? -f[1] / f[0] : 0.0f;
         static int s_fog = -1, s_st = -1, s_en = -1; static float s_lim = -1.0f; static std::uint32_t s_col = ~0u; static int nlog = 0;

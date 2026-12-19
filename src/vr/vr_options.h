@@ -36,6 +36,8 @@ inline bool log_on() { static const bool v = envs("SKYO_PC_OPTIONS_LOG") != null
 inline bool view_on() { static const bool v = !env_is0("SKYO_OPT_VIEW"); return v; }
 // B75: SKYO_OPT_VIEW_OWN=0: our own passes (own land, far land, sea, far objects) ignore the DISTANCE page (the B73 behaviour: only the game-drawn meshes and the game's far words follow it)
 inline bool view_own_on() { static const bool v = !env_is0("SKYO_OPT_VIEW_OWN"); return v; }
+// B76: SKYO_FOG_MODEL (default 1; 0 = exactly the B75 fog and DISTANCE page): ONE fog function from the distance of every pixel (docs\FOG.md "B76"); needs the DISTANCE page and our own passes (SKYO_OPT_VIEW, SKYO_OPT_VIEW_OWN)
+inline bool fog_model_on() { static const bool v = !env_is0("SKYO_FOG_MODEL") && !env_is0("SKYO_OPT_VIEW") && !env_is0("SKYO_OPT_VIEW_OWN"); return v; }
 inline bool flat_mode() { const char *v = envs("SKYO_FLAT"); return v && !(v[0] == '0' && !v[1]); }
 inline void put_env(const char *n, const char *v) {
 #ifdef _WIN32
@@ -186,11 +188,17 @@ struct Model {
             C("SKYO_FLAT_SIDES", "flat", "SIDES", {{"black", "BLACK"}, {"edge", "EDGE"}, {"blur", "BLUR"}, {"auto", "AUTO"}}, "edge", kLive, "What fills the sides of the 4:3 menu pictures."),
             C("SKYO_FLAT_VSYNC", "flat", "VSYNC", offon, "1", kLive, "Locks the picture to the screen's refresh."),
         };
-        dist.items = {   // B73: all three act on the next picture of the flight (the fog is part of the vertices of the mesh; the frozen preview is the old mesh)
-            C("SKYO_FAR", "common", "DRAW DISTANCE", {{"0", "STOCK"}, {"4000", "4 KM"}, {"8000", "8 KM"}, {"12000", "12 KM"}, {"20000", "20 KM"}, {"30000", "30 KM"}, {"max", "MAX"}}, "max", kOnResume, "How far the land, sea and objects are drawn. MAX: as far as the game goes (the beta's 12 km for the game, the whole far land for us). Needs the beta's far-distance build."),
-            C("SKYO_VR_NO_FOG", "common", "FOG", {{"1", "OFF"}, {"0", "ON"}}, "1", kOnResume, "The haze in the distance. ON: the fog as the game draws it. OFF: none."),
-            C("SKYO_VR_FOG_SCALE", "common", "FOG DENSITY", {{"0.5", "HEAVY"}, {"1", "NORMAL"}, {"2", "LIGHT"}, {"4", "THIN"}}, "1", kOnResume, "How far away the fog starts when FOG is ON. NORMAL: as the game draws it."),
-        };
+        {   // B73: all rows act on the next picture of the flight. B76 (SKYO_FOG_MODEL=1, default): the fog and the draw limit are worked out per pixel at every frame from the distance, so DRAW DISTANCE and FOG show at once (also behind the open menu) and the FOG DENSITY row is gone
+            // (the item stays in the table: an old saved value is still read, kept in the file and ignored by the fog)
+            const bool fm = fog_model_on();
+            const int dd = C("SKYO_FAR", "common", "DRAW DISTANCE", {{"0", "STOCK"}, {"4000", "4 KM"}, {"8000", "8 KM"}, {"12000", "12 KM"}, {"20000", "20 KM"}, {"30000", "30 KM"}, {"max", "MAX"}}, "max", fm ? kLive : kOnResume,
+                             fm ? "How far the land, sea and objects are drawn, and where the fog ends (the game's own fog, stretched to this distance). MAX: the whole far land (fog ends at 30 km). Needs the beta's far-distance build."
+                                : "How far the land, sea and objects are drawn. MAX: as far as the game goes (the beta's 12 km for the game, the whole far land for us). Needs the beta's far-distance build.");
+            const int ff = C("SKYO_VR_NO_FOG", "common", "FOG", {{"1", "OFF"}, {"0", "ON"}}, "1", fm ? kLive : kOnResume,
+                             fm ? "ON: fog as in the original game, in proportion to the draw distance (weather makes it thicker). OFF: none." : "The haze in the distance. ON: the fog as the game draws it. OFF: none.");
+            const int fs = C("SKYO_VR_FOG_SCALE", "common", "FOG DENSITY", {{"0.5", "HEAVY"}, {"1", "NORMAL"}, {"2", "LIGHT"}, {"4", "THIN"}}, "1", kOnResume, "How far away the fog starts when FOG is ON. NORMAL: as the game draws it.");
+            dist.items = fm ? std::vector<int>{dd, ff} : std::vector<int>{dd, ff, fs};
+        }
         vrp.items = {
             N("SKYO_VR_HUD_DIST", "vr", "HUD DISTANCE", 0.8, 4.0, 0.1, 1, "1.8", kLive, "How far in front of you the instruments hang (metres)."),
             N("SKYO_VR_HUD_SIZE", "vr", "HUD SIZE", 0.8, 4.0, 0.1, 1, "1.8", kLive, "Width of the instrument panel (metres)."),

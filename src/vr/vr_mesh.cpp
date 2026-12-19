@@ -163,6 +163,7 @@ bool farsea_requested() {
     return on;
 }
 bool fog_edge() {
+    if (skyo::opt::fog_model_on()) return false;   // B76: SKYO_FOG_MODEL=1: the one fog function replaces the edge fog
     if (skyo::opt::live(skyo::opt::L_NOFOG) == 1) return false;   // B73: FOG = OFF in the PC OPTIONS menu turns the edge fog off too (it would otherwise ignore NO_FOG)
     static const bool on = [] { const char *v = std::getenv("SKYO_VR_FOG_EDGE"); return !(v && v[0] == '0' && v[1] == 0); }();
     return on && !g_farland_active.load(std::memory_order_relaxed);
@@ -835,6 +836,8 @@ OwnAudit &own_audit() { static OwnAudit a; return a; }
 
 }  // namespace
 
+bool fog_off_now() { return no_fog(); }   // B76: FOG = OFF (menu row or SKYO_VR_NO_FOG), for the fog function in vr_bridge.cpp
+
 // B59 (docs\LIGHTNING.md, FAULT 31 / 33): our own smooth glow of a lightning bolt and the soft brightening of the sky round it. Both are built from the points of the game's bolt sheet (mesh space: x right, y up, z back = the
 // game's camera frame with y and z flipped) and drawn additive with a vertex alpha that falls off smoothly: no texture, so no tile borders. world list: depth tested, not written; sky list: rotation only, no depth (the land and the sea cover it).
 // SKYO_LIGHTNING_GLOW (default 1, 0 = no glow), SKYO_LIGHTNING_GLOW_AMP (default 0.30), SKYO_LIGHTNING_GLOW_W (m, default 60), SKYO_LIGHTNING_SKY (default 0.16, 0 = the sky is not lit), SKYO_LIGHTNING_CUT (default 1, 0 = the sheet is not cut at the ground).
@@ -1420,7 +1423,8 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
         bool fog_re = false;
         float fog_ratio = 1.0f;
         float fogK = 0.03f;
-        if ((fog_fix() || no_fog() || fog_edge()) && !sky && k.fge) {
+        const bool fmodel = skyo::opt::fog_model_on();   // B76: SKYO_FOG_MODEL=1: a prim whose F is the game's K * Z takes the fog function (marker o.fog = -1); the shader works it out from the distance
+        if ((fog_fix() || no_fog() || fog_edge() || fmodel) && !sky && k.fge) {
             fogK = g_fog_k.load();
             const float nr = g_fog_near.load();
             fog_ratio = nr > 0.0f ? 1.0f / nr : 1.0f;
@@ -1463,6 +1467,7 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
                 const float d = fog_radial() ? std::sqrt(px[i] * px[i] + py[i] * py[i] + w * w) : w;
                 o.fog = 1.0f - std::min(1.0f, std::max(0.0f, (d - fe_s) / (fe_e - fe_s)));
             }   // o.fog = F/255: 1 = no fog
+            else if (fog_re && fmodel) o.fog = -1.0f;   // B76: marker: world.frag / world_sh.frag take the fog function of the distance (FOG OFF: no fog there)
             else if (fog_re && no_fog()) o.fog = 1.0f;   // F = 255: no fog
             else if (fog_re) o.fog = std::min(1.0f, std::max(0.0f, fogK * static_cast<float>(v[i].z) * fog_ratio * fog_scale() / 255.0f));
             else o.fog = static_cast<float>(v[i].f & 0xFF) / 255.0f;

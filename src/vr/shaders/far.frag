@@ -26,7 +26,7 @@ vec3 own_fog(vec3 c, float d) {
     const float lim = pc.fog.z;
     if (lim > 0.0) {
         if (d >= lim) discard;
-        f *= clamp((lim - d) / (0.2 * lim), 0.0, 1.0);
+        if ((floatBitsToUint(pc.fog.w) >> 24) == 0u) f *= clamp((lim - d) / (0.2 * lim), 0.0, 1.0);   // B76: bit 24 = the fog function's own end (the share is 0 there): no extra fade
     }
     const uint fc = floatBitsToUint(pc.fog.w);
     const vec3 fcol = vec3(float(fc & 255u), float((fc >> 8) & 255u), float((fc >> 16) & 255u));

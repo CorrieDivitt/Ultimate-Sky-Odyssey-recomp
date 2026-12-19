@@ -10,6 +10,7 @@ layout(push_constant) uniform PC {
     mat4 vp;
     uvec4 p;
     vec4 q;   // x: 1 = output linear (sRGB swapchain), y: fixed alpha 0..1, z: vertex mode, w: fragment mode
+    vec4 fm;  // B76 (SKYO_FOG_MODEL): see world.frag
 } pc;
 layout(location = 0) in vec2 uv;
 layout(location = 1) in vec4 col;
@@ -76,7 +77,16 @@ void main() {
     if (((f >> 20) & 1u) != 0u) a = max(a - 1.0, 0.0);   // B16: the wash's clamped edge texels (alpha 1 of 255 x the vertex alpha 52/128 = 0.4 -> 0 on the GS) must not add a faint tint in the linear-light blend
     if (((f >> 4) & 1u) != 0u) {    // FGE: fog 0..1 (1 = clear) towards the fog colour
         const vec3 fc = vec3(float(pc.p.y & 255u), float((pc.p.y >> 8) & 255u), float((pc.p.y >> 16) & 255u));
-        c = c * fog + fc * (1.0 - fog);
+        float fg = fog;
+        if (fg < -0.5) {   // B76 (SKYO_FOG_MODEL=1): a prim that takes the game's K * Z fog (marker -1 from the mesh): the fog share is worked out here from the distance, at every frame
+            fg = 1.0;
+            if (pc.fm.y > 0.0) {
+                const float d = length(mpos) * pc.fm.w;
+                if (d >= pc.fm.z) discard;
+                fg = clamp(pc.fm.x + pc.fm.y / max(d, 1.0), 0.0, 1.0);
+            }
+        }
+        c = c * fg + fc * (1.0 - fg);
     }
     if (((f >> 5) & 1u) != 0u) {    // ATE
         const uint atst = (f >> 6) & 7u;
