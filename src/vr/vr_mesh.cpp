@@ -727,7 +727,9 @@ std::uint64_t pause_sig(const std::uint8_t *rec) {
     std::memcpy(regs, rec + 8, sizeof regs);
     std::uint64_t h = 1469598103934665603ull;
     auto mix = [&](std::uint64_t v) { h ^= v; h *= 1099511628211ull; };
-    mix(regs[0] & 0x1FFull), mix(regs[2] & 0x3FFFFFFFFull), mix(regs[5]), mix(regs[6]), mix(rec[5]), mix(rec[4]);
+    static const bool clean = [] { const char *v = std::getenv("SKYO_PAUSE_SIG_CLEAN"); return !(v && v[0] == '0' && !v[1]); }();   // B85 (default 1; 0 = B84): a register that the draw does not use (TEX0 with TME=0, ALPHA with ABE=0) is stale and must not decide the fit
+    const bool tme = (regs[0] >> 4) & 1, abe = (regs[0] >> 6) & 1;
+    mix(regs[0] & 0x1FFull), mix(clean && !tme ? 0ull : regs[2] & 0x3FFFFFFFFull), mix(clean && !abe ? 0ull : regs[5]), mix(regs[6]), mix(rec[5]), mix(rec[4]);
     return h;
 }
 // B84: a decoded 2D record (for SKYO_PAUSE_NOFIT_DIFF: what pause_sig hashes, plus its place and colour)
@@ -1290,6 +1292,7 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
         out.focal = d;
         if (cam && cam->mode_valid) out.mode = cam->mode, out.mode_valid = true;
         if (cam && cam->flight_valid) out.fl_known = true, out.fl = cam->flight != 0;
+        if (cam && cam->built_valid && !cam->built) out.nobuild = true;   // B85
         if (cam && std::isfinite(cam->eye_fwd_m)) out.eye_fwd_m = cam->eye_fwd_m * scale;
         if (cam && std::isfinite(cam->eye_up_m)) out.eye_up_m = cam->eye_up_m * scale;
         if (cam && std::isfinite(cam->seat_up_m)) out.seat_up_m = cam->seat_up_m * scale;

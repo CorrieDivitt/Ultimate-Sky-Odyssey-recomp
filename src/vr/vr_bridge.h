@@ -74,6 +74,9 @@ typedef struct SkyoVrCamera {
     uint32_t game_mode;
     float rpm;
     uint32_t sports;   // B65 (docs\SPORTS_MODEL.md): 1 = the Sports Model flies (host flag on, Free Flight, aircraft 9): the UFO look draws the Sports look
+    // B85 (SKYO_PAUSE_EARLY_POPUP): 1 = the flight loop built the camera in the interval of this field (0 = no build: a pause already started, a split frame); built_valid 1 = known. Filled by skyo_vr_fill_steer.
+    uint32_t built_valid;
+    uint32_t built;
 } SkyoVrCamera;
 
 // B10 Dash v1 (docs\COCKPIT_DESIGN.md): the live flight values read from the guest RAM at the newest vblank (read only; never written). valid = 0 until the first read.

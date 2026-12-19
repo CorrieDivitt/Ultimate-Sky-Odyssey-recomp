@@ -144,6 +144,7 @@ struct MeshStats {
 };
 
 struct Mesh {
+    bool nobuild = false;   // B85 (SKYO_PAUSE_EARLY_POPUP): no flight-loop camera build in this field's interval (a pause already started, or a split frame)
     std::uint64_t field = 0;
     std::uint64_t built_ns = 0;
     bool has_bg = false;           // the game's clear colour of this field (first full-screen opaque sprite)

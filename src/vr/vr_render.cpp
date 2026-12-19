@@ -1483,6 +1483,12 @@ private:
             g.textures.clear();
             if (!ovl_hold && !pz_hold_feed() && g.latest && g.latest.get() != mesh_.get() && !(flat_ && !(g.latest->flight_known && g.latest->flight)) && !flat_skip_empty_mesh(*g.latest)) {   // flat: only flight meshes are ever drawn (the hand-over to PNR's picture is decided by the gate)
                 note_mesh_retired();
+                if (!flat_ && early_popup_on()) {
+                    const bool prev_shown = popup_base(mesh_.get()) && !popup_hide_;
+                    const bool hide = g.latest->nobuild && !prev_shown && popup_base(g.latest.get());
+                    if (hide) { static int lg = 0; if (lg < 12) ++lg, std::fprintf(stderr, "[skyo-vr] PAUSE_EARLY_POPUP: field %llu: no camera build in this field and no pop-up before it: its pop-up tile is not shown (SKYO_PAUSE_EARLY_POPUP=0 = shown)\n", static_cast<unsigned long long>(g.latest->field)); }
+                    popup_hide_ = hide;
+                } else popup_hide_ = false;
                 mesh_ = g.latest;
                 mesh_time_ = g.latest_time;
                 if (!flat_) ovl_vr_note(mesh_);   // B69
@@ -3960,7 +3966,12 @@ private:
     // gauges are drawn in the eyes when the layout is the sphere, the newest mesh is a flight field and the panel exists
     // B17: a full-screen 2D layer (mission results) is up in a flight field: the whole panel is one flat floating panel, the gauge tiles are off (SKYO_VR_FULLSCREEN_PANEL=0: as before)
     bool fullscreen_now() const { return mesh_ && mesh_->flight && mesh_->st.fullscreen_prims > 0; }
-    bool popup_now() const { return popup_tile() && mesh_ && mesh_->flight && !mesh_->popup.empty() && mesh_->st.popup_prims > 0; }
+    bool popup_base(const Mesh *m) const { return popup_tile() && m && m->flight && !m->popup.empty() && m->st.popup_prims > 0; }
+    // B85 (SKYO_PAUSE_EARLY_POPUP, default 1; 0 = B84): in the fields where the game is already paused but still counts as flight (no camera build in the field's interval), the pause UI would show as the central pop-up tile on the flat panel before our 3D board.
+    // Such a field shows no pop-up when the mesh shown before it showed none (so a mission pop-up that is already up stays, and in a split frame a NEW pop-up waits one field). VR only.
+    bool popup_hide_ = false;
+    static bool early_popup_on() { static const bool on = [] { const char *v = std::getenv("SKYO_PAUSE_EARLY_POPUP"); return !(v && v[0] == '0' && !v[1]); }(); return on; }
+    bool popup_now() const { return popup_base(mesh_.get()) && !popup_hide_; }
     std::uint64_t popup_log_field_ = 0;
     bool sphere_now() const { return hud_.on && sphere_layout_ && panel_active() && mesh_->flight && !fullscreen_now(); }
     void sphere_state_log() {

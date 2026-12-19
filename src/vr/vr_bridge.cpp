@@ -347,7 +347,7 @@ void live_pause_build(const Raw &r, Mesh &mesh) {
     const bool window = since && mesh.field >= since && mesh.field <= since + 240;
     if (!probe && !window) return;
     SkyoVrCamera c2 = r.cam;
-    c2.flight_valid = 1, c2.flight = 1;
+    c2.flight_valid = 1, c2.flight = 1, c2.built_valid = 0, c2.built = 1;
     c2.steer_valid = L.fl_cam.steer_valid, c2.steer_a = L.fl_cam.steer_a, c2.steer_b = L.fl_cam.steer_b, c2.clip_w = L.fl_cam.clip_w, c2.clip_h = L.fl_cam.clip_h, c2.t_write_ns = L.fl_cam.t_write_ns;
     std::memcpy(c2.view_pre, L.fl_cam.view_pre, sizeof c2.view_pre);
     c2.lock_on = L.fl_cam.lock_on, std::memcpy(c2.lock_R, L.fl_cam.lock_R, sizeof c2.lock_R);
@@ -469,6 +469,7 @@ struct SteerRec {
     float fwd = 0;   // slice step 4: the eye's move along the view direction made by the right stick in first person (game metres), written by the flight-loop camera build
     float lockR[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};   // B25: the view lock's rotation (plane camera frame -> locked base frame, OpenXR axes, row-major); identity when lock_on is 0
     std::uint32_t lock_on = 0;
+    std::uint32_t built = 1;   // B85 (SKYO_PAUSE_EARLY_POPUP): 1 = the flight loop built the camera in this field's interval (1 also when not known: steering gate off)
 };
 SteerRec g_ring[8];
 std::mutex g_ring_m;
@@ -1173,6 +1174,7 @@ void steer_view(const float *pre, float a, float b, float *out) {   // view_post
 
 // at a vblank (all-views steering): the camera of the interval that just ended. Corrects what the renderer is told about it (the ring entry of the previous
 // field) and puts the unsteered view back when the screen froze with a steered one in RAM.
+bool frozen_tag_on() { static const bool on = [] { const char *v = std::getenv("SKYO_VR_FROZEN_TAG"); return !(v && v[0] == '0' && !v[1]); }(); return on; }   // B85 (default 1; 0 = B84)
 void rig_finalize_prev(std::uint64_t frame, std::uint8_t *ram) {
     const bool built = g_build_cnt != g_seen_cnt;
     g_seen_cnt = g_build_cnt;
@@ -1189,6 +1191,7 @@ void rig_finalize_prev(std::uint64_t frame, std::uint8_t *ram) {
         keep_lock = true;
         ++g_frozen;
         if (g_frozen >= 2) {   // not a 30 fps pass of the flight loop: a frozen screen
+            if (frozen_tag_on()) ua = g_used_a, ub = g_used_b;   // B85 (SKYO_VR_FROZEN_TAG): the steered view was still in RAM while this field was drawn: its world is anchored with the angles that were in it (the restore below is for the next field)
             if (std::fabs(g_used_a) + std::fabs(g_used_b) > 1e-6f || g_pb_last) {   // the exact matrices the game's LookAt made
                 std::memcpy(ram + kView, g_unst, 64);
                 if (g_t_state == 1) std::memcpy(ram + kViewT, g_unst_t, 64);
@@ -1204,7 +1207,7 @@ void rig_finalize_prev(std::uint64_t frame, std::uint8_t *ram) {
         ps2::blk::Lock<std::mutex> l(g_ring_m, "g_ring_m");
         SteerRec &r = g_ring[(frame - 1) & 7u];
         if (r.frame == frame - 1 && r.valid == 1) {
-            r.a = ua, r.b = ub;
+            r.a = ua, r.b = ub, r.built = built ? 1u : 0u;
             if (keep_lock && g_used_lock_on) { std::memcpy(r.lockR, g_used_lockR, sizeof r.lockR); r.lock_on = 1; } else { const float id[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1}; std::memcpy(r.lockR, id, sizeof r.lockR); r.lock_on = 0; }
             if (!built) r.fwd = g_used_fwd, r.seatfwd = g_used_seatfwd, r.up = g_used_up, r.seatup = g_used_seatup;   // no build in this interval (a 30 fps flight loop, a frozen screen): the view on screen is still the last built one
         }
@@ -3059,7 +3062,7 @@ extern "C" void skyo_vr_vblank(uint64_t frame, uint8_t *ram) {
     {
         ps2::blk::Lock<std::mutex> l(g_ring_m, "g_ring_m");
         SteerRec &r = g_ring[frame & 7u];
-        r.frame = frame, r.a = a, r.b = b, r.w = W, r.h = H, r.fwd = 0, r.mode = static_cast<std::uint32_t>(mode), r.valid = 1, r.t_ns = static_cast<std::uint64_t>(now);
+        r.frame = frame, r.a = a, r.b = b, r.w = W, r.h = H, r.fwd = 0, r.built = 1, r.mode = static_cast<std::uint32_t>(mode), r.valid = 1, r.t_ns = static_cast<std::uint64_t>(now);
     }
     if (gated) rig_finalize_prev(frame, ram);
     {
@@ -3081,6 +3084,7 @@ extern "C" void skyo_vr_fill_steer(SkyoVrCamera *cam) {
     using namespace skyovr;
     if (!cam || !skyo_vr_enabled()) return;
     cam->lock_on = 0;
+    cam->built_valid = 0, cam->built = 1;
     cam->far_reused = 0;
     cam->own_valid = 0;
     { static const float id[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1}; std::memcpy(cam->lock_R, id, sizeof id); }
@@ -3117,6 +3121,7 @@ extern "C" void skyo_vr_fill_steer(SkyoVrCamera *cam) {
     cam->eye_up_m = ctl_fixed_on() ? r.up : 0.0f, cam->seat_up_m = ctl_fixed_on() ? r.seatup : 0.0f;
     if (r.valid != 1) return;                        // steering off: only the camera mode is known
     cam->steer_valid = 1;
+    cam->built_valid = 1, cam->built = r.built;
     cam->steer_a = r.a, cam->steer_b = r.b, cam->clip_w = r.w, cam->clip_h = r.h;
     if (r.lock_on) cam->lock_on = 1, std::memcpy(cam->lock_R, r.lockR, sizeof r.lockR);
     cam->t_write_ns = r.t_ns;
