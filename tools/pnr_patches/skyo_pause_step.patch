@@ -1,0 +1,20 @@
+--- a/runtime/src/kernel.cpp
++++ b/runtime/src/kernel.cpp
+@@ -1171,6 +1171,17 @@
+         std::memcpy(&c.f[2], &x, 4);
+         return;
+     }
++    // Sky Odyssey B79 (SKYO_OPT_LIVE, docs\PC_OPTIONS.md "B79"): the pause loops' draw call `jal 0x1000C0` goes through a 4-word cave (the unused syscall stub at 0x1F9DE0, tools\pnr_patches\pause_cave) that issues 0xE4 and then jumps to 0x1000C0.
++    // When the PC OPTIONS menu changed the time of day in the pause (src\vr skyo_vr_pause_step says so) the game's light function 0x1B1108 runs once here, as the game's own Time Set page does after writing the clock; else nothing happens.
++    if (n == 0xE4u) {
++        if (skyo_vr_enabled() && skyo_vr_pause_step(g_ram)) {
++            std::int64_t hold[6];
++            ps2::skyo_ee_query_begin(c, hold);
++            skyo_call_guest64(c, 0x1B1108u, 0, 0, 0);
++            ps2::skyo_ee_query_end(c, hold);
++        }
++        return;
++    }
+     if (n == 0xE0u || n == 0xE1u) {
+         if (skyo_vr_enabled()) {
+             const std::int64_t r = skyo_vr_eye_hook(static_cast<int>(n - 0xE0u), g_ram, c.r[4].w[0], skyo_terrain_query, &c);

@@ -161,6 +161,8 @@ typedef int (*SkyoTerrainFn)(void *ctx, int op, int64_t x, int64_t y, int64_t z,
 // System calls 0xE0 (phase 0, before) and 0xE1 (phase 1, after) of the cave around the flight loop's camera build 0x1B5718 (record = its argument).
 // Phase 0 hands the head angles to the steering cave, adds the right-stick eye offset to the record; phase 1 takes them away again. Returns the value for v0.
 int64_t skyo_vr_eye_hook(int phase, uint8_t *ram, uint32_t record, SkyoTerrainFn terrain, void *ctx);
+// B79 (SKYO_OPT_LIVE): system call 0xE4 of the cave in front of the pause loops' draw call (tools\pnr_patches\pause_cave). Returns 1 when the runtime should run the game's light function 0x1B1108 once now (the PC OPTIONS menu changed the time of day in the pause), else 0.
+int skyo_vr_pause_step(uint8_t *ram);
 
 #ifdef __cplusplus
 }

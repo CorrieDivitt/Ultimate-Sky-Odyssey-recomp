@@ -42,6 +42,7 @@ inline int look_start() {   // the value at start (the renderer's resources exis
 }
 inline int look() {   // B69: the PC OPTIONS menu may switch it between OFF and ON when the build started with it on (the hull of a mesh is rebuilt at the next picture of the flight)
     const int lv = skyo::opt::live(skyo::opt::L_UFOLOOK);
+    if (lv >= 0 && skyo::opt::live_on()) return std::min(2, lv);   // B79 (SKYO_OPT_LIVE): switchable either way (the renderer makes the resources for it at the start when the menu exists)
     return (lv >= 0 && look_start() > 0) ? std::min(2, lv) : look_start();
 }
 // SKYO_UFO_GLOW = 0 | 1 (default 0 here; the launchers of the *ufo builds set 1)

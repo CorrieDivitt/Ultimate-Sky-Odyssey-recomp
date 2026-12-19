@@ -1370,7 +1370,8 @@ private:
     // Takes new textures and the newest mesh; uploads what fits (recorded into cmd_, which is already begun).
     void feed(bool &changed) {
         ovl_apply_changes();   // B69: the PC OPTIONS menu's live settings
-        const bool ovl_hold = !flat_ && ovl_vr_hold(changed);   // B69: the menu is open over a flight picture (VR): the picture is held
+        const bool pzv_hold = !flat_ && pzv_step(changed);   // B79 (SKYO_PAUSE_OURS): the game's pause in our look (VR): the held flight picture stays while the pause is up
+        const bool ovl_hold = (!flat_ && ovl_vr_hold(changed)) || pzv_hold;   // B69: the menu is open over a flight picture (VR): the picture is held
         {
             ps2::blk::Lock<std::mutex> l(g.m, "g.m");
             for (PendingTexture &t : g.textures) todo_.push_back(std::move(t));
@@ -1599,6 +1600,7 @@ private:
             else if (sphere_now()) record_sphere_eye(e);
             else if (mesh_ && mesh_->hud && panel_active() && !hud_.quad) record_present_eye(panel_vp_[e], cockpit_now_);
             if (!flat_) record_dash_eye(e);   // B10: the dash tiles and the virtual stick (nothing unless SKYO_VR_DASH / SKYO_VR_VSTICK and first person)
+            if (!flat_) pzv_record_eye(e);   // B79: the game's pause UI on its board (VR)
             ovl_record_eye(e);   // B69: the PC OPTIONS menu board
             vkCmdEndRenderPass(cmd_);
         }
@@ -4216,6 +4218,7 @@ private:
         std::fprintf(stderr, "[skyo-hud] HUD2: SKYO_VR_HUD_CLIP %s | SKYO_VR_HUD_MISSION %s (tiles 'mission', 'checkpoint', 'other', the trick-letter group) | SKYO_VR_HUD_PANEL_SCALE %d = panel image and tile pictures %ux%u (1 = 1280x896)\n", hud_clip() ? "ON (prims cut at the game's GS scissor)" : "off", hud_mission() ? "ON" : "off", hud_panel_scale(), kPanelW, kPanelH);
         create_sphere();
         create_tile_images();
+        pzv_create();   // B79: the VR pause UI picture
         if (offscreen_) make_buffer(static_cast<VkDeviceSize>(kPanelW) * kPanelH * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, panel_rb_, panel_rb_mem_, reinterpret_cast<void **>(&panel_rb_ptr_));
         if (!offscreen_ && hud_.quad) create_hud_quad();
         for (std::uint32_t blend = 0; blend <= 4; ++blend)   // the likely pipelines now, not as hitches in the first frames
@@ -4265,7 +4268,7 @@ private:
         std::fprintf(stderr, "[skyo-vr] HUD quad layer swapchain: %ux%u, format %d, %zu images\n", kPanelW, kPanelH, int(format_), quad_images_.size());
     }
 
-    bool panel_active() const { return hud_.on && mesh_ && mesh_->hud && panel_ready_ && !stale_ && !ovl_menu_open(); }   // (B69: the PC OPTIONS menu replaces the HUD while it is open)
+    bool panel_active() const { return hud_.on && mesh_ && mesh_->hud && panel_ready_ && !stale_ && !ovl_menu_open() && !pzv_board_up(); }   // (B69: the PC OPTIONS menu replaces the HUD while it is open)
 
     void push_draw(const DrawKey &k, std::uint32_t kind_bits, PushConstants &pc, std::uint32_t &cur_pipe, std::uint32_t &cur_smp, VkDescriptorSet &cur_set, bool panel_draw) {
         const std::uint32_t pk = k.blend | (std::uint32_t(k.depth_test) << 3) | (std::uint32_t(k.depth_write) << 4) | (std::uint32_t(k.color_write) << 5) | kind_bits;
@@ -4757,6 +4760,7 @@ private:
                 feed(changed);
                 update_stale(changed);
                 if (hud_.on && mesh_ && mesh_->hud && (changed || !panel_ready_ || ovl_panel_stale())) record_panel(false);
+                pzv_render_ui();   // B79
                 std::array<std::uint32_t, 2> img{};
                 const auto t_a0 = Clock::now();
                 for (int e = 0; e < 2; ++e) {
@@ -4774,7 +4778,7 @@ private:
                 const Mat4 cock_model = cockpit_now_ ? cockpit_model(mul(local_from_mesh_, lock4())) : identity();
                 const Mat4 a4 = anchor4();   // the mesh's vertices are in the STEERED game camera's frame; a4 takes them to the un-steered (anchor) frame
                 smooth_frame(static_cast<double>(now_ns()) + sm_dpred_ms_ * 1e6);   // SKYO_VR_SMOOTH: sm_active_ + the correction D for this display frame
-                if (ovl_preview_now()) sm_active_ = false;   // B69: the frozen preview picture is not predicted
+                if (ovl_preview_now() || pzv_active_) sm_active_ = false;   // B69: the frozen preview picture is not predicted (B79: nor the held pause picture)
                 std::array<Mat4, 2> view_own, view_sh, view_tr;
                 double hole = 0;
                 for (int e = 0; e < 2; ++e) {
@@ -5050,6 +5054,8 @@ private:
                 record_panel(panel_dump);
                 panel_dump_now = panel_dump;
             }
+            pzv_render_ui();   // B79
+            const bool pzv_dump_now = !dump_dir_.empty() && pzv_dump_due();   // B79 (test only): a picture of a pause UI field
             const bool dump_time = fake_running && next_at < dump_at.size() && fake_t >= dump_at[next_at] && mesh_;
             if (want_dump && mesh_ && mesh_->field >= mesh_field) {
                 while (next_dump_ < dump_fields_.size() && mesh_->field >= dump_fields_[next_dump_]) ++next_dump_;
@@ -5064,7 +5070,7 @@ private:
             const Mat4 head = mul(translation(px + burst_step[0] * bk, py + burst_step[1] * bk, pz + burst_step[2] * bk), mul(rot_y(cur_yaw * d2r), rot_x(cur_pitch * d2r)));
             const Mat4 a4 = anchor4();
             smooth_frame(static_cast<double>(now_ns()) + sm_dpred_ms_ * 1e6);   // SKYO_VR_SMOOTH (offscreen: the display time is now + SKYO_VR_SMOOTH_DPRED_MS)
-            if (ovl_preview_now()) sm_active_ = false;   // B69
+            if (ovl_preview_now() || pzv_active_) sm_active_ = false;   // B69 (B79: the held pause picture)
             cockpit_frame_begin();
             const Mat4 cock_model = cockpit_now_ ? cockpit_model(lock4()) : identity();
             std::array<Mat4, 2> proj, view, sky, view_own, view_sh, view_tr;
@@ -5089,13 +5095,14 @@ private:
             if (mesh_) age_fields_.add(static_cast<double>(g.newest_field.load() - mesh_->field));
             const std::uint64_t ovl_dump_ver = skyo::opt::g_version.load();
             const bool ovl_dump_now = !dump_dir_.empty() && skyo::opt::enabled() && std::getenv("SKYO_PC_OPTIONS_DUMP") && skyo::opt::wanted() && ovl_dump_ver != ovl_dump_ver_;   // B69 (test only): a picture of every change of what the PC OPTIONS menu shows
-            record_eyes({0, 0}, proj, view, sky, want_dump || time_dump || want_cov || ovl_dump_now, sm_active_ ? &view_own : nullptr, sm_active_ ? &view_sh : nullptr, sm_active_ ? &view_tr : nullptr);
+            record_eyes({0, 0}, proj, view, sky, want_dump || time_dump || want_cov || ovl_dump_now || pzv_dump_now, sm_active_ ? &view_own : nullptr, sm_active_ ? &view_sh : nullptr, sm_active_ ? &view_tr : nullptr);
             end_submit();
             vk_check(vkQueueWaitIdle(queue_), "vkQueueWaitIdle");
             record_ms_.add(ms_between(t0, Clock::now()));
             note_mesh_used(0.0);
             ++frames_, ++frame_no;
             if (ovl_dump_now) { ovl_dump_ver_ = ovl_dump_ver; write_ppm(ovl_dump_ver, skyo::opt::g_open.load() ? "optmenu" : "opthint"); }
+            if (pzv_dump_now) { pzv_dump_field_ = pzv_ui_field_; ++pzv_dump_n_; write_ppm(pzv_ui_field_, "pause"); }
             if (want_cov) {
                 const double f = 0.5 * (clear_fraction(0, mesh_->bg_rgba) + clear_fraction(1, mesh_->bg_rgba));
                 cov_sum_ += f, cov_max_ = std::max(cov_max_, f), ++cov_n_;

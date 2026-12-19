@@ -56,4 +56,7 @@ if [ "${SKYO_FAR_PNACH:-0}" = 1 ] || [ "$GAME_FLAGS" = skyo_vf ] || [ "$GAME_FLA
 [ "${SKYO_SPEED_PNACH:-0}" = 1 ] || case "$GAME_FLAGS" in *sports*) SKYO_SPEED_PNACH=1;; esac
 [ "${SKYO_SPEED_PNACH:-0}" = 1 ] && EXTRA+=(--pnach "$ROOT/tools/pnr_patches/speed_cave/SLUS-20134_CD213E68.pnach")
 [ "${SKYO_MINIMAP_PNACH:-0}" = 1 ] && EXTRA+=(--pnach "$ROOT/tools/pnr_patches/minimap_cave/SLUS-20134_CD213E68.pnach")   # docs/ALTITUDE.md: the minimap palette clamp (runtime patch skyo_minimap_clamp.patch)
+# B79: the pause cave (tools/pnr_patches/pause_cave, runtime patch skyo_pause_step.patch, kernel.cpp system call 0xE4): on by default for the beta builds, SKYO_PAUSE_PNACH=0 = off
+[ "$GAME_FLAGS" = skyo_beta ] || [ "$GAME" = skyo_beta ] && SKYO_PAUSE_PNACH="${SKYO_PAUSE_PNACH:-1}"
+[ "${SKYO_PAUSE_PNACH:-0}" = 1 ] && EXTRA+=(--pnach "$ROOT/tools/pnr_patches/pause_cave/SLUS-20134_CD213E68.pnach")
 bash scripts/port.sh "$GAME" games/$GAME/disc.iso --native-only --no-explore --pnach "$ROOT/tools/pnr_patches/steer_cave/SLUS-20134_CD213E68.pnach" "${EXTRA[@]}"

@@ -46,6 +46,9 @@ inline bool fog_row_shown() { return !fog_model_on() || fog_row_on(); }   // wit
 // B78: SKYO_PAUSE_OURS (default 1; 0 = the pause screen exactly as before): the game's pause is shown in our look (the held flight frame, full width) with only the pause's own 2D on top
 inline bool pause_ours_on() { static const bool v = !env_is0("SKYO_PAUSE_OURS") && enabled(); return v; }
 inline bool pause_log() { static const bool v = envs("SKYO_PAUSE_LOG") != nullptr; return v; }   // test: the pause rule's result per mesh
+// B79: SKYO_OPT_LIVE (default 1; 0 = the menu rows act as before B79: on resume): while the menu is open over a paused flight, a change of a row that the game's code or the mesh build decides (TIME OF DAY, UFO LOOK, WORLD SCALE, ...)
+// makes the renderer take the next field of the game's pause as the held background (the pause redraws the frozen scene every field, vr_mesh.cpp / vr_bridge.cpp "live pause mesh") and, for TIME OF DAY, lets the game's light function run once in the pause (cave + system call 0xE4)
+inline bool live_on() { static const bool v = !env_is0("SKYO_OPT_LIVE") && enabled(); return v; }
 inline bool flat_mode() { const char *v = envs("SKYO_FLAT"); return v && !(v[0] == '0' && !v[1]); }
 inline void put_env(const char *n, const char *v) {
 #ifdef _WIN32
@@ -150,6 +153,7 @@ struct Item {
     When when = kLive;
     const char *help = "";
     bool needs_pack = false;
+    bool needs_step = false;      // B79: the row is decided by the game or the mesh build: shown at once only through the live pause mesh (g_live_ok), else on resume
 };
 struct Page { const char *name; std::vector<int> items; bool flat = true, vr = true, clk = false, view = false; };
 
@@ -175,17 +179,17 @@ struct Model {
         const std::vector<Choice> offon = {{"0", "OFF"}, {"1", "ON"}};
         Page aids{"FLIGHT AIDS", {}}, pic{"PICTURE", {}}, view{"VIEW", {}, true, false}, vrp{"VR", {}, false, true}, tod{"TIME OF DAY", {}, true, true, true}, dist{"DISTANCE", {}, true, true, false, true};
         aids.items = {
-            C("SKYO_LANDING_GUIDE", "common", "LANDING GUIDE", {{"off", "OFF"}, {"trial", "TRIAL"}, {"any", "ANY"}}, "off", kLive, "Glowing plates in the air that lead down to the runway. ANY: every runway. TRIAL: the trial's rules."),
+            C("SKYO_LANDING_GUIDE", "common", "LANDING GUIDE", {{"off", "OFF"}, {"trial", "TRIAL"}, {"any", "ANY"}}, "off", kOnResume, "Glowing plates in the air that lead down to the runway. ANY: every runway. TRIAL: the trial's rules."),
             C("SKYO_OPEN_WORLD", "common", "OPEN WORLD", offon, "0", kLive, "Free Flight: the aircraft is no longer turned back at the edge of the game's areas."),
             C("SKYO_FLIGHT_CEILING", "common", "HIGH FLIGHT", {{"0", "OFF"}, {"15000", "15 KM"}, {"30000", "30 KM"}}, "0", kLive, "Free Flight: the engine keeps its power above 3000 m (15 or 30 km ceiling)."),
             C("SKYO_SPORTS_MODEL", "common", "SPORTS MODEL", offon, "0", kAfterRestart, "The extra UFO at the end of the Select Aircraft list (Free Flight)."),
         };
         pic.items = {
             C("SKYO_VR_SHADOW_START", "common", "SHADOWS", offon, "1", kLive, "Sun shadows of the land and the aircraft."),
-            C("SKYO_LIGHTNING", "common", "LIGHTNING", {{"0", "OFF"}, {"reduced", "LOW"}, {"full", "FULL"}}, "0", kLive, "Storm lightning lights the land and the clouds."),
+            C("SKYO_LIGHTNING", "common", "LIGHTNING", {{"0", "OFF"}, {"reduced", "LOW"}, {"full", "FULL"}}, "0", kOnResume, "Storm lightning lights the land and the clouds."),
             C("SKYO_VR_TEXPACK_START", "common", "TEXTURE PACKS", offon, "1", kLive, "Sharper textures from the texture packs (docs\\TEXPACK.md)."),
             C("SKYO_VR_SMOOTH", "common", "SMOOTH MOTION", offon, "0", kLive, "The picture is drawn at your screen's rate, not the game's 60 fields a second."),
-            C("SKYO_UFO_LOOK", "common", "UFO LOOK", {{"0", "OFF"}, {"2", "ON"}}, "0", kOnResume, "Round shiny silver and gold UFOs. Applies to the next picture of the flight."),
+            C("SKYO_UFO_LOOK", "common", "UFO LOOK", {{"0", "OFF"}, {"2", "ON"}}, "0", kOnResume, "Round shiny silver and gold UFOs (OFF: the game's own UFO)."),
             C("SKYO_UFO_GLOW", "common", "UFO GLOW", offon, "0", kLive, "The blue glow under the UFOs' engines."),
         };
         view.items = {
@@ -211,11 +215,13 @@ struct Model {
         vrp.items = {
             N("SKYO_VR_HUD_DIST", "vr", "HUD DISTANCE", 0.8, 4.0, 0.1, 1, "1.8", kLive, "How far in front of you the instruments hang (metres)."),
             N("SKYO_VR_HUD_SIZE", "vr", "HUD SIZE", 0.8, 4.0, 0.1, 1, "1.8", kLive, "Width of the instrument panel (metres)."),
-            N("SKYO_VR_SCALE", "vr", "WORLD SCALE", 0.50, 2.00, 0.05, 2, "1.25", kLive, "Size of the world. Larger makes everything feel bigger."),
+            N("SKYO_VR_SCALE", "vr", "WORLD SCALE", 0.50, 2.00, 0.05, 2, "1.25", kOnResume, "Size of the world. Larger makes everything feel bigger."),
             C("SKYO_VR_HIDE_PARTS", "vr", "HIDE COCKPIT PARTS", {{"2", "OFF"}, {"1", "ON"}}, "2", kOnResume, "First person: hides frame, glass, propeller and struts. Applies from the next camera of the flight."),
-            C("SKYO_VR_HORIZON_LOCK", "vr", "HORIZON LOCK", offon, "0", kLive, "First person: keeps the horizon level while the aircraft rolls."),
+            C("SKYO_VR_HORIZON_LOCK", "vr", "HORIZON LOCK", offon, "0", kOnResume, "First person: keeps the horizon level while the aircraft rolls."),
         };
         for (Item &it : items) if (!std::strcmp(it.key, "SKYO_VR_TEXPACK_START")) it.needs_pack = true;
+        // B79: the rows the game's code or the mesh build decides (SKYO_OPT_LIVE): through the live pause mesh they show at once behind the open menu (help line, g_live_ok); `when` stays what happens without it. Which of them really work is in docs\PC_OPTIONS.md "B79".
+        for (Item &it : items) for (const char *k : {"SKYO_UFO_LOOK", "SKYO_FAR"}) if (!std::strcmp(it.key, k)) it.needs_step = true;
         const int recentre = A("RECENTRE", "RECENTRE", "Takes your present head position and direction as straight ahead.");
         vrp.items.push_back(recentre);
         {   // B71: the time of day rows send the same events as Page Up / Page Down / Insert / Delete (vr_bridge.cpp clock_vblank)
@@ -294,6 +300,11 @@ constexpr std::uint64_t kOptionsBannerTex = 0x32a4943ab1d78b7eull;   // texture 
 inline std::atomic<bool> g_hint{false};                  // the hint "SELECT: PC OPTIONS" is wanted (closed menu, pause or Options page)
 inline std::atomic<std::uint64_t> g_close_count{0};
 inline std::atomic<std::uint64_t> g_field{0};                // B77: the newest game vblank seen by note_game (for log lines)
+// B79: the live pause mesh (docs\PC_OPTIONS.md "B79"). g_live_since = the game vblank at which the last row that needs a new field changed (0 = none); the renderer holds the first pause mesh built from a field 3 or more after it.
+// g_live_ok = the renderer has seen a sane live pause mesh in this pause (the help line then says "Shown at once" for those rows).
+inline std::atomic<std::uint64_t> g_live_since{0};
+inline std::atomic<bool> g_live_ok{false};
+inline std::atomic<bool> g_live_pause{false};   // the pause is on screen and the live mesh path is running (flight paused, not the Options page)
 // B77: where a change happens, for the log: "field N, PC OPTIONS open|closed, context pause|options page|none"
 inline std::string where_text() {
     char b[120];
@@ -364,6 +375,10 @@ inline void note_change(State &s, int idx) {
     // follow-ups: the ceiling carries the air density hold with it (above 15.4 km), as the launchers did
     if (!std::strcmp(it.key, "SKYO_FLIGHT_CEILING")) put_env("SKYO_FLIGHT_DENSITY_HOLD", std::atof(s.model.val[static_cast<size_t>(idx)].c_str()) >= 30000 ? "1" : "0");
     if (g_bridge_apply && it.kind < kAction) g_bridge_apply(it.key, s.model.val[static_cast<size_t>(idx)].c_str());
+    if (it.needs_step && live_on() && s.ctx_at_open == kCtxPause) {   // B79: the next pause field built after this is the new background
+        g_live_since.store(std::max<std::uint64_t>(1, g_field.load()));
+        std::fprintf(stderr, "[skyo-live] %s changed at game field %llu: the first pause mesh built from field %llu on becomes the held background\n", it.key, static_cast<unsigned long long>(g_live_since.load()), static_cast<unsigned long long>(g_live_since.load() + 3));
+    }
     g_version.fetch_add(1);
     std::fprintf(stderr, "[skyo-options] %s = %s (%s) | %s\n", it.key, s.model.val[static_cast<size_t>(idx)].c_str(), it.when == kLive ? "shown at once" : it.when == kOnResume ? "applies on resume" : it.when == kAtSelect ? "applies at aircraft select" : "applies after restart", where_text().c_str());
 }
@@ -496,7 +511,7 @@ inline bool pad(std::uint16_t *buttons, std::uint8_t *axes, std::uint64_t frame)
         if (row >= 0 && row < 1000) {   // an item
             Item &it = s.model.items[static_cast<size_t>(row)];
             auto clk = [&](int e, const char *what) {
-                if (s.ctx_at_open == kCtxPause && g_clock_cmd) { g_clock_cmd(e); std::fprintf(stderr, "[skyo-options] TIME OF DAY: %s (sent to the clock control; it is applied when the flight resumes)\n", what); }
+                if (s.ctx_at_open == kCtxPause && g_clock_cmd) { g_clock_cmd(e); std::fprintf(stderr, "[skyo-options] TIME OF DAY: %s (sent to the clock control; shown at once behind the menu, kept when the flight resumes)\n", what); }
                 else std::fprintf(stderr, "[skyo-options] TIME OF DAY: %s ignored (the menu was not opened from the pause screen of a flight)\n", what);
             };
             if (it.kind == kClockSpeed) { if (act & kLeft) clk(2, "slower"); if (act & (kRight | kCross)) clk(1, "faster"); }
@@ -615,6 +630,11 @@ struct Canvas {
 inline const char *when_text(int w) {
     return w == kLive ? "Shown at once." : w == kOnResume ? "Applies on resume: the next picture of the flight." : w == kAtSelect ? "Applies at the next aircraft select." : "Applies after a restart.";
 }
+// B79: the line that says when a row shows: the live pause mesh makes the rows with `step` show at once while the menu is open over a pause (and the renderer has a sane live mesh)
+inline const char *when_text_for(const Item &it, int ctx_at_open) {
+    if (it.needs_step && live_on() && ctx_at_open == kCtxPause && g_live_ok.load()) return "Shown at once.";
+    return when_text(it.when);
+}
 inline const char *clk_speed_name(int i) { static const char *n[5] = {"STOP", "1X", "60X", "600X", "3600X"}; return n[i < 0 ? 0 : i > 4 ? 4 : i]; }
 inline std::string clk_hhmm() { const int t = g_clk_sec.load(); char b[16]; std::snprintf(b, sizeof b, "%02d:%02d", (t / 3600) % 24, (t / 60) % 60); return b; }
 inline std::string shown_value(const Item &it, const std::string &v) {
@@ -719,8 +739,8 @@ inline bool compose(Canvas &cv, bool full) {
     {
         std::string l1, l2;
         const int row = s.cur >= 0 && s.cur < n ? rows[static_cast<size_t>(s.cur)] : -2;
-        if (row >= 0 && row < 1000) { const Item &it = s.model.items[static_cast<size_t>(row)]; l1 = it.help; l2 = it.kind == kAction ? "Press CROSS." : when_text(it.when);
-            if (it.kind == kClockSpeed || !std::strncmp(it.key, "CLOCK_", 6)) l2 = s.ctx_at_open != kCtxPause ? "Open this menu from the pause screen of a flight." : it.kind == kClockSpeed ? "Shown when you resume. LEFT / RIGHT changes it." : "Shown when you resume. Press CROSS."; }
+        if (row >= 0 && row < 1000) { const Item &it = s.model.items[static_cast<size_t>(row)]; l1 = it.help; l2 = it.kind == kAction ? "Press CROSS." : when_text_for(it, s.ctx_at_open);
+            if (it.kind == kClockSpeed || !std::strncmp(it.key, "CLOCK_", 6)) l2 = s.ctx_at_open != kCtxPause ? "Open this menu from the pause screen of a flight." : it.kind == kClockSpeed ? "Applies when you resume. LEFT / RIGHT changes it." : (live_on() && g_live_ok.load()) ? "Shown at once. Press CROSS." : "Shown when you resume. Press CROSS."; }
         else if (row >= 1000) { l1 = std::string("Settings: ") + s.model.pages[static_cast<size_t>(row - 1000)].name + "."; l2 = "Press CROSS."; }
         else if (row == -2) { l1 = "Save the settings and go back to the game."; l2 = "Press CROSS (or SELECT / TRIANGLE)."; }
         else { l1 = "Back to the list of pages."; l2 = ""; }

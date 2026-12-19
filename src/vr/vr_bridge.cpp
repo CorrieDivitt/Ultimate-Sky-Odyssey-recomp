@@ -332,6 +332,39 @@ void split_step(SplitSt &S, Raw &r, std::shared_ptr<Mesh> &mesh, std::shared_ptr
     }
 }
 
+// B79 (SKYO_OPT_LIVE, default 1; 0 = none of this): the live pause mesh. A pause mesh with a valid pause rule (vr_mesh.cpp) is built a second time from the same records as a FLIGHT picture (Mesh::live): the pause redraws the whole frozen scene every
+// field (I75), so this is a new flight field made with the game's state of now and our settings of now, while the flight stays frozen. The camera is the pause's (frozen view matrix and projection, read at the vblank); the steering / view-lock words that are baked into that frozen view
+// are those of the last flight camera build, so the head-tracked anchor stays the same as the held picture's. Built for the first field of each pause (a probe: the help lines) and for the fields from a change of a row (g_live_since) on.
+struct LiveSt { SkyoVrCamera fl_cam{}; bool have = false, was_pause = false; std::uint64_t built = 0, rejected = 0; };
+void live_pause_build(const Raw &r, Mesh &mesh) {
+    static LiveSt L;
+    if (mesh.flight_known && mesh.flight && r.has_cam && r.cam.valid && r.cam.steer_valid) { L.fl_cam = r.cam; L.have = true; }
+    const bool pz = mesh.pause_valid && L.have && r.has_cam && r.cam.valid;
+    if (!pz) { L.was_pause = false; return; }
+    const std::uint64_t since = skyo::opt::g_live_since.load();
+    const bool probe = !L.was_pause;
+    L.was_pause = true;
+    const bool window = since && mesh.field >= since && mesh.field <= since + 240;
+    if (!probe && !window) return;
+    SkyoVrCamera c2 = r.cam;
+    c2.flight_valid = 1, c2.flight = 1;
+    c2.steer_valid = L.fl_cam.steer_valid, c2.steer_a = L.fl_cam.steer_a, c2.steer_b = L.fl_cam.steer_b, c2.clip_w = L.fl_cam.clip_w, c2.clip_h = L.fl_cam.clip_h, c2.t_write_ns = L.fl_cam.t_write_ns;
+    std::memcpy(c2.view_pre, L.fl_cam.view_pre, sizeof c2.view_pre);
+    c2.lock_on = L.fl_cam.lock_on, std::memcpy(c2.lock_R, L.fl_cam.lock_R, sizeof c2.lock_R);
+    c2.eye_fwd_m = L.fl_cam.eye_fwd_m, c2.seat_fwd_m = L.fl_cam.seat_fwd_m, c2.eye_up_m = L.fl_cam.eye_up_m, c2.seat_up_m = L.fl_cam.seat_up_m;
+    auto lm = std::make_shared<Mesh>();
+    LiveBuild &lb = live_build();
+    lb.on = true, lb.hud_cut = static_cast<int>(mesh.pause_hud_n);
+    build_mesh(r.bytes.data(), r.count, &c2, world_scale(), *lm);
+    lm->field = mesh.field;
+    { std::uint64_t cs = 0; for (const Vertex &v : lm->verts) cs += (v.rgba & 255u) + ((v.rgba >> 8) & 255u) + ((v.rgba >> 16) & 255u); mesh.live_rgb_sum = cs / (lm->verts.empty() ? 1 : lm->verts.size()); }   // test log: mean vertex colour sum
+    ++L.built;
+    if (L.built <= 6 || L.built % 200 == 0)
+        std::fprintf(stderr, "[skyo-live] live pause mesh %llu for pause field %llu (%s) [mean vertex rgb sum %llu]: %u world prims, %zu world draws, %zu HUD draws, built in %.1f ms (the pause mesh itself: %u PATH1 prims in its panel)\n", static_cast<unsigned long long>(L.built), static_cast<unsigned long long>(mesh.field),
+                     probe ? "first field of the pause" : "after a change", static_cast<unsigned long long>(mesh.live_rgb_sum), lm->st.prims, lm->world.size(), lm->panel.size(), static_cast<double>(lm->built_ns) / 1e6, mesh.st.prims);
+    mesh.live = std::move(lm);
+}
+
 void builder_main() {
     std::vector<std::uint8_t> work;
     for (;;) {
@@ -349,6 +382,7 @@ void builder_main() {
         auto mesh = std::make_shared<Mesh>();
         build_mesh(r.bytes.data(), r.count, r.has_cam ? &r.cam : nullptr, world_scale(), *mesh);
         if (!r.has_cam) mesh->field = g.newest_field.load();
+        if (skyo::opt::live_on()) live_pause_build(r, *mesh);   // B79
         g.feedback_dropped += mesh->st.feedback;
         g.build_ns_sum += mesh->built_ns;
         g.flat_sat_sum += mesh->st.flat_sat, g.flat_other_sum += mesh->st.flat_other, g.near_kept_sum += mesh->st.near_kept;
@@ -2110,7 +2144,9 @@ struct ClockState {
     int idx = 0;
     std::uint64_t gap = 0, writes = 0, last_log = 0;
     std::vector<int> ev;   // 1 faster, 2 slower, 3 hour later, 4 back to the mission
+    bool tod_dirty = false;   // B79: an event of this round changed the time of day itself (3 hour later, 4 mission time): in the pause the clock word is written at once and the game's light function runs once (SKYO_OPT_LIVE)
 } g_ck;
+std::atomic<bool> g_light_req{false};   // B79: set by clock_vblank_inner in the pause; the pause loop's cave (system call 0xE4, tools\pnr_patches\pause_cave) takes it: skyo_vr_pause_step
 const double kCkSpeeds[5] = {0.0, 1.0, 60.0, 600.0, 3600.0};
 double ck_wrap(double x) { x = std::fmod(x, 86400.0); if (x < 0) x += 86400.0; if (!(x >= 0.0 && x < 86400.0)) x = 0.0; return x; }
 void ck_fmt(double t, char *b, std::size_t n) { const int s = static_cast<int>(ck_wrap(t)); std::snprintf(b, n, "%02d:%02d:%02d", s / 3600, s / 60 % 60, s % 60); }
@@ -2159,7 +2195,7 @@ void ck_events(std::uint64_t frame, std::uint8_t *ram, double rate) {
         if (e == 4) {
             if (c.active) {
                 wr<float>(ram, kClock, static_cast<float>(c.M));
-                c.active = false, c.pend = 0;
+                c.active = false, c.pend = 0, c.tod_dirty = true;
                 ck_fmt(c.M, b, sizeof b);
                 std::fprintf(stderr, "[skyo-clock] field %llu: %s: back to the mission's own time %s (written once, we stop writing)\n", static_cast<unsigned long long>(frame), menu ? "menu: MISSION TIME" : "Delete", b);
             }
@@ -2172,7 +2208,7 @@ void ck_events(std::uint64_t frame, std::uint8_t *ram, double rate) {
             if (e == 3) { c.idx = 0; for (int i = 0; i < 5; ++i) if (std::fabs(kCkSpeeds[i] - c.speed) < std::fabs(kCkSpeeds[c.idx] - c.speed)) c.idx = i; }
         } else if (e == 1) { c.idx = std::min(4, c.idx + 1), c.speed = kCkSpeeds[c.idx]; }
         else if (e == 2) { c.idx = std::max(0, c.idx - 1), c.speed = kCkSpeeds[c.idx]; }
-        if (e == 3) c.pend += 3600.0;
+        if (e == 3) c.pend += 3600.0, c.tod_dirty = true;
         ck_fmt(c.T, b, sizeof b);
         std::fprintf(stderr, "[skyo-clock] field %llu: %s: clock %s, speed %gx%s (mission's own time %.0f s)\n", static_cast<unsigned long long>(frame), src, b, c.speed, e == 3 ? ", one hour later over about 1 s" : "", c.M);
     }
@@ -2189,8 +2225,20 @@ void clock_vblank_inner(std::uint64_t frame, std::uint8_t *ram) {
         if (!c.ev.empty()) {
             if (skyo::opt::g_open.load() && skyo::opt::g_ctx.load() == skyo::opt::kCtxPause && wok) {   // B71: the menu opened from the pause
                 if (!c.active) c.M = w;
+                c.tod_dirty = false;
                 ck_events(frame, ram, rate);
                 if (c.active && !c.have_w) c.last_w = w, c.have_w = true;   // so that the check at the flight's return sees the held mission clock, not a new mission
+                if (c.tod_dirty && skyo::opt::live_on()) {   // B79 (SKYO_OPT_LIVE): the new time of day shows behind the open menu: the clock word is written now (the hour in one step, no easing), and the game's light function runs once in the pause loop (cave, 0xE4)
+                    if (c.active) {
+                        if (c.pend > 0.0) c.T = ck_wrap(c.T + c.pend), c.pend = 0.0;
+                        wr<float>(ram, kClock, static_cast<float>(c.T));
+                        c.last_w = c.T, c.have_w = true;   // the flight's return then sees our clock, as after a normal flight vblank of ours (the game steps it by `rate` once before the next check)
+                    }
+                    g_light_req.store(true);
+                    char b[16];
+                    ck_fmt(c.active ? c.T : rd<float>(ram, kClock), b, sizeof b);
+                    std::fprintf(stderr, "[skyo-live] field %llu: TIME OF DAY changed in the pause: the clock word is now %s, the light function will run once in the pause loop\n", static_cast<unsigned long long>(frame), b);
+                }
             } else if (!c.active) c.ev.clear();   // a key outside flight does nothing (no mission clock to start from)
         }
         return;
@@ -2242,6 +2290,18 @@ void clock_vblank(std::uint64_t frame, std::uint8_t *ram) {
     skyo::opt::g_clk_active.store(act), skyo::opt::g_clk_idx.store(idx), skyo::opt::g_clk_sec.store(sec);
     if (ch && skyo::opt::g_open.load()) skyo::opt::g_version.fetch_add(1);
 }
+}  // namespace
+}  // namespace skyovr
+// B79: the pause loops' draw call goes through a 4-word cave (tools\pnr_patches\pause_cave) that issues system call 0xE4 first (runtime patch skyo_pause_step.patch, kernel.cpp). 1 = the runtime runs the game's light function 0x1B1108 now (from the clock word we wrote).
+extern "C" int skyo_vr_pause_step(uint8_t *ram) {
+    (void)ram;
+    if (!skyo::opt::live_on() || !skyovr::g_light_req.exchange(false)) return 0;
+    skyo::opt::g_live_since.store(std::max<std::uint64_t>(1, skyo::opt::g_field.load()));
+    std::fprintf(stderr, "[skyo-live] pause loop: the light function 0x1B1108 runs now (game field %llu): the pause fields from field %llu on are lit by the new time\n", static_cast<unsigned long long>(skyo::opt::g_field.load()), static_cast<unsigned long long>(skyo::opt::g_field.load() + 3));
+    return 1;
+}
+namespace skyovr {
+namespace {
 void clock_menu_cmd(int e) { if (ck_cfg()) g_ck.ev.push_back(e + 10); }
 struct ClockMenuHook { ClockMenuHook() { skyo::opt::g_clock_cmd = &clock_menu_cmd; } } g_clock_menu_hook;
 }  // namespace

@@ -1143,6 +1143,7 @@ static void lt_build_glow(Mesh &out, const LtBoltAcc &B) {
     if (logged < 8) { ++logged; std::fprintf(stderr, "[skyo-lightning] glow built (field %llu): %s, %zu bolt vertices, extent %.0f x %.0f m at %.0f m, glow %zu verts, sky %zu verts, intensity %.2f\n", static_cast<unsigned long long>(out.field), B.vert ? "vertical" : "horizontal", n, a1 - a0, b1 - b0, R0, wv.size(), sv.size(), static_cast<double>(I)); }
 }
 
+LiveBuild &live_build() { static thread_local LiveBuild lb; return lb; }
 void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCamera *cam, float scale, Mesh &out) {
     const auto t0 = std::chrono::steady_clock::now();
     out.verts.clear();
@@ -1221,6 +1222,9 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
     // slice step 3: the HUD panel. Flight (or unknown) field: the PATH3 prims after the last PATH1 prim of the main FRAME; other fields: every record, flat.
     const bool hud = hud_enabled();
     const bool flight = !(hud && cam && cam->flight_valid && !cam->flight);
+    const LiveBuild lbq = live_build();   // B79: the live pause variant (a pause field built as a flight picture); the request is for this call only
+    live_build() = LiveBuild{};
+    std::uint32_t live_hud_n = 0;
     std::uint32_t main_fbp = 0, first_idx = ~0u, last_p1 = 0, p1n = 0;
     bool have_p1 = false;
     std::vector<std::uint64_t> pz_sig;       // B78: this field's 2D signature sequence (flight: the HUD; non-flight: the whole tail after the last PATH1 prim)
@@ -1243,7 +1247,7 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
             if (cnt[i] > cnt[main_fbp]) main_fbp = i;
         if (cnt[0] > cnt[main_fbp]) main_fbp = 0;
     }
-    const bool pause_try = hud && skyo::opt::pause_ours_on() && (flight ? out.flight_known : (p1n >= 200 && have_p1));   // B78 (SKYO_PAUSE_OURS): flight fields keep their HUD's structure; a non-flight field with a frozen 3D scene is tested for the pause rule
+    const bool pause_try = hud && skyo::opt::pause_ours_on() && !lbq.on && (flight ? out.flight_known : (p1n >= 200 && have_p1));   // B78 (SKYO_PAUSE_OURS): flight fields keep their HUD's structure; a non-flight field with a frozen 3D scene is tested for the pause rule
     g_pend.clear(), g_logq.clear(), g_points_font = 0, g_letters_seen = false;   // HUD2: build state of the held-back prims
     std::FILE *pd = nullptr;
     {
@@ -1343,7 +1347,7 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
                     pz_rng.push_back(pr), pz_sig.push_back(pr.sig);
                 }
                 continue;
-            } else if (r != first_idx && (!have_p1 || r > last_p1)) {
+            } else if (r != first_idx && (!have_p1 || r > last_p1) && !(lbq.on && lbq.hud_cut >= 0 && live_hud_n++ >= static_cast<std::uint32_t>(lbq.hud_cut))) {   // (B79: a live pause build keeps only the flight HUD's part of the 2D tail)
                 if (pause_try && have_p1) pz_sig.push_back(pause_sig(rec));   // B78: the flight HUD's structure, for the pause rule
                 const bool fl = flare_world() && is_flare_prim(rec);
                 if (fd) dump_post_prim(fd, rec, r, fl);

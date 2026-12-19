@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <vector>
 
 namespace skyovr {
@@ -189,6 +190,10 @@ struct Mesh {
     std::uint8_t pause_dim_a = 0;     // the dim sprite's alpha byte (PS2 scale, 128 = opaque)
     std::uint32_t pause_n2d = 0, pause_nui = 0, pause_hud_n = 0;
     std::vector<Draw> pause_ui, pause_dim;
+    // B79 (SKYO_OPT_LIVE, docs\PC_OPTIONS.md "B79"): the same pause field built a second time as a flight picture (the world from its PATH1 prims with the frozen camera of the pause, the flight HUD part of the 2D tail, no pause UI): the pause redraws the frozen scene every field with the
+    // game's current state and our current settings, so this is "one new flight field" while the flight stays frozen. Built only for a pause mesh with a valid pause rule, in the windows the renderer asks for (vr_bridge.cpp builder_main).
+    std::shared_ptr<const Mesh> live;
+    std::uint64_t live_rgb_sum = 0;   // test log only
     std::vector<Draw> fade;    // full-screen NDC triangles (additive, subtractive): the game's full-screen add / subtract sprite pair, applied to the world and the panel
     float fade_add[3] = {}, fade_sub[3] = {};
 
@@ -242,6 +247,10 @@ inline bool hud_enabled() {
 // B60 (FAULT 37): called by the bridge for every texture that arrives: the bright line per row of the small ones (the lightning bolt sheets), for the glow's path (vr_mesh.cpp)
 // scale: metres per game unit. Logs each unsupported GS state once (stderr, "[skyo-vr] unsupported ...").
 void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCamera *cam, float scale, Mesh &out);
+// B79: the builder thread's request for the live pause variant of the NEXT build_mesh call (the caller passes a camera copy with flight = 1): on = no pause rule is run on it (its HUD structure must not enter the flight HUD list),
+// hud_cut = the flight HUD's length (2D prims after the last PATH1 prim kept as HUD; the pause UI prims behind them are dropped), -1 = no cut. Reset by build_mesh itself.
+struct LiveBuild { bool on = false; int hud_cut = -1; };
+LiveBuild &live_build();
 
 }  // namespace skyovr
 #endif
