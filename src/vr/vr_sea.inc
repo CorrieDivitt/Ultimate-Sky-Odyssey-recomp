@@ -271,7 +271,7 @@
             make_buffer(kSea2Stride * 2, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, sea2_ubo_, sea2_ubo_mem_, &mp);
             sea2_ubo_ptr_ = static_cast<std::uint8_t *>(mp);
             std::memset(sea2_ubo_ptr_, 0, kSea2Stride * 2);
-            const VkDescriptorBufferInfo bi{sea2_ubo_, 0, 384};   // B80: + smart0 / smart1 (floats 88..95)
+            const VkDescriptorBufferInfo bi{sea2_ubo_, 0, 400};   // B80: + smart0 / smart1 (floats 88..95)
    // B75: SeaU now ends with fogp (floats 84..87)
             const VkDescriptorImageInfo wi{sea2_wsmp_, sea2_wview_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}, di{sea2_bsmp_, sea2_bview_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
             VkWriteDescriptorSet w[3] = {{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
@@ -431,7 +431,7 @@
             if (sea2_force_t_ >= 0.0) sea2_tsec_ = sea2_force_t_;
         }
         const double tsec = sea2_tsec_;
-        float u[96] = {};
+        float u[100] = {};
         std::memcpy(u, vp.m, 64);
         u[16] = static_cast<float>(eye_l[0]), u[17] = static_cast<float>(eye_l[1]), u[18] = static_cast<float>(eye_l[2]), u[19] = yl;
         u[20] = sdir[0], u[21] = sdir[1], u[22] = sdir[2], u[23] = sunk;
@@ -463,6 +463,7 @@
         own_view(ms, &u[84]);   // B75: fogp
         u[88] = static_cast<float>(ms.far_eye[0]), u[89] = smart_fog_now_ ? 1.0f : 0.0f, u[90] = static_cast<float>(ms.far_eye[2]), u[91] = smart_inv_texel_;   // B80: smart0 / smart1
         u[92] = smart_x0_, u[93] = smart_z0_, u[94] = static_cast<float>(smart_w_), u[95] = static_cast<float>(smart_h_);
+        smart_ray_params(&u[96]);   // B82: smart2
         std::memcpy(sea2_ubo_ptr_ + static_cast<std::size_t>(e) * kSea2Stride, u, sizeof u);
         if (sea2_qp_) vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, sea2_qp_, 2 * e);
         const bool sea_shd = sh_use_ && sh_sea_on_ && sea_sh_pipe_ != VK_NULL_HANDLE;   // SKYO_VR_SUN_SHADOWS: the water receives the land's shadows

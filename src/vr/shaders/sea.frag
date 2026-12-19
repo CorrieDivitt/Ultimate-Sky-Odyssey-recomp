@@ -1,4 +1,5 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
 // New sea (docs\NEW_SEA.md, SKYO_VR_SEA=1). Opaque surface fixed in the WORLD: a sum of scrolling wave layers (a tiling array texture of slope MOMENTS: mean slope and mean squared slope per texel,
 // averaged by the mip chain, so a pixel far away gets a smoother normal AND a rougher surface: LEAN mapping, no shimmer), Fresnel reflection of the game's sky colours,
 // a GGX sun glitter from the game's live light L0, deep / shallow water colour (the game's own sea colour, the sea bed depth from the disc land data) and a soft shore foam.
@@ -19,13 +20,20 @@ layout(set = 0, binding = 0, std140) uniform SeaU {
     vec4 fogp;   // B75: x, y: fog clear share a + b / dist (1, 0 = none), z: draw limit (m, 0 = none), w: fog colour bits r | g << 8 | b << 16
     vec4 smart0;   // B80: see sea.vert
     vec4 smart1;
+    vec4 smart2;   // B82: x: most ray steps (0 = lookup at the surface), y: K, z: profile start, w: highest top
 } u;
 layout(set = 0, binding = 1) uniform sampler2DArray waves;   // 4 layers: (mean sx, mean sz, mean sx^2, mean sz^2), RGBA16F with mips, repeat
 layout(set = 0, binding = 2) uniform sampler2D bedmap;       // R: 0 = land, else 1 + 254 * sqrt(depth / 500 m); G (foam style 1 only, else 0): how open the water is (share of deep water within 1 km, 255 = half or more)
 layout(set = 0, binding = 3) uniform sampler2D smartmap;   // B80: the SMART mist map (R amount, G top / 20 m), texelFetch only
+#define SMART_FETCH(ij) texelFetch(smartmap, ij, 0)
+#include "smartray.glsl"
 // B80 (smartfog.glsl, the same function for every ground pass): the sea is at the sea plane, so the height is 0
 float smart_sea_amount(vec2 wxz) {
     if (u.smart0.y < 0.5) return 0.0;
+    if (u.smart2.x >= 1.0) {   // B82: along the view ray from the water point to the eye (the sea plane is height 0)
+        const float he = u.eye.w - u.eye.y;
+        return 1.0 - exp(-smart_tau(u.smart0.xz + u.eye.xz, he, wxz, 0.0, u.smart1.xy, u.smart0.w, u.smart1.zw, u.smart2, gl_FragCoord.xy));
+    }
     const vec2 q = (wxz - u.smart1.xy) * u.smart0.w - 0.5;
     const vec2 sz = u.smart1.zw;
     if (q.x < -1.0 || q.y < -1.0 || q.x > sz.x || q.y > sz.y) return 0.0;

@@ -69,9 +69,16 @@ inline void set_live(LiveId id, int x) { live_table().v[id].store(x, std::memory
 // AND the part is one of SMART's defaults (kSmartSkirtDefault / kSmartFogDefault, chosen from the pictures, docs\FOG.md B80).
 inline bool smart_step_on() { static const bool v = !env_is0("SKYO_OPT_SMART") && enabled() && view_on(); return v; }
 inline bool smart_selected() { const int l = live(L_SMART); if (l >= 0) return l != 0; static const bool e = [] { const char *v = envs("SKYO_FAR"); return v && !std::strcmp(v, "smart"); }(); return e && smart_step_on(); }
-constexpr bool kSmartSkirtDefault = true, kSmartFogDefault = false;   // B80 decision: skirts ON under SMART (clearly better from 1.5 km up), fog OFF (faint, sea-only, no visible gain)
+constexpr bool kSmartSkirtDefault = false, kSmartFogDefault = true;   // B82 (owner: "smart was just a fog cover"): fog ON under SMART, skirts off (B80 had skirts on, fog off; SKYO_FAR_SKIRT_SEA=1 / SKYO_FOG_SMART=0 bring it back)
 inline int part_switch(const char *n) { const char *e = envs(n); if (!e) return -1; return (e[0] == '0' && !e[1]) ? 0 : 1; }
 inline bool smart_skirts_on() { const int s = part_switch("SKYO_FAR_SKIRT_SEA"); return s >= 0 ? s != 0 : (smart_selected() && kSmartSkirtDefault); }
+// B82: SKYO_FOG_SMART_RAY (default 1; 0 = the B81 lookup at the surface point), SKYO_FOG_SMART_MAP (default 2 = farland_smartfog2.bin; 1 = the B80 map farland_smartfog.bin),
+// SKYO_FOG_SMART_STEPS (most ray steps, default 20), SKYO_FOG_SMART_K (1/m, default 0.004)
+inline bool smart_ray_on() { return part_switch("SKYO_FOG_SMART_RAY") != 0; }
+inline int smart_map_version() { const char *e = envs("SKYO_FOG_SMART_MAP"); return (e && e[0] == '1' && !e[1]) ? 1 : 2; }
+inline int smart_ray_steps() { const char *e = envs("SKYO_FOG_SMART_STEPS"); const int v = e ? std::atoi(e) : 20; return v < 4 ? 4 : (v > 48 ? 48 : v); }
+inline float smart_ray_k() { const char *e = envs("SKYO_FOG_SMART_K"); const double v = e ? std::atof(e) : 0.004; return static_cast<float>(v > 0.0 ? v : 0.004); }
+inline bool smart_bgcol_on() { return part_switch("SKYO_FOG_SMART_BGCOL") != 0; }
 inline bool smart_fog_on() { const int s = part_switch("SKYO_FOG_SMART"); return s >= 0 ? s != 0 : (smart_selected() && kSmartFogDefault); }
 
 // ---- the settings file ---------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -217,7 +224,7 @@ struct Model {
             dd_choices.push_back({"max", "MAX"});
             const int dd = C("SKYO_FAR", "common", "DRAW DISTANCE", dd_choices, "max", fm ? kLive : kOnResume,
                              fm ? (fog_row_shown() ? "How far the land, sea and objects are drawn, and where the fog ends (the game's own fog, stretched to this distance). MAX: the whole far land (fog ends at 30 km). Needs the beta's far-distance build."
-                                    : "How far the world is drawn. STOCK: the game's own. MAX: the whole far land. SMART: MAX plus cliff faces on cut map edges.")
+                                    : "How far the world is drawn. STOCK: the game's own. MAX: the whole far land. SMART: MAX plus fog over map edges.")
                                 : "How far the land, sea and objects are drawn. MAX: as far as the game goes (the beta's 12 km for the game, the whole far land for us). Needs the beta's far-distance build.");
             const int ff = C("SKYO_VR_NO_FOG", "common", "FOG", {{"1", "OFF"}, {"0", "ON"}}, "1", fm ? kLive : kOnResume,
                              fm ? "ON: fog as in the original game, in proportion to the draw distance (weather makes it thicker). OFF: none." : "The haze in the distance. ON: the fog as the game draws it. OFF: none.");

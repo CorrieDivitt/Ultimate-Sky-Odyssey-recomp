@@ -782,7 +782,7 @@ private:
             make_buffer(256, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, smart_ubo_, smart_ubo_mem_, &mp);
             smart_ubo_ptr_ = static_cast<float *>(mp);
             std::memset(smart_ubo_ptr_, 0, 256);
-            const VkDescriptorBufferInfo bi{smart_ubo_, 0, 96};
+            const VkDescriptorBufferInfo bi{smart_ubo_, 0, 112};   // B82: + s2
             for (int i = 0; i < 8; ++i) {
                 VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
                 w.dstSet = smp_sets_[i], w.dstBinding = 2, w.descriptorCount = 1, w.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, w.pBufferInfo = &bi;
@@ -810,7 +810,7 @@ private:
         if (const char *e = env("SKYO_FOG_SMART_FILE")) return e;
         const std::string fp = far_file_path();
         const std::size_t k = fp.find_last_of("/\\");
-        return (k == std::string::npos ? std::string() : fp.substr(0, k + 1)) + "farland_smartfog.bin";
+        return (k == std::string::npos ? std::string() : fp.substr(0, k + 1)) + (skyo::opt::smart_map_version() == 1 ? "farland_smartfog.bin" : "farland_smartfog2.bin");   // B82: map 2 default, SKYO_FOG_SMART_MAP=1 = the B80 map
     }
     void smart_load_file() {   // reads the map (or makes a 1 x 1 empty one); the upload happens in feed()
         smart_pending_ = {0x534D4152ull, 1, 1, {0u}};
@@ -859,6 +859,10 @@ private:
     }
     // per frame, before any pass: the parameters of the mist for this mesh (the game's eye, the camera frame -> eye-relative game metres); off unless the mist is wanted and the mesh has a valid far-land frame
     bool smart_fog_now_ = false;
+    void smart_ray_params(float *p) const {   // B82: x most steps (0 = the B81 lookup), y K, z profile start, w highest top (m)
+        if (!skyo::opt::smart_ray_on()) { p[0] = 0.0f, p[1] = 0.0f, p[2] = 0.5f, p[3] = 0.0f; return; }
+        p[0] = static_cast<float>(skyo::opt::smart_ray_steps()), p[1] = skyo::opt::smart_ray_k(), p[2] = 0.7f, p[3] = 5100.0f;
+    }
     void smart_frame_begin() {
         if (!smart_ubo_ptr_) return;
         const bool want = skyo::opt::smart_fog_on() && smart_tex_ready_ && smart_file_ok_ && mesh_ && mesh_->far_valid && !(mesh_->hud && !mesh_->flight);
@@ -866,16 +870,17 @@ private:
         const int st = (skyo::opt::smart_selected() ? 1 : 0) | (skyo::opt::smart_skirts_on() ? 2 : 0) | (skyo::opt::smart_fog_on() ? 4 : 0) | (far_x_ready_ ? 8 : 0) | (smart_file_ok_ ? 16 : 0);
         if (st != smart_log_state_ && smart_tex_ready_) {
             smart_log_state_ = st;
-            std::fprintf(stderr, "[skyo-smart] DRAW DISTANCE %s | map skirts to the sea: %s%s | mist map: %s%s (SKYO_FAR_SKIRT_SEA / SKYO_FOG_SMART=0 or 1 override the step; SKYO_OPT_SMART=0 hides it)\n", (st & 1) ? "SMART" : "not SMART",
-                         (st & 2) ? "ON" : "off", (st & 2) && !(st & 8) ? " (no file loaded)" : "", (st & 4) ? "ON" : "off", (st & 4) && !(st & 16) ? " (no file loaded)" : "");
+            std::fprintf(stderr, "[skyo-smart] DRAW DISTANCE %s | map skirts to the sea: %s%s | mist map: %s%s, %s, map %d (SKYO_FAR_SKIRT_SEA / SKYO_FOG_SMART=0 or 1 override the step; SKYO_OPT_SMART=0 hides it)\n", (st & 1) ? "SMART" : "not SMART",
+                         (st & 2) ? "ON" : "off", (st & 2) && !(st & 8) ? " (no file loaded)" : "", (st & 4) ? "ON" : "off", (st & 4) && !(st & 16) ? " (no file loaded)" : "", skyo::opt::smart_ray_on() ? "along the view ray" : "at the surface point", skyo::opt::smart_map_version());
         }
         float *u = smart_ubo_ptr_;
-        std::memset(u, 0, 96);
+        std::memset(u, 0, 112);
         if (!want) return;
         const Mesh &ms = *mesh_;
         const float sc = ms.far_scale > 0.0f ? ms.far_scale : 1.0f;
         u[0] = 1.0f, u[1] = smart_x0_, u[2] = smart_z0_, u[3] = smart_inv_texel_;
         u[4] = static_cast<float>(smart_w_), u[5] = static_cast<float>(smart_h_);
+        smart_ray_params(&u[24]);   // B82: s2
         u[8] = static_cast<float>(ms.far_eye[0]), u[9] = static_cast<float>(ms.far_eye[1]), u[10] = static_cast<float>(ms.far_eye[2]);
         for (int j = 0; j < 3; ++j) u[12 + 4 * j + 0] = ms.far_m[j * 3 + 0] / sc, u[12 + 4 * j + 1] = -ms.far_m[j * 3 + 1] / sc, u[12 + 4 * j + 2] = -ms.far_m[j * 3 + 2] / sc;
     }
@@ -2399,6 +2404,7 @@ private:
         f[0] = 1.0f, f[1] = 0.0f, f[2] = 0.0f;
         if (ms.own_fog_col_ok) ov_col_ = ms.own_fog_col & 0xFFFFFFu, ov_col_seen_ = true;
         else if (!ov_col_seen_ && ms.has_bg) ov_col_ = ms.bg_rgba & 0xFFFFFFu;
+        if (skyo::opt::smart_fog_on() && ms.has_bg && skyo::opt::smart_bgcol_on()) ov_col_ = ms.bg_rgba & 0xFFFFFFu;   // B82: the SMART mist takes the colour of the sky's clear fill of THIS field (= the fog colour of the hour: noon 160,180,255, dusk 150,90,50, night 5,5,25); the game's fog colour is only seen when a fog prim is in view (stale at altitude). SKYO_FOG_SMART_BGCOL=0: as B81
         const bool on = skyo::opt::view_on() && skyo::opt::view_own_on();
         if (on && ms.own_fog_b > 0.0f && !(skyo::opt::fog_model_on() && skyo::opt::fog_own_live_on())) f[0] = ms.own_fog_a, f[1] = ms.own_fog_b;   // B77: SKYO_FOG_OWN_LIVE: with the fog model the baked curve of a held mesh is ignored (FOG = OFF acts at once)
         if (on) f[2] = own_limit_m();

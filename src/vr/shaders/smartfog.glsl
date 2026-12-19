@@ -11,7 +11,10 @@ layout(set = 1, binding = 2, std140) uniform SmartU {
     vec4 r0;    // rows: position relative to the eye (game metres) = (r0, r1, r2) . (position in the game camera's frame)
     vec4 r1;
     vec4 r2;
+    vec4 s2;    // B82: x: most ray steps (0 = the B81 lookup at the surface point), y: K (1/m), z: profile start (fraction of the top), w: highest top (m)
 } SM;
+#define SMART_FETCH(ij) texelFetch(smart_map, ij, 0)
+#include "smartray.glsl"
 float smart_amount(vec2 wxz, float h) {
     const vec2 q = (wxz - SM.s0.yz) * SM.s0.w - 0.5;
     const vec2 sz = SM.s1.xy;
@@ -28,6 +31,11 @@ float smart_amount(vec2 wxz, float h) {
 // c: gamma colour 0..255; rel: position relative to the eye in game metres (y down); fcol: the fog colour 0..255
 vec3 smart_fog_apply(vec3 c, vec3 rel, vec3 fcol) {
     if (SM.s0.x < 0.5) return c;
+    if (SM.s2.x >= 1.0) {   // B82: along the view ray
+        const float he = -SM.eye.y;
+        const float tau = smart_tau(SM.eye.xz, he, SM.eye.xz + rel.xz, he - rel.y, SM.s0.yz, SM.s0.w, SM.s1.xy, SM.s2, gl_FragCoord.xy);
+        return tau > 0.0 ? mix(c, fcol, 1.0 - exp(-tau)) : c;
+    }
     const float a = smart_amount(SM.eye.xz + rel.xz, -(SM.eye.y + rel.y));
     return a > 0.0 ? mix(c, fcol, a) : c;
 }

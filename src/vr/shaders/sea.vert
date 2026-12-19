@@ -17,6 +17,7 @@ layout(set = 0, binding = 0, std140) uniform SeaU {
     vec4 fogp;          // B75: x, y: fog clear share a + b / dist (1, 0 = none), z: draw limit (m, 0 = none), w: fog colour bits (sea.frag)
     vec4 smart0;        // B80 SMART mist: x, z: the game eye's world x, z (m), y: enabled (1), w: 1 / texel
     vec4 smart1;        // B80: x, y: the map's corner (world x, z), z, w: map width, height (texels)
+    vec4 smart2;        // B82: ray parameters (sea.frag)
 } u;
 layout(location = 0) out vec3 lp;
 
