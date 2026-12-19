@@ -8,7 +8,7 @@ What it covers (all found from the offline survey of the far-land data, build\in
   - the larger gap / height seams (bad_spots.csv).
 Not covered: ordinary coasts, the cave strip (x >= 124 km, z <= 42 km: another place in the story), runways (a clear zone around each from --runways, see below).
 Edges are irregular (value noise on the reach and on the threshold), the core stays full density so a wall is never left bare.
-Inputs (all local, never committed): --raster inv79\raster_class.npz (cls, hmax at 25 m), --spots inv79\bad_spots.csv, --runways a json list [[x, z], ...] in game metres (the clear zones).
+Inputs (all local, never committed): --raster inv79\raster_class.npz (cls, hmax at 25 m), --spots inv79\bad_spots.csv, --runways the clear zones in game metres: a csv with one 'x,z' per line and # comments (tools\farland\smartfog_clear_zones.csv, tracked) or a json list [[x, z], ...].
 usage: python tools\farland\build_smartfog2.py --raster ... --spots ... --runways ... [--out build\farland\farland_smartfog2.bin] [--png preview.png]   (numpy; Pillow only for --png)
 """
 import argparse, csv, json, os, struct
@@ -28,6 +28,13 @@ def box(a, r, passes=2):
             c = np.cumsum(np.pad(a, [(r + 1, r) if k == ax else (0, 0) for k in range(2)], mode='edge'), axis=ax)
             a = (np.take(c, np.arange(2 * r + 1, c.shape[ax]), axis=ax) - np.take(c, np.arange(0, c.shape[ax] - 2 * r - 1), axis=ax)) / (2 * r + 1)
     return a
+def read_zones(path):
+    if path.lower().endswith('.json'): return json.load(open(path))
+    out = []
+    for ln in open(path):
+        ln = ln.split('#')[0].strip()
+        if ln: x, z = ln.split(',')[:2]; out.append((float(x), float(z)))
+    return out
 def ss(a, b, x): t = np.clip((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t)
 
 def main():
@@ -111,7 +118,7 @@ def main():
     amt = ss(0.0, 1.0, amt) * 0.5 + amt * 0.5
     amt = box(amt, 1, 1); top = np.where(amt > 0.01, box(top, 1, 1), 0)
     # clear zones: runways and start points
-    rw = json.load(open(a.runways)); clear = np.ones((GH, GW), np.float32)
+    rw = read_zones(a.runways); clear = np.ones((GH, GW), np.float32)
     for (rx, rz) in rw:
         clear = np.minimum(clear, ss(1500.0, 3800.0, np.hypot(X - rx, Z - rz)))
     amt *= clear

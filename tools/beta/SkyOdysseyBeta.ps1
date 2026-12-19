@@ -131,7 +131,7 @@ if ($NoGui) {
             Write-Host "version        : $(Get-Latest-Version)"
             Write-Host "VR built       : $($st.VrBuilt)"
             Write-Host "flat built     : $($st.FlatBuilt)"
-            Write-Host "far land built : $($st.FarBuilt)   (ring file, scenery, sea-level cliffs)"
+            Write-Host "far land built : $($st.FarBuilt)   (ring file, scenery, sea-level cliffs, SMART mist map)"
             Write-Host "terrain heights: $($st.HeightsBuilt)"
             $rt = Get-OpenXrRuntimes
             Write-Host "SteamVR runtime: $(if ($rt.SteamVr) { $rt.SteamVr } else { '(not found)' })"

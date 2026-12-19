@@ -194,10 +194,10 @@ function Get-InstallState([string]$root) {
     }
     $s.VrBuilt   = (Test-Path -LiteralPath $s.VrExe) -and (Test-Path -LiteralPath (Join-Path $pnr "games\$($Beta.VrGame)\patches.txt"))
     $s.FlatBuilt = (Test-Path -LiteralPath $s.FlatExe) -and (Test-Path -LiteralPath (Join-Path $pnr "games\$($Beta.FlatGame)\patches.txt"))
-    # B88: the far land = the ring file, the scenery and the sea-level cliffs (farland.bin is no longer made); the terrain heights (landing guide) are separate and always made
+    # B88: the far land = the ring file, the scenery, the sea-level cliffs and the SMART mist map (farland.bin is no longer made); the terrain heights (landing guide) are separate and always made
     $fd = Join-Path $root 'build\farland'
     $ne = { param($f) (Test-Path -LiteralPath $f) -and ((Get-Item -LiteralPath $f).Length -gt 0) }
-    $s.FarBuilt = (& $ne $s.Farland) -and (& $ne (Join-Path $fd 'farobj.bin')) -and (& $ne (Join-Path $fd 'farland_seaskirt.bin'))
+    $s.FarBuilt = (& $ne $s.Farland) -and (& $ne (Join-Path $fd 'farobj.bin')) -and (& $ne (Join-Path $fd 'farland_seaskirt.bin')) -and (& $ne (Join-Path $fd 'farland_smartfog2.bin'))
     $s.HeightsBuilt = (& $ne (Join-Path $fd 'heightmap.bin'))
     $s.DataBuilt = $s.FarBuilt
     $s

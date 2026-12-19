@@ -7,7 +7,7 @@
 # -Build <b>     both (default), vr or flat: which programs to build
 # -Root <dir>    the install folder (default: the folder that holds tools\)
 # -NoSelfTest    skip the hidden start at the end
-# -Redo <id>     forget one step and do it again (ids are printed in the log: iso portable extract pnr vulkan openxr numpy setup aot synth farland heights build-vr build-flat)
+# -Redo <id>     forget one step and do it again (ids are printed in the log: iso portable extract pnr vulkan openxr numpy setup aot synth farland smartmist heights build-vr build-flat)
 # -Force         do every step again
 # -ForApp        also print "@beta ..." lines for the launcher window
 # -NoFarLand     B88: skip the far land (about 0.7 GB, a few minutes: far terrain, scenery, sea-level cliffs). The game still runs without it; only the
@@ -427,6 +427,28 @@ if (-not $NoFarLand) {
         Invoke-Far 'scenery' @((Join-Path $T 'build_farobj.py'), '--mpd', (Join-Path $Disc 'SO.MPD'), '--amd', (Join-Path $Disc 'EDAT\OBJ.AMD'), '--aim', (Join-Path $Disc 'EDAT\IMAGE.AIM'), '--out', (Join-Path $FarDir 'farobj.bin'))
         Invoke-Far 'sea-level cliffs' @((Join-Path $T 'build_seaskirt.py'), '--ring', $ring, '--out', (Join-Path $FarDir 'farland_seaskirt.bin'))
         Invoke-Far 'terrain heights' @((Join-Path $T 'build_heightmap.py'), '--far', $ring, '--out', (Join-Path $FarDir 'heightmap.bin'))
+    }
+    # B89: the SMART mist map (farland_smartfog2.bin), made from the ring file by a small survey (survey_farland.py: numpy, about 1.5 minutes, 0.3 GB of memory)
+    # and the generator build_smartfog2.py with the tracked list of clear zones (smartfog_clear_zones.csv). The two survey files are deleted at the end.
+    Add-Step 'smartmist' 'SMART mist map of the far land (numpy; 6 MB)' {
+        $T = Join-Path $Root 'tools\farland'
+        $rf = Join-Path $FarDir 'farland_ring.bin'
+        $ri = if (Test-Path -LiteralPath $rf) { (Get-Item -LiteralPath $rf).Length } else { 0 }
+        (Get-FilesHash @((Join-Path $T 'survey_farland.py'), (Join-Path $T 'build_smartfog2.py'), (Join-Path $T 'smartfog_clear_zones.csv'))) + "|ring $ri"
+    } {
+        Test-FilesNonEmpty @((Join-Path $FarDir 'farland_smartfog2.bin'))
+    } {
+        $T = Join-Path $Root 'tools\farland'
+        $ring = Join-Path $FarDir 'farland_ring.bin'
+        if (-not (Test-FilesNonEmpty @($ring))) { Fail 'The far land (farland_ring.bin) is missing: the SMART mist map is made from it. Run this again; the far land step comes first.' }
+        $tmp = Join-Path $FarDir 'smart_tmp'
+        try {
+            Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+            New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+            Invoke-Far 'survey of the far land' @((Join-Path $T 'survey_farland.py'), '--ring', $ring, '--out-dir', $tmp)
+            Invoke-Far 'SMART mist map' @((Join-Path $T 'build_smartfog2.py'), '--raster', (Join-Path $tmp 'raster_class.npz'), '--spots', (Join-Path $tmp 'bad_spots.csv'), '--runways', (Join-Path $T 'smartfog_clear_zones.csv'), '--out', (Join-Path $FarDir 'farland_smartfog2.bin'))
+        }
+        finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
     }
 }
 else {

@@ -1,0 +1,45 @@
+# Clear zones of the SMART mist map (tools\farland\build_smartfog2.py --runways): game metres x, z of the 40 places where the mist is faded out
+# (full clear 1.5 km around each, ramp to 3.8 km): the first corner of 38 of the 42 Free Flight runway records, then the two mission starts.
+# Coordinates only. Source: the runway record table of the Free Flight list read from a stage-4 memory dump of the owner's own game (B82, 2026-12-19);
+# 4 runways of the list are not in it (no clear zone there). Last two lines: mission start points of stage 4 and stage 7 (docs\LANDING_GUIDE.md).
+# x,z
+145919,130599
+140181,144870.5
+104310,162625
+34955,222281
+67162,67163
+108000,122960
+25522,145868
+93599,218398
+64998,82359.5
+126000.5,145882.5
+57596,223359
+29360,218000
+28960,218000
+41619.5,177478
+41517.5,177478
+102200,147156.5
+102198.5,146759
+110400,86319
+125070,73099.5
+58680,146560.5
+64793,219938
+107719,176560
+117600,73240
+41257,121030.5
+62000,208480
+60621,223396.5
+60560,223860
+88565.5,223880
+109441.5,110361
+109639.5,110238.5
+109439,110518
+105121.5,143600
+88601,49160
+90441,57238.5
+90440.5,57559.5
+113322,71640
+133079.5,149958.5
+133276.5,149524
+146195,130320
+126375,145882
