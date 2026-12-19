@@ -145,6 +145,7 @@ if (Get-Process ps2run -ErrorAction SilentlyContinue) {
 
 New-Item -ItemType Directory -Force $out | Out-Null
 $env:SKYO_RUN_DIR = $out   # B84: the game writes pause_nofit_dump.txt here (SKYO_PAUSE_NOFIT_DIFF)
+if ($isBeta) { $env:SKYO_SPLIT_LOG = "1" }   # B86: the owner's runs log how each split frame is joined (rate-limited); this launcher is not in the beta zip
 Set-Location $game
 $card = if ($Save) { '"' + $savePath + '"' } else { "../../saves/skyo_owner.ps2" }
 Write-Host "Starting Sky Odyssey VR ($Build). Logs: $out"
