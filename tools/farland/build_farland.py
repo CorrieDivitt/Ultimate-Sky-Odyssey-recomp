@@ -283,7 +283,7 @@ def rasterise(tx, tz, ty, R):
     idx = np.nonzero(good)[0]
     cs = np.cumsum(cnt[idx])
     start = 0
-    LIM = 200_000   # B88: 3M -> 200k pixels per batch: byte-identical output (checked on all 1400 chunks), about 15% faster (less memory traffic)
+    LIM = 200_000   # B88: 3M -> 200k pixels per batch: byte-identical output (checked on all 802 chunks), about 15% faster (less memory traffic)
     while start < len(idx):
         base = cs[start - 1] if start else 0
         end = int(np.searchsorted(cs, base + LIM, side='right'))

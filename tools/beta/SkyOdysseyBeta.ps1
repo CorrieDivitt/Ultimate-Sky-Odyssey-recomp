@@ -169,7 +169,7 @@ if ($NoGui) {
         }
         'Report' { $z = New-BugReport $Root ''; Write-Host $z }
         'Install' {
-            $b = if ($Mode -eq 'vr') { 'vr' } elseif ($Mode -eq 'flat') { 'flat' } else { $state.build }
+            $b = if ($PSBoundParameters.ContainsKey('Mode')) { [string]$PSBoundParameters['Mode'] } else { $state.build }   # (not $Mode: the variable $mode above has the same name)
             $isoArg = if ($Iso) { $Iso } else { $state.iso }
             $argl = Get-InstallArgs $isoArg $b (-not $NoFarLand) ([bool]$RemoveTools) $false
             Write-Host "powershell.exe $argl"

@@ -506,7 +506,7 @@ try {
     if ($drive -and -not $drive.StartsWith('\\')) {
         $free = (New-Object IO.DriveInfo($drive)).AvailableFreeSpace
         Say ("Free space on {0} {1:N1} GB" -f $drive, ($free / 1GB))
-        if ($free -lt 8GB -and -not (Test-Path -LiteralPath (Join-Path $Pnr 'build'))) { Fail ('Not enough free disk space on {0}: {1:N1} GB free, about 8 GB are needed. Free some space or use another folder.' -f $drive, ($free / 1GB)) }
+        if ($free -lt 6GB -and -not (Test-Path -LiteralPath (Join-Path $Pnr 'build'))) { Fail ('Not enough free disk space on {0}: {1:N1} GB free, about 6 GB are needed (3.1 GB peak, 2.1 GB stay; 2.3 GB more if the disc image has to be copied). Free some space or use another folder.' -f $drive, ($free / 1GB)) }
     }
     Set-CleanEnv
     if (Test-Path -LiteralPath (Join-Path $Tools 'llvm-mingw\bin\clang++.exe')) { Set-ToolPath }

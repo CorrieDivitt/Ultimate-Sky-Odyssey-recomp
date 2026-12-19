@@ -285,7 +285,7 @@ struct Model {
         for (Item &it : items) {
             if (std::strcmp(it.key, "SKYO_FAR")) continue;
             for (size_t k = 0; k < it.ch.size(); ++k) if (!std::strcmp(it.ch[k].val, "smart")) { it.ch.erase(it.ch.begin() + static_cast<std::ptrdiff_t>(k)); break; }
-            it.help = "How far the world is drawn. STOCK: the game's own. MAX: the game's own land only: the far land is not installed (launcher: Build far land).";
+            it.help = "How far the world is drawn. STOCK: the game's own. MAX: the game's land only (no far land installed: launcher, Build far land).";
         }
     }
     // texture packs and smoothing live under other env names: their start values come from the real settings
