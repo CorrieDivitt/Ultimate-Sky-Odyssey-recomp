@@ -290,16 +290,38 @@ struct SplitSt {
     bool head_has_cam = false, have_head = false, held = false, tail_seen = false;
     std::uint64_t head_field = 0, last_tail_field = 0, n_merged = 0, n_held = 0, n_flushed = 0, n_craft = 0;
     std::shared_ptr<Mesh> head_mesh;
+    std::uint32_t last_full_prims = 0;   // B86: world prims of the last complete picture published (a joined pair, a field with a camera build and 500+ world prims)
+    bool last_bg_ok = false;
+    std::uint32_t last_bg = 0;           // B86: the clear colour of that picture
+    std::uint64_t n_head_alone = 0, n_lone_tail = 0, n_pair_rule = 0, n_ratio = 0, n_log = 0, n_bg_fixed = 0;
 };
+// B86 (FAULT 43): SKYO_SPLIT_LOG=1 (default 0): one line per flight field (head / tail / neither, prims, has_bg, bg, nobuild, why); rate-limited (the first 200, every anomaly up to 3000 lines, then every 60th).
+// SKYO_SPLIT_TAIL_RATIO=<r> (default 0.25 = B85: a tail has at most r x the head's world prims; 0 or 0.25 plus SKYO_SPLIT_PAIR=0 = B85 exactly).
+// SKYO_SPLIT_PAIR (default 1; 0 = B85): a field that has HUD panel prims, follows a waiting head by 1 or 2 fields and had NO camera build of its own (Mesh::nobuild) is that head's tail whatever its size (at most SKYO_SPLIT_PAIR_MAX x the head's prims, default 1.0);
+// and a lone tail (the same kind of field with no head: a head the game never sent) is not published (the eyes keep the picture before it) and a no-build flight field never carries its own clear colour to the eyes (the last complete picture's is used).
+int split_log_level() { static const int lv = [] { const char *v = std::getenv("SKYO_SPLIT_LOG"); return v && v[0] >= '1' && v[0] <= '2' && !v[1] ? v[0] - '0' : 0; }(); return lv; }   // 2 = every field (test runs)
+bool split_log_on() { return split_log_level() > 0; }
+bool split_pair_on() { static const bool on = !flat_env_on() && !(std::getenv("SKYO_SPLIT_PAIR") && std::getenv("SKYO_SPLIT_PAIR")[0] == '0' && !std::getenv("SKYO_SPLIT_PAIR")[1]); return on; }
+float split_tail_ratio() { static const float r = [] { const char *v = std::getenv("SKYO_SPLIT_TAIL_RATIO"); const float f = v && *v ? static_cast<float>(std::atof(v)) : 0.25f; return f > 0.0f ? f : 0.25f; }(); return r; }
+float split_pair_max() { static const float r = [] { const char *v = std::getenv("SKYO_SPLIT_PAIR_MAX"); const float f = v && *v ? static_cast<float>(std::atof(v)) : 1.0f; return f > 0.0f ? f : 1.0f; }(); return r; }
+void split_log_line(SplitSt &S, const Mesh &m, const char *kind, const char *why, bool anomaly) {
+    if (!split_log_on()) return;
+    ++S.n_log;
+    if (!(split_log_level() == 2 || S.n_log <= 200 || (anomaly && S.n_log <= 3000) || S.n_log % 60 == 0)) return;
+    std::fprintf(stderr, "[skyo-splitlog] field %llu: %s prims %u hud_draws %zu has_bg %d bg %u,%u,%u nobuild %d: %s\n", static_cast<unsigned long long>(m.field), kind, m.st.prims, m.panel.size(), m.has_bg ? 1 : 0,
+                 m.bg_rgba & 255u, (m.bg_rgba >> 8) & 255u, (m.bg_rgba >> 16) & 255u, m.nobuild ? 1 : 0, why);
+}
 bool split_enabled() { static const bool on = !(std::getenv("SKYO_FLAT_HOLD_SPLIT") && std::getenv("SKYO_FLAT_HOLD_SPLIT")[0] == '0' && !std::getenv("SKYO_FLAT_HOLD_SPLIT")[1]); return on; }
 // returns: mesh may be replaced by the joined one; flushed = a held head to publish BEFORE mesh; hold_this = do not publish mesh (it is a head waiting for its tail)
 void split_step(SplitSt &S, Raw &r, std::shared_ptr<Mesh> &mesh, std::shared_ptr<Mesh> &flushed, bool &hold_this) {
     const bool fl = mesh->hud && mesh->flight_known && mesh->flight;
-    int c = 0;   // 1 head, 2 tail
+    int c = 0, pair_by = 0;   // 1 head, 2 tail; B86: pair_by 1 = by the size ratio (B85), 2 = by timing and content (no camera build of its own)
     if (fl) {
         const bool hud_has = !mesh->panel.empty();
         if (!hud_has && mesh->st.prims >= 500) c = 1;
-        else if (hud_has && S.have_head && static_cast<std::uint64_t>(mesh->st.prims) * 4 <= S.head_prims) c = 2;
+        else if (hud_has && S.have_head && static_cast<double>(mesh->st.prims) <= static_cast<double>(split_tail_ratio()) * static_cast<double>(S.head_prims)) c = 2, pair_by = 1;
+        else if (hud_has && S.have_head && split_pair_on() && mesh->nobuild && mesh->field > S.head_field && mesh->field - S.head_field <= 2 &&
+                 static_cast<double>(mesh->st.prims) <= static_cast<double>(split_pair_max()) * static_cast<double>(S.head_prims)) c = 2, pair_by = 2;
     }
     if (S.have_head) {
         const bool near_ok = mesh->field >= S.head_field && mesh->field - S.head_field <= 2;
@@ -315,13 +337,17 @@ void split_step(SplitSt &S, Raw &r, std::shared_ptr<Mesh> &mesh, std::shared_ptr
             m2->field = mesh->field;   // the picture of the later field: the panel is re-recorded, and the field order stays
             S.tail_seen = true, S.last_tail_field = mesh->field, ++S.n_merged, S.n_craft += m2->ufo.valid ? 1 : 0;
             if (S.n_merged <= 12 || S.n_merged % 100 == 0)
-                std::fprintf(stderr, "[skyo-split] joined field %llu (head %u world prims, no HUD) + field %llu (tail %u world prims, %u HUD draws) -> one mesh: %u world prims, %zu HUD draws, craft %s; %llu joined (%llu with our craft valid), %llu heads waited, %llu heads published alone so far (SKYO_FLAT_HOLD_SPLIT=0 = off)\n",
+                std::fprintf(stderr, "[skyo-split] joined field %llu (head %u world prims, no HUD) + field %llu (tail %u world prims, %u HUD draws) -> one mesh: %u world prims, %zu HUD draws, craft %s; %llu joined (%llu with our craft valid), %llu heads waited, %llu heads published alone so far (SKYO_FLAT_HOLD_SPLIT=0 = off); B86: %llu joined by ratio, %llu by the pair rule, %llu lone tails dropped, %llu no-build clear colours replaced\n",
                              static_cast<unsigned long long>(S.head_field), S.head_prims, static_cast<unsigned long long>(mesh->field), tail_prims, tail_hud, m2->st.prims, m2->panel.size(), m2->ufo.valid ? "valid" : "n/a",
-                             static_cast<unsigned long long>(S.n_merged), static_cast<unsigned long long>(S.n_craft), static_cast<unsigned long long>(S.n_held), static_cast<unsigned long long>(S.n_flushed));
+                             static_cast<unsigned long long>(S.n_merged), static_cast<unsigned long long>(S.n_craft), static_cast<unsigned long long>(S.n_held), static_cast<unsigned long long>(S.n_flushed), static_cast<unsigned long long>(S.n_ratio + (pair_by == 1)), static_cast<unsigned long long>(S.n_pair_rule + (pair_by == 2)), static_cast<unsigned long long>(S.n_lone_tail), static_cast<unsigned long long>(S.n_bg_fixed));
+            if (pair_by == 2) ++S.n_pair_rule; else ++S.n_ratio;
+            { char w[200]; std::snprintf(w, sizeof w, "TAIL joined to the head of field %llu (%u prims) by the %s rule -> %u prims, clear colour of the head", static_cast<unsigned long long>(S.head_field), S.head_prims, pair_by == 2 ? "PAIR (no camera build, within 2 fields)" : "RATIO", m2->st.prims); split_log_line(S, *mesh, "tail", w, pair_by == 2); }
+            S.last_full_prims = m2->st.prims, S.last_bg_ok = m2->has_bg, S.last_bg = m2->bg_rgba;
             mesh = m2;
             S.have_head = false, S.held = false, S.head_mesh.reset(), S.head_bytes.clear();
             return;
         }
+        { char w[160]; std::snprintf(w, sizeof w, "the head of field %llu (%u prims) gets no tail: %s", static_cast<unsigned long long>(S.head_field), S.head_prims, near_ok ? "this field is not a tail (HUD missing, too big, or it had a camera build)" : "more than 2 fields later"); split_log_line(S, *mesh, "headlost", w, true); if (fl && S.head_mesh) ++S.n_head_alone; }
         if (S.held) { flushed = S.head_mesh; ++S.n_flushed; if (S.n_flushed <= 12 || S.n_flushed % 300 == 0) std::fprintf(stderr, "[skyo-split] head of field %llu waited for a tail that did not come (field %llu is %s): published alone (%llu so far)\n", static_cast<unsigned long long>(S.head_field), static_cast<unsigned long long>(mesh->field), fl ? "not a tail" : "not a flight field", static_cast<unsigned long long>(S.n_flushed)); }
         S.have_head = false, S.held = false, S.head_mesh.reset(), S.head_bytes.clear();
     }
@@ -329,7 +355,30 @@ void split_step(SplitSt &S, Raw &r, std::shared_ptr<Mesh> &mesh, std::shared_ptr
         S.head_bytes = std::move(r.bytes), S.head_count = r.count, S.head_cam = r.cam, S.head_has_cam = r.has_cam;
         S.have_head = true, S.head_field = mesh->field, S.head_prims = mesh->st.prims, S.head_mesh = mesh;
         if (S.tail_seen && mesh->field >= S.last_tail_field && mesh->field - S.last_tail_field <= 3) { S.held = true, hold_this = true, ++S.n_held; }
+        if (!mesh->nobuild && mesh->has_bg) S.last_bg_ok = true, S.last_bg = mesh->bg_rgba;
+        split_log_line(S, *mesh, "head", S.held ? "head: 500+ world prims, no HUD; HELD for its tail" : "head: 500+ world prims, no HUD; published at once (no tail seen in the last 3 fields)", false);
+        return;
     }
+    if (!fl) return;   // (not a flight field: no log line)
+    if (split_pair_on() && mesh->nobuild) {
+        // B86: a flight field with no camera build of its own that was not joined. A SMALL one with HUD is a lone tail (its head never came): not published. Any other keeps the last complete picture's clear colour.
+        const bool hud_has = !mesh->panel.empty();
+        if (hud_has && S.last_full_prims > 0 && static_cast<std::uint64_t>(mesh->st.prims) * 5 <= static_cast<std::uint64_t>(S.last_full_prims) * 3) {
+            hold_this = true, ++S.n_lone_tail;
+            split_log_line(S, *mesh, "neither", "LONE TAIL (no camera build, HUD, under 60% of the last complete picture, no head waiting): NOT published (SKYO_SPLIT_PAIR=0 = published)", true);
+        } else {
+            const bool had = mesh->has_bg;
+            if (S.last_bg_ok) mesh->has_bg = true, mesh->bg_rgba = S.last_bg; else mesh->has_bg = false;
+            if (had && S.last_bg_ok && mesh->bg_rgba != S.last_bg) ++S.n_bg_fixed;
+            split_log_line(S, *mesh, "neither", "no-build field, not a tail: published, clear colour of the last complete picture", false);
+        }
+        return;
+    }
+    if (!mesh->nobuild && mesh->st.prims >= 500) {
+        S.last_full_prims = mesh->st.prims;
+        if (mesh->has_bg) S.last_bg_ok = true, S.last_bg = mesh->bg_rgba;
+    }
+    split_log_line(S, *mesh, "neither", mesh->panel.empty() ? "no HUD, under 500 world prims" : "has HUD but no head waiting (a complete field, or a tail whose head is gone)", false);
 }
 
 // B79 (SKYO_OPT_LIVE, default 1; 0 = none of this): the live pause mesh. A pause mesh with a valid pause rule (vr_mesh.cpp) is built a second time from the same records as a FLIGHT picture (Mesh::live): the pause redraws the whole frozen scene every
@@ -365,6 +414,34 @@ void live_pause_build(const Raw &r, Mesh &mesh) {
     mesh.live = std::move(lm);
 }
 
+// B86 (SKYO_PAUSE_EARLY_HUD, default 1; 0 = B85; VR only): the fields just before a pause starts (the game is paused but still counts as flight: no camera build in the field's interval) carry the pause UI among their 2D prims: B85 hid the central pop-up tile, but
+// a yellow CONTINUE button still showed on another tile. In such a field, when the mesh before it showed no pop-up, the HUD / 2D parts (panel, banner, the tile statistics) are those of the previous mesh, one field late; the world, sky and the rest stay this field's.
+// Not applied to a joined split frame, and only when the previous mesh has a HUD of its own (a head published alone has none: then this field's own stays).
+bool early_hud_on() { static const bool on = !flat_env_on() && !(std::getenv("SKYO_PAUSE_EARLY_HUD") && std::getenv("SKYO_PAUSE_EARLY_HUD")[0] == '0' && !std::getenv("SKYO_PAUSE_EARLY_HUD")[1]); return on; }
+bool early_hud_swap(Mesh &m, const Mesh &prev) {
+    if (!m.nobuild || !m.flight || !m.hud || !prev.hud || !prev.flight || prev.panel.empty()) return false;
+    if (popup_tile() && !prev.popup.empty() && prev.st.popup_prims > 0) return false;   // the mesh before showed a pop-up (a mission message, a trick score): that HUD stays as this field has it
+    auto take = [&](const std::vector<Draw> &src, std::vector<Draw> &dst) {
+        dst.clear();
+        for (Draw d : src) {
+            if (static_cast<std::size_t>(d.first) + d.count > prev.verts.size()) continue;
+            const std::uint32_t nf = static_cast<std::uint32_t>(m.verts.size());
+            m.verts.insert(m.verts.end(), prev.verts.begin() + d.first, prev.verts.begin() + d.first + d.count);
+            d.first = nf;
+            dst.push_back(d);
+        }
+    };
+    take(prev.panel, m.panel);
+    take(prev.banner, m.banner);
+    m.popup.clear(), std::memset(m.popup_rect, 0, sizeof m.popup_rect);
+    m.owner_mask = prev.owner_mask, m.cp_seen = prev.cp_seen, m.trick_group = prev.trick_group;
+    m.st.hud_prims = prev.st.hud_prims, m.st.hud_unsupported = prev.st.hud_unsupported, m.st.hud_zonly = prev.st.hud_zonly, m.st.hud_other_fb = prev.st.hud_other_fb, m.st.hud_never = prev.st.hud_never, m.st.hud_points = prev.st.hud_points;
+    m.st.fullscreen_prims = prev.st.fullscreen_prims, m.st.popup_prims = 0, m.st.banner_prims = prev.st.banner_prims, m.st.owned_prims = prev.st.owned_prims, m.st.owner_split = prev.st.owner_split;
+    m.st.clip_dropped = prev.st.clip_dropped, m.st.minimap_owned = prev.st.minimap_owned, m.st.clip_prims = prev.st.clip_prims;
+    m.st.mission_prims = prev.st.mission_prims, m.st.checkpoint_prims = prev.st.checkpoint_prims, m.st.other_prims = prev.st.other_prims, m.st.trick_prims = prev.st.trick_prims;
+    return true;
+}
+
 void builder_main() {
     std::vector<std::uint8_t> work;
     for (;;) {
@@ -379,6 +456,9 @@ void builder_main() {
             r.has_cam = g_raw.has_cam;
             g_raw.full = false;
         }
+        // B86 TEST ONLY (SKYO_SPLIT_TEST_FRAC=<0..1>, never set by a launcher): makes the half-rate split frame of FAULT 43 offscreen: every second big flight field is dropped, the others are cut into a HEAD (the first FRAC of the records, camera build) and a TAIL (the rest,
+        // with the HUD; no camera build; the next field number), as the game's vblank cut does at half rate.
+        auto process = [&](Raw &r) {
         auto mesh = std::make_shared<Mesh>();
         build_mesh(r.bytes.data(), r.count, r.has_cam ? &r.cam : nullptr, world_scale(), *mesh);
         if (!r.has_cam) mesh->field = g.newest_field.load();
@@ -394,13 +474,23 @@ void builder_main() {
         static SplitSt split_st;   // B77
         std::shared_ptr<Mesh> flushed;
         bool hold_this = false;
+        const Mesh *const built_mesh = mesh.get();   // B86: a joined pair is a new mesh
         if (split_enabled()) split_step(split_st, r, mesh, flushed, hold_this);
+        static std::shared_ptr<const Mesh> prev_pub;   // B86: the mesh published before this one
         if (flushed) {
+            prev_pub = flushed;
             ps2::blk::Lock<std::mutex> l(g.m, "g.m");
             g.latest = std::move(flushed);
             g.latest_time = Clock::now();
         }
         if (!hold_this) {
+            if (early_hud_on() && prev_pub && mesh.get() == built_mesh && early_hud_swap(*mesh, *prev_pub)) {
+                static unsigned n_swap = 0;
+                ++n_swap;
+                if (n_swap <= 12 || n_swap % 100 == 0) std::fprintf(stderr, "[skyo-vr] PAUSE_EARLY_HUD: field %llu: no camera build and the mesh before it (field %llu) showed no pop-up: its HUD / 2D tiles are those of that mesh, one field late (%u HUD prims; %u times so far; SKYO_PAUSE_EARLY_HUD=0 = this field's own)\n",
+                                                   static_cast<unsigned long long>(mesh->field), static_cast<unsigned long long>(prev_pub->field), mesh->st.hud_prims, n_swap);
+            }
+            prev_pub = mesh;
             ps2::blk::Lock<std::mutex> l(g.m, "g.m");
             g.latest = std::move(mesh);
             g.latest_time = Clock::now();
@@ -409,6 +499,21 @@ void builder_main() {
             ps2::blk::Lock<std::mutex> l(g_raw_m, "g_raw_m");
             if (g_raw.bytes.capacity() < r.bytes.capacity()) g_raw.bytes.swap(r.bytes);
         }
+        };
+        static const float test_frac = [] { const char *v = std::getenv("SKYO_SPLIT_TEST_FRAC"); return v && *v ? static_cast<float>(std::atof(v)) : 0.0f; }();
+        if (test_frac > 0.0f && test_frac < 1.0f && r.count >= 1000 && r.has_cam && r.cam.built_valid && r.cam.built) {
+            static std::uint64_t k = 0;
+            if (k++ & 1) continue;
+            const std::size_t stride = r.bytes.size() / r.count, nh = static_cast<std::size_t>(static_cast<float>(r.count) * test_frac);
+            Raw h, t;
+            h.bytes.assign(r.bytes.begin(), r.bytes.begin() + nh * stride), h.count = static_cast<std::uint32_t>(nh), h.cam = r.cam, h.has_cam = true;
+            t.bytes.assign(r.bytes.begin() + nh * stride, r.bytes.end()), t.count = r.count - static_cast<std::uint32_t>(nh), t.cam = r.cam, t.has_cam = true;
+            t.cam.built = 0, t.cam.field = r.cam.field + 1;
+            if (k <= 3) std::fprintf(stderr, "[skyo-split] TEST: SKYO_SPLIT_TEST_FRAC=%.2f: field %llu cut into a head of %zu and a tail of %u records (stride %zu bytes)\n", static_cast<double>(test_frac), static_cast<unsigned long long>(r.cam.field), nh, t.count, stride);
+            process(h), process(t);
+            continue;
+        }
+        process(r);
     }
 }
 
@@ -2468,8 +2573,23 @@ void far_vblank(std::uint64_t frame, std::uint8_t *ram) {
         last_live = lv;
     }
     if ((far_m > 0.0f || skyo::opt::live(skyo::opt::L_FAR) >= 0) && cave) {   // after a menu change back to STOCK the stock values are written again (2000 m)
-        const float fm = far_m > 0.0f ? far_m : 2000.0f;
-        wr<float>(ram, 0x225744, fm);                                              // far base, read by 0x1B1768 (far = base - 10 * visibility)
+        float fm = far_m > 0.0f ? far_m : 2000.0f;
+        {   // B86 EXPERIMENT (SKYO_FAR_ALT_CAP=<metres>, default unset = off; SKYO_FAR_ALT_FROM=<altitude m> default 6000): above that altitude (float 0x3766D4, game metres) the game's OWN far word is capped at the cap value (our far land still draws beyond),
+            // to test whether the game's prims per frame and the half rate drop at height. 500 m hysteresis; the state is logged at each change.
+            static const float cap = env_f("SKYO_FAR_ALT_CAP", 0.0f), from = env_f("SKYO_FAR_ALT_FROM", 6000.0f);
+            static bool capped = false, said = false;
+            if (cap > 0.0f && !said) { said = true; std::fprintf(stderr, "[skyo-far] SKYO_FAR_ALT_CAP=%.0f m is ON (experiment): above %.0f m the game's far word is capped\n", static_cast<double>(cap), static_cast<double>(from)); }
+            if (cap > 0.0f) {
+                const float alt = rd<float>(ram, 0x3766D4);
+                const bool want = capped ? alt > from - 500.0f : alt > from;
+                if (want != capped) {
+                    capped = want;
+                    std::fprintf(stderr, "[skyo-far] SKYO_FAR_ALT_CAP: field %llu: altitude %.0f m (threshold %.0f m): the game's far word is now %.0f m%s (SKYO_FAR_ALT_CAP unset = off)\n", static_cast<unsigned long long>(frame), static_cast<double>(alt), static_cast<double>(from), static_cast<double>(capped ? std::min(fm, cap) : fm), capped ? " (CAPPED)" : " (uncapped)");
+                }
+                if (capped) fm = std::min(fm, cap);
+            }
+        }
+        wr<float>(ram, 0x225744, fm);                                             // far base, read by 0x1B1768 (far = base - 10 * visibility)
         wr<std::uint32_t>(ram, 0x225748, static_cast<std::uint32_t>(fm) << 16);    // terrain chunk range (stock 2000 << 16)
         if (far_vu0()) {
             wr<float>(ram, 0x22DA78, fm), wr<float>(ram, 0x22DC40, fm);         // VU0 micro-program: the "2000.0" limit (two LOI words)
