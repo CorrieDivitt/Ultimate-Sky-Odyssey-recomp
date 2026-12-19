@@ -16,8 +16,9 @@
 #       -NoShadows            start with the shadows OFF (our land stays; Shift+F10 turns them on)
 #       -Save <file>          another save card (default saves\skyo_owner.ps2)
 #       -NoHotas              main build: HOTAS input off for this run (sets SKYO_HOTAS=0; HOTAS is on by default since 2026-12-15, docs\MAIN_BUILD.md)
+#       -AltCap <m>           B86 test: above 6000 m altitude the game's own far limit is capped at <m> metres (SKYO_FAR_ALT_CAP); our far land still draws
 #       -Pause                wait for Enter before closing the window on an error (used by "Play Sky Odyssey VR.cmd")
-param([string]$Run = ("run_" + (Get-Date -Format "yyyy-MM-dd_HH-mm")), [switch]$CheckOnly, [string]$Build = "skyo_vr", [string]$Save = "", [switch]$Pause, [switch]$NoHotas, [switch]$NoLanding, [switch]$NoOpenWorld, [switch]$NoShadows, [switch]$NoLightning, [switch]$NoSharpMenus, [switch]$NoHighFlight, [switch]$NoUfoLook, [switch]$NoUfoGlow, [switch]$NoDensityHold, [switch]$NoSportsModel)
+param([string]$Run = ("run_" + (Get-Date -Format "yyyy-MM-dd_HH-mm")), [switch]$CheckOnly, [string]$Build = "skyo_vr", [string]$Save = "", [switch]$Pause, [switch]$NoHotas, [switch]$NoLanding, [switch]$NoOpenWorld, [switch]$NoShadows, [switch]$NoLightning, [switch]$NoSharpMenus, [switch]$NoHighFlight, [switch]$NoUfoLook, [switch]$NoUfoGlow, [switch]$NoDensityHold, [switch]$NoSportsModel, [int]$AltCap = 0)
 
 $root = Split-Path -Parent $PSScriptRoot
 $proj = if (Test-Path -LiteralPath (Join-Path $root "external\ps2-native-recomp")) { $root } else { (Resolve-Path (Join-Path $root "..\..")).Path }   # a git worktree under <project>\build\: the runtime, data and saves live in the project
@@ -146,6 +147,7 @@ if (Get-Process ps2run -ErrorAction SilentlyContinue) {
 New-Item -ItemType Directory -Force $out | Out-Null
 $env:SKYO_RUN_DIR = $out   # B84: the game writes pause_nofit_dump.txt here (SKYO_PAUSE_NOFIT_DIFF)
 if ($isBeta) { $env:SKYO_SPLIT_LOG = "1" }   # B86: the owner's runs log how each split frame is joined (rate-limited); this launcher is not in the beta zip
+if ($AltCap -gt 0) { $env:SKYO_FAR_ALT_CAP = "$AltCap"; Write-Host "test: the game's own far limit is capped at $AltCap m above 6000 m altitude (SKYO_FAR_ALT_CAP)" }   # B86 experiment: -AltCap <metres>
 Set-Location $game
 $card = if ($Save) { '"' + $savePath + '"' } else { "../../saves/skyo_owner.ps2" }
 Write-Host "Starting Sky Odyssey VR ($Build). Logs: $out"
