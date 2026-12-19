@@ -20,9 +20,19 @@ Known faults and what comes next: [docs/STATUS.md](docs/STATUS.md).
 
 ## Where to start
 
+The easiest way is the launcher in the [latest release](https://github.com/CorrieDivitt/Ultimate-Sky-Odyssey-recomp/releases/latest):
+
+1. Download `SkyOdysseyBeta-<version>.zip` and unpack it into a folder of its own with a short path, such as `C:\SkyOdyssey` (not inside OneDrive).
+2. Double-click **`Start Sky Odyssey Beta.cmd`**.
+3. Press **Browse** and pick your own USA disc image (one `.iso` file). Choose VR, flat or both, and press **Install**. The launcher makes the program from your disc on your PC; the first install takes about 10 minutes on a fast PC and needs about 8 GB of space.
+4. Pick your settings and press **Play**.
+
+The release holds only our launcher and scripts, never the game. Full steps, requirements and how to report a problem: [docs/BETA_TESTERS.md](docs/BETA_TESTERS.md).
+
 | You want to | Read |
 | --- | --- |
-| Build and run it | [docs/BUILDING.md](docs/BUILDING.md) |
+| Install and play with the launcher | [docs/BETA_TESTERS.md](docs/BETA_TESTERS.md) |
+| Build it by hand, for developers | [docs/BUILDING.md](docs/BUILDING.md) |
 | Find the keys and buttons | [Controls](#controls), below |
 | Help | [CONTRIBUTING.md](CONTRIBUTING.md) |
 | See what is broken or planned | [docs/STATUS.md](docs/STATUS.md) |
