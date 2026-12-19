@@ -18,7 +18,8 @@ layout(location = 2) in vec4 in_base;
 layout(location = 3) in vec4 in_nrm;
 layout(location = 0) out vec2 uv;
 layout(location = 1) out vec4 col;
-layout(location = 2) out float fdist;   // B75: distance from the game's eye (game metres), for the PC OPTIONS fog and draw limit
+layout(location = 2) out float fdist;
+layout(location = 3) out vec3 frel;   // B80: position relative to the eye (game metres), for the SMART mist   // B75: distance from the game's eye (game metres), for the PC OPTIONS fog and draw limit
 void main() {
     vec3 p = in_pos;
     p.y += pc.q.y;
@@ -37,4 +38,5 @@ void main() {
     col = vec4(vc / 255.0, in_base.a);
     uv = in_uv;
     fdist = length(pc.org.xyz + in_pos);
+    frel = pc.org.xyz + in_pos;
 }

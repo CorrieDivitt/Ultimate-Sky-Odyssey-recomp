@@ -19,9 +19,25 @@ layout(set = 0, binding = 0, std140) uniform SeaU {
     vec4 bed;
     vec4 misc;
     vec4 fogp;   // B75: x, y: fog clear share a + b / dist (1, 0 = none), z: draw limit (m, 0 = none), w: fog colour bits r | g << 8 | b << 16
+    vec4 smart0;   // B80: see sea.vert
+    vec4 smart1;
 } u;
 layout(set = 0, binding = 1) uniform sampler2DArray waves;   // 4 layers: (mean sx, mean sz, mean sx^2, mean sz^2), RGBA16F with mips, repeat
 layout(set = 0, binding = 2) uniform sampler2D bedmap;       // R: 0 = land, else 1 + 254 * sqrt(depth / 500 m); G (foam style 1 only, else 0): how open the water is (share of deep water within 1 km, 255 = half or more)
+layout(set = 0, binding = 3) uniform sampler2D smartmap;   // B80: the SMART mist map (R amount, G top / 20 m), texelFetch only
+// B80 (smartfog.glsl, the same function for every ground pass): the sea is at the sea plane, so the height is 0
+float smart_sea_amount(vec2 wxz) {
+    if (u.smart0.y < 0.5) return 0.0;
+    const vec2 q = (wxz - u.smart1.xy) * u.smart0.w - 0.5;
+    const vec2 sz = u.smart1.zw;
+    if (q.x < -1.0 || q.y < -1.0 || q.x > sz.x || q.y > sz.y) return 0.0;
+    const ivec2 i0 = ivec2(floor(q));
+    const vec2 f = q - vec2(i0);
+    const ivec2 mx = ivec2(sz) - 1;
+    const vec4 a = texelFetch(smartmap, clamp(i0, ivec2(0), mx), 0), b = texelFetch(smartmap, clamp(i0 + ivec2(1, 0), ivec2(0), mx), 0);
+    const vec4 c = texelFetch(smartmap, clamp(i0 + ivec2(0, 1), ivec2(0), mx), 0), d = texelFetch(smartmap, clamp(i0 + ivec2(1, 1), ivec2(0), mx), 0);
+    return mix(mix(a.r, b.r, f.x), mix(c.r, d.r, f.x), f.y);
+}
 layout(location = 0) in vec3 lp;
 #include "shadow_common.glsl"
 layout(location = 0) out vec4 outc;
@@ -181,6 +197,14 @@ void main() {
         const vec3 fcl = vec3(float(fc & 255u), float((fc >> 8) & 255u), float((fc >> 16) & 255u)) / 255.0;
         if ((fc >> 24) != 0u) col = to_linear(mix(fcl, to_srgb(clamp(col, 0.0, 1.0)), f));   // B76: the fog function blends in gamma space like the GS and the game's meshes (world.frag), so land and sea fog match
         else col = mix(to_linear(fcl), col, f);
+    }
+    {   // B80: SMART mist, in gamma space like the land (smartfog.glsl)
+        const float sa = smart_sea_amount(lp.xz + u.smart0.xz);
+        if (sa > 0.0) {
+            const uint fc3 = floatBitsToUint(u.fogp.w);
+            const vec3 fcl3 = vec3(float(fc3 & 255u), float((fc3 >> 8) & 255u), float((fc3 >> 16) & 255u)) / 255.0;
+            col = to_linear(mix(to_srgb(clamp(col, 0.0, 1.0)), fcl3, sa));
+        }
     }
     outc = vec4(u.skyz.w > 0.5 ? col : to_srgb(clamp(col, 0.0, 1.0)), 1.0);
 }

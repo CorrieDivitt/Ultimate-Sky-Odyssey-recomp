@@ -13,6 +13,7 @@ layout(push_constant) uniform PC {
     vec4 fog;
 } pc;
 #include "shadow_common.glsl"
+#include "smartfog.glsl"
 layout(location = 0) in vec2 uv;
 layout(location = 1) in vec4 col;
 layout(location = 2) in vec3 col0;
@@ -72,6 +73,7 @@ void main() {
     if (SH.p2.w > 0.5) { c = sh_debug(c, shl, shk, shw); if (int(SH.p2.w + 0.5) == 2 && dot(col0, vec3(1.0)) < 0.03) c = vec3(70.0, 70.0, 150.0); }   // view 2: blue = this face gets no sun from the game's light anyway
     c = min(c, vec3(255.0));
     if (pc.fog.x < 1.0 || pc.fog.y > 0.0 || pc.fog.z > 0.0) c = own_fog(c, length(rel));
+    { const uint fc2 = floatBitsToUint(pc.fog.w); c = smart_fog_apply(c, rel, vec3(float(fc2 & 255u), float((fc2 >> 8) & 255u), float((fc2 >> 16) & 255u))); }   // B80: SMART mist
     a = min(a, 255.0);
     vec3 o = clamp(c / 255.0, 0.0, 1.0);
     if (pc.q.x > 0.5) o = to_linear(o);

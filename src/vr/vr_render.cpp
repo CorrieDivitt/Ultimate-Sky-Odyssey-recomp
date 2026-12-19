@@ -20,6 +20,7 @@
 #include "vr_internal.h"
 #include "vr_landing.h"   // SKYO_LANDING_GUIDE: the trial's landing guide (docs\LANDING_GUIDE.md)
 #include "vr_sea.h"
+#include "vr_snap.h"   // B80 test only
 #include "vr_sea_spv.h"
 #include "vr_shaders_spv.h"
 #include "vr_shadow_spv.h"   // SKYO_VR_SUN_SHADOWS (docs\SHADOWS.md Gate B)
@@ -726,8 +727,12 @@ private:
         dl.bindingCount = 1;
         dl.pBindings = &b0;
         vk_check(vkCreateDescriptorSetLayout(dev_, &dl, nullptr, &set_tex_), "vkCreateDescriptorSetLayout");
-        dl.pBindings = &b1;
-        vk_check(vkCreateDescriptorSetLayout(dev_, &dl, nullptr, &set_smp_), "vkCreateDescriptorSetLayout");
+        {   // B80: the sampler set also carries the SMART mist map (binding 1) and its parameters (binding 2): every pipeline that uses set 1 can read them (smartfog.glsl)
+            const VkDescriptorSetLayoutBinding sb[3] = {b1, {1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}, {2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
+            dl.bindingCount = 3, dl.pBindings = sb;
+            vk_check(vkCreateDescriptorSetLayout(dev_, &dl, nullptr, &set_smp_), "vkCreateDescriptorSetLayout");
+            dl.bindingCount = 1;
+        }
         const VkDescriptorSetLayout sl[2] = {set_tex_, set_smp_};
         VkPushConstantRange pcr{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(PushConstants)};
         VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
@@ -757,9 +762,9 @@ private:
                     si.maxAnisotropy = std::max(1.0f, aniso_used_);
                     vk_check(vkCreateSampler(dev_, &si, nullptr, &samplers_[f * 4 + u * 2 + v]), "vkCreateSampler");
                 }
-        VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_SAMPLER, 8};
+        const VkDescriptorPoolSize ps[3] = {{VK_DESCRIPTOR_TYPE_SAMPLER, 8}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 8}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 8}};
         VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-        dpi.maxSets = 8, dpi.poolSizeCount = 1, dpi.pPoolSizes = &ps;
+        dpi.maxSets = 8, dpi.poolSizeCount = 3, dpi.pPoolSizes = ps;
         vk_check(vkCreateDescriptorPool(dev_, &dpi, nullptr, &smp_pool_), "vkCreateDescriptorPool");
         std::array<VkDescriptorSetLayout, 8> ls;
         ls.fill(set_smp_);
@@ -772,6 +777,18 @@ private:
             w.dstSet = smp_sets_[i], w.descriptorCount = 1, w.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER, w.pImageInfo = &ii;
             vkUpdateDescriptorSets(dev_, 1, &w, 0, nullptr);
         }
+        {   // B80: the SMART mist parameters (SmartU in smartfog.glsl), written once per frame (smart_frame_begin); the map (binding 1) is bound when it has been uploaded
+            void *mp = nullptr;
+            make_buffer(256, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, smart_ubo_, smart_ubo_mem_, &mp);
+            smart_ubo_ptr_ = static_cast<float *>(mp);
+            std::memset(smart_ubo_ptr_, 0, 256);
+            const VkDescriptorBufferInfo bi{smart_ubo_, 0, 96};
+            for (int i = 0; i < 8; ++i) {
+                VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+                w.dstSet = smp_sets_[i], w.dstBinding = 2, w.descriptorCount = 1, w.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, w.pBufferInfo = &bi;
+                vkUpdateDescriptorSets(dev_, 1, &w, 0, nullptr);
+            }
+        }
         // a white 1x1 texture (untextured draws, textures not uploaded yet): uploaded with the first frame's commands
         const std::uint32_t one = 0xFFFFFFFFu;
         white_pending_ = {0, 1, 1, {one}};
@@ -779,6 +796,89 @@ private:
     }
     PendingTexture white_pending_;
     bool have_white_ = false;
+    // ---- B80: the SMART mist map (build\farland\farland_smartfog.bin, tools\farland\build_smartfog.py); one entry point in the shaders (smartfog.glsl, smart_sea_amount in the sea shaders)
+    VkBuffer smart_ubo_ = VK_NULL_HANDLE;
+    VkDeviceMemory smart_ubo_mem_ = VK_NULL_HANDLE;
+    float *smart_ubo_ptr_ = nullptr;
+    GpuTex smart_tex_;
+    bool smart_tex_ready_ = false, smart_file_ok_ = false;
+    std::uint32_t smart_w_ = 1, smart_h_ = 1;
+    float smart_x0_ = 0.0f, smart_z0_ = 0.0f, smart_inv_texel_ = 1.0f / 200.0f;
+    PendingTexture smart_pending_;
+    int smart_log_state_ = -1;
+    std::string smart_file_path() {
+        if (const char *e = env("SKYO_FOG_SMART_FILE")) return e;
+        const std::string fp = far_file_path();
+        const std::size_t k = fp.find_last_of("/\\");
+        return (k == std::string::npos ? std::string() : fp.substr(0, k + 1)) + "farland_smartfog.bin";
+    }
+    void smart_load_file() {   // reads the map (or makes a 1 x 1 empty one); the upload happens in feed()
+        smart_pending_ = {0x534D4152ull, 1, 1, {0u}};
+        std::vector<std::uint8_t> d;
+        const std::string path = smart_file_path();
+        if (std::FILE *f = std::fopen(path.c_str(), "rb")) {
+            std::fseek(f, 0, SEEK_END); const long sz = std::ftell(f); std::fseek(f, 0, SEEK_SET);
+            d.resize(sz > 0 ? static_cast<std::size_t>(sz) : 0);
+            if (d.size() < 28 || std::fread(d.data(), 1, d.size(), f) != d.size()) d.clear();
+            std::fclose(f);
+        }
+        if (d.size() >= 28 && !std::memcmp(d.data(), "SKFG", 4) && rd32(d.data() + 4) == 1) {
+            const std::uint32_t texel = rd32(d.data() + 8), w = rd32(d.data() + 20), h = rd32(d.data() + 24);
+            std::int32_t ox, oz; std::memcpy(&ox, d.data() + 12, 4), std::memcpy(&oz, d.data() + 16, 4);
+            if (texel > 0 && w > 0 && h > 0 && d.size() >= 28ull + 4ull * w * h) {
+                smart_pending_.w = w, smart_pending_.h = h, smart_pending_.px.resize(static_cast<std::size_t>(w) * h);
+                std::memcpy(smart_pending_.px.data(), d.data() + 28, 4ull * w * h);
+                smart_w_ = w, smart_h_ = h, smart_x0_ = static_cast<float>(ox), smart_z0_ = static_cast<float>(oz), smart_inv_texel_ = 1.0f / static_cast<float>(texel);
+                smart_file_ok_ = true;
+                std::fprintf(stderr, "[skyo-smart] mist map %s: %u x %u texels of %u m, corner (%d, %d) m\n", path.c_str(), w, h, texel, ox, oz);
+                return;
+            }
+        }
+        std::fprintf(stderr, "[skyo-smart] mist map %s not found or not a SKFG version 1 file (python tools\\farland\\build_smartfog.py): SMART has no mist\n", path.c_str());
+    }
+    void smart_bind_sea() {   // the mist map as binding 3 of the sea's descriptor set (written when both exist; the set is not in use by a command buffer then)
+        if (!smart_tex_ready_ || sea2_set_ == VK_NULL_HANDLE) return;
+        const VkDescriptorImageInfo ii{sea2_bsmp_, smart_tex_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        w.dstSet = sea2_set_, w.dstBinding = 3, w.descriptorCount = 1, w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, w.pImageInfo = &ii;
+        vkUpdateDescriptorSets(dev_, 1, &w, 0, nullptr);
+    }
+    void smart_upload(VkDeviceSize &used) {   // once, in the first frames (after the white texture)
+        if (smart_tex_ready_) return;
+        smart_load_file();
+        if (!upload_texture(smart_pending_, used, smart_tex_, nullptr, true)) return;   // staging full: next frame
+        smart_pending_.px.clear(); smart_pending_.px.shrink_to_fit();
+        for (int i = 0; i < 8; ++i) {
+            const VkDescriptorImageInfo ii{VK_NULL_HANDLE, smart_tex_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            w.dstSet = smp_sets_[i], w.dstBinding = 1, w.descriptorCount = 1, w.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, w.pImageInfo = &ii;
+            vkUpdateDescriptorSets(dev_, 1, &w, 0, nullptr);
+        }
+        smart_tex_ready_ = true;
+        smart_bind_sea();
+    }
+    // per frame, before any pass: the parameters of the mist for this mesh (the game's eye, the camera frame -> eye-relative game metres); off unless the mist is wanted and the mesh has a valid far-land frame
+    bool smart_fog_now_ = false;
+    void smart_frame_begin() {
+        if (!smart_ubo_ptr_) return;
+        const bool want = skyo::opt::smart_fog_on() && smart_tex_ready_ && smart_file_ok_ && mesh_ && mesh_->far_valid && !(mesh_->hud && !mesh_->flight);
+        smart_fog_now_ = want;
+        const int st = (skyo::opt::smart_selected() ? 1 : 0) | (skyo::opt::smart_skirts_on() ? 2 : 0) | (skyo::opt::smart_fog_on() ? 4 : 0) | (far_x_ready_ ? 8 : 0) | (smart_file_ok_ ? 16 : 0);
+        if (st != smart_log_state_ && smart_tex_ready_) {
+            smart_log_state_ = st;
+            std::fprintf(stderr, "[skyo-smart] DRAW DISTANCE %s | map skirts to the sea: %s%s | mist map: %s%s (SKYO_FAR_SKIRT_SEA / SKYO_FOG_SMART=0 or 1 override the step; SKYO_OPT_SMART=0 hides it)\n", (st & 1) ? "SMART" : "not SMART",
+                         (st & 2) ? "ON" : "off", (st & 2) && !(st & 8) ? " (no file loaded)" : "", (st & 4) ? "ON" : "off", (st & 4) && !(st & 16) ? " (no file loaded)" : "");
+        }
+        float *u = smart_ubo_ptr_;
+        std::memset(u, 0, 96);
+        if (!want) return;
+        const Mesh &ms = *mesh_;
+        const float sc = ms.far_scale > 0.0f ? ms.far_scale : 1.0f;
+        u[0] = 1.0f, u[1] = smart_x0_, u[2] = smart_z0_, u[3] = smart_inv_texel_;
+        u[4] = static_cast<float>(smart_w_), u[5] = static_cast<float>(smart_h_);
+        u[8] = static_cast<float>(ms.far_eye[0]), u[9] = static_cast<float>(ms.far_eye[1]), u[10] = static_cast<float>(ms.far_eye[2]);
+        for (int j = 0; j < 3; ++j) u[12 + 4 * j + 0] = ms.far_m[j * 3 + 0] / sc, u[12 + 4 * j + 1] = -ms.far_m[j * 3 + 1] / sc, u[12 + 4 * j + 2] = -ms.far_m[j * 3 + 2] / sc;
+    }
 
     void create_render_pass() {
         const bool ms = samples_ != VK_SAMPLE_COUNT_1_BIT;
@@ -1393,6 +1493,7 @@ private:
             upload_texture(white_pending_, used, white_);
             have_white_ = true;
         }
+        smart_upload(used);   // B80
         while (!todo_.empty()) {
             PendingTexture &t = todo_.front();
             if (tex_.count(t.hash)) { todo_.pop_front(); continue; }
@@ -1504,6 +1605,7 @@ private:
         sphere_state_log();
         dash_frame();
         sea2_frame_begin();
+        smart_frame_begin();   // B80
         ufo_frame_begin();
         ovl_prepare();   // B69: the PC OPTIONS bitmap (outside any pass)
         ufo_frame_update();   // B63: the eased glow and the pool, before the shadow frame (it carries the pool's light)
@@ -1870,6 +1972,17 @@ private:
     static constexpr std::uint32_t kFarNoTex = 0xFFFFFFFFu;
     std::vector<FarChunk> far_chunks_;
     std::vector<FarGroup> far_groups_;
+    // B80: sea-level skirts (build\farland\farland_seaskirt.bin, tools\farland\build_seaskirt.py): an extension of the ring file, extra faces on the chunk sides that face open sea. Drawn after the land when
+    // skyo::opt::smart_skirts_on() (SKYO_FAR_SKIRT_SEA, or the DRAW DISTANCE step SMART). The ring file is not touched.
+    struct XLod { std::uint32_t nidx = 0, first = 0; std::int32_t voff = 0; };
+    struct XGroup { std::uint32_t grp, first, count; };
+    struct XChunk { XLod lod[3]; std::uint32_t g0 = 0, ng = 0; bool has = false; };
+    std::vector<XChunk> far_x_;      // per far_chunks_ entry
+    std::vector<XGroup> far_xg_;
+    VkBuffer far_xvb_ = VK_NULL_HANDLE, far_xib_ = VK_NULL_HANDLE;
+    VkDeviceMemory far_xvmem_ = VK_NULL_HANDLE, far_ximem_ = VK_NULL_HANDLE;
+    bool far_x_ready_ = false;
+    std::uint64_t far_x_tris_drawn_ = 0;
     int far_ver_ = 2;                       // the farland file's version (3 = the ring file with skirts split off, tools\farland\build_farland.py --split-skirts)
     std::vector<std::int32_t> far_by_xz_;   // chunk (x, z) -> index in far_chunks_ (z * 40 + x), -1 = none
     std::vector<FarTex> far_tex_;
@@ -1987,6 +2100,54 @@ private:
 
     static std::uint32_t rd32(const std::uint8_t *p) { std::uint32_t v; std::memcpy(&v, p, 4); return v; }
     static std::uint64_t rd64(const std::uint8_t *p) { std::uint64_t v; std::memcpy(&v, p, 8); return v; }
+
+    // B80: the sea skirt extension file (next to the ring file, or SKYO_FAR_SKIRT_FILE). Missing file or a switch that is 0: nothing, with a log line.
+    void create_far_ext(const std::string &ring_path) {
+        if (skyo::opt::part_switch("SKYO_FAR_SKIRT_SEA") == 0) { std::fprintf(stderr, "[skyo-smart] SKYO_FAR_SKIRT_SEA=0: sea-level skirts not loaded\n"); return; }
+        if (far_ver_ != 3) { std::fprintf(stderr, "[skyo-smart] sea-level skirts need the version 3 ring file: not loaded\n"); return; }
+        std::string xp;
+        if (const char *e = env("SKYO_FAR_SKIRT_FILE")) xp = e;
+        else { const std::size_t k = ring_path.find_last_of("/\\"); xp = (k == std::string::npos ? std::string() : ring_path.substr(0, k + 1)) + "farland_seaskirt.bin"; }
+        std::FILE *f = std::fopen(xp.c_str(), "rb");
+        if (!f) { std::fprintf(stderr, "[skyo-smart] sea-level skirt file %s not found (python tools\\farland\\build_seaskirt.py): SMART has no skirts\n", xp.c_str()); return; }
+        std::vector<std::uint8_t> d;
+        std::fseek(f, 0, SEEK_END); const long sz = std::ftell(f); std::fseek(f, 0, SEEK_SET);
+        d.resize(sz > 0 ? static_cast<std::size_t>(sz) : 0);
+        if (d.size() < 16 || std::fread(d.data(), 1, d.size(), f) != d.size()) d.clear();
+        std::fclose(f);
+        if (d.size() < 16 || std::memcmp(d.data(), "SKSE", 4) || rd32(d.data() + 4) != 1) { std::fprintf(stderr, "[skyo-smart] %s is not a SKSE version 1 file: no skirts\n", xp.c_str()); return; }
+        const std::uint32_t n = rd32(d.data() + 8);
+        std::uint64_t tv = 0, ti = 0;
+        for (std::uint32_t i = 0; i < n; ++i) { const std::uint8_t *e = d.data() + 16 + 88ull * i; for (int l = 0; l < 3; ++l) tv += rd32(e + 4 + 24 * l), ti += rd32(e + 8 + 24 * l); }
+        if (!tv || !ti) return;
+        void *mv = nullptr, *mi = nullptr;
+        make_buffer(tv * sizeof(FarVertex), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, far_xvb_, far_xvmem_, &mv);
+        make_buffer(ti * 4, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, far_xib_, far_ximem_, &mi);
+        far_x_.assign(far_chunks_.size(), XChunk{});
+        std::int32_t vcur = 0; std::uint32_t icur = 0; std::uint32_t nchunk = 0;
+        for (std::uint32_t i = 0; i < n; ++i) {
+            const std::uint8_t *e = d.data() + 16 + 88ull * i;
+            std::uint16_t x, z; std::memcpy(&x, e, 2), std::memcpy(&z, e + 2, 2);
+            const std::int32_t ci = (x < 40 && z < 70) ? far_by_xz_[z * 40 + x] : -1;
+            if (ci < 0) continue;
+            XChunk &X = far_x_[ci]; X.has = true; ++nchunk;
+            for (int l = 0; l < 3; ++l) {
+                const std::uint32_t nv = rd32(e + 4 + 24 * l), ni = rd32(e + 8 + 24 * l);
+                const std::uint64_t vo = rd64(e + 12 + 24 * l), io = rd64(e + 20 + 24 * l);
+                if (!ni) continue;
+                std::memcpy(static_cast<std::uint8_t *>(mv) + static_cast<std::size_t>(vcur) * sizeof(FarVertex), d.data() + vo, static_cast<std::size_t>(nv) * sizeof(FarVertex));
+                std::memcpy(static_cast<std::uint8_t *>(mi) + static_cast<std::size_t>(icur) * 4, d.data() + io, static_cast<std::size_t>(ni) * 4);
+                X.lod[l].nidx = ni, X.lod[l].first = icur, X.lod[l].voff = vcur;
+                vcur += static_cast<std::int32_t>(nv), icur += ni;
+            }
+            const std::uint32_t ng = rd32(e + 76); const std::uint64_t go = rd64(e + 80);
+            X.g0 = static_cast<std::uint32_t>(far_xg_.size()), X.ng = ng;
+            for (std::uint32_t k = 0; k < ng; ++k) far_xg_.push_back(XGroup{rd32(d.data() + go + 12ull * k), rd32(d.data() + go + 12ull * k + 4), rd32(d.data() + go + 12ull * k + 8)});
+        }
+        far_x_ready_ = nchunk > 0;
+        std::fprintf(stderr, "[skyo-smart] sea-level skirts loaded from %s: %u chunks, %llu vertices, %llu triangles (drawn only while SKYO_FAR_SKIRT_SEA=1 or DRAW DISTANCE = SMART with skirts among its parts; now %s)\n", xp.c_str(), nchunk,
+                     static_cast<unsigned long long>(tv), static_cast<unsigned long long>(ti / 3), skyo::opt::smart_skirts_on() ? "ON" : "off");
+    }
 
     void create_farland() {
         if (!farland_requested()) { std::fprintf(stderr, "[skyo-far] SKYO_VR_FARLAND off (not set or 0): far land not loaded, old behaviour\n"); return; }
@@ -2118,6 +2279,7 @@ private:
         for (std::uint32_t i = 0; i < n; ++i) if (far_chunks_[i].x < 40 && far_chunks_[i].z < 70) far_by_xz_[far_chunks_[i].z * 40 + far_chunks_[i].x] = static_cast<std::int32_t>(i);
         land_init(path, n);
         far_ready_ = true;
+        create_far_ext(path);
         g_farland_active.store(true);
         std::fprintf(stderr, "[skyo-far] FARLAND ON (SKYO_VR_FARLAND=0 off): file %s, %u chunks, %llu triangles at full detail (%llu with the coarser levels), %u textures, %zu L0 draw groups | LOD by chunk-centre distance: L0 < %.0f m, L1 < %.0f m, else L2 (SKYO_VR_FARLAND_L0 / _L1) | skips chunks the game draws itself | edge fog OFF (FOG_EDGE replaced by the far land)\n",
                      path.c_str(), n, static_cast<unsigned long long>(tris0), static_cast<unsigned long long>(tris_all), ntex, far_groups_.size(), far_l0_, far_l1_);
@@ -3344,6 +3506,90 @@ private:
             nring_own += ring_own ? 1u : 0u;
         }
         land_ring_drawn_ = nring_own;
+        static const double skirt_min_alt = env_num("SKYO_FAR_SKIRT_ALT", 1500.0);   // B80: below this eye height (m above the sea) the faces are not drawn: from low the cut looks like a natural cliff through the missing face (B80 pictures a1, b0); 0 = always
+        if (far_x_ready_ && !overlay && skyo::opt::smart_skirts_on() && -ms.far_eye[1] >= skirt_min_alt) {   // B80: the sea-level skirts (same LOD, culling, textures and passes as the chunk's own triangles)
+            const VkDeviceSize zx = 0;
+            vkCmdBindVertexBuffers(cmd_, 0, 1, &far_xvb_, &zx);
+            vkCmdBindIndexBuffer(cmd_, far_xib_, 0, VK_INDEX_TYPE_UINT32);
+            std::uint32_t xtri = 0;
+            for (std::size_t ci = 0; ci < far_chunks_.size(); ++ci) {
+                const XChunk &X = far_x_[ci];
+                if (!X.has) continue;
+                const FarChunk &c = far_chunks_[ci];
+                const bool in_ring = game_draws[c.z * 40 + c.x];
+                const bool ring_own = in_ring && land_use_own_;
+                const double tx = c.x * 4000.0 - ms.far_eye[0], ty = -ms.far_eye[1], tz = c.z * 4000.0 - ms.far_eye[2];
+                const double cy = 0.5 * (c.ymin + c.ymax);
+                const double cx2 = tx + 2000.0, cz2 = tz + 2000.0, cy2 = ty + cy;
+                const double dist = std::sqrt(cx2 * cx2 + cy2 * cy2 + cz2 * cz2);
+                if (olim > 0.0f && dist - 3600.0 > static_cast<double>(olim)) continue;
+                const double dlv = sh_lv ? sh_dist_c(c) : dist;
+                const int lv = ring_own ? 0 : in_ring ? far_ring_lod_ : dlv < far_l0_ ? 0 : dlv < far_l1_ ? 1 : 2;
+                const XLod &XL = X.lod[lv];
+                if (!XL.nidx) continue;
+                Mat4 M = identity();
+                for (int j = 0; j < 3; ++j) M.m[j * 4 + 0] = sc * ms.far_m[j * 3 + 0], M.m[j * 4 + 1] = -sc * ms.far_m[j * 3 + 1], M.m[j * 4 + 2] = -sc * ms.far_m[j * 3 + 2];
+                const double t[3] = {tx, ty, tz};
+                for (int k = 0; k < 3; ++k) { double a = 0; for (int j = 0; j < 3; ++j) a += t[j] * ms.far_m[j * 3 + k]; M.m[12 + k] = static_cast<float>((k == 0 ? 1.0 : -1.0) * sc * a); }
+                {
+                    const double lc[3] = {2000.0, cy, 2000.0};
+                    float mc[3];
+                    for (int k = 0; k < 3; ++k) mc[k] = M.m[12 + k] + M.m[0 + k] * static_cast<float>(lc[0]) + M.m[4 + k] * static_cast<float>(lc[1]) + M.m[8 + k] * static_cast<float>(lc[2]);
+                    float ec[3];
+                    for (int k = 0; k < 3; ++k) ec[k] = view.m[12 + k] + view.m[0 + k] * mc[0] + view.m[4 + k] * mc[1] + view.m[8 + k] * mc[2];
+                    const float rad = sc * (2900.0f + 0.5f * (c.ymax - c.ymin));
+                    bool out = false;
+                    for (const auto &p : pl) if (p[0] * ec[0] + p[1] * ec[1] + p[2] * ec[2] + p[3] < -rad) { out = true; break; }
+                    if (out) continue;
+                }
+                const Mat4 vp = mul(proj, mul(view, M));
+                std::memcpy(fpc.vp, vp.m, sizeof fpc.vp);
+                fpc.q[1] = 0.0f, fpc.q[3] = 0.0f;
+                fpc.org[0] = static_cast<float>(tx), fpc.org[1] = static_cast<float>(ty), fpc.org[2] = static_cast<float>(tz), fpc.org[3] = 0.0f;
+                auto bindx = [&](std::uint32_t pk, VkDescriptorSet set, std::uint32_t smp) {
+                    if (pk != cur_pipe) { vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_for(pk)); cur_pipe = pk; }
+                    if (set != cur_set) { vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, fl, 0, 1, &set, 0, nullptr); cur_set = set; }
+                    if (smp != cur_smp) { vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, fl, 1, 1, &smp_sets_[smp], 0, nullptr); cur_smp = smp; }
+                };
+                if (lv == 0) {
+                    fpc.q[2] = 0.0f;
+                    for (std::uint32_t k = 0; k < X.ng; ++k) {
+                        const XGroup &xg = far_xg_[X.g0 + k];
+                        if (xg.grp != 0xFFFFFFFFu && xg.grp >= c.ngrp) continue;
+                        const FarGroup &G = xg.grp == 0xFFFFFFFFu ? far_groups_[c.grp0] : far_groups_[c.grp0 + xg.grp];   // 0xFFFFFFFF: the plain face (colours in the vertices): drawn untextured, tint 1
+                        VkDescriptorSet set = white_.set;
+                        std::uint32_t smp = 4;
+                        if (xg.grp == 0xFFFFFFFFu) {
+                            fpc.tint[0] = fpc.tint[1] = fpc.tint[2] = 1.0f, fpc.tint[3] = 0.0f;
+                        } else if (far_tex_on_ && G.tex != kFarNoTex) {
+                            FarTex &T = far_tex_[G.tex];
+                            if (!T.gpu.set) { if (!T.queued) T.queued = true, far_need_tex_.push_back(G.tex); continue; }
+                            set = T.gpu.set, smp = 4 + (G.wrap & 1) * 2 + ((G.wrap >> 1) & 1);
+                            fpc.tint[0] = fpc.tint[1] = fpc.tint[2] = 1.0f, fpc.tint[3] = 1.0f;
+                            { float tus = 1.0f, tvs = 1.0f; if (tp_.pick(T.gpu, set, tus, tvs, false)) fpc.tint[1] = 128.0f / 255.0f; }
+                        } else {
+                            for (int q = 0; q < 3; ++q) fpc.tint[q] = static_cast<float>(G.tint[q]) / 128.0f;
+                            fpc.tint[3] = 0.0f;
+                        }
+                        bindx(pk_alpha & dmask, set, smp);
+                        vkCmdPushConstants(cmd_, fl, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, fpc_size, &fpc);
+                        vkCmdDrawIndexed(cmd_, xg.count, 1, XL.first + xg.first, XL.voff, 0);
+                        xtri += xg.count / 3;
+                    }
+                } else {
+                    VkDescriptorSet set = white_.set;
+                    std::uint32_t smp = 7;
+                    fpc.q[2] = 0.0f, fpc.tint[0] = fpc.tint[1] = fpc.tint[2] = 1.0f, fpc.tint[3] = 0.0f;   // the plain face: the vertex colours are the mean albedo, no albedo-map streaks
+                    bindx(pk_opaque & dmask, set, smp);
+                    vkCmdPushConstants(cmd_, fl, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, fpc_size, &fpc);
+                    vkCmdDrawIndexed(cmd_, XL.nidx, 1, XL.first, XL.voff, 0);
+                    xtri += XL.nidx / 3;
+                }
+            }
+            far_x_tris_drawn_ += xtri;
+            vkCmdBindVertexBuffers(cmd_, 0, 1, &far_vb_, &zx);
+            vkCmdBindIndexBuffer(cmd_, far_ib_, 0, VK_INDEX_TYPE_UINT32);
+        }
         record_farobj(proj, view, pl, game_draws, overlay, shf && sh_farobj_on_);   // SKYO_VR_FAROBJ (docs\OBJECT_POPIN.md O6): the host-drawn scenery objects, after the terrain
         if (overlay) { far_stat_ring_drawn_ = nch; return; }
         far_stat_chunks_ = nch, far_stat_tris_ = ntri, far_stat_skipped_ring_ = nring, far_stat_culled_ = ncull;
@@ -4997,13 +5243,14 @@ private:
         while (!g.stop.load()) {
             const auto t0 = Clock::now();
             // is a dump due?  the first mesh at or beyond each listed field, and every N fields
-            bool want_dump = false;
+            bool want_dump = false, snap_now = false;
             std::uint64_t mesh_field = 0;
             {
                 ps2::blk::Lock<std::mutex> l(g.m, "g.m");
                 if (g.latest) mesh_field = g.latest->field;
                 if (g.latest && g.latest.get() != mesh_.get() && !dump_dir_.empty()) {
-                    if (next_dump_ < dump_fields_.size() && mesh_field >= dump_fields_[next_dump_]) want_dump = true;
+                    if (skyo::snap::left.load() > 0) want_dump = true, snap_now = true;   // B80 test only
+                    else if (next_dump_ < dump_fields_.size() && mesh_field >= dump_fields_[next_dump_]) want_dump = true;
                     else if (burst_n < burst_count && mesh_field >= burst_start) want_dump = true, burst_now = true;
                     else if (every && mesh_field / every != last_every && mesh_field >= every) want_dump = true;
                 }
@@ -5124,7 +5371,7 @@ private:
                         }
                         std::fclose(f);
                     }
-            } else if (want_dump) write_ppm(mesh_->field, "eyes");
+            } else if (want_dump) { if (snap_now) skyo::snap::left--; write_ppm(mesh_->field, snap_now ? skyo::snap::label : "eyes"); }
             if (panel_dump_now) write_panel_ppm(mesh_->field), panel_dump_now = false;
             if (time_dump) {
                 char tag[64];

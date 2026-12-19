@@ -85,6 +85,7 @@
     std::uint64_t flat_first_nf_ = 0;                       // field of the first non-flight mesh after the last flight mesh
     bool flat_prev_flight_ = false, flat_rolled_ = false;
     bool flat_want_full_ = false, flat_margin_user_ = false;
+    std::string flat_snap_what_;   // B80 test only
     float flat_margin_now_ = -1.0f, flat_margin_v_now_ = -1.0f;
     bool flat_ring_on_ = !std::getenv("SKYO_FLAT_DUMP_RING") || std::getenv("SKYO_FLAT_DUMP_RING")[0] != '0';   // SKYO_FLAT_DUMP_RING=0: no copy of every frame (no pictures around the hand-overs), only the asked fields: much faster
     VkDebugUtilsMessengerEXT flat_dbg_ = VK_NULL_HANDLE;
@@ -524,7 +525,8 @@
                 --flat_post_left_;
             }
             if (flat_want_full_) {
-                flat_write_ppm(cur, flat_ring_w_, flat_ring_h_, "pic", m);
+                flat_write_ppm(cur, flat_ring_w_, flat_ring_h_, flat_snap_what_.empty() ? "pic" : flat_snap_what_.c_str(), m);
+                flat_snap_what_.clear();
                 flat_want_full_ = false;
             }
             const int slot = flat_ring_n_ % 3;
@@ -834,6 +836,7 @@
                 if (fset_.dump_dir && mesh_ && ours) {
                     while (flat_next_dump_field_ < flat_dump_fields_.size() && mesh_->field >= flat_dump_fields_[flat_next_dump_field_]) ++flat_next_dump_field_, flat_want_full_ = true;
                 }
+                if (fset_.dump_dir && mesh_ && ours && skyo::snap::left.load() > 0) { skyo::snap::left--; flat_want_full_ = true; flat_snap_what_ = skyo::snap::label; }   // B80 test only
                 if (fset_.dump_dir && land_border_left_ > 0 && mesh_ && ours) --land_border_left_, flat_want_full_ = true;   // SKYO_VR_LAND_BORDER_DUMP
                 if (fset_.dump_dir && fset_.dump_every > 0 && present_no % static_cast<std::uint64_t>(fset_.dump_every) == 0) flat_want_full_ = true;
                 {   // SKYO_FLAT_DUMP_GS=a-b (test only): a full picture of EVERY present while the GS field is in a..b (the consecutive pictures around a hand-over); repeatable: a-b,c-d

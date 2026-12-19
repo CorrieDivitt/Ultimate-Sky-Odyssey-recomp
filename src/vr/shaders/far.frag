@@ -1,4 +1,5 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
 // Sky Odyssey far land fragment: the GS modulate of world.frag (colour * texture / 128, alpha * texture alpha / 128, no fog, no alpha test) for the L0 draw groups,
 // the albedo map (L1 / L2) times the lit colour, or an untextured tint. The output conversion (sRGB swapchain) is the same as world.frag's.
 layout(set = 0, binding = 0) uniform texture2D tex;
@@ -13,7 +14,9 @@ layout(push_constant) uniform PC {
 layout(location = 0) in vec2 uv;
 layout(location = 1) in vec4 col;
 layout(location = 2) in float fdist;
+layout(location = 3) in vec3 frel;
 layout(location = 0) out vec4 outc;
+#include "smartfog.glsl"
 
 vec3 to_linear(vec3 c) {
     return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), greaterThan(c, vec3(0.04045)));
@@ -60,6 +63,7 @@ void main() {
     }
     c = min(c, vec3(255.0));
     if (pc.fog.x < 1.0 || pc.fog.y > 0.0 || pc.fog.z > 0.0) c = own_fog(c, fdist);
+    { const uint fc = floatBitsToUint(pc.fog.w); c = smart_fog_apply(c, frel, vec3(float(fc & 255u), float((fc >> 8) & 255u), float((fc >> 16) & 255u))); }   // B80: SMART mist
     a = min(a, 255.0);
     vec3 o = clamp(c / 255.0, 0.0, 1.0);
     if (pc.q.x > 0.5) o = to_linear(o);

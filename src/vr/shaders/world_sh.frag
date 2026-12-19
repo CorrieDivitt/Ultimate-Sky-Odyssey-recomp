@@ -17,6 +17,7 @@ layout(location = 1) in vec4 col;
 layout(location = 2) in float fog;
 layout(location = 3) in vec3 mpos;
 #include "shadow_common.glsl"
+#include "smartfog.glsl"
 layout(location = 0) out vec4 outc;
 
 vec3 to_linear(vec3 c) {
@@ -104,6 +105,7 @@ void main() {
             if (((f >> 19) & 1u) == 0u) discard;   // bit 19 (B9): alpha-to-coverage pipeline (ATST >= / > only): no discard, the sharpened coverage below decides
         }
     }
+    if (pc.q.z < 0.5) c = smart_fog_apply_cam(c, mpos, vec3(float(pc.p.y & 255u), float((pc.p.y >> 8) & 255u), float((pc.p.y >> 16) & 255u)));   // B80: SMART mist (world prims only)
     float oa = ((f >> 17) & 1u) != 0u ? pc.q.y : clamp(a / 128.0, 0.0, 1.0);
     if (((f >> 19) & 1u) != 0u) {   // coverage = 1 where a passes the test (a >= AREF for ATST 5; a >= AREF + 1 for ATST 6), an edge about one pixel wide
         const float thr = float((f >> 9) & 255u) + (((f >> 6) & 7u) == 6u ? 1.0 : 0.0);

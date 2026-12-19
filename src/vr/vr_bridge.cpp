@@ -2368,7 +2368,7 @@ namespace skyovr {
 static constexpr float kMaxGameFar = 12000.0f;   // B75: DRAW DISTANCE = MAX: the game side stays at the beta's 12 km
 float skyo_far_m() {
     { const int lv = skyo::opt::live(skyo::opt::L_FAR); if (lv >= 0) return lv > 0 ? std::min(static_cast<float>(lv), 30000.0f) : 0.0f; }   // B73: the PC OPTIONS menu (DISTANCE page); -1 = never set (SKYO_OPT_VIEW=0 or untouched)
-    static const float v = [] { const char *e = std::getenv("SKYO_FAR"); if (e && !std::strcmp(e, "max")) return kMaxGameFar; const float f = env_f("SKYO_FAR", 0.0f); return f > 0.0f ? std::min(f, 30000.0f) : 0.0f; }();   // B75: "max" = the beta's built-in 12 km for the game
+    static const float v = [] { const char *e = std::getenv("SKYO_FAR"); if (e && (!std::strcmp(e, "max") || !std::strcmp(e, "smart"))) return kMaxGameFar; const float f = env_f("SKYO_FAR", 0.0f); return f > 0.0f ? std::min(f, 30000.0f) : 0.0f; }();   // B75: "max" = the beta's built-in 12 km for the game
     return v;
 }
 // B75: the draw limit of OUR passes. DRAW DISTANCE = MAX (the default; SKYO_FAR unset or "max"): none. A number: that number (the menu row or the settings file; SKYO_FAR=0 = STOCK = 2000 m). SKYO_OPT_VIEW_OWN=0: none.
@@ -2376,7 +2376,7 @@ float own_limit_m() {
     if (!skyo::opt::view_on() || !skyo::opt::view_own_on()) return 0.0f;
     const int lv = skyo::opt::live(skyo::opt::L_VLIM);
     if (lv >= 0) return static_cast<float>(lv);
-    static const float v = [] { const char *e = std::getenv("SKYO_FAR"); if (!e || !*e || !std::strcmp(e, "max")) return 0.0f; const float f = env_f("SKYO_FAR", 0.0f); return f > 0.0f ? std::min(f, 30000.0f) : 2000.0f; }();
+    static const float v = [] { const char *e = std::getenv("SKYO_FAR"); if (!e || !*e || !std::strcmp(e, "max") || !std::strcmp(e, "smart")) return 0.0f; const float f = env_f("SKYO_FAR", 0.0f); return f > 0.0f ? std::min(f, 30000.0f) : 2000.0f; }();
     return v;
 }
 // B76: SKYO_FOG_MODEL (default 1; 0 = B75). The ORIGINAL fog (game code 0x1B1700): vis = float 0x284310 (0..100), K = clamp((100 - vis) * 20 / 65536, 0.001, 0.03), far_s = 2000 - 10 * vis,
@@ -2833,7 +2833,10 @@ void opt_bridge_apply(const char *k, const char *v) {
     else if (is("SKYO_VR_HORIZON_LOCK")) { if (vl_enabled()) { g_vl_h = iv != 0; vl_save(); } }
     else if (is("SKYO_FAR")) {   // B73
         if (!skyo::opt::view_on()) return;
-        const bool mx = !std::strcmp(v, "max");   // B75: MAX = the game at the beta's 12 km, no limit for our passes; a number = both
+        const bool smart = !std::strcmp(v, "smart") && skyo::opt::smart_step_on();   // B80: SMART = MAX's distance, plus the map clean-up (skirts / mist, see vr_options.h smart_selected)
+        const bool mx = !std::strcmp(v, "max") || smart;   // B75: MAX = the game at the beta's 12 km, no limit for our passes; a number = both
+        skyo::opt::set_live(skyo::opt::L_SMART, smart ? 1 : 0);
+        { static int last_s = -1; if (last_s != (smart ? 1 : 0)) { last_s = smart ? 1 : 0; std::fprintf(stderr, "[skyo-smart] DRAW DISTANCE %s: map skirts to the sea %s, mist map %s (SKYO_FAR_SKIRT_SEA / SKYO_FOG_SMART override)\n", smart ? "SMART" : "not SMART", skyo::opt::smart_skirts_on() ? "ON" : "off", skyo::opt::smart_fog_on() ? "ON" : "off"); } }
         skyo::opt::set_live(skyo::opt::L_FAR, mx ? static_cast<int>(kMaxGameFar) : std::max(0, std::min(iv, 30000)));
         skyo::opt::set_live(skyo::opt::L_VLIM, mx ? 0 : (iv > 0 ? std::min(iv, 30000) : 2000));
         if (g_fog_end.load() > 0.0f) { float fs, fe; fog_edge_defaults(&fs, &fe); g_fog_start.store(fs), g_fog_end.store(fe); }   // the edge fog follows the far distance (0.6 / 0.97 x far)
