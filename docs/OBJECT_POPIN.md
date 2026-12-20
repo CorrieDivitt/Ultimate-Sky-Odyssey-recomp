@@ -322,3 +322,6 @@ Checks (flat replay of the 16 Dec recording, hidden window, first person forced,
 - Per-record polygon counts fall one by one as the nearest corner passes 2000 m (e.g. chunk (26,37) rec 67: 12 of 12, then 0 of 12 over fields 13275..13343; rec 50: 11 of 12 at 13586 to 0 of 12 at 13626).
 - Moving head (stick script) 13414..13760: vines present in every picture of the series.
 - Cost: the CPU time to record the world (flat pacing line) is the same with the switch on and off (0.2 to 0.4 ms mean per 600 fields, differences inside the run-to-run noise); the extra draws are at most one per run of drawn polygons of at most 72 records.
+
+## Note (2026-12-20): SKYO_ANIM_TRIGGER default off since 0.2.3
+Default off since 0.2.3: it made mission events fire early (FAULT 49). The one-shot trigger distance is the game's own actor+0x1AC (plus the speed term for types 36, 37, 51, 66); forcing 2200 made the rockfalls in "The Adventure Begins" fire 550-700 m early. `SKYO_ANIM_TRIGGER=2200` still gives the old behaviour; the start-up log prints `[skyo-trigger] SKYO_ANIM_TRIGGER=<value>`.

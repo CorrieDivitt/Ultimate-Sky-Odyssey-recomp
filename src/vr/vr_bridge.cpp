@@ -44,7 +44,7 @@ const DefEnv kDefaults[] = {
     {"SKYO_TAP_FAST", "1"}, {"PS2_SCALE", "2"}, {"PS2_LOOK", "sharp"}, {"SKYO_FIELD_FIX", "1"}, {"PS2_VU_LIVE", "0"}, {"PS2_EE_LIVE", "0"},
     // main build (docs\MAIN_BUILD.md): the rest of what the owner-confirmed run 40 (tools\play_skyo_vr.ps1 -Build skyo_vf) set by hand
     {"SKYO_FAR", "max"}, {"SKYO_FAR_VU0", "0"}, {"SKYO_VR_SKY_BAND", "1"}, {"SKYO_VR_SKIP_GS3D", "1"}, {"SKYO_UNLOCK_PLANES", "all"}, {"SKYO_VR_FAROBJ", "1"},
-    {"SKYO_RING_DIST", "8000"}, {"SKYO_MARKER_DIST", "8000"}, {"SKYO_ANIM_TRIGGER", "2200"},
+    {"SKYO_RING_DIST", "8000"}, {"SKYO_MARKER_DIST", "8000"}, {"SKYO_ANIM_TRIGGER", "0"},
     // 2026-12-15: HOTAS input (Thrustmaster T.Flight Hotas X, hotas.ini in the game dir) on by default; SKYO_HOTAS=0 = off (read by the PNR host code at window start, after this constructor)
     {"SKYO_HOTAS", "1"},
 };
