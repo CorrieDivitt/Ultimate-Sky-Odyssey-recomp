@@ -13,7 +13,7 @@ You make it on your own PC from your own disc, once. The launcher does this for 
 - About **6 GB** free disk space in the folder you unpack into while installing (measured on a test run: 3.1 GB at the peak, 2.1 GB stay; see "Disk use" below).
 - An internet connection for the first install: it downloads about 0.3 GB of build tools and two small libraries (from GitHub and PyPI; the files are checked against fixed checksums).
 - For VR: SteamVR (the headset connected as usual). Not needed for the flat-screen version.
-- Time: the first install took about 5 minutes on a fast PC (5 min 14 s with VR, flat and the far land; about 3 min without the far land); allow 30 to 60 minutes on a slower one.
+- Time: the first install took about 8 minutes on a fast PC (7 min 48 s with VR, flat and the far land; about 3 min without the far land); allow 30 to 60 minutes on a slower one.
 
 ## Steps
 
@@ -23,7 +23,7 @@ You make it on your own PC from your own disc, once. The launcher does this for 
 3. **Disc**: press Browse and choose your `.iso`. The launcher checks it and says so in green or red.
 4. **Install**: choose VR and flat, VR only, or Flat only, then press **Install**. A progress bar and a text box show the steps. You can close the window or stop (Cancel) at any time; pressing Install again continues where it stopped.
    Two ticks belong to the install:
-   - **Far land (recommended, about 0.7 GB, a few minutes)**, ticked by default: the far terrain, the far scenery and the sea-level cliffs. Untick it to save the space and about 2 minutes. The game then runs without it: the land is drawn only as far as the game draws it, and the PC OPTIONS menu hides SHADOWS (sun shadows of the land), CLIFF FACES and the SMART step of DRAW DISTANCE (they need the far land). The landing guide still checks the terrain (its heights are always made).
+   - **Far land (recommended, about 0.7 GB, a few minutes)**, ticked by default: the far terrain, the far scenery, the sea-level cliffs and the mist map of the SMART step. Untick it to save the space and about 4 minutes. The game then runs without it: the land is drawn only as far as the game draws it, and the PC OPTIONS menu hides SHADOWS (sun shadows of the land), CLIFF FACES and the SMART step of DRAW DISTANCE (they need the far land). The landing guide still checks the terrain (its heights are always made).
      You can add the far land later: the **Build far land** button appears under the install box while it is missing (pressing Install with the tick set does the same).
    - **Remove build tools after install** (off by default): deletes the compiler, CMake and Git of the install (about 0.9 GB). Installing again or updating downloads them again when a step needs them.
    At the end the launcher starts the program once without a window as a self-test (a few seconds).
@@ -37,7 +37,6 @@ The launcher never changes the system's OpenXR runtime or any Windows setting; t
 ## What the beta does not have yet
 
 - The landing guide inside caves, and the sharper texture packs (both need data this install cannot make).
-- The mist of the SMART step of DRAW DISTANCE (it needs a map file, `farland_smartfog2.bin`, that this install does not make yet: SMART then looks like MAX). The cliff faces (CLIFF FACES row) are made.
 - A few vector programs that only come from playing the game run in a slower mode at first.
 
 ## Reporting a problem

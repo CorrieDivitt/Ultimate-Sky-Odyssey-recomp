@@ -428,7 +428,7 @@ if (-not $NoFarLand) {
         Invoke-Far 'sea-level cliffs' @((Join-Path $T 'build_seaskirt.py'), '--ring', $ring, '--out', (Join-Path $FarDir 'farland_seaskirt.bin'))
         Invoke-Far 'terrain heights' @((Join-Path $T 'build_heightmap.py'), '--far', $ring, '--out', (Join-Path $FarDir 'heightmap.bin'))
     }
-    # B89: the SMART mist map (farland_smartfog2.bin), made from the ring file by a small survey (survey_farland.py: numpy, about 1.5 minutes, 0.3 GB of memory)
+    # B89: the SMART mist map (farland_smartfog2.bin), made from the ring file by a small survey (survey_farland.py: numpy, about 2 minutes)
     # and the generator build_smartfog2.py with the tracked list of clear zones (smartfog_clear_zones.csv). The two survey files are deleted at the end.
     Add-Step 'smartmist' 'SMART mist map of the far land (numpy; 6 MB)' {
         $T = Join-Path $Root 'tools\farland'

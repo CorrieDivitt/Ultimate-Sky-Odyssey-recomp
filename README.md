@@ -22,7 +22,7 @@ Known faults and what comes next: [docs/STATUS.md](docs/STATUS.md).
 
 | You want to | Read |
 | --- | --- |
-| Install the beta from your own disc (about 5 minutes, 2.1 GB; 1.5 GB without the far land) | [docs/BETA_TESTERS.md](docs/BETA_TESTERS.md) |
+| Install the beta from your own disc (about 8 minutes, 2.1 GB; 1.5 GB without the far land) | [docs/BETA_TESTERS.md](docs/BETA_TESTERS.md) |
 | Build and run it | [docs/BUILDING.md](docs/BUILDING.md) |
 | Find the keys and buttons | [Controls](#controls), below |
 | Help | [CONTRIBUTING.md](CONTRIBUTING.md) |
