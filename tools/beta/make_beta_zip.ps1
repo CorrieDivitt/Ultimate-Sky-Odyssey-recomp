@@ -86,7 +86,7 @@ $zip = Join-Path $OutDir "SkyOdysseyBeta-$safe.zip"
 if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
 
 # what we leave out of the committed files
-$exclude = @('spikes', 'tools/texpack', 'tools/git_hooks', '.gitattributes', '.gitignore', 'Play Sky Odyssey VR.cmd', 'tools/play_skyo_vr.ps1', 'tools/play_skyo_flat.ps1', 'tools/helper_run.py', 'tools/backup_save.ps1', 'tools/save_notes.sh')
+$exclude = @('spikes', 'tools/texpack', 'tools/git_hooks', '.gitattributes', '.gitignore', '.quiver-verify', 'Play Sky Odyssey VR.cmd', 'tools/play_skyo_vr.ps1', 'tools/play_skyo_flat.ps1', 'tools/helper_run.py', 'tools/backup_save.ps1', 'tools/save_notes.sh')
 $IncludeEntries = -not $NoEntries
 if (-not $IncludeEntries) { $exclude += 'tools/vu_aot_entries.txt' }
 
