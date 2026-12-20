@@ -220,22 +220,39 @@ function Test-AnsiSafe([string]$text) {
     $ansi.GetString($ansi.GetBytes($text)) -ceq $text
 }
 
+# B98: a failed unpack leaves a half-filled folder: empty it before the next try, so nothing of the first try is mixed into the second.
+function Clear-Folder([string]$path) {
+    if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Recurse -Force }
+    New-Item -ItemType Directory -Path $path | Out-Null
+}
+
 function Unpack-Zip([string]$zip, [string]$into) {
     $tar = Join-Path $env:SystemRoot 'System32\tar.exe'
+    if ($env:SKYO_TAR_EXE) { $tar = $env:SKYO_TAR_EXE }   # B98: a test hook only (a stub that fails); never set in a real install
     $dir = Split-Path -Parent $zip
     $name = Split-Path -Leaf $zip
     $relative = Get-RelativePath $dir $into
+    $done = $false
     if ((Test-Path -LiteralPath $tar) -and -not $NoTar -and $relative -and (Test-AnsiSafe $name) -and (Test-AnsiSafe $relative)) {
         Push-Location -LiteralPath $dir
         try {
-            & $tar -xf $name -C $relative
-            if ($LASTEXITCODE -ne 0) { Fail "tar.exe could not unpack $zip (exit code $LASTEXITCODE)." }
+            # -m: do not restore the file times. exFAT and some network or external drives refuse to set them ("Can't restore time",
+            # exit code 1 although every file was written); nothing here depends on the times in the zip.
+            & $tar -xmf $name -C $relative
+            if ($LASTEXITCODE -eq 0) { $done = $true }
+            else {
+                Say "  tar.exe could not unpack $name (exit code $LASTEXITCODE); emptying the folder and trying the .NET unpacker instead"
+                Clear-Folder $into
+            }
         }
         finally { Pop-Location }
     }
-    else {
+    if (-not $done) {
+        # the .NET route: slower, but no command-line code page and no tar.exe. A zip that is really damaged fails here too (Fail below).
         Add-Type -AssemblyName System.IO.Compression.FileSystem
-        [IO.Compression.ZipFile]::ExtractToDirectory($zip, $into)
+        try { [IO.Compression.ZipFile]::ExtractToDirectory($zip, $into) }
+        catch { Fail "$zip could not be unpacked by tar.exe or by .NET: $($_.Exception.Message)" }
+        Say '  unpacked with .NET'
     }
 }
 

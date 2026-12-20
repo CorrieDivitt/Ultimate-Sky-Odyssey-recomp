@@ -84,6 +84,14 @@ The launcher keeps a log in the **`logs` folder next to `Start Sky Odyssey Beta.
    It does **not** hold your save card, the disc, pictures or any game data. Your user name and folder names are replaced by `~` or `<user>` in the text. Open the zip and read it before you send it if you like.
 3. If the install itself fails, send the report too: it includes the install log. Run Install again first; it often just needs a second try after a network hiccup.
 
+## Drives: NTFS, exFAT, FAT32 (B98)
+
+The install folder can be on an NTFS drive (best) or an exFAT drive (external disks are often exFAT). A FAT32 drive is refused with a message: files stop at 4 GB, there are no hard links, and the build writes many small files.
+- On exFAT nothing needs to be set up by hand: tools unpack without file times (tar `-m`; if `tar.exe` still fails the .NET unpacker takes over), git is told that this install's two folders are safe (environment variables for this run only; your git settings are never changed), and where a hard link of the disc image is impossible the image is copied instead (checked for the right size).
+- The copies cost space: the 2.3 GB disc image exists once in `gamefiles\` and once in each of three game folders, so an exFAT install needs about 7 GB more than an NTFS one (about 13 GB free in all, 15 GB when the image still has to be copied into `gamefiles\`; the installer checks).
+- The log (`build\beta\logs`) starts with the install drive's file system, free space and whether hard links work, and says for each disc image whether a hard link or a copy was made.
+- Reports from exFAT testers are welcome: please attach that log.
+
 ## Disk use (measured, B88)
 
 On the owner's PC, from the zip, VR and flat: **3.1 GB at the peak and 2.1 GB after the clean-up with the far land; 1.2 GB if "Remove build tools" is ticked too; 1.5 GB without the far land (0.6 GB with the tools removed).**

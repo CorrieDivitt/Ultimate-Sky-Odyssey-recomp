@@ -125,6 +125,62 @@ function Use-Env([hashtable]$vars, [scriptblock]$body) {
     try { & $body } finally { foreach ($k in $vars.Keys) { [Environment]::SetEnvironmentVariable($k, $saved[$k], 'Process') } }
 }
 
+# B98: git refuses a repository on a drive that records no owner (exFAT, FAT32, some external or network drives: "detected dubious ownership",
+# then "fatal: not in a git directory" from git config). The two folders this install owns are named as safe through GIT_CONFIG_COUNT / _KEY_n / _VALUE_n:
+# environment variables of THIS process tree only (git 2.31 and later; the bundled MinGit is 2.56). Nothing is written to the global or system git
+# config, and no wildcard is used. Set-CleanEnv removes any GIT_CONFIG_* the user had; every git the installer or its scripts start inherits these.
+function Set-GitSafeEnv {
+    $dirs = @($Pnr, $Root)
+    $i = 0
+    foreach ($d in $dirs) {
+        [Environment]::SetEnvironmentVariable("GIT_CONFIG_KEY_$i", 'safe.directory', 'Process')
+        [Environment]::SetEnvironmentVariable("GIT_CONFIG_VALUE_$i", (ConvertTo-Fwd $d), 'Process')
+        $i++
+    }
+    [Environment]::SetEnvironmentVariable('GIT_CONFIG_COUNT', [string]$i, 'Process')
+    Say ('git: safe.directory for this run only (environment variables, no git config file written): ' + (($dirs | ForEach-Object { ConvertTo-Fwd $_ }) -join ', '))
+}
+
+# B98: the install drive's facts: file system, free space, and whether hard links work there (probed with two tiny files in build\beta\state).
+function Get-DriveFacts([string]$folder) {
+    $f = @{ Root = [IO.Path]::GetPathRoot($folder); Format = 'unknown'; Free = [int64]-1; HardLinks = $false }
+    try { $di = New-Object IO.DriveInfo($f.Root); $f.Format = $di.DriveFormat; $f.Free = $di.AvailableFreeSpace } catch { }
+    $a = Join-Path $StateDir 'linkprobe_a.tmp'
+    $b = Join-Path $StateDir 'linkprobe_b.tmp'
+    try {
+        Remove-Item -LiteralPath $a, $b -Force -ErrorAction SilentlyContinue
+        [IO.File]::WriteAllText($a, 'x')
+        New-Item -ItemType HardLink -Path $b -Target $a -ErrorAction Stop | Out-Null
+        $f.HardLinks = $true
+    }
+    catch { }
+    finally { Remove-Item -LiteralPath $a, $b -Force -ErrorAction SilentlyContinue }
+    $f
+}
+
+# B98: copies a big file next to its target name and renames it when complete, so a stopped or short copy never looks like the finished file.
+function Copy-Verified([string]$src, [string]$dst) {
+    $part = "$dst.part"
+    Remove-Item -LiteralPath $part -Force -ErrorAction SilentlyContinue
+    try {
+        Copy-Item -LiteralPath $src -Destination $part -ErrorAction Stop
+        $want = (Get-Item -LiteralPath $src).Length
+        $have = (Get-Item -LiteralPath $part).Length
+        if ($have -ne $want) { Fail "the copy of $src has $have bytes, expected $want" }
+        if (Test-Path -LiteralPath $dst) { Remove-Item -LiteralPath $dst -Force }
+        Move-Item -LiteralPath $part -Destination $dst
+    }
+    catch {
+        Remove-Item -LiteralPath $part -Force -ErrorAction SilentlyContinue
+        Fail "Could not copy the disc image to $dst : $($_.Exception.Message) Is the disk full, or is the drive FAT32 (files stop at 4 GB; the image is 2.3 GB, but a FAT32 drive is not supported)?"
+    }
+}
+
+# B98: is the file a hard link (more than one name)? fsutil says; only used for a log line, so any failure answers false.
+function Test-FileHardLinked([string]$path) {
+    try { $o = @(& "$env:SystemRoot\System32\fsutil.exe" hardlink list $path 2>$null); return ($o.Count -gt 1) } catch { return $false }
+}
+
 # ------------------------------------------------------------------ helpers
 function Get-Download([string]$url, [string]$dest, [string]$sha256) {
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072
@@ -209,8 +265,8 @@ Add-Step 'iso' 'Check your disc image' {
         if (Test-Path -LiteralPath $IsoDest) { Remove-Item -LiteralPath $IsoDest -Force }
         $linked = $false
         try { New-Item -ItemType HardLink -Path $IsoDest -Target $src -ErrorAction Stop | Out-Null; $linked = $true } catch { }
-        if ($linked) { Say "  linked into the install folder (same drive, no copy): $IsoDest" }
-        else { Say '  copying the image into the install folder (2.3 GB)...'; Copy-Item -LiteralPath $src -Destination $IsoDest }
+        if ($linked) { Say "  linked into the install folder (hard link, same drive, no copy): $IsoDest" }
+        else { Say '  hard link not possible here (another drive, or a file system without hard links such as exFAT); copying the image into the install folder (2.3 GB)...'; Copy-Verified $src $IsoDest; Say "  copied into the install folder: $IsoDest" }
     }
 }
 
@@ -259,7 +315,7 @@ Add-Step 'extract' 'Unpack the files this build needs from the disc image (extra
 
 # 4. the recompiler with our patches ---------------------------------------
 $PatchFiles = @($Beta.Patches | ForEach-Object { Join-Path $Root "tools\pnr_patches\$_.patch" })
-Add-Step 'pnr' "Get ps2-native-recomp ($($Beta.PnrBase.Substring(0,7))) and apply our 12 patches" {
+Add-Step 'pnr' "Get ps2-native-recomp ($($Beta.PnrBase.Substring(0,7))) and apply our $($Beta.Patches.Count) patches" {
     $Beta.PnrBase + '|' + (Get-FilesHash $PatchFiles)
 } {
     $m = Join-Path $Pnr '.skyo_patched'
@@ -374,17 +430,19 @@ Add-Step 'setup' 'Recompiler set-up (graphics and window libraries, the translat
 Add-Step 'aot' 'Translate the game program and record its vector programs (about 5 minutes)' {
     $Beta.SlusMd5.ToUpperInvariant()   # B88: the pinned MD5 of SLUS_201.34 (verified when it is unpacked); the file itself may be gone
 } {
-    (Test-Path -LiteralPath (Join-Path $Pnr 'games\skyo_aot\disc.iso')) -and (Test-Path -LiteralPath (Join-Path $Pnr 'games\skyo_aot\vu1')) -and
+    (Test-Path -LiteralPath (Join-Path $Pnr 'games\skyo_aot\disc.iso')) -and ((Get-Item -LiteralPath (Join-Path $Pnr 'games\skyo_aot\disc.iso')).Length -eq $Beta.IsoSize) -and (Test-Path -LiteralPath (Join-Path $Pnr 'games\skyo_aot\vu1')) -and
         (@(Get-ChildItem -LiteralPath (Join-Path $Pnr 'games\skyo_aot\vu1') -ErrorAction SilentlyContinue).Count -gt 10)
 } {
     Use-Env @{ VULKAN_SDK = $VkDir } {
         Invoke-ToolOk 'port.sh skyo_aot' "$Tools\mingit\usr\bin\bash.exe" @('scripts/port.sh', 'skyo_aot', (ConvertTo-Fwd $IsoDest), '--native-only') $Pnr -Quiet
     }
     $d = Join-Path $Pnr 'games\skyo_aot\disc.iso'
-    if (-not (Test-Path -LiteralPath $d)) {
-        Say '  the disc image could not be linked for the game folder; copying it (2.3 GB)'
-        Copy-Item -LiteralPath $IsoDest -Destination $d
+    if (-not (Test-Path -LiteralPath $d) -or (Get-Item -LiteralPath $d).Length -ne (Get-Item -LiteralPath $IsoDest).Length) {
+        Say '  the disc image could not be hard-linked for the game folder (exFAT / FAT32?); copying it (2.3 GB)'
+        Copy-Verified $IsoDest $d
+        Say "  copied: $d"
     }
+    else { Say "  disc image for games\skyo_aot: $(if (Test-FileHardLinked $d) { 'hard link' } else { 'a file of its own' })" }
 }
 
 Add-Step 'synth' 'Make the vector programs that exploring cannot reach' {
@@ -526,11 +584,22 @@ try {
     if (-not [Environment]::Is64BitOperatingSystem) { Fail 'A 64-bit Windows is needed.' }
     $drive = [IO.Path]::GetPathRoot($Root)
     if ($drive -and -not $drive.StartsWith('\\')) {
-        $free = (New-Object IO.DriveInfo($drive)).AvailableFreeSpace
-        Say ("Free space on {0} {1:N1} GB" -f $drive, ($free / 1GB))
-        if ($free -lt 6GB -and -not (Test-Path -LiteralPath (Join-Path $Pnr 'build'))) { Fail ('Not enough free disk space on {0}: {1:N1} GB free, about 6 GB are needed (3.1 GB peak, 2.1 GB stay; 2.3 GB more if the disc image has to be copied). Free some space or use another folder.' -f $drive, ($free / 1GB)) }
+        $facts = Get-DriveFacts $Root
+        $free = $facts.Free
+        Say ("Install drive {0}: file system {1}, free space {2:N1} GB, hard links {3}" -f $drive, $facts.Format, ($free / 1GB), $(if ($facts.HardLinks) { 'work (the disc image is linked, not copied)' } else { 'do NOT work (the disc image is copied)' }))
+        if ($facts.Format -match '^(FAT|FAT32)$') {
+            Fail ("The install folder is on a FAT32 drive ({0}). FAT32 cannot be used: it has no hard links (the 2.3 GB disc image would be copied four times), files stop at 4 GB, and the build needs many small files. Use an NTFS or exFAT drive, or another folder." -f $drive)
+        }
+        # the disc image: one copy in gamefiles\ (only when it comes from elsewhere), then a link or a copy in each of games\skyo_aot, skyo_beta and skyo_flat_beta
+        $need = 6GB
+        $copies = 0
+        if (-not $facts.HardLinks) { $copies = 3; if (-not (Test-Path -LiteralPath $IsoDest)) { $copies++ } }
+        $need += [int64]$copies * $Beta.IsoSize
+        if ($copies -gt 0) { Say ('Without hard links the disc image is copied {0} times: about {1:N1} GB more space is needed (about {2:N0} GB in all).' -f $copies, ([int64]$copies * $Beta.IsoSize / 1GB), ($need / 1GB)) }
+        if ($free -ge 0 -and $free -lt $need -and -not (Test-Path -LiteralPath (Join-Path $Pnr 'build'))) { Fail ('Not enough free disk space on {0}: {1:N1} GB free, about {2:N0} GB are needed (3.1 GB peak, 2.1 GB stay{3}; 2.3 GB more if the disc image has to be copied). Free some space or use another folder.' -f $drive, ($free / 1GB), ($need / 1GB), $(if ($copies -gt 0) { ", plus $copies disc image copies because this drive has no hard links" } else { '' })) }
     }
     Set-CleanEnv
+    Set-GitSafeEnv
     if (Test-Path -LiteralPath (Join-Path $Tools 'llvm-mingw\bin\clang++.exe')) { Set-ToolPath }
     if ($Redo) { foreach ($id in ($Redo -split ',')) { Remove-Item -LiteralPath (Join-Path $StateDir "$id.ok") -ErrorAction SilentlyContinue } }
     if (-not $NoSelfTest) { $selfN = 1 } else { $selfN = 0 }

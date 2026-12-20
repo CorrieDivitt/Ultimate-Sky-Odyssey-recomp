@@ -15,7 +15,7 @@ $Beta = @{
     PnrUrl    = 'https://github.com/exoteric33/ps2-native-recomp.git'
     PnrBase   = 'b33a00b495a58476b037090f9ff30070fd18a61c'
     Patches   = @('skyo_trial_and_tap', 'skyo_flat', 'skyo_hitch', 'skyo_f9', 'skyo_flat6', 'skyo_own_range', 'skyo_flat8', 'skyo_land_tag',
-                  'skyo_minimap_clamp', 'skyo_speed_cap', 'skyo_hotas_recentre', 'skyo_halt_guard')
+                  'skyo_minimap_clamp', 'skyo_speed_cap', 'skyo_hotas_recentre', 'skyo_halt_guard', 'skyo_exfat')
     VkTag     = 'v1.4.363'
     VkUrl     = 'https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/v1.4.363.zip'
     VkSha256  = '112c94f35e6ff2f85d4b92b50d0611883a6467dab202a2547312defb87351c16'
@@ -282,7 +282,7 @@ function Get-VersionInfo([string]$root) {
         $v.Source = 'VERSION.txt'
     }
     if (-not $v.Describe -and (Test-Path -LiteralPath (Join-Path $root '.git'))) {
-        try { $d = & git -C $root describe --tags --always --dirty 2>$null; if ($d) { $v.Describe = [string]$d; $v.Source = 'git' } } catch { }
+        try { $d = & git -c "safe.directory=$($root -replace '\\','/')" -C $root describe --tags --always --dirty 2>$null; if ($d) { $v.Describe = [string]$d; $v.Source = 'git' } } catch { }
     }
     if (-not $v.Describe) { $v.Describe = 'unknown'; $v.Source = 'none' }
     $v

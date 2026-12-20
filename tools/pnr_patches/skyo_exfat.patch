@@ -1,0 +1,38 @@
+diff --git a/scripts/fetch_dxc.sh b/scripts/fetch_dxc.sh
+index 5516819..b6562c6 100644
+--- a/scripts/fetch_dxc.sh
++++ b/scripts/fetch_dxc.sh
+@@ -18,7 +18,7 @@ if [ "$got" != "$sha256" ]; then rm -f "$target/dxc.zip"; echo "dxc: wrong SHA-2
+ # curl from Git for Windows and tar.exe read their command line in the ANSI code page, so tar runs inside the folder with a plain
+ # file name (see fetch_wgpu.sh). MinGit has no unzip.
+ # The zip stores its paths with backslashes; unzip turns them into folders, bsdtar keeps them, so the DLLs are looked up by name.
+-if command -v unzip > /dev/null; then unzip -o -q "$target/dxc.zip" -d "$target/unpacked" || true; else (mkdir -p "$target/unpacked" && cd "$target/unpacked" && tar -xf ../dxc.zip); fi
++if command -v unzip > /dev/null; then unzip -o -q "$target/dxc.zip" -d "$target/unpacked" || true; else (mkdir -p "$target/unpacked" && cd "$target/unpacked" && tar -xmf ../dxc.zip); fi
+ for f in dxcompiler.dll dxil.dll; do
+   src=$(find "$target/unpacked" -path '*x64*' -name "$f" | head -n 1)
+   [ -n "$src" ] || { echo "dxc: $f not found in the download" >&2; exit 1; }
+diff --git a/scripts/fetch_sdl2.sh b/scripts/fetch_sdl2.sh
+index f59e1bb..180965c 100644
+--- a/scripts/fetch_sdl2.sh
++++ b/scripts/fetch_sdl2.sh
+@@ -19,7 +19,7 @@ url="https://github.com/libsdl-org/SDL/releases/download/release-$version/SDL2-d
+ fetch_download SDL2 "$target" sdl2.zip "$url" "$sha256" || exit 1
+ got=$(fetch_sha256 "$target/sdl2.zip")
+ if [ "$got" != "$sha256" ]; then rm -f "$target/sdl2.zip"; echo "SDL2: wrong SHA-256 $got (expected $sha256)" >&2; exit 1; fi
+-if command -v unzip > /dev/null; then unzip -o -q "$target/sdl2.zip" -d "$target"; else (cd "$target" && tar -xf sdl2.zip); fi
++if command -v unzip > /dev/null; then unzip -o -q "$target/sdl2.zip" -d "$target"; else (cd "$target" && tar -xmf sdl2.zip); fi
+ cp -R "$target/SDL2-$version/x86_64-w64-mingw32/." "$target"
+ rm -rf "$target/SDL2-$version" "$target/sdl2.zip"
+ echo "SDL2 $version in $target"
+diff --git a/scripts/fetch_wgpu.sh b/scripts/fetch_wgpu.sh
+index 1f5a851..9f993e2 100644
+--- a/scripts/fetch_wgpu.sh
++++ b/scripts/fetch_wgpu.sh
+@@ -31,6 +31,6 @@ url="https://github.com/gfx-rs/wgpu-native/releases/download/$version/wgpu-$os-$
+ fetch_download wgpu-native "$target" wgpu.zip "$url" "$sha256" || exit 1
+ got=$(fetch_sha256 "$target/wgpu.zip")
+ if [ "$got" != "$sha256" ]; then rm -f "$target/wgpu.zip"; echo "wgpu-native: wrong SHA-256 $got (expected $sha256)" >&2; exit 1; fi
+-if command -v unzip > /dev/null; then unzip -o -q "$target/wgpu.zip" -d "$target"; else (cd "$target" && tar -xf wgpu.zip); fi
++if command -v unzip > /dev/null; then unzip -o -q "$target/wgpu.zip" -d "$target"; else (cd "$target" && tar -xmf wgpu.zip); fi
+ rm "$target/wgpu.zip"
+ echo "wgpu-native $version in $target"

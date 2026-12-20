@@ -41,8 +41,10 @@ if [ ! -d games/$GAME/vu1 ]; then   # the game dir: the AOT VU set of skyo_aot, 
   mkdir -p games/$GAME
   cp -r games/skyo_aot/vu0 games/skyo_aot/vu1 games/$GAME/
   : > games/$GAME/entries.txt
-  ln games/skyo_aot/disc.iso games/$GAME/disc.iso
 fi
+# B98: the disc image: a hard link, or a verified copy where the file system has none (exFAT); also repairs a rerun after a failed copy
+. "$ROOT/tools/skyo_link_iso.sh"
+skyo_link_iso games/skyo_aot/disc.iso games/$GAME/disc.iso || exit 1
 # the HOTAS mapping (docs/HOTAS_INPUT.md): a new game folder gets the main build's file (else the project's default); an existing file is never overwritten
 if [ ! -f games/$GAME/hotas.ini ]; then
   if [ -f games/skyo_vr/hotas.ini ]; then cp games/skyo_vr/hotas.ini games/$GAME/hotas.ini; elif [ -f "$ROOT/config/hotas.ini" ]; then cp "$ROOT/config/hotas.ini" games/$GAME/hotas.ini; fi

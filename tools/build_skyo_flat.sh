@@ -46,8 +46,12 @@ if [ ! -d games/$GAME/vu1 ]; then
   mkdir -p games/$GAME
   cp -r "$SEED/vu0" "$SEED/vu1" games/$GAME/
   : > games/$GAME/entries.txt
-  ln "$SEED/disc.iso" games/$GAME/disc.iso
 fi
+# B98: the disc image: a hard link, or a verified copy where the file system has none (exFAT); also repairs a rerun after a failed copy
+SEED="${SKYO_FLAT_SEED:-}"
+if [ -z "$SEED" ]; then if [ -d games/skyo_vr/vu1 ]; then SEED=games/skyo_vr; else SEED=games/skyo_aot; fi; fi
+. "$ROOT/tools/skyo_link_iso.sh"
+skyo_link_iso "$SEED/disc.iso" games/$GAME/disc.iso || exit 1
 [ -f games/$GAME/hotas.ini ] || cp "$ROOT/config/hotas.ini" games/$GAME/hotas.ini
 # the same code caves as the VR build: head-steering cave (it also carries the widened clip words) and the far cave (docs/FAR_BUILD.md)
 # SKYO_MINIMAP_PNACH=1: the minimap palette clamp (tools/pnr_patches/minimap_cave, docs/ALTITUDE.md): needs the runtime patch skyo_minimap_clamp.patch (kernel.cpp system call 0xE2)
