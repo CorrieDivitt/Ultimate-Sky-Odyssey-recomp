@@ -350,7 +350,7 @@ void create_shadow() {
     {
         VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
         const VkDescriptorSetLayout fl[4] = {set_tex_, set_smp_, set_far_, sh_dsl_};
-        VkPushConstantRange pr{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 112};
+        VkPushConstantRange pr{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 128};   // B75: + fog
         pl.setLayoutCount = 4, pl.pSetLayouts = fl, pl.pushConstantRangeCount = 1, pl.pPushConstantRanges = &pr;
         vk_check(vkCreatePipelineLayout(dev_, &pl, nullptr, &far_sh_layout_), "vkCreatePipelineLayout(far shadow)");
         const VkDescriptorSetLayout wl[3] = {set_tex_, set_smp_, sh_dsl_};

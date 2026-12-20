@@ -53,6 +53,7 @@
     void flat_menu_init() {
         const char *e = std::getenv("SKYO_FLAT_MENU3D");
         const bool want = !e || !(e[0] == '0' && !e[1]);
+        if (flat_ && skyo::opt::pause_ours_on() && tile_extra_ && !pz_vb_) make_buffer(sizeof(Vertex) * 6, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, pz_vb_, pz_vb_mem_, reinterpret_cast<void **>(&pz_vb_ptr_));   // B78 (SKYO_PAUSE_OURS): the dim sprite's quad
         menu3d_ = want && flat_ && hud_.on && !tile_img_.empty() && tile_fb_.size() == tile_img_.size() && tile_set_.size() == tile_img_.size();
         menu_good_n_ = std::max(1, static_cast<int>(env_num("SKYO_FLAT_MENU_GOOD", 3)));
         menu_otherfb_max_ = std::max(0, static_cast<int>(env_num("SKYO_FLAT_MENU_OTHERFB_MAX", 64)));
@@ -69,6 +70,7 @@
         sides_dark_thr_ = env_num("SKYO_FLAT_SIDES_DARK", 25.0);
         sides_latch_n_ = std::max(1, static_cast<int>(env_num("SKYO_FLAT_SIDES_LATCH", 30)));
         if (const char *c = env("SKYO_FLAT_SIDES_CYCLE_AT")) for (const char *q = c; *q;) { char *end = nullptr; const unsigned long long v = std::strtoull(q, &end, 10); if (end == q) break; sides_cycle_at_.push_back(v); q = end; while (*q == ',') ++q; }   // test only: the same function as the key, at these presents
+        std::fprintf(stderr, "[skyo-pause] SKYO_PAUSE_OURS %s (flat: the game's pause in our look: the held flight frame, the pause UI on top; 0 = the game's boxed picture as before); extra tile picture %s\n", skyo::opt::pause_ours_on() ? "ON" : "off", tile_extra_ ? "yes" : "no");
         std::fprintf(stderr, "[skyo-flat] menus: SKYO_FLAT_MENU3D %s (%s), %d good fields before ours, shift %.2f game px | sides %s (key %s; SKYO_FLAT_SIDES=black|edge|blur|auto), auto thresholds busy %.1f dark %.0f latch %d\n",
                      menu3d_ ? "ON" : "off", want ? (menu3d_ ? "our menu picture, GS fallback per field" : "wanted but no tile pictures: off") : "SKYO_FLAT_MENU3D=0: the GS picture as before", menu_good_n_, menu_dx_, sides_name(sides_), sides_vk_ ? "Scroll Lock cycles" : "none",
                      sides_busy_thr_, sides_dark_thr_, sides_latch_n_);

@@ -4,6 +4,7 @@ layout(push_constant) uniform PC {
     mat4 vp;
     uvec4 p;   // x: flags (see world.frag), y: fog colour rgb, z, w: texture pack UV scale (float bits, 0 = 1.0)
     vec4 q;    // x: 1 = convert to linear (sRGB swapchain), y: fixed alpha, z: vertex mode (0 world, 1 HUD panel, 2 NDC pass-through), w: fragment mode (see world.frag)
+    vec4 fm;   // B76 (SKYO_FOG_MODEL): the fog function of the distance, see world.frag
 } pc;
 layout(location = 0) in vec3 in_pos;
 layout(location = 1) in vec2 in_uv;

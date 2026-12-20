@@ -7,6 +7,7 @@ layout(push_constant) uniform PC {
     vec4 q;      // x: 1 = output linear (sRGB swapchain), y: added to the local y (unused, 0), z: albedo-map scale (> 0 = map mode), w: depth bias (the RING test overlay: z *= 1 + w, nearer)
     vec4 tint;   // rgb: multiplier of the lit colour when no texture is sampled (mean texture colour / 128), a: 1 = sample the texture
     vec4 org;    // xyz: the chunk's origin relative to the game's eye (game metres), w unused (the shadow variant, docs\SHADOWS.md Gate B)
+    vec4 fog;    // B75: see far.frag
 } pc;
 layout(set = 2, binding = 0) uniform Lights {
     vec4 q0, q1, q2, c0, c1, c2, amb;

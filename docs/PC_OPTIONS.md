@@ -11,7 +11,8 @@ Source: `src/vr/vr_options.h` (pages, values, input, settings file), `src/vr/vr_
 ## Pages
 FLIGHT AIDS (landing guide, open world, high flight, Sports Model), PICTURE (shadows, lightning, texture packs, smooth motion, UFO look, UFO glow),
 VIEW (flat only: field of view, render scale, HUD size and width, sides, vsync), VR (VR only: HUD distance and size, world scale, hide cockpit parts, horizon lock, recentre),
-TIME OF DAY (B71; clock speed, one hour later, mission time).
+TIME OF DAY (B71; clock speed, one hour later, mission time),
+DISTANCE (B73; draw distance, fog, fog density).
 The help bar says when a change shows: "Shown at once", "Applies on resume", "Applies at the next aircraft select", "Applies after a restart".
 
 ## Flight preview
@@ -52,3 +53,27 @@ The page with the keys of SKYO_CLOCK_CTL (docs\GAME_CLOCK.md), so that people fi
 The help line of each row names the key (Page Up / Page Down, Insert, Delete). The rows send the same events as the keys into the same code (`clock_vblank` in `vr_bridge.cpp`); the log says `menu: faster` etc.
 Only from the pause screen of a flight (from the Options page the rows say so and do nothing). The change is applied when the flight resumes ("Shown when you resume": the frozen preview is the last picture the game drew and is not re-lit);
 the clock does not run in the pause. The clock state is per flight and is never written to the settings file. `SKYO_CLOCK_CTL=0` hides the page.
+
+## DISTANCE (B73)
+Three rows, flat and VR, saved to the settings file like the others (the keys are the old environment names, so an environment variable still wins at the next start):
+- DRAW DISTANCE (`SKYO_FAR`): STOCK (the game's 2000 m) / 4 / 8 / 12 / 20 / 30 km / MAX (B75; the default: the game at the beta's 12 km, nothing cut for our own passes = the picture as before B75; settings-file value `max`). Needs the far cave (the beta builds have it; the log line says so). The value is written into the game's far words at every vblank (`far_vblank`, docs\FAR_BUILD.md); STOCK writes the stock 2000 m back. The renderer's far plane and the edge fog's start / end follow it.
+- FOG (`SKYO_VR_NO_FOG`): OFF (the beta default; 1) / ON (0 = the fog as the game draws it, recomputed for our near plane by FOG_FIX, docs\FOG.md). OFF also turns our edge fog off (when the far land is not drawn the edge fog would otherwise ignore NO_FOG).
+- FOG DENSITY (`SKYO_VR_FOG_SCALE`): HEAVY 0.5 / NORMAL 1 / LIGHT 2 / THIN 4. Only when FOG is ON.
+All three are "applies on resume" (the help bar says so): the fog is part of the vertices of each mesh and the draw distance is read by the game's next frame, so the frozen preview behind the menu does not change; the next picture of the flight does. They work in both builds (the mesh builder and the bridge are shared).
+The old readers keep their static reads of the environment; the menu sets live overrides (`L_FAR`, `L_NOFOG`, `L_FOGSCALE` in `vr_options.h`) that `skyo_far_m()`, `no_fog()`, `fog_scale()` and `fog_edge()` ask first (-1 = never set, then the old code).
+Switch: `SKYO_OPT_VIEW=0` hides the page and never sets the overrides (the old behaviour exactly). Log: at start `[skyo-options] DISTANCE page ...` (switch state, start values, whether the cave is there), on a change `draw distance now ...` / `fog now ...` / `fog density scale now ...` and the usual `[skyo-options] KEY = value`.
+
+### B75: the page reaches our own passes
+B73 changed only what the game draws (its far words and the vertex fog of its meshes). In the beta the picture is mostly ours (own land, far land, our sea, far objects), so the page showed almost nothing. Now those passes follow it too (flat and VR, both eyes the same, live on resume like the rest; switch `SKYO_OPT_VIEW_OWN=0` = the B73 behaviour exactly).
+- FOG = ON: the far-land / own-land / far-object shaders (`far.*`, `far_sh.*`) and the sea shaders (`sea.frag`, `sea_sh.frag`) apply the game's own fog curve. The mesh builder (`vr_mesh.cpp`, `Mesh::own_fog_a / own_fog_b`) turns the game's numbers into F = clamp(a + b / d): a = K * (1/near) * S * B / 255, b = K * (1/near) * S * A / 255, with K = the game's fog constant (0x26E21C, follows visibility and weather), A and B = the game's depth mapping Z = B + A / w, S = FOG DENSITY (HEAVY 0.5, NORMAL 1, LIGHT 2, THIN 4), d = distance from the eye in game metres (radial). That is the same curve the game meshes get in their vertices, so land, objects and meshes join. Colour = the game's FOGCOL of the first fogged prim of the field (falls back to the clear colour; so it follows the time of day and the weather). Sky: unchanged. FOG = OFF: exactly the picture as before.
+- DRAW DISTANCE (except MAX): the same shaders draw nothing beyond the chosen distance and fade the last 20 % into the fog colour; far-land chunks and far objects wholly beyond it are not even drawn. STOCK = 2000 m for our passes too. MAX (default) = no limit for our passes (and the game side stays at 12 km: `SKYO_FAR` unset or `max` = 12000 for the game); `SKYO_FAR=<number>` in the environment or the settings file limits our passes to that number (`SKYO_FAR=0` = 2000 m).
+- Push constants: the far family layouts are now 128 bytes (org + fog; org was the shadow variant only), the sea uniform block has a `fogp` vec4. Cost: one length and a mix per pixel, nothing when FOG is OFF and the limit is MAX.
+- Log: at start `[skyo-options] own passes (...) follow the DISTANCE page: ON (SKYO_OPT_VIEW_OWN=0 = off); draw limit at start N m`; when fog or limit change reaches the renderer: `[skyo-vr] own-pass fog ON range a..b m, colour r,g,b; draw limit N m (0 = none)` (or `fog OFF`).
+- Not covered: the older host sea plane (SKYO_VR_SEA=0) and the game's sky, clouds and wash; the game's own meshes keep their vertex fog.
+
+## B79: pause in our look in VR, live preview of rows (SKYO_PAUSE_OURS, SKYO_OPT_LIVE)
+- VR pause (SKYO_PAUSE_OURS, default 1; 0 = as before): the held flight picture stays in the world (head-tracked, both eyes), the game's pause menu / map is drawn live on a 4:3 board (like the PC OPTIONS board, `vr_options_gpu.inc` pzv_*). The VR gauges are hidden while the board is up (as behind PC OPTIONS). Pause meshes are never adopted, so no flat flash.
+- Live preview (SKYO_OPT_LIVE, default 1; 0 = rows act as before): the pause loops redraw the frozen scene every field, so the builder builds each valid pause field a second time as a flight picture (`Mesh::live`, `live_pause_build`). When a row changes (`Item::needs_step`) the first live mesh 3 fields later becomes the held background (`live_due`, log `[skyo-live] ADOPTED`).
+- TIME OF DAY: the clock word is written at once in the pause and the game's light function 0x1B1108 runs once through a 4-word cave (`tools\pnr_patches\pause_cave`, syscall 0xE4, runtime patch `skyo_pause_step.patch`). Proven: 14:20 -> 21:20 changes the light behind the menu at once (VR and flat).
+- Row table (menu over a pause): live now = TIME OF DAY rows, UFO LOOK (either way), UFO GLOW, DRAW DISTANCE (game meshes), and the rows of our own passes (shadows, texture packs, FOV, render scale, HUD, vsync, VR HUD). On resume = WORLD SCALE (picture identical in the live mesh: not proven live), HIDE COCKPIT PARTS, HORIZON LOCK, LANDING GUIDE, LIGHTNING (relabelled; set at the camera build / flight steps). Restart = SPORTS MODEL.
+- Resume: the steer log (alt, speed, view words per field) of a moving flight with 4 rows changed in a pause equals the same replay without the menu for every field.

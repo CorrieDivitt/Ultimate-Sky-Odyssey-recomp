@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <map>
 #include <mutex>
 #include <set>
@@ -22,6 +23,8 @@
 #include <vector>
 
 namespace skyovr {
+static bool g_fitlen_armed = true;   // B84: the FIT_LEN line has not been written in this pause entry yet
+static bool g_nofit_armed = true;   // B83: the NO-FIT log line has not been written in this pause entry yet
 float skyo_far_m();   // vr_bridge.cpp
 std::atomic<float> g_fog_k{0.03f}, g_fog_near{0.0f};
 std::atomic<float> g_fog_start{0.0f}, g_fog_end{0.0f};
@@ -163,6 +166,8 @@ bool farsea_requested() {
     return on;
 }
 bool fog_edge() {
+    if (skyo::opt::fog_model_on()) return false;   // B76: SKYO_FOG_MODEL=1: the one fog function replaces the edge fog
+    if (skyo::opt::live(skyo::opt::L_NOFOG) == 1) return false;   // B73: FOG = OFF in the PC OPTIONS menu turns the edge fog off too (it would otherwise ignore NO_FOG)
     static const bool on = [] { const char *v = std::getenv("SKYO_VR_FOG_EDGE"); return !(v && v[0] == '0' && v[1] == 0); }();
     return on && !g_farland_active.load(std::memory_order_relaxed);
 }
@@ -203,6 +208,8 @@ bool fog_fix() {
 }
 // SKYO_VR_NO_FOG (default 1; 0 = FOG_FIX behaviour as before): every FGE prim that passes the same K*Z consistency check (not sky / cloud layer) gets F = 255 (no fog).
 bool no_fog() {
+    if (skyovr::fog_row_hidden()) return !skyovr::fog_stock_step();   // B78: the FOG row is removed: no fog except at the STOCK step (a saved FOG value is ignored)
+    { const int lv = skyo::opt::live(skyo::opt::L_NOFOG); if (lv >= 0) return lv != 0; }   // B73: the PC OPTIONS menu (DISTANCE page)
     static const bool on = [] { const char *v = std::getenv("SKYO_VR_NO_FOG"); return !(v && v[0] == '0' && v[1] == 0); }();
     return on;
 }
@@ -213,6 +220,7 @@ bool sky_debug() { static const bool on = [] { const char *v = std::getenv("SKYO
 bool sky_band() { static const bool on = [] { const char *v = std::getenv("SKYO_VR_SKY_BAND"); return v && v[0] == '1'; }(); return on; }
 std::uint64_t g_sky_all = 0, g_sky_lowfar = 0, g_sky_inband = 0, g_sky_magenta = 0, g_sky_moved = 0, g_sky_kept = 0, g_sky_z320 = 0;
 float fog_scale() {
+    { const int lv = skyo::opt::live(skyo::opt::L_FOGSCALE); if (lv > 0) return static_cast<float>(lv) / 100.0f; }   // B73
     static const float s = [] { const char *v = std::getenv("SKYO_VR_FOG_SCALE"); float f = v ? static_cast<float>(std::atof(v)) : 1.0f; if (!(f > 0.0f)) f = 1.0f; return std::min(std::max(f, 0.25f), 8.0f); }();
     return s;
 }
@@ -713,6 +721,127 @@ void add_panel_prim(Mesh &out, const std::uint8_t *rec, bool flat, const FlareXf
     route_prim(out, pi);
 }
 
+// B78 (SKYO_PAUSE_OURS): the structure of a 2D record (not its place, colour or texture content, which change from field to field): type, TME / ABE / FST, the texture's page and format (TEX0 bits 0-33), ALPHA, TEST, vertex count
+std::uint64_t pause_sig(const std::uint8_t *rec) {
+    std::uint64_t regs[13];
+    std::memcpy(regs, rec + 8, sizeof regs);
+    std::uint64_t h = 1469598103934665603ull;
+    auto mix = [&](std::uint64_t v) { h ^= v; h *= 1099511628211ull; };
+    static const bool clean = [] { const char *v = std::getenv("SKYO_PAUSE_SIG_CLEAN"); return !(v && v[0] == '0' && !v[1]); }();   // B85 (default 1; 0 = B84): a register that the draw does not use (TEX0 with TME=0, ALPHA with ABE=0) is stale and must not decide the fit
+    const bool tme = (regs[0] >> 4) & 1, abe = (regs[0] >> 6) & 1;
+    mix(regs[0] & 0x1FFull), mix(clean && !tme ? 0ull : regs[2] & 0x3FFFFFFFFull), mix(clean && !abe ? 0ull : regs[5]), mix(regs[6]), mix(rec[5]), mix(rec[4]);
+    return h;
+}
+// B84: a decoded 2D record (for SKYO_PAUSE_NOFIT_DIFF: what pause_sig hashes, plus its place and colour)
+struct PDesc { std::uint8_t path, type, tme, abe, fst, nv; std::uint32_t tbp, psm, rgba; std::uint64_t alpha, test, sig; int x0, y0, x1, y1; };
+PDesc pause_desc(const std::uint8_t *rec) {
+    std::uint64_t regs[13];
+    std::memcpy(regs, rec + 8, sizeof regs);
+    PDesc d{};
+    d.path = rec[4], d.nv = rec[5], d.type = static_cast<std::uint8_t>(regs[0] & 7), d.tme = (regs[0] >> 4) & 1, d.abe = (regs[0] >> 6) & 1, d.fst = (regs[0] >> 8) & 1;
+    d.tbp = static_cast<std::uint32_t>(regs[2] & 0x3FFF), d.psm = static_cast<std::uint32_t>((regs[2] >> 20) & 0x3F), d.alpha = regs[5], d.test = regs[6], d.sig = pause_sig(rec);
+    const int nv = std::min<int>(rec[5], 3);
+    d.x0 = d.y0 = 1 << 30, d.x1 = d.y1 = -(1 << 30);
+    for (int i = 0; i < nv; ++i) {
+        const RecVert v = read_vert(rec, i);
+        const int x = static_cast<int>(v.x) / 16, y = static_cast<int>(v.y) / 16;
+        d.x0 = std::min(d.x0, x), d.x1 = std::max(d.x1, x), d.y0 = std::min(d.y0, y), d.y1 = std::max(d.y1, y);
+        if (i == 0) d.rgba = v.rgba;
+    }
+    if (nv == 0) d.x0 = d.y0 = d.x1 = d.y1 = 0;
+    return d;
+}
+std::string pdesc_str(const PDesc &d) {
+    char b[240];
+    std::snprintf(b, sizeof b, "p%u t%u tme%u abe%u fst%u nv%u tbp=%x psm=%x al=%llx te=%llx x[%d..%d] y[%d..%d] rgba=%08x sig=%016llx", d.path, d.type, d.tme, d.abe, d.fst, d.nv, d.tbp, d.psm,
+                  static_cast<unsigned long long>(d.alpha), static_cast<unsigned long long>(d.test), d.x0, d.x1, d.y0, d.y1, d.rgba, static_cast<unsigned long long>(d.sig));
+    return b;
+}
+struct FlightMeta { std::uint64_t field = 0; std::uint32_t last_p1 = 0, p1n = 0, main_fbp = 0; bool valid = false; };
+struct PauseSigs {
+    std::mutex m;
+    std::deque<std::vector<std::uint64_t>> flight;   // the 2D signature sequences (after the last PATH1 prim, main buffer) of the last flight meshes
+    std::deque<std::vector<PDesc>> flightd;          // B84: the same, decoded (parallel to `flight`; filled while SKYO_PAUSE_NOFIT_DIFF is on)
+    FlightMeta fmeta;                                // B84: last_p1 / p1n / main_fbp of the newest flight field
+    std::vector<std::uint64_t> ui_sigs;              // B84: the pause-UI signatures of the last successful ENTER (rule fit without FIT_LEN)
+    std::vector<PDesc> ui_desc;
+};
+PauseSigs &pause_sigs() { static PauseSigs s; return s; }
+struct PauseRange { std::uint32_t r, v0, v1; std::uint64_t sig; bool dim; };
+// B84 (SKYO_PAUSE_NOFIT_DIFF): the first no-fit field of a pause entry: why does no stored flight HUD sequence fit the pause tail? Decoded, not hashed. Called with ps.m held.
+static void nofit_diff(std::uint64_t field, PauseSigs &ps, const std::vector<std::uint64_t> &tail, const std::vector<PDesc> &td, std::uint32_t last_p1, std::uint32_t p1n, std::uint32_t main_fbp) {
+    static bool dumped = false;
+    const std::size_t n2d = tail.size(), ne = ps.flight.size();
+    std::FILE *df = nullptr;
+    if (!dumped) {
+        dumped = true;
+        std::string dir;
+        if (const char *e = std::getenv("SKYO_RUN_DIR")) dir = e;
+        else if (const char *e2 = std::getenv("SKYO_VR_STEER_LOG")) { dir = e2; const std::size_t k = dir.find_last_of("\\/"); dir = k == std::string::npos ? std::string() : dir.substr(0, k); }
+        const std::string path = (dir.empty() ? std::string() : dir + "\\") + "pause_nofit_dump.txt";
+        df = std::fopen(path.c_str(), "w");
+        std::fprintf(stderr, "[skyo-pause] NOFIT_DIFF dump -> %s (%s)\n", path.c_str(), df ? "writing" : "CANNOT OPEN");
+    }
+    auto seq = [&](const char *name, const std::vector<PDesc> &v) {
+        if (!df) return;
+        std::fprintf(df, "== %s: %zu prims\n", name, v.size());
+        for (std::size_t i = 0; i < v.size(); ++i) std::fprintf(df, "%3zu %s\n", i, pdesc_str(v[i]).c_str());
+    };
+    const FlightMeta &fm = ps.fmeta;
+    std::fprintf(stderr, "[skyo-pause] NOFIT_DIFF field %llu: pause last_p1=%u p1n=%u main_fbp=%x | newest flight field %llu last_p1=%u p1n=%u main_fbp=%x (valid=%d) | tail_len=%zu stored=%zu ui_sigs=%zu\n",
+                 static_cast<unsigned long long>(field), last_p1, p1n, main_fbp, static_cast<unsigned long long>(fm.field), fm.last_p1, fm.p1n, fm.main_fbp, fm.valid ? 1 : 0, n2d, ne, ps.ui_sigs.size());
+    if (df) std::fprintf(df, "pause field %llu last_p1=%u p1n=%u main_fbp=%x | newest flight field %llu last_p1=%u p1n=%u main_fbp=%x\n", static_cast<unsigned long long>(field), last_p1, p1n, main_fbp, static_cast<unsigned long long>(fm.field), fm.last_p1, fm.p1n, fm.main_fbp);
+    // the tail against stored entry N-1 and against the remembered pause UI
+    if (ne) {
+        const std::vector<std::uint64_t> &nm1 = ps.flight.back();
+        std::fprintf(stderr, "[skyo-pause] NOFIT_DIFF tail == entry N-1 exactly: %s (N-1 len %zu)\n", nm1 == tail ? "YES" : "no", nm1.size());
+    }
+    std::size_t k = 0;
+    while (k < ps.ui_sigs.size() && k < n2d && ps.ui_sigs[ps.ui_sigs.size() - 1 - k] == tail[n2d - 1 - k]) ++k;
+    std::fprintf(stderr, "[skyo-pause] NOFIT_DIFF last-k tail sigs matching the remembered pause-UI sigs (last ENTER, %zu prims): k=%zu\n", ps.ui_sigs.size(), k);
+    for (std::size_t e = 0; e < ne; ++e) {
+        const std::vector<std::uint64_t> &f = ps.flight[e];
+        const std::vector<PDesc> &fd = ps.flightd[e];
+        std::size_t mi = 0;
+        while (mi < f.size() && mi < n2d && f[mi] == tail[mi]) ++mi;
+        const bool is_ui = f.size() >= n2d;
+        std::string a = mi < fd.size() ? pdesc_str(fd[mi]) : "(end)", b = mi < n2d ? pdesc_str(td[mi]) : "(end)";
+        std::fprintf(stderr, "[skyo-pause] NOFIT_DIFF entry %zu/%zu len=%zu%s first mismatch idx=%zu\n    stored: %s\n    pause : %s\n", e, ne, f.size(), is_ui ? " (>= tail: already carries pause UI)" : "", mi, a.c_str(), b.c_str());
+    }
+    // +-5 prims around the first mismatch: the newest stored entry that is shorter than the tail (the HUD), on stderr; every entry in the dump
+    for (std::size_t e = ne; e-- > 0;) {
+        const std::vector<std::uint64_t> &f = ps.flight[e];
+        if (f.empty() || f.size() >= n2d) continue;
+        std::size_t mi = 0;
+        while (mi < f.size() && mi < n2d && f[mi] == tail[mi]) ++mi;
+        const std::size_t lo = mi > 5 ? mi - 5 : 0;
+        for (std::size_t i = lo; i <= mi + 5; ++i) {
+            const std::string a = i < f.size() ? pdesc_str(ps.flightd[e][i]) : "(end)", b = i < n2d ? pdesc_str(td[i]) : "(end)";
+            std::fprintf(stderr, "    [%zu] %c stored: %s\n          %c pause : %s\n", i, i == mi ? '*' : ' ', a.c_str(), i == mi ? '*' : ' ', b.c_str());
+        }
+        break;
+    }
+    if (df) {
+        seq("PAUSE TAIL", td);
+        for (std::size_t e = 0; e < ne; ++e) { char nm[64]; std::snprintf(nm, sizeof nm, "STORED FLIGHT ENTRY %zu of %zu (oldest first)", e, ne); seq(nm, ps.flightd[e]); }
+        seq("REMEMBERED PAUSE UI (last successful ENTER)", ps.ui_desc);
+        std::fclose(df);
+    }
+}
+// is this record the pause's dim sprite: an untextured sprite, black, blended with alpha < 128, covering the whole field (>= 600 x 200 px)?
+bool pause_dim_prim(const std::uint8_t *rec, std::uint8_t *alpha) {
+    std::uint64_t regs[13];
+    std::memcpy(regs, rec + 8, sizeof regs);
+    const std::uint64_t attr = regs[0];
+    if ((attr & 7) != 6 || (attr & 0x10) || !(attr & 0x40) || rec[5] < 2) return false;   // sprite, untextured, ABE
+    const RecVert a = read_vert(rec, 0), b = read_vert(rec, 1);
+    const std::uint32_t w = b.x > a.x ? b.x - a.x : a.x - b.x, h = b.y > a.y ? b.y - a.y : a.y - b.y;
+    if (w < 600u * 16u || h < 200u * 16u) return false;
+    if ((b.rgba & 0xFFFFFFu) != 0 || (b.rgba >> 24) >= 128u) return false;
+    *alpha = static_cast<std::uint8_t>(b.rgba >> 24);
+    return true;
+}
+
 // B15: one post-PATH1 record as text (registers: TEX0 incl. CBP / CPSM / CSA, ALPHA, CLAMP, TEST, FRAME, ZBUF; per vertex x y z rgba s t q u v)
 void dump_post_prim(std::FILE *fd, const std::uint8_t *rec, std::uint32_t r, bool flare) {
     std::uint64_t regs[13];
@@ -831,6 +960,8 @@ struct OwnAudit {
 OwnAudit &own_audit() { static OwnAudit a; return a; }
 
 }  // namespace
+
+bool fog_off_now() { return no_fog(); }   // B76: FOG = OFF (menu row or SKYO_VR_NO_FOG), for the fog function in vr_bridge.cpp
 
 // B59 (docs\LIGHTNING.md, FAULT 31 / 33): our own smooth glow of a lightning bolt and the soft brightening of the sky round it. Both are built from the points of the game's bolt sheet (mesh space: x right, y up, z back = the
 // game's camera frame with y and z flipped) and drawn additive with a vertex alpha that falls off smoothly: no texture, so no tile borders. world list: depth tested, not written; sky list: rotation only, no depth (the land and the sea cover it).
@@ -1106,6 +1237,7 @@ static void lt_build_glow(Mesh &out, const LtBoltAcc &B) {
     if (logged < 8) { ++logged; std::fprintf(stderr, "[skyo-lightning] glow built (field %llu): %s, %zu bolt vertices, extent %.0f x %.0f m at %.0f m, glow %zu verts, sky %zu verts, intensity %.2f\n", static_cast<unsigned long long>(out.field), B.vert ? "vertical" : "horizontal", n, a1 - a0, b1 - b0, R0, wv.size(), sv.size(), static_cast<double>(I)); }
 }
 
+LiveBuild &live_build() { static thread_local LiveBuild lb; return lb; }
 void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCamera *cam, float scale, Mesh &out) {
     const auto t0 = std::chrono::steady_clock::now();
     out.verts.clear();
@@ -1128,6 +1260,11 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
             fx = p[0], fy = p[5], cx = p[8], cy = p[9], B = p[10], A = p[14];
     } else {
         out.st.no_cam = 1;
+    }
+    out.own_fog_a = 1.0f, out.own_fog_b = 0.0f, out.own_fog_col = 0, out.own_fog_col_ok = false;
+    if (skyo::opt::view_on() && skyo::opt::view_own_on() && !no_fog()) {   // B75: FOG = ON in the DISTANCE page: the game's own fog curve F = K * Z * (1 / near) * S / 255 with Z = B + A / w (the same numbers the game meshes' vertex fog is made from), for our own passes
+        const float nr = g_fog_near.load(), ratio = nr > 0.0f ? 1.0f / nr : 1.0f, kk = g_fog_k.load() * ratio * fog_scale() / 255.0f;
+        if (kk > 0.0f && A > 0.0f && std::isfinite(kk * A) && std::isfinite(kk * B)) out.own_fog_a = kk * B, out.own_fog_b = kk * A;
     }
     float tvx = 0, tvy = 0, tvz = 0;   // SKYO_VR_PULLBACK: the view translation of this field (game view axes), 0 when off
     if (pullback_on() && cam && cam->valid && std::isfinite(cam->view[12]) && std::isfinite(cam->view[13]) && std::isfinite(cam->view[14]) && std::fabs(cam->view[14]) < 20.0f) {
@@ -1155,6 +1292,7 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
         out.focal = d;
         if (cam && cam->mode_valid) out.mode = cam->mode, out.mode_valid = true;
         if (cam && cam->flight_valid) out.fl_known = true, out.fl = cam->flight != 0;
+        if (cam && cam->built_valid && !cam->built) out.nobuild = true;   // B85
         if (cam && std::isfinite(cam->eye_fwd_m)) out.eye_fwd_m = cam->eye_fwd_m * scale;
         if (cam && std::isfinite(cam->eye_up_m)) out.eye_up_m = cam->eye_up_m * scale;
         if (cam && std::isfinite(cam->seat_up_m)) out.seat_up_m = cam->seat_up_m * scale;
@@ -1179,8 +1317,15 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
     // slice step 3: the HUD panel. Flight (or unknown) field: the PATH3 prims after the last PATH1 prim of the main FRAME; other fields: every record, flat.
     const bool hud = hud_enabled();
     const bool flight = !(hud && cam && cam->flight_valid && !cam->flight);
-    std::uint32_t main_fbp = 0, first_idx = ~0u, last_p1 = 0;
+    const LiveBuild lbq = live_build();   // B79: the live pause variant (a pause field built as a flight picture); the request is for this call only
+    live_build() = LiveBuild{};
+    std::uint32_t live_hud_n = 0;
+    std::uint32_t main_fbp = 0, first_idx = ~0u, last_p1 = 0, p1n = 0;
     bool have_p1 = false;
+    std::vector<std::uint64_t> pz_sig;       // B78: this field's 2D signature sequence (flight: the HUD; non-flight: the whole tail after the last PATH1 prim)
+    std::vector<PauseRange> pz_rng;          // B78: the vertex range each tail prim took in `panel` (non-flight fields only)
+    std::vector<PDesc> pz_desc;              // B84: the same sequence, decoded (SKYO_PAUSE_NOFIT_DIFF)
+    const bool pz_dec = skyo::opt::pause_nofit_diff();
     if (hud) {
         out.hud = true, out.flight = flight, out.flight_known = cam && cam->flight_valid;
         std::uint32_t cnt[0x200] = {};
@@ -1190,7 +1335,7 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
             std::memcpy(&magic, rec, 4);
             if (magic != 0x31504B53u || rec[6]) continue;
             if (first_idx == ~0u) first_idx = r;
-            if (rec[4] == 1) last_p1 = r, have_p1 = true;
+            if (rec[4] == 1) last_p1 = r, have_p1 = true, ++p1n;
             std::uint64_t fr;
             std::memcpy(&fr, rec + 8 + 8 * 7, 8);
             ++cnt[fr & 0x1ff];
@@ -1199,6 +1344,7 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
             if (cnt[i] > cnt[main_fbp]) main_fbp = i;
         if (cnt[0] > cnt[main_fbp]) main_fbp = 0;
     }
+    const bool pause_try = hud && skyo::opt::pause_ours_on() && !lbq.on && (flight ? out.flight_known : (p1n >= 200 && have_p1));   // B78 (SKYO_PAUSE_OURS): flight fields keep their HUD's structure; a non-flight field with a frozen 3D scene is tested for the pause rule
     g_pend.clear(), g_logq.clear(), g_points_font = 0, g_letters_seen = false;   // HUD2: build state of the held-back prims
     std::FILE *pd = nullptr;
     {
@@ -1228,7 +1374,7 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
     }
     const bool own_on = smooth_own_wanted() && smooth::own_enabled();
     // SKYO_VR_SMOOTH_OUTSIDE: in an outside view with the aircraft's pose known, see-through prims close to the aircraft get class 2 (follow its pose) or 3 (shadow: its horizontal move)
-    const bool outside_cls = own_on && smooth::outside_on() && cam && cam->own_valid && cam->far_valid && cam->valid && cam->mode_valid && cam->mode != 2 && cam->mode <= 3;
+    const bool outside_cls = own_on && smooth::outside_active() && cam && cam->own_valid && cam->far_valid && cam->valid && cam->mode_valid && cam->mode != 2 && cam->mode <= 3;
     // SKYO_VR_OWN_FX: first person, the aircraft's pose and the far data of this field are known (the same data the outside views use)
     const bool fp_cls = own_on && own_fx_fp() && cam && cam->own_valid && cam->far_valid && cam->valid && cam->mode_valid && cam->mode == 2 && flight;
     OwnAudit &audit = own_audit();
@@ -1289,9 +1435,19 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
                 ++out.st.hud_other_fb;
                 if (!flight) continue;
             } else if (!flight) {   // menu / hangar / briefing / pause: the whole picture flat, no 3D
+                const std::uint32_t pv0 = static_cast<std::uint32_t>(out.verts.size());
                 add_panel_prim(out, rec, true);
+                if (pause_try && have_p1 && r > last_p1) {   // B78: a 2D record of the tail: its signature and the vertices it took
+                    PauseRange pr{r, pv0, static_cast<std::uint32_t>(out.verts.size()), pause_sig(rec), false};
+                    std::uint8_t da = 0;
+                    if (pause_dim_prim(rec, &da)) pr.dim = true, out.pause_dim_a = da;
+                    pz_rng.push_back(pr), pz_sig.push_back(pr.sig);
+                    if (pz_dec) pz_desc.push_back(pause_desc(rec));
+                }
                 continue;
-            } else if (r != first_idx && (!have_p1 || r > last_p1)) {
+            } else if (r != first_idx && (!have_p1 || r > last_p1) && !(lbq.on && lbq.hud_cut >= 0 && live_hud_n++ >= static_cast<std::uint32_t>(lbq.hud_cut))) {   // (B79: a live pause build keeps only the flight HUD's part of the 2D tail)
+                if (pause_try && have_p1) pz_sig.push_back(pause_sig(rec));   // B78: the flight HUD's structure, for the pause rule
+                if (pause_try && have_p1 && pz_dec) pz_desc.push_back(pause_desc(rec));
                 const bool fl = flare_world() && is_flare_prim(rec);
                 if (fd) dump_post_prim(fd, rec, r, fl);
                 if (fl) add_panel_prim(out, rec, false, &fxf);
@@ -1369,6 +1525,7 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
         k.tcc = static_cast<std::uint8_t>((tex0 >> 34) & 1);
         k.fge = (attr & 0x20) != 0;
         k.fogcol = static_cast<std::uint32_t>(fogcol & 0xFFFFFF);
+        if (k.fge && !sky && !out.own_fog_col_ok) out.own_fog_col = k.fogcol, out.own_fog_col_ok = true;   // B75
         k.tex = tme ? tex : 0;
         k.sky = sky;
         if (magenta) { k.tme = 0; k.tex = 0; k.fge = 0; k.tfx = 0; k.tcc = 0; k.wrap_u = k.wrap_v = 0; }
@@ -1411,7 +1568,8 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
         bool fog_re = false;
         float fog_ratio = 1.0f;
         float fogK = 0.03f;
-        if ((fog_fix() || no_fog() || fog_edge()) && !sky && k.fge) {
+        const bool fmodel = skyo::opt::fog_model_on();   // B76: SKYO_FOG_MODEL=1: a prim whose F is the game's K * Z takes the fog function (marker o.fog = -1); the shader works it out from the distance
+        if ((fog_fix() || no_fog() || fog_edge() || fmodel) && !sky && k.fge) {
             fogK = g_fog_k.load();
             const float nr = g_fog_near.load();
             fog_ratio = nr > 0.0f ? 1.0f / nr : 1.0f;
@@ -1454,6 +1612,7 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
                 const float d = fog_radial() ? std::sqrt(px[i] * px[i] + py[i] * py[i] + w * w) : w;
                 o.fog = 1.0f - std::min(1.0f, std::max(0.0f, (d - fe_s) / (fe_e - fe_s)));
             }   // o.fog = F/255: 1 = no fog
+            else if (fog_re && fmodel) o.fog = -1.0f;   // B76: marker: world.frag / world_sh.frag take the fog function of the distance (FOG OFF: no fog there)
             else if (fog_re && no_fog()) o.fog = 1.0f;   // F = 255: no fog
             else if (fog_re) o.fog = std::min(1.0f, std::max(0.0f, fogK * static_cast<float>(v[i].z) * fog_ratio * fog_scale() / 255.0f));
             else o.fog = static_cast<float>(v[i].f & 0xFF) / 255.0f;
@@ -1906,6 +2065,105 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
     }
     if (hud && flight && !out.trick_group) settle_popup(out);
     if (hud && flight) add_fade_draws(out);
+    if (pause_try) {   // B78: the pause rule
+        PauseSigs &ps = pause_sigs();
+        std::lock_guard<std::mutex> lk(ps.m);
+        if (flight) {
+            g_nofit_armed = true;   // B83: a flight field ends the pause entry
+            g_fitlen_armed = true;
+            if (have_p1) {
+                ps.flight.push_back(pz_sig); if (ps.flight.size() > 8) ps.flight.pop_front();
+                if (pz_dec) {
+                    pz_desc.resize(pz_sig.size());   // (always equal; a safety)
+                    ps.flightd.push_back(pz_desc); if (ps.flightd.size() > 8) ps.flightd.pop_front();
+                    ps.fmeta.field = out.field, ps.fmeta.last_p1 = last_p1, ps.fmeta.p1n = p1n, ps.fmeta.main_fbp = main_fbp, ps.fmeta.valid = true;
+                }
+            }
+        } else {
+            const std::size_t n2d = pz_rng.size();
+            out.pause_n2d = static_cast<std::uint32_t>(n2d);
+            std::size_t ui0 = n2d, dimi = n2d, best = n2d + 1;
+            const char *how = "none";
+            // the flight HUD's structure: the shortest of the last flight fields' sequences that is a prefix of this tail (a flight field that already carries the first prims of the overlay is longer)
+            for (auto it = ps.flight.rbegin(); it != ps.flight.rend(); ++it) {
+                const std::vector<std::uint64_t> &f = *it;
+                if (f.empty() || f.size() >= n2d) continue;
+                bool pre = true;
+                for (std::size_t i = 0; i < f.size() && pre; ++i) pre = f[i] == pz_sig[i];
+                if (pre && f.size() < best) best = f.size();
+            }
+            const char *fitlen_via = nullptr;
+            std::size_t fitlen_hud = 0;
+            if (best > n2d && skyo::opt::pause_fit_len() && !ps.flight.empty()) {   // B84 (SKYO_PAUSE_FIT_LEN): no prefix: the newest stored HUD length, if the rest of the tail is what the pause UI looked like before
+                std::size_t L = 0;
+                for (auto it = ps.flight.rbegin(); it != ps.flight.rend(); ++it) if (!it->empty() && it->size() < n2d) { L = it->size(); break; }
+                if (L > 0) {
+                    const std::vector<std::uint64_t> &last = ps.flight.back();
+                    bool m1 = last.size() > L && last.size() - L == n2d - L;
+                    for (std::size_t i = L; m1 && i < n2d; ++i) m1 = last[i] == pz_sig[i];
+                    bool m2 = !ps.ui_sigs.empty() && ps.ui_sigs.size() == n2d - L;
+                    for (std::size_t i = 0; m2 && i < ps.ui_sigs.size(); ++i) m2 = ps.ui_sigs[i] == pz_sig[L + i];
+                    if (m1 || m2) best = L, fitlen_via = m1 ? "n-1" : "ui_sigs", fitlen_hud = L;
+                }
+            }
+            const std::size_t from = best <= n2d ? best : 0;   // a dim sprite inside the HUD itself (a full-field black one is there in a mission HUD too) does not count
+            for (std::size_t i = from; i < n2d; ++i) if (pz_rng[i].dim) { dimi = i; break; }
+            if (dimi < n2d && best <= n2d) {   // rule A: a dim sprite after the HUD: the pause UI is everything after it
+                ui0 = dimi + 1, how = "A (after the dim sprite that follows the HUD)", out.pause_dim_found = true, out.pause_hud_n = static_cast<std::uint32_t>(best);
+            } else if (best <= n2d) {          // rule B: the 2D tail beyond the structure of the flight HUD
+                ui0 = best, how = "B (beyond the flight HUD's structure)", out.pause_hud_n = static_cast<std::uint32_t>(best);
+            }
+            if (ui0 < n2d && n2d - ui0 <= 64 && ui0 > 0) {
+                out.pause_valid = true, out.pause_nui = static_cast<std::uint32_t>(n2d - ui0);
+                if (fitlen_via) {
+                    if (g_fitlen_armed) { g_fitlen_armed = false; std::fprintf(stderr, "[skyo-pause] FIT_LEN applied hud=%zu ui=%zu via=%s field %llu\n", fitlen_hud, n2d - ui0, fitlen_via, static_cast<unsigned long long>(out.field)); }
+                } else if (pz_dec) {   // B84: remember the pause UI of a normal fit
+                    ps.ui_sigs.assign(pz_sig.begin() + ui0, pz_sig.begin() + n2d);
+                    pz_desc.resize(n2d);
+                    ps.ui_desc.assign(pz_desc.begin() + ui0, pz_desc.begin() + n2d);
+                }
+                std::vector<std::pair<std::uint32_t, std::uint32_t>> ui, dm;
+                for (std::size_t i = ui0; i < n2d; ++i) if (pz_rng[i].v1 > pz_rng[i].v0) ui.push_back({pz_rng[i].v0, pz_rng[i].v1});
+                if (dimi < n2d) dm.push_back({pz_rng[dimi].v0, pz_rng[dimi].v1});
+                auto slice = [&](const std::vector<std::pair<std::uint32_t, std::uint32_t>> &rg, std::vector<Draw> &dst) {
+                    for (const Draw &d : out.panel)
+                        for (const auto &r : rg) {
+                            const std::uint32_t lo = std::max(d.first, r.first), hi = std::min(d.first + d.count, r.second);
+                            if (lo < hi) { Draw s = d; s.first = lo, s.count = hi - lo; dst.push_back(s); }
+                        }
+                };
+                slice(ui, out.pause_ui), slice(dm, out.pause_dim);
+            }
+            {   // B83 (SKYO_PAUSE_NOFIT_LOG=0 = silent): a pause field with no fit leaves a trace, once per pause entry (the game's old screen shows in VR then, FAULT 40). The rule itself is unchanged.
+                bool &armed = g_nofit_armed;
+                static std::uint64_t nofit_n = 0;
+                const bool in_pause = skyo::opt::g_ctx.load() == skyo::opt::kCtxPause;
+                if (!in_pause) armed = true;
+                if (!out.pause_valid) { ++nofit_n; if (in_pause && armed && skyo::opt::pause_nofit_log()) {
+                    armed = false;
+                    const char *why = best > n2d ? (ps.flight.empty() ? "no prefix (no flight field seen before this pause)" : "no prefix (no flight HUD sequence is a proper prefix of the tail)")
+                                    : ui0 >= n2d ? "ui0>=tail (nothing after the HUD / dim sprite)" : ui0 == 0 ? "ui0=0" : n2d - ui0 > 64 ? "ui>64" : "other";
+                    std::fprintf(stderr, "[skyo-pause] NO-FIT field %llu reason=%s hud_len=%s%zu tail_len=%zu rule=%s dim_at=%s%zu ui0=%zu ui=%zu PATH1=%u nofit_fields_total=%llu lengths=[", static_cast<unsigned long long>(out.field), why,
+                                 best <= n2d ? "" : "none/", best <= n2d ? best : static_cast<std::size_t>(0), n2d, how, dimi < n2d ? "" : "none/", dimi < n2d ? dimi : static_cast<std::size_t>(0), ui0, ui0 <= n2d ? n2d - ui0 : static_cast<std::size_t>(0), p1n, static_cast<unsigned long long>(nofit_n));
+                    for (std::size_t i = 0; i < ps.flight.size(); ++i) std::fprintf(stderr, "%s%zu", i ? "," : "", ps.flight[i].size());
+                    std::fprintf(stderr, "]\n");
+                    if (pz_dec && pz_desc.size() == n2d && ps.flightd.size() == ps.flight.size()) nofit_diff(out.field, ps, pz_sig, pz_desc, last_p1, p1n, main_fbp); } }
+            }
+            static std::uint64_t last_log = 0;
+            static bool last_ok = false;
+            if (skyo::opt::pause_log() && (skyo::opt::g_ctx.load() == skyo::opt::kCtxPause || out.pause_valid) && (out.field >= last_log + 20 || last_ok != out.pause_valid)) {
+                last_log = out.field, last_ok = out.pause_valid;
+                std::fprintf(stderr, "[skyo-pause] mesh field %llu: PATH1 prims %u, 2D prims after the last one %zu, rule %s -> %s: HUD %u + pause UI %u prims (dim sprite %s, alpha 0x%02x); flight HUD structures kept %zu, lengths", static_cast<unsigned long long>(out.field), p1n, n2d, how, out.pause_valid ? "VALID" : "no rule applies (fallback to the game's picture)",
+                             out.pause_hud_n, out.pause_nui, out.pause_dim_found ? "FOUND" : "none", static_cast<unsigned>(out.pause_dim_a), ps.flight.size());
+                for (const auto &f : ps.flight) std::fprintf(stderr, " %zu", f.size());
+                std::fprintf(stderr, "\n");
+            }
+        }
+    }
+    else if (hud && !flight && skyo::opt::pause_ours_on() && skyo::opt::pause_nofit_log() && skyo::opt::g_ctx.load() == skyo::opt::kCtxPause) {   // B83: the rule was not even tried in a pause (once per pause entry)
+        if (g_nofit_armed) { g_nofit_armed = false;
+            std::fprintf(stderr, "[skyo-pause] NO-FIT field %llu reason=not tried (PATH1 prims %u < 200 or none seen: p1n>=200=%d have_p1=%d lbq.on=%d)\n", static_cast<unsigned long long>(out.field), p1n, p1n >= 200 ? 1 : 0, have_p1 ? 1 : 0, lbq.on ? 1 : 0); }
+    }
     out.built_ns = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
 }
 

@@ -250,16 +250,17 @@
         }
         // descriptors
         {
-            const VkDescriptorSetLayoutBinding b[3] = {{0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            const VkDescriptorSetLayoutBinding b[4] = {{0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
                                                        {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
-                                                       {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
+                                                       {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+                                                       {3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};   // B80: 3 = the SMART mist map
             VkDescriptorSetLayoutCreateInfo dl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-            dl.bindingCount = 3, dl.pBindings = b;
+            dl.bindingCount = 4, dl.pBindings = b;
             vk_check(vkCreateDescriptorSetLayout(dev_, &dl, nullptr, &sea2_dsl_), "vkCreateDescriptorSetLayout(sea)");
             VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
             pl.setLayoutCount = 1, pl.pSetLayouts = &sea2_dsl_;
             vk_check(vkCreatePipelineLayout(dev_, &pl, nullptr, &sea2_pl_), "vkCreatePipelineLayout(sea)");
-            const VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1}, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2}};
+            const VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1}, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3}};
             VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
             dpi.maxSets = 1, dpi.poolSizeCount = 2, dpi.pPoolSizes = ps;
             vk_check(vkCreateDescriptorPool(dev_, &dpi, nullptr, &sea2_dp_), "vkCreateDescriptorPool(sea)");
@@ -270,13 +271,15 @@
             make_buffer(kSea2Stride * 2, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, sea2_ubo_, sea2_ubo_mem_, &mp);
             sea2_ubo_ptr_ = static_cast<std::uint8_t *>(mp);
             std::memset(sea2_ubo_ptr_, 0, kSea2Stride * 2);
-            const VkDescriptorBufferInfo bi{sea2_ubo_, 0, 352};
+            const VkDescriptorBufferInfo bi{sea2_ubo_, 0, 400};   // B80: + smart0 / smart1 (floats 88..95)
+   // B75: SeaU now ends with fogp (floats 84..87)
             const VkDescriptorImageInfo wi{sea2_wsmp_, sea2_wview_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}, di{sea2_bsmp_, sea2_bview_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
             VkWriteDescriptorSet w[3] = {{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
             w[0].dstSet = sea2_set_, w[0].dstBinding = 0, w[0].descriptorCount = 1, w[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, w[0].pBufferInfo = &bi;
             w[1].dstSet = sea2_set_, w[1].dstBinding = 1, w[1].descriptorCount = 1, w[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, w[1].pImageInfo = &wi;
             w[2].dstSet = sea2_set_, w[2].dstBinding = 2, w[2].descriptorCount = 1, w[2].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, w[2].pImageInfo = &di;
             vkUpdateDescriptorSets(dev_, 3, w, 0, nullptr);
+            smart_bind_sea();   // B80
         }
         // pipeline: opaque, depth test + write (reversed Z), no vertex input (the polar grid comes from gl_VertexIndex)
         {
@@ -428,7 +431,7 @@
             if (sea2_force_t_ >= 0.0) sea2_tsec_ = sea2_force_t_;
         }
         const double tsec = sea2_tsec_;
-        float u[88] = {};
+        float u[100] = {};
         std::memcpy(u, vp.m, 64);
         u[16] = static_cast<float>(eye_l[0]), u[17] = static_cast<float>(eye_l[1]), u[18] = static_cast<float>(eye_l[2]), u[19] = yl;
         u[20] = sdir[0], u[21] = sdir[1], u[22] = sdir[2], u[23] = sunk;
@@ -457,6 +460,10 @@
             u[78] = 1.0f / (static_cast<float>(sea2_bed_.w) * sea2_bed_.cell), u[79] = 1.0f / (static_cast<float>(sea2_bed_.h) * sea2_bed_.cell);
         }
         u[80] = static_cast<float>(tsec), u[81] = 1.0f / 1100.0f, u[82] = 0.0016f, u[83] = (sea2_quality_ && sea2_bed_ok_ && sea2_foam_style_) ? 1.0f : 0.0f;   // misc.w: foam style 1
+        own_view(ms, &u[84]);   // B75: fogp
+        u[88] = static_cast<float>(ms.far_eye[0]), u[89] = smart_fog_now_ ? 1.0f : 0.0f, u[90] = static_cast<float>(ms.far_eye[2]), u[91] = smart_inv_texel_;   // B80: smart0 / smart1
+        u[92] = smart_x0_, u[93] = smart_z0_, u[94] = static_cast<float>(smart_w_), u[95] = static_cast<float>(smart_h_);
+        smart_ray_params(&u[96]);   // B82: smart2
         std::memcpy(sea2_ubo_ptr_ + static_cast<std::size_t>(e) * kSea2Stride, u, sizeof u);
         if (sea2_qp_) vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, sea2_qp_, 2 * e);
         const bool sea_shd = sh_use_ && sh_sea_on_ && sea_sh_pipe_ != VK_NULL_HANDLE;   // SKYO_VR_SUN_SHADOWS: the water receives the land's shadows
@@ -483,3 +490,4 @@
             }
         }
     }
+

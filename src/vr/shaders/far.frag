@@ -1,4 +1,5 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
 // Sky Odyssey far land fragment: the GS modulate of world.frag (colour * texture / 128, alpha * texture alpha / 128, no fog, no alpha test) for the L0 draw groups,
 // the albedo map (L1 / L2) times the lit colour, or an untextured tint. The output conversion (sRGB swapchain) is the same as world.frag's.
 layout(set = 0, binding = 0) uniform texture2D tex;
@@ -7,13 +8,32 @@ layout(push_constant) uniform PC {
     mat4 vp;
     vec4 q;
     vec4 tint;
+    vec4 org;
+    vec4 fog;
 } pc;
 layout(location = 0) in vec2 uv;
 layout(location = 1) in vec4 col;
+layout(location = 2) in float fdist;
+layout(location = 3) in vec3 frel;
 layout(location = 0) out vec4 outc;
+#include "smartfog.glsl"
 
 vec3 to_linear(vec3 c) {
     return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), greaterThan(c, vec3(0.04045)));
+}
+
+// B75 (docs\PC_OPTIONS.md, DISTANCE): the PC OPTIONS fog and draw limit for our own passes. pc.fog = (a, b, limit, colour bits r | g << 8 | b << 16): clear share F = clamp(a + b / d) of the game's own fog
+// curve (F = K * Z * S / 255, Z = B + A / w), d = distance from the eye in game metres; limit > 0: a soft fade to the fog colour over the last 20 % and nothing beyond. a = 1, b = 0, limit = 0: no change.
+vec3 own_fog(vec3 c, float d) {
+    float f = clamp(pc.fog.x + pc.fog.y / max(d, 1.0), 0.0, 1.0);
+    const float lim = pc.fog.z;
+    if (lim > 0.0) {
+        if (d >= lim) discard;
+        if ((floatBitsToUint(pc.fog.w) >> 24) == 0u) f *= clamp((lim - d) / (0.2 * lim), 0.0, 1.0);   // B76: bit 24 = the fog function's own end (the share is 0 there): no extra fade
+    }
+    const uint fc = floatBitsToUint(pc.fog.w);
+    const vec3 fcol = vec3(float(fc & 255u), float((fc >> 8) & 255u), float((fc >> 16) & 255u));
+    return mix(fcol, c, f);
 }
 
 void main() {
@@ -42,6 +62,9 @@ void main() {
         c = c * pc.tint.rgb;
     }
     c = min(c, vec3(255.0));
+    if (pc.fog.x < 1.0 || pc.fog.y > 0.0 || pc.fog.z > 0.0) c = own_fog(c, fdist);
+    { const uint fc = floatBitsToUint(pc.fog.w); c = smart_fog_apply(c, frel, vec3(float(fc & 255u), float((fc >> 8) & 255u), float((fc >> 16) & 255u))); }   // B80: SMART mist
+    if (pc.org.w > 0.0) a *= pc.org.w;   // B81: the SMART skirt fade (org.w is 0 everywhere else)
     a = min(a, 255.0);
     vec3 o = clamp(c / 255.0, 0.0, 1.0);
     if (pc.q.x > 0.5) o = to_linear(o);

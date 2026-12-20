@@ -24,14 +24,14 @@ The easiest way is the launcher in the [latest release](https://github.com/Corri
 
 1. Download `SkyOdysseyBeta-<version>.zip` and unpack it into a folder of its own with a short path, such as `C:\SkyOdyssey` (not inside OneDrive).
 2. Double-click **`Start Sky Odyssey Beta.cmd`**.
-3. Press **Browse** and pick your own USA disc image (one `.iso` file). Choose VR, flat or both, and press **Install**. The launcher makes the program from your disc on your PC; the first install takes about 10 minutes on a fast PC and needs about 8 GB of space.
+3. Press **Browse** and pick your own USA disc image (one `.iso` file). Choose VR, flat or both, and press **Install**. The launcher makes the program from your disc on your PC; the first install takes about 8 minutes on a fast PC (longer on slower ones), needs about 6 GB free while it builds and keeps about 2.1 GB. Far land is optional (tick box), and new installs start on low-end settings you can raise in the launcher.
 4. Pick your settings and press **Play**.
 
 The release holds only our launcher and scripts, never the game. Full steps, requirements and how to report a problem: [docs/BETA_TESTERS.md](docs/BETA_TESTERS.md).
 
 | You want to | Read |
 | --- | --- |
-| Install and play with the launcher | [docs/BETA_TESTERS.md](docs/BETA_TESTERS.md) |
+| Install and play with the launcher (about 8 minutes, 2.1 GB; 1.5 GB without the far land) | [docs/BETA_TESTERS.md](docs/BETA_TESTERS.md) |
 | Build it by hand, for developers | [docs/BUILDING.md](docs/BUILDING.md) |
 | Find the keys and buttons | [Controls](#controls), below |
 | Help | [CONTRIBUTING.md](CONTRIBUTING.md) |
@@ -89,7 +89,7 @@ Keys the port adds:
 Notes:
 - F3, F4, F6, F7, F9, F10, F12, Home, End and Shift + F8 are read even when the game window is not in front. The clock keys need the window in front in flat; in VR any window will do.
 - The runtime keeps its own F1 (quick menu), F2 (picture look) and F11 (full screen; flat is borderless).
-- Page Up, Page Down, Insert and Delete also have rows on the PC OPTIONS page TIME OF DAY.
+- Page Up, Page Down, Insert and Delete also have rows on the PC OPTIONS page TIME OF DAY. The page DISTANCE has the draw distance (stock 2 km up to 30 km) and the fog (off, on, how thick); `SKYO_OPT_VIEW=0` hides it.
 
 ### Gamepad
 

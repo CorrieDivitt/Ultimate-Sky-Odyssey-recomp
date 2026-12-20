@@ -97,7 +97,19 @@ try {
     $vt = @("describe=$Version", "commit=$commit", "made=$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')", "entries_file=$(if ($IncludeEntries) { 'included' } else { 'left out' })", 'patches (sha256 prefix, name):')
     foreach ($l in (Get-PatchList $Root)) { $vt += "  $l" }
     [IO.File]::WriteAllLines((Join-Path $tmp 'VERSION.txt'), $vt)
-    $start = "@echo off`r`nrem Sky Odyssey beta: opens the launcher.`r`ncall `"%~dp0tools\beta\SkyOdysseyBeta.cmd`"`r`n"
+    $start = @(
+        '@echo off', 'rem Sky Odyssey beta: opens the launcher.', 'setlocal', 'set "HERE=%~dp0"', 'set "T1=%HERE:.zip\=#%"',
+        'if not "%T1%"=="%HERE%" goto :unzipfirst',
+        'if not exist "%HERE%tools\beta\SkyOdysseyBeta.cmd" goto :unzipfirst',
+        'call "%HERE%tools\beta\SkyOdysseyBeta.cmd"', 'exit /b %ERRORLEVEL%', '', ':unzipfirst', 'echo.',
+        'echo The launcher files are not next to this file: you started it from INSIDE the zip.',
+        'echo Unzip first: right-click the zip, Extract All, into a folder of its own with a short path (for example C:\SkyOdyssey),',
+        'echo then double-click "Start Sky Odyssey Beta.cmd" in that folder.',
+        'rem inside a zip nothing can be written next to this file: the log goes to %LOCALAPPDATA%\SkyOdysseyBeta (B91)',
+        'if not exist "%LOCALAPPDATA%\SkyOdysseyBeta" mkdir "%LOCALAPPDATA%\SkyOdysseyBeta" >nul 2>&1',
+        'echo %date% %time% cmd: FALLBACK log folder (inside a zip): started from inside a zip (%HERE%) >> "%LOCALAPPDATA%\SkyOdysseyBeta\launcher.log" 2>nul',
+        'echo.', 'pause', 'exit /b 4') -join "`r`n"
+    $start += "`r`n"
     [IO.File]::WriteAllText((Join-Path $tmp 'Start Sky Odyssey Beta.cmd'), $start)
     $rd = Join-Path $tmp 'README-FIRST.txt'
     [IO.File]::WriteAllText($rd, "Sky Odyssey beta ($Version)`r`n`r`nThis folder has NO game files. You build the game on your own PC from your own disc.`r`n1. Unpack this zip into a folder of its own with a short path (for example C:\SkyOdyssey).`r`n2. Double-click 'Start Sky Odyssey Beta.cmd'.`r`n3. Choose your disc image (the USA version, one .iso file), press Install, wait, press Play.`r`nRead docs\BETA_TESTERS.md for the details and how to report problems.`r`n")

@@ -80,7 +80,12 @@ extern std::mutex g_test_m;
 extern std::map<std::uint64_t, std::shared_ptr<const Mesh>> g_test_meshes;
 extern std::vector<std::uint64_t> g_test_fields;
 float skyo_far_m();                  // SKYO_FAR game metres (0 = stock 2000 m); docs\FAR_BUILD.md
+float own_limit_m();                 // B75: the draw limit of our own passes (own land, far land, sea, far objects) in game metres; 0 = none (DRAW DISTANCE = MAX, SKYO_OPT_VIEW_OWN=0)
 float world_scale();                 // metres per game unit (SKYO_VR_SCALE, default 1)
+// B76 (SKYO_FOG_MODEL, docs\FOG.md "B76"): the one fog function. clear share = clamp(a + b / d) with d = straight-line distance from the world-fixed eye in game metres; limit = where it reaches 0 (nothing is drawn beyond);
+// inv_scale = 1 / world scale (the world mesh is in metres = game units x scale). active = false: the model is off or FOG = OFF (the B75 / old paths apply, the shaders see a = 1, b = 0, limit = 0). Cheap: called for every draw's push constants.
+struct FogModel { bool active = false; float a = 1.0f, b = 0.0f, limit = 0.0f, inv_scale = 1.0f; };
+FogModel fog_model();
 bool steer_enabled();                // SKYO_VR_STEER (default on when SKYO_VR is on; 0 = step-1 behaviour)
 float lead_total_ms();               // SKYO_VR_LEAD_FIELDS (default 2.5) x 16.667 ms: write -> display lead the steering is predicted for
 void renderer_main();                // the renderer thread: returns when stopped or failed (sets g.state)

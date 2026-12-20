@@ -67,31 +67,114 @@ function Test-IsoImage([string]$path, [switch]$SkipMd5) {
 }
 
 # ---------------------------------------------------------------- settings file (contract with the game: <install>\saves\skyo_settings.ini)
-# Sections [common] [flat] [vr]; keys = environment variable names (SKYO_*, PS2_*), values as the environment value. env > file > built-in.
+# Sections [common] [flat] [vr], keys = environment variable names (SKYO_*, PS2_*), values as the environment value. env > [mode] section > [common] > built-in.
+# The in-game PC OPTIONS menu and this launcher read and write the SAME keys in the SAME section (the menu writes a row into its own section: [common] for
+# most rows, [flat] / [vr] for the window and headset rows). The last change wins. B90.
+#
+# The option table: every option that affects speed or that the launcher manages.
+#   Id      short name used by the launcher
+#   Key     the environment name in the file
+#   Sec     the section the in-game menu writes it to (and the launcher too)
+#   Low     the LOW-END value: written into a NEW settings file (vanilla look, cheapest)
+#   Built   the value the game uses when an EXISTING file does not have the key (the beta's built-in default); BuiltVr where VR differs
+#   Also    a second key that moves with it: name -> @(off value, on value)
+function Get-BetaOptions {
+    @(
+        @{ Id = 'hotas';     Key = 'SKYO_HOTAS';             Sec = 'common'; Low = '1';      Built = '1' },
+        @{ Id = 'steamvr';   Key = 'SKYO_VR_STEAMVR';        Sec = 'vr';     Low = '1';      Built = '1' },
+        @{ Id = 'far';       Key = 'SKYO_FAR';               Sec = 'common'; Low = '0';      Built = 'max' },
+        @{ Id = 'shadows';   Key = 'SKYO_VR_SHADOW_START';   Sec = 'common'; Low = '0';      Built = '1' },
+        @{ Id = 'cliff';     Key = 'SKYO_FAR_SKIRT_SEA';     Sec = 'common'; Low = '0';      Built = '0' },
+        @{ Id = 'lightning'; Key = 'SKYO_LIGHTNING';         Sec = 'common'; Low = '0';      Built = 'full'; BuiltVr = 'reduced' },
+        @{ Id = 'smooth';    Key = 'SKYO_VR_SMOOTH';         Sec = 'common'; Low = '0';      Built = '1' },
+        @{ Id = 'ufo';       Key = 'SKYO_UFO_LOOK';          Sec = 'common'; Low = '0';      Built = '2'; Also = @{ SKYO_UFO_GLOW = @('0', '1') } },
+        @{ Id = 'texpack';   Key = 'SKYO_VR_TEXPACK_START';  Sec = 'common'; Low = '0';      Built = '1' },
+        @{ Id = 'discram';   Key = 'SKYO_DISC_RAM';          Sec = 'common'; Low = '0';      Built = '1' },
+        @{ Id = 'vrres';     Key = 'SKYO_VR_RES';            Sec = 'vr';     Low = '1.0';    Built = '1.4' },
+        @{ Id = 'vrmsaa';    Key = 'SKYO_VR_MSAA';           Sec = 'vr';     Low = '2';      Built = '8' },
+        @{ Id = 'vraniso';   Key = 'SKYO_VR_ANISO';          Sec = 'vr';     Low = '4';      Built = '16' },
+        @{ Id = 'flatmsaa';  Key = 'SKYO_FLAT_MSAA';         Sec = 'flat';   Low = '2';      Built = '8' },
+        @{ Id = 'flatscale'; Key = 'SKYO_FLAT_SCALE';        Sec = 'flat';   Low = '1.00';   Built = '1.00' },
+        @{ Id = 'flataniso'; Key = 'SKYO_FLAT_ANISO';        Sec = 'flat';   Low = '4';      Built = '16' },
+        @{ Id = 'resw';      Key = 'SKYO_FLAT_W';            Sec = 'flat';   Low = '';       Built = '1600' },
+        @{ Id = 'resh';      Key = 'SKYO_FLAT_H';            Sec = 'flat';   Low = '';       Built = '900' }
+    )
+}
+
+# The size of the primary monitor in pixels (the desktop). Needs Windows Forms and a DPI-aware process (the launcher window sets that); falls back to 1920x1080.
+function Get-DesktopSize {
+    try {
+        Add-Type -AssemblyName System.Windows.Forms
+        $b = [Windows.Forms.Screen]::PrimaryScreen.Bounds
+        if ($b.Width -ge 640 -and $b.Height -ge 480) { return @{ W = [int]$b.Width; H = [int]$b.Height } }
+    } catch { }
+    @{ W = 1920; H = 1080 }
+}
+
+# B91: the folder of the launcher log: the one this launcher run is writing to ($script:LogDir), else <install>\logs, else %LOCALAPPDATA%\SkyOdysseyBeta (the fallback).
+function Get-LauncherLogDir([string]$root) {
+    $d = ''
+    try { $d = [string]$script:LogDir } catch { }
+    if ($d -and (Test-Path -LiteralPath $d)) { return $d }
+    $a = Join-Path $root 'logs'
+    if (Test-Path -LiteralPath (Join-Path $a 'launcher.log')) { return $a }
+    $b = Join-Path ([string]$env:LOCALAPPDATA) 'SkyOdysseyBeta'
+    if (Test-Path -LiteralPath (Join-Path $b 'launcher.log')) { return $b }
+    $a
+}
+
+# B91: the size the flat game's WINDOW gets. The game (host/window.cpp, window_size_fits_work_area) turns a "window" into borderless full screen when its client
+# size plus the frame (16 x 47 px) does not fit the primary monitor's WORK AREA (the desktop minus the task bar); the launcher's first start wrote the monitor's own
+# pixels (e.g. 3440x1440 with a 3440x1400 work area), so Window was always full screen (B90 fault). A requested size that fits is kept; otherwise 80 % of the
+# work area. SKYO_BETA_WINDOW_FIT=0 = off (the requested size goes through as before). Returns @{ W; H; Fits; Work } .
+function Get-FlatWindowSize([int]$w, [int]$h) {
+    $wa = $null
+    try { Add-Type -AssemblyName System.Windows.Forms; $r = [Windows.Forms.Screen]::PrimaryScreen.WorkingArea; if ($r.Width -ge 640 -and $r.Height -ge 480) { $wa = $r } } catch { }
+    if ($w -lt 320 -or $h -lt 240) { $w = 1600; $h = 900 }
+    if (-not $wa) { return @{ W = $w; H = $h; Fits = $true; Work = 'unknown' } }
+    $work = "$($wa.Width)x$($wa.Height)"
+    if (($w + 16) -le $wa.Width -and ($h + 47) -le $wa.Height) { return @{ W = $w; H = $h; Fits = $true; Work = $work } }
+    @{ W = [int]([math]::Floor($wa.Width * 0.8 / 2) * 2); H = [int]([math]::Floor($wa.Height * 0.8 / 2) * 2); Fits = $false; Work = $work }
+}
+
+# The settings of a NEW file (no settings file exists yet): the non-speed settings of the beta plus the LOW-END value of every speed option (B90).
 function Get-BetaDefaults {
-    # What the owner's launchers set for the "sports" builds (play_skyo_vr.ps1 / play_skyo_flat.ps1), which is the beta configuration.
     $c = [ordered]@{
         SKYO_HOTAS               = '1'
         SKYO_LANDING_GUIDE       = 'any'
         SKYO_OPEN_WORLD          = '1'
         SKYO_VR_LAND_OWN         = '1'
         SKYO_VR_SUN_SHADOWS      = '1'
-        SKYO_VR_SHADOW_START     = '1'
         SKYO_FLIGHT_CEILING      = '30000'
-        SKYO_UFO_LOOK            = '2'
-        SKYO_UFO_GLOW            = '1'
         SKYO_FLIGHT_DENSITY_HOLD = '1'
         SKYO_SPORTS_MODEL        = '1'
     }
-    $f = [ordered]@{ SKYO_FLAT_W = '1600'; SKYO_FLAT_H = '900'; SKYO_LIGHTNING = 'full' }
-    $v = [ordered]@{ SKYO_LIGHTNING = 'reduced'; SKYO_VR_STEAMVR = '1' }
+    $f = [ordered]@{}
+    $v = [ordered]@{ SKYO_VR_STEAMVR = '1' }
+    $d = Get-DesktopSize
+    foreach ($o in (Get-BetaOptions)) {
+        if ($o.Id -eq 'hotas' -or $o.Id -eq 'steamvr') { continue }
+        $low = $o.Low
+        if ($o.Id -eq 'resw') { $low = [string]$d.W } elseif ($o.Id -eq 'resh') { $low = [string]$d.H }
+        $sec = $(if ($o.Sec -eq 'common') { $c } elseif ($o.Sec -eq 'flat') { $f } else { $v })
+        $sec[$o.Key] = $low
+        if ($o.Contains('Also')) { foreach ($k in $o.Also.Keys) { $sec[$k] = $o.Also[$k][0] } }
+    }
     @{ common = $c; flat = $f; vr = $v }
+}
+# The non-speed settings only (what an EXISTING file gets when it lacks them: a newer version's keys; the speed options of an existing file are never added).
+function Get-BetaNonSpeedDefaults {
+    $d = Get-BetaDefaults
+    $s = @{ common = [ordered]@{}; flat = [ordered]@{}; vr = [ordered]@{} }
+    foreach ($k in @('SKYO_HOTAS', 'SKYO_LANDING_GUIDE', 'SKYO_OPEN_WORLD', 'SKYO_VR_LAND_OWN', 'SKYO_VR_SUN_SHADOWS', 'SKYO_FLIGHT_CEILING', 'SKYO_FLIGHT_DENSITY_HOLD', 'SKYO_SPORTS_MODEL')) { $s.common[$k] = $d.common[$k] }
+    $s.vr['SKYO_VR_STEAMVR'] = '1'
+    $s
 }
 
 function Read-SettingsIni([string]$file) {
     $s = @{ common = [ordered]@{}; flat = [ordered]@{}; vr = [ordered]@{} }
     if (-not (Test-Path -LiteralPath $file)) { return $s }
-    $sec = ''
+    $sec = 'common'   # the game reads lines before any section header as [common]
     foreach ($line in (Get-Content -LiteralPath $file)) {
         $t = $line.Trim()
         if ($t -eq '' -or $t.StartsWith(';') -or $t.StartsWith('#')) { continue }
@@ -106,22 +189,66 @@ function Write-SettingsIni([string]$file, $settings) {
     $dir = Split-Path -Parent $file
     if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
     $o = New-Object 'Collections.Generic.List[string]'
-    $o.Add('; Sky Odyssey beta settings. Written by the launcher (SkyOdysseyBeta). Keys are the game''s environment variable names.')
+    $o.Add('; Sky Odyssey beta settings. Written by the launcher (SkyOdysseyBeta) and by the in-game PC OPTIONS menu. Keys are the game''s environment variable names.')
     $o.Add('; An environment variable of the same name overrides this file; this file overrides the built-in value. Delete a line to get the built-in value.')
-    foreach ($sec in @('common', 'flat', 'vr')) {
+    $secs = @('common', 'flat', 'vr') + @($settings.Keys | Where-Object { $_ -notin @('common', 'flat', 'vr') })   # sections of other names are kept
+    foreach ($sec in $secs) {
         $o.Add('')
         $o.Add("[$sec]")
         if ($settings.ContainsKey($sec)) { foreach ($k in $settings[$sec].Keys) { $o.Add("$k=$($settings[$sec][$k])") } }
     }
-    # ASCII, LF-free of surprises: CRLF lines, no BOM
-    [IO.File]::WriteAllLines($file, $o.ToArray(), (New-Object Text.ASCIIEncoding))
+    # ASCII, CRLF lines, no BOM; written to a temporary file and moved over the old one (a crash never leaves half a file)
+    $tmp = $file + '.tmp'
+    [IO.File]::WriteAllLines($tmp, $o.ToArray(), (New-Object Text.ASCIIEncoding))
+    Move-Item -LiteralPath $tmp -Destination $file -Force
 }
 
-# Does this install's game code read the settings file? (the source of src\vr is in the install folder; B69 adds SKYO_SETTINGS_FILE to vr_bridge.cpp)
+# The value the game will use for an option in this mode: [mode] section > [common] > the beta's built-in value. $f = Read-SettingsIni result.
+function Get-OptionValue($f, $o, [string]$mode) {
+    $first = $(if ($o.Sec -eq 'common') { $mode } else { $o.Sec })   # a headset / window option is read from its own section whatever mode is shown
+    foreach ($sec in @($first, 'common')) { if ($f.ContainsKey($sec) -and $f[$sec].Contains($o.Key) -and [string]$f[$sec][$o.Key] -ne '') { return [string]$f[$sec][$o.Key] } }
+    if ($mode -eq 'vr' -and $o.Contains('BuiltVr')) { return $o.BuiltVr }
+    $o.Built
+}
+# All options as the file says (an absent file = the low-end values, B90). Returns id -> value text.
+function Get-AllChoices([string]$file, [string]$mode) {
+    $r = @{}
+    $exists = Test-Path -LiteralPath $file
+    $f = Read-SettingsIni $file
+    $low = Get-BetaDefaults
+    foreach ($o in (Get-BetaOptions)) {
+        if ($exists) { $r[$o.Id] = Get-OptionValue $f $o $mode }
+        else {
+            $sec = $(if ($o.Sec -eq 'common') { $low.common } elseif ($o.Sec -eq 'flat') { $low.flat } else { $low.vr })
+            $r[$o.Id] = $(if ($sec.Contains($o.Key)) { [string]$sec[$o.Key] } else { $o.Low })
+        }
+    }
+    $r
+}
+# Writes the CHANGED options only (id -> value): a new file starts from the low-end defaults, an existing file keeps every other line and only gets the
+# non-speed keys it lacks. A [common] option is also removed from [flat] / [vr] so the value written here wins in both modes (the game reads [mode] after [common]).
+function Save-Options([string]$file, $changed) {
+    $exists = Test-Path -LiteralPath $file
+    $s = Read-SettingsIni $file
+    $base = $(if ($exists) { Get-BetaNonSpeedDefaults } else { Get-BetaDefaults })
+    foreach ($sec in @('common', 'flat', 'vr')) { foreach ($k in $base[$sec].Keys) { if (-not $s[$sec].Contains($k)) { $s[$sec][$k] = $base[$sec][$k] } } }
+    foreach ($o in (Get-BetaOptions)) {
+        if (-not $changed.ContainsKey($o.Id)) { continue }
+        $v = [string]$changed[$o.Id]
+        $s[$o.Sec][$o.Key] = $v
+        if ($o.Sec -eq 'common') { foreach ($m in @('flat', 'vr')) { if ($s[$m].Contains($o.Key)) { $s[$m].Remove($o.Key) } } }
+        if ($o.Contains('Also')) { foreach ($k in $o.Also.Keys) { $s[$o.Sec][$k] = $(if ($v -eq '0') { $o.Also[$k][0] } else { $o.Also[$k][1] }); if ($o.Sec -eq 'common') { foreach ($m in @('flat', 'vr')) { if ($s[$m].Contains($k)) { $s[$m].Remove($k) } } } } }
+    }
+    Write-SettingsIni $file $s
+}
+
+# Does this install's game code read the settings file? (the source of src\vr is in the install folder; B69 adds SKYO_SETTINGS_FILE to vr_bridge.cpp, the menu is in vr_options.h)
 function Test-GameReadsSettingsFile([string]$root) {
-    $f = Join-Path $root 'src\vr\vr_bridge.cpp'
-    if (-not (Test-Path -LiteralPath $f)) { return $false }
-    [bool](Select-String -LiteralPath $f -SimpleMatch 'SKYO_SETTINGS_FILE' -Quiet)
+    foreach ($n in @('vr_bridge.cpp', 'vr_options.h')) {
+        $f = Join-Path $root "src\vr\$n"
+        if ((Test-Path -LiteralPath $f) -and (Select-String -LiteralPath $f -SimpleMatch 'SKYO_SETTINGS_FILE' -Quiet)) { return $true }
+    }
+    $false
 }
 
 # ---------------------------------------------------------------- SteamVR
@@ -194,7 +321,12 @@ function Get-InstallState([string]$root) {
     }
     $s.VrBuilt   = (Test-Path -LiteralPath $s.VrExe) -and (Test-Path -LiteralPath (Join-Path $pnr "games\$($Beta.VrGame)\patches.txt"))
     $s.FlatBuilt = (Test-Path -LiteralPath $s.FlatExe) -and (Test-Path -LiteralPath (Join-Path $pnr "games\$($Beta.FlatGame)\patches.txt"))
-    $s.DataBuilt = (Test-Path -LiteralPath $s.Farland) -and (Test-Path -LiteralPath (Join-Path $root 'build\farland\farland.bin')) -and (Test-Path -LiteralPath (Join-Path $root 'build\farland\farobj.bin'))
+    # B88: the far land = the ring file, the scenery, the sea-level cliffs and the SMART mist map (farland.bin is no longer made); the terrain heights (landing guide) are separate and always made
+    $fd = Join-Path $root 'build\farland'
+    $ne = { param($f) (Test-Path -LiteralPath $f) -and ((Get-Item -LiteralPath $f).Length -gt 0) }
+    $s.FarBuilt = (& $ne $s.Farland) -and (& $ne (Join-Path $fd 'farobj.bin')) -and (& $ne (Join-Path $fd 'farland_seaskirt.bin')) -and (& $ne (Join-Path $fd 'farland_smartfog2.bin'))
+    $s.HeightsBuilt = (& $ne (Join-Path $fd 'heightmap.bin'))
+    $s.DataBuilt = $s.FarBuilt
     $s
 }
 
@@ -233,6 +365,14 @@ function New-GameLaunch([string]$root, [string]$mode, $cfg) {
         $notes.Add('NOTE: this build does not read saves\skyo_settings.ini yet; its lines are passed as environment variables for this process (fallback)')
         $ini = Read-SettingsIni $env_['SKYO_SETTINGS_FILE']
         foreach ($sec in @('common', $mode)) { foreach ($k in $ini[$sec].Keys) { if (-not $env_.Contains($k)) { $env_[$k] = $ini[$sec][$k] } } }
+    }
+    if ($mode -eq 'flat' -and -not $cfg.Fullscreen -and $env:SKYO_BETA_WINDOW_FIT -ne '0') {   # B91: Window = a bordered window that fits the work area
+        $ini2 = Read-SettingsIni $env_['SKYO_SETTINGS_FILE']
+        $rw = 0; $rh = 0
+        [void][int]::TryParse([string]$ini2['flat']['SKYO_FLAT_W'], [ref]$rw); [void][int]::TryParse([string]$ini2['flat']['SKYO_FLAT_H'], [ref]$rh)
+        $fit = Get-FlatWindowSize $rw $rh
+        $env_['SKYO_FLAT_W'] = [string]$fit.W; $env_['SKYO_FLAT_H'] = [string]$fit.H   # (the shell's own SKYO_* variables are cleared before the start, so this is the only source)
+        $notes.Add(("Window mode: asked {0}x{1}, work area {2}, the game gets {3}x{4}{5}" -f $rw, $rh, $fit.Work, $fit.W, $fit.H, $(if ($fit.Fits) { ' (as asked)' } else { ' (80 % of the work area: the asked size does not fit, which would make the game start in full screen)' })))
     }
     $win = if ($mode -eq 'flat' -and $cfg.Fullscreen) { '--fullscreen' } else { '--window' }
     $argl = "games/$game/patched/SLUS_201.34 --disc games/$game/disc.iso $win --game-dir games/$game --memcard `"$card`" --patches games/$game/patches.txt"
@@ -332,14 +472,19 @@ function New-BugReport([string]$root, [string]$outDir) {
         $rt = Get-OpenXrRuntimes
         $info.Add("OpenXR active runtime: $($rt.Active)"); $info.Add("SteamVR runtime found: $($rt.SteamVr)")
         $st = Get-InstallState $root
-        $info.Add("VR build present: $($st.VrBuilt); flat build present: $($st.FlatBuilt); data present: $($st.DataBuilt)")
+        $info.Add("VR build present: $($st.VrBuilt); flat build present: $($st.FlatBuilt); far land present: $($st.FarBuilt); terrain heights present: $($st.HeightsBuilt)")
         $info.Add("game reads saves\skyo_settings.ini: $(Test-GameReadsSettingsFile $root)")
         [IO.File]::WriteAllText((Join-Path $tmp 'info.txt'), (Hide-Private ($info -join "`r`n")))
         if (Test-Path -LiteralPath $st.Ini) { [IO.File]::WriteAllText((Join-Path $tmp 'skyo_settings.ini'), (Hide-Private ([IO.File]::ReadAllText($st.Ini)))) }
         $vt = Join-Path $root 'build\beta\version.txt'
         if (Test-Path -LiteralPath $vt) { [IO.File]::WriteAllText((Join-Path $tmp 'build_version.txt'), (Hide-Private ([IO.File]::ReadAllText($vt)))) }
         # the newest build log and the newest run folder (its text logs; frames.txt cut to its last 3000 lines)
-        foreach ($bl in @(Get-ChildItem -LiteralPath (Join-Path $root 'build\beta\logs') -Filter '*.log' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 2)) { $lines = @(Get-Content -LiteralPath $bl.FullName -Tail 4000); [IO.File]::WriteAllText((Join-Path $tmp ('build_' + $bl.Name)), (Hide-Private ($lines -join "`r`n"))) }
+        foreach ($bl in @(Get-ChildItem -LiteralPath (Join-Path $root 'build\beta\logs') -Filter '*.log' -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike 'launcher*' } | Sort-Object LastWriteTime | Select-Object -Last 2)) { $lines = @(Get-Content -LiteralPath $bl.FullName -Tail 4000); [IO.File]::WriteAllText((Join-Path $tmp ('build_' + $bl.Name)), (Hide-Private ($lines -join "`r`n"))) }
+        # B91: the launcher's own logs (and the older ones, the transcript is left out) and the .cmd's stderr file: <install>\logs, or the fallback folder
+        $ll = Get-LauncherLogDir $root
+        foreach ($lf in @(Get-ChildItem -LiteralPath $ll -Filter 'launcher*.log' -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike '*transcript*' } | Sort-Object LastWriteTime | Select-Object -Last 3)) { $lines = @(Get-Content -LiteralPath $lf.FullName -Tail 3000); [IO.File]::WriteAllText((Join-Path $tmp ('launcher_log_' + $lf.Name)), (Hide-Private ($lines -join "`r`n"))) }
+        $se = Join-Path $ll 'launcher_stderr.txt'
+        if (Test-Path -LiteralPath $se) { [IO.File]::WriteAllText((Join-Path $tmp 'launcher_stderr.txt'), (Hide-Private ([IO.File]::ReadAllText($se)))) }
         $run = Get-ChildItem -LiteralPath (Join-Path $root 'runs') -Directory -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1
         if ($run) {
             $rd = Join-Path $tmp ('run_' + $run.Name); New-Item -ItemType Directory -Force -Path $rd | Out-Null

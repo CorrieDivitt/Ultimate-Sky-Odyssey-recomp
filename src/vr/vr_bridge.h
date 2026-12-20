@@ -74,6 +74,9 @@ typedef struct SkyoVrCamera {
     uint32_t game_mode;
     float rpm;
     uint32_t sports;   // B65 (docs\SPORTS_MODEL.md): 1 = the Sports Model flies (host flag on, Free Flight, aircraft 9): the UFO look draws the Sports look
+    // B85 (SKYO_PAUSE_EARLY_POPUP): 1 = the flight loop built the camera in the interval of this field (0 = no build: a pause already started, a split frame); built_valid 1 = known. Filled by skyo_vr_fill_steer.
+    uint32_t built_valid;
+    uint32_t built;
 } SkyoVrCamera;
 
 // B10 Dash v1 (docs\COCKPIT_DESIGN.md): the live flight values read from the guest RAM at the newest vblank (read only; never written). valid = 0 until the first read.
@@ -161,6 +164,8 @@ typedef int (*SkyoTerrainFn)(void *ctx, int op, int64_t x, int64_t y, int64_t z,
 // System calls 0xE0 (phase 0, before) and 0xE1 (phase 1, after) of the cave around the flight loop's camera build 0x1B5718 (record = its argument).
 // Phase 0 hands the head angles to the steering cave, adds the right-stick eye offset to the record; phase 1 takes them away again. Returns the value for v0.
 int64_t skyo_vr_eye_hook(int phase, uint8_t *ram, uint32_t record, SkyoTerrainFn terrain, void *ctx);
+// B79 (SKYO_OPT_LIVE): system call 0xE4 of the cave in front of the pause loops' draw call (tools\pnr_patches\pause_cave). Returns 1 when the runtime should run the game's light function 0x1B1108 once now (the PC OPTIONS menu changed the time of day in the pause), else 0.
+int skyo_vr_pause_step(uint8_t *ram);
 
 #ifdef __cplusplus
 }

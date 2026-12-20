@@ -43,7 +43,7 @@ const DefEnv kDefaults[] = {
     {"SKYO_VR_STEER_ALLMODES", "1"}, {"SKYO_VR_STICK_CAM", "1"}, {"SKYO_VR_SCALE_LIVE", "1"}, {"SKYO_VR_SCALE", "1.25"}, {"SKYO_PAD_ANALOG", "1"},
     {"SKYO_TAP_FAST", "1"}, {"PS2_SCALE", "2"}, {"PS2_LOOK", "sharp"}, {"SKYO_FIELD_FIX", "1"}, {"PS2_VU_LIVE", "0"}, {"PS2_EE_LIVE", "0"},
     // main build (docs\MAIN_BUILD.md): the rest of what the owner-confirmed run 40 (tools\play_skyo_vr.ps1 -Build skyo_vf) set by hand
-    {"SKYO_FAR", "12000"}, {"SKYO_FAR_VU0", "0"}, {"SKYO_VR_SKY_BAND", "1"}, {"SKYO_VR_SKIP_GS3D", "1"}, {"SKYO_UNLOCK_PLANES", "all"}, {"SKYO_VR_FAROBJ", "1"},
+    {"SKYO_FAR", "max"}, {"SKYO_FAR_VU0", "0"}, {"SKYO_VR_SKY_BAND", "1"}, {"SKYO_VR_SKIP_GS3D", "1"}, {"SKYO_UNLOCK_PLANES", "all"}, {"SKYO_VR_FAROBJ", "1"},
     {"SKYO_RING_DIST", "8000"}, {"SKYO_MARKER_DIST", "8000"}, {"SKYO_ANIM_TRIGGER", "2200"},
     // 2026-12-15: HOTAS input (Thrustmaster T.Flight Hotas X, hotas.ini in the game dir) on by default; SKYO_HOTAS=0 = off (read by the PNR host code at window start, after this constructor)
     {"SKYO_HOTAS", "1"},
@@ -277,6 +277,171 @@ Raw g_raw;
 std::thread g_builder, g_renderer;
 std::atomic<bool> g_started{false};
 
+// B77 (SKYO_FLAT_HOLD_SPLIT, default 1; 0 = as B76; docs\FOG.md "B77"): FAULT 38a. When one game frame needs more than a field of EE time, its draw list is cut by the vblank and reaches us as two fields:
+// a HEAD (the world, no HUD) and a small TAIL (the HUD and the rest of the craft, almost no world). Drawn one by one they blink (HUD, craft). The records are self-contained (248 bytes each),
+// so the two halves are joined into ONE mesh built from the head's records followed by the tail's (the order the game drew them in; the head's camera): one complete picture.
+// Rule: only flight meshes (flight_known && flight, HUD list valid). HEAD = at least 500 world prims and no HUD panel prim. TAIL = HUD panel prims and at most a quarter of the head's world prims, at most 2 fields after a head.
+// So a normal field (world + HUD), a pause / menu field (not flight), a climb with only sky (comes after a complete field, not after a head) and a field that only lacks its HUD for good (no tail ever follows) are never touched.
+// Once a tail has been seen, the next heads (within 3 fields of the last tail) are not published alone but wait for their tail (at most one more field); anything else coming first publishes the head as it was.
+struct SplitSt {
+    std::vector<std::uint8_t> head_bytes;
+    std::uint32_t head_count = 0, head_prims = 0;
+    SkyoVrCamera head_cam{};
+    bool head_has_cam = false, have_head = false, held = false, tail_seen = false;
+    std::uint64_t head_field = 0, last_tail_field = 0, n_merged = 0, n_held = 0, n_flushed = 0, n_craft = 0;
+    std::shared_ptr<Mesh> head_mesh;
+    std::uint32_t last_full_prims = 0;   // B86: world prims of the last complete picture published (a joined pair, a field with a camera build and 500+ world prims)
+    bool last_bg_ok = false;
+    std::uint32_t last_bg = 0;           // B86: the clear colour of that picture
+    std::uint64_t n_head_alone = 0, n_lone_tail = 0, n_pair_rule = 0, n_ratio = 0, n_log = 0, n_bg_fixed = 0;
+};
+// B86 (FAULT 43): SKYO_SPLIT_LOG=1 (default 0): one line per flight field (head / tail / neither, prims, has_bg, bg, nobuild, why); rate-limited (the first 200, every anomaly up to 3000 lines, then every 60th).
+// SKYO_SPLIT_TAIL_RATIO=<r> (default 0.25 = B85: a tail has at most r x the head's world prims; 0 or 0.25 plus SKYO_SPLIT_PAIR=0 = B85 exactly).
+// SKYO_SPLIT_PAIR (default 1; 0 = B85): a field that has HUD panel prims, follows a waiting head by 1 or 2 fields and had NO camera build of its own (Mesh::nobuild) is that head's tail whatever its size (at most SKYO_SPLIT_PAIR_MAX x the head's prims, default 1.0);
+// and a lone tail (the same kind of field with no head: a head the game never sent) is not published (the eyes keep the picture before it) and a no-build flight field never carries its own clear colour to the eyes (the last complete picture's is used).
+int split_log_level() { static const int lv = [] { const char *v = std::getenv("SKYO_SPLIT_LOG"); return v && v[0] >= '1' && v[0] <= '2' && !v[1] ? v[0] - '0' : 0; }(); return lv; }   // 2 = every field (test runs)
+bool split_log_on() { return split_log_level() > 0; }
+bool split_pair_on() { static const bool on = !flat_env_on() && !(std::getenv("SKYO_SPLIT_PAIR") && std::getenv("SKYO_SPLIT_PAIR")[0] == '0' && !std::getenv("SKYO_SPLIT_PAIR")[1]); return on; }
+float split_tail_ratio() { static const float r = [] { const char *v = std::getenv("SKYO_SPLIT_TAIL_RATIO"); const float f = v && *v ? static_cast<float>(std::atof(v)) : 0.25f; return f > 0.0f ? f : 0.25f; }(); return r; }
+float split_pair_max() { static const float r = [] { const char *v = std::getenv("SKYO_SPLIT_PAIR_MAX"); const float f = v && *v ? static_cast<float>(std::atof(v)) : 1.0f; return f > 0.0f ? f : 1.0f; }(); return r; }
+void split_log_line(SplitSt &S, const Mesh &m, const char *kind, const char *why, bool anomaly) {
+    if (!split_log_on()) return;
+    ++S.n_log;
+    if (!(split_log_level() == 2 || S.n_log <= 200 || (anomaly && S.n_log <= 3000) || S.n_log % 60 == 0)) return;
+    std::fprintf(stderr, "[skyo-splitlog] field %llu: %s prims %u hud_draws %zu has_bg %d bg %u,%u,%u nobuild %d: %s\n", static_cast<unsigned long long>(m.field), kind, m.st.prims, m.panel.size(), m.has_bg ? 1 : 0,
+                 m.bg_rgba & 255u, (m.bg_rgba >> 8) & 255u, (m.bg_rgba >> 16) & 255u, m.nobuild ? 1 : 0, why);
+}
+bool split_enabled() { static const bool on = !(std::getenv("SKYO_FLAT_HOLD_SPLIT") && std::getenv("SKYO_FLAT_HOLD_SPLIT")[0] == '0' && !std::getenv("SKYO_FLAT_HOLD_SPLIT")[1]); return on; }
+// returns: mesh may be replaced by the joined one; flushed = a held head to publish BEFORE mesh; hold_this = do not publish mesh (it is a head waiting for its tail)
+void split_step(SplitSt &S, Raw &r, std::shared_ptr<Mesh> &mesh, std::shared_ptr<Mesh> &flushed, bool &hold_this) {
+    const bool fl = mesh->hud && mesh->flight_known && mesh->flight;
+    int c = 0, pair_by = 0;   // 1 head, 2 tail; B86: pair_by 1 = by the size ratio (B85), 2 = by timing and content (no camera build of its own)
+    if (fl) {
+        const bool hud_has = !mesh->panel.empty();
+        if (!hud_has && mesh->st.prims >= 500) c = 1;
+        else if (hud_has && S.have_head && static_cast<double>(mesh->st.prims) <= static_cast<double>(split_tail_ratio()) * static_cast<double>(S.head_prims)) c = 2, pair_by = 1;
+        else if (hud_has && S.have_head && split_pair_on() && mesh->nobuild && mesh->field > S.head_field && mesh->field - S.head_field <= 2 &&
+                 static_cast<double>(mesh->st.prims) <= static_cast<double>(split_pair_max()) * static_cast<double>(S.head_prims)) c = 2, pair_by = 2;
+    }
+    if (S.have_head) {
+        const bool near_ok = mesh->field >= S.head_field && mesh->field - S.head_field <= 2;
+        if (c == 2 && near_ok) {
+            std::vector<std::uint8_t> cat;
+            cat.reserve(S.head_bytes.size() + r.bytes.size());
+            cat.insert(cat.end(), S.head_bytes.begin(), S.head_bytes.end());
+            cat.insert(cat.end(), r.bytes.begin(), r.bytes.end());
+            auto m2 = std::make_shared<Mesh>();
+            build_mesh(cat.data(), S.head_count + r.count, S.head_has_cam ? &S.head_cam : nullptr, world_scale(), *m2);
+            if (!S.head_has_cam) m2->field = mesh->field;
+            const std::uint32_t tail_prims = mesh->st.prims, tail_hud = static_cast<std::uint32_t>(mesh->panel.size());
+            m2->field = mesh->field;   // the picture of the later field: the panel is re-recorded, and the field order stays
+            S.tail_seen = true, S.last_tail_field = mesh->field, ++S.n_merged, S.n_craft += m2->ufo.valid ? 1 : 0;
+            if (S.n_merged <= 12 || S.n_merged % 100 == 0)
+                std::fprintf(stderr, "[skyo-split] joined field %llu (head %u world prims, no HUD) + field %llu (tail %u world prims, %u HUD draws) -> one mesh: %u world prims, %zu HUD draws, craft %s; %llu joined (%llu with our craft valid), %llu heads waited, %llu heads published alone so far (SKYO_FLAT_HOLD_SPLIT=0 = off); B86: %llu joined by ratio, %llu by the pair rule, %llu lone tails dropped, %llu no-build clear colours replaced\n",
+                             static_cast<unsigned long long>(S.head_field), S.head_prims, static_cast<unsigned long long>(mesh->field), tail_prims, tail_hud, m2->st.prims, m2->panel.size(), m2->ufo.valid ? "valid" : "n/a",
+                             static_cast<unsigned long long>(S.n_merged), static_cast<unsigned long long>(S.n_craft), static_cast<unsigned long long>(S.n_held), static_cast<unsigned long long>(S.n_flushed), static_cast<unsigned long long>(S.n_ratio + (pair_by == 1)), static_cast<unsigned long long>(S.n_pair_rule + (pair_by == 2)), static_cast<unsigned long long>(S.n_lone_tail), static_cast<unsigned long long>(S.n_bg_fixed));
+            if (pair_by == 2) ++S.n_pair_rule; else ++S.n_ratio;
+            { char w[200]; std::snprintf(w, sizeof w, "TAIL joined to the head of field %llu (%u prims) by the %s rule -> %u prims, clear colour of the head", static_cast<unsigned long long>(S.head_field), S.head_prims, pair_by == 2 ? "PAIR (no camera build, within 2 fields)" : "RATIO", m2->st.prims); split_log_line(S, *mesh, "tail", w, pair_by == 2); }
+            S.last_full_prims = m2->st.prims, S.last_bg_ok = m2->has_bg, S.last_bg = m2->bg_rgba;
+            mesh = m2;
+            S.have_head = false, S.held = false, S.head_mesh.reset(), S.head_bytes.clear();
+            return;
+        }
+        { char w[160]; std::snprintf(w, sizeof w, "the head of field %llu (%u prims) gets no tail: %s", static_cast<unsigned long long>(S.head_field), S.head_prims, near_ok ? "this field is not a tail (HUD missing, too big, or it had a camera build)" : "more than 2 fields later"); split_log_line(S, *mesh, "headlost", w, true); if (fl && S.head_mesh) ++S.n_head_alone; }
+        if (S.held) { flushed = S.head_mesh; ++S.n_flushed; if (S.n_flushed <= 12 || S.n_flushed % 300 == 0) std::fprintf(stderr, "[skyo-split] head of field %llu waited for a tail that did not come (field %llu is %s): published alone (%llu so far)\n", static_cast<unsigned long long>(S.head_field), static_cast<unsigned long long>(mesh->field), fl ? "not a tail" : "not a flight field", static_cast<unsigned long long>(S.n_flushed)); }
+        S.have_head = false, S.held = false, S.head_mesh.reset(), S.head_bytes.clear();
+    }
+    if (c == 1) {
+        S.head_bytes = std::move(r.bytes), S.head_count = r.count, S.head_cam = r.cam, S.head_has_cam = r.has_cam;
+        S.have_head = true, S.head_field = mesh->field, S.head_prims = mesh->st.prims, S.head_mesh = mesh;
+        if (S.tail_seen && mesh->field >= S.last_tail_field && mesh->field - S.last_tail_field <= 3) { S.held = true, hold_this = true, ++S.n_held; }
+        if (!mesh->nobuild && mesh->has_bg) S.last_bg_ok = true, S.last_bg = mesh->bg_rgba;
+        split_log_line(S, *mesh, "head", S.held ? "head: 500+ world prims, no HUD; HELD for its tail" : "head: 500+ world prims, no HUD; published at once (no tail seen in the last 3 fields)", false);
+        return;
+    }
+    if (!fl) return;   // (not a flight field: no log line)
+    if (split_pair_on() && mesh->nobuild) {
+        // B86: a flight field with no camera build of its own that was not joined. A SMALL one with HUD is a lone tail (its head never came): not published. Any other keeps the last complete picture's clear colour.
+        const bool hud_has = !mesh->panel.empty();
+        if (hud_has && S.last_full_prims > 0 && static_cast<std::uint64_t>(mesh->st.prims) * 5 <= static_cast<std::uint64_t>(S.last_full_prims) * 3) {
+            hold_this = true, ++S.n_lone_tail;
+            split_log_line(S, *mesh, "neither", "LONE TAIL (no camera build, HUD, under 60% of the last complete picture, no head waiting): NOT published (SKYO_SPLIT_PAIR=0 = published)", true);
+        } else {
+            const bool had = mesh->has_bg;
+            if (S.last_bg_ok) mesh->has_bg = true, mesh->bg_rgba = S.last_bg; else mesh->has_bg = false;
+            if (had && S.last_bg_ok && mesh->bg_rgba != S.last_bg) ++S.n_bg_fixed;
+            split_log_line(S, *mesh, "neither", "no-build field, not a tail: published, clear colour of the last complete picture", false);
+        }
+        return;
+    }
+    if (!mesh->nobuild && mesh->st.prims >= 500) {
+        S.last_full_prims = mesh->st.prims;
+        if (mesh->has_bg) S.last_bg_ok = true, S.last_bg = mesh->bg_rgba;
+    }
+    split_log_line(S, *mesh, "neither", mesh->panel.empty() ? "no HUD, under 500 world prims" : "has HUD but no head waiting (a complete field, or a tail whose head is gone)", false);
+}
+
+// B79 (SKYO_OPT_LIVE, default 1; 0 = none of this): the live pause mesh. A pause mesh with a valid pause rule (vr_mesh.cpp) is built a second time from the same records as a FLIGHT picture (Mesh::live): the pause redraws the whole frozen scene every
+// field (I75), so this is a new flight field made with the game's state of now and our settings of now, while the flight stays frozen. The camera is the pause's (frozen view matrix and projection, read at the vblank); the steering / view-lock words that are baked into that frozen view
+// are those of the last flight camera build, so the head-tracked anchor stays the same as the held picture's. Built for the first field of each pause (a probe: the help lines) and for the fields from a change of a row (g_live_since) on.
+struct LiveSt { SkyoVrCamera fl_cam{}; bool have = false, was_pause = false; std::uint64_t built = 0, rejected = 0; };
+void live_pause_build(const Raw &r, Mesh &mesh) {
+    static LiveSt L;
+    if (mesh.flight_known && mesh.flight && r.has_cam && r.cam.valid && r.cam.steer_valid) { L.fl_cam = r.cam; L.have = true; }
+    const bool pz = mesh.pause_valid && L.have && r.has_cam && r.cam.valid;
+    if (!pz) { L.was_pause = false; return; }
+    const std::uint64_t since = skyo::opt::g_live_since.load();
+    const bool probe = !L.was_pause;
+    L.was_pause = true;
+    const bool window = since && mesh.field >= since && mesh.field <= since + 240;
+    if (!probe && !window) return;
+    SkyoVrCamera c2 = r.cam;
+    c2.flight_valid = 1, c2.flight = 1, c2.built_valid = 0, c2.built = 1;
+    c2.steer_valid = L.fl_cam.steer_valid, c2.steer_a = L.fl_cam.steer_a, c2.steer_b = L.fl_cam.steer_b, c2.clip_w = L.fl_cam.clip_w, c2.clip_h = L.fl_cam.clip_h, c2.t_write_ns = L.fl_cam.t_write_ns;
+    std::memcpy(c2.view_pre, L.fl_cam.view_pre, sizeof c2.view_pre);
+    c2.lock_on = L.fl_cam.lock_on, std::memcpy(c2.lock_R, L.fl_cam.lock_R, sizeof c2.lock_R);
+    c2.eye_fwd_m = L.fl_cam.eye_fwd_m, c2.seat_fwd_m = L.fl_cam.seat_fwd_m, c2.eye_up_m = L.fl_cam.eye_up_m, c2.seat_up_m = L.fl_cam.seat_up_m;
+    auto lm = std::make_shared<Mesh>();
+    LiveBuild &lb = live_build();
+    lb.on = true, lb.hud_cut = static_cast<int>(mesh.pause_hud_n);
+    build_mesh(r.bytes.data(), r.count, &c2, world_scale(), *lm);
+    lm->field = mesh.field;
+    { std::uint64_t cs = 0; for (const Vertex &v : lm->verts) cs += (v.rgba & 255u) + ((v.rgba >> 8) & 255u) + ((v.rgba >> 16) & 255u); mesh.live_rgb_sum = cs / (lm->verts.empty() ? 1 : lm->verts.size()); }   // test log: mean vertex colour sum
+    ++L.built;
+    if (L.built <= 6 || L.built % 200 == 0)
+        std::fprintf(stderr, "[skyo-live] live pause mesh %llu for pause field %llu (%s) [mean vertex rgb sum %llu]: %u world prims, %zu world draws, %zu HUD draws, built in %.1f ms (the pause mesh itself: %u PATH1 prims in its panel)\n", static_cast<unsigned long long>(L.built), static_cast<unsigned long long>(mesh.field),
+                     probe ? "first field of the pause" : "after a change", static_cast<unsigned long long>(mesh.live_rgb_sum), lm->st.prims, lm->world.size(), lm->panel.size(), static_cast<double>(lm->built_ns) / 1e6, mesh.st.prims);
+    mesh.live = std::move(lm);
+}
+
+// B86 (SKYO_PAUSE_EARLY_HUD, default 1; 0 = B85; VR only): the fields just before a pause starts (the game is paused but still counts as flight: no camera build in the field's interval) carry the pause UI among their 2D prims: B85 hid the central pop-up tile, but
+// a yellow CONTINUE button still showed on another tile. In such a field, when the mesh before it showed no pop-up, the HUD / 2D parts (panel, banner, the tile statistics) are those of the previous mesh, one field late; the world, sky and the rest stay this field's.
+// Not applied to a joined split frame, and only when the previous mesh has a HUD of its own (a head published alone has none: then this field's own stays).
+bool early_hud_on() { static const bool on = !flat_env_on() && !(std::getenv("SKYO_PAUSE_EARLY_HUD") && std::getenv("SKYO_PAUSE_EARLY_HUD")[0] == '0' && !std::getenv("SKYO_PAUSE_EARLY_HUD")[1]); return on; }
+bool early_hud_swap(Mesh &m, const Mesh &prev) {
+    if (!m.nobuild || !m.flight || !m.hud || !prev.hud || !prev.flight || prev.panel.empty()) return false;
+    if (popup_tile() && !prev.popup.empty() && prev.st.popup_prims > 0) return false;   // the mesh before showed a pop-up (a mission message, a trick score): that HUD stays as this field has it
+    auto take = [&](const std::vector<Draw> &src, std::vector<Draw> &dst) {
+        dst.clear();
+        for (Draw d : src) {
+            if (static_cast<std::size_t>(d.first) + d.count > prev.verts.size()) continue;
+            const std::uint32_t nf = static_cast<std::uint32_t>(m.verts.size());
+            m.verts.insert(m.verts.end(), prev.verts.begin() + d.first, prev.verts.begin() + d.first + d.count);
+            d.first = nf;
+            dst.push_back(d);
+        }
+    };
+    take(prev.panel, m.panel);
+    take(prev.banner, m.banner);
+    m.popup.clear(), std::memset(m.popup_rect, 0, sizeof m.popup_rect);
+    m.owner_mask = prev.owner_mask, m.cp_seen = prev.cp_seen, m.trick_group = prev.trick_group;
+    m.st.hud_prims = prev.st.hud_prims, m.st.hud_unsupported = prev.st.hud_unsupported, m.st.hud_zonly = prev.st.hud_zonly, m.st.hud_other_fb = prev.st.hud_other_fb, m.st.hud_never = prev.st.hud_never, m.st.hud_points = prev.st.hud_points;
+    m.st.fullscreen_prims = prev.st.fullscreen_prims, m.st.popup_prims = 0, m.st.banner_prims = prev.st.banner_prims, m.st.owned_prims = prev.st.owned_prims, m.st.owner_split = prev.st.owner_split;
+    m.st.clip_dropped = prev.st.clip_dropped, m.st.minimap_owned = prev.st.minimap_owned, m.st.clip_prims = prev.st.clip_prims;
+    m.st.mission_prims = prev.st.mission_prims, m.st.checkpoint_prims = prev.st.checkpoint_prims, m.st.other_prims = prev.st.other_prims, m.st.trick_prims = prev.st.trick_prims;
+    return true;
+}
+
 void builder_main() {
     std::vector<std::uint8_t> work;
     for (;;) {
@@ -291,9 +456,13 @@ void builder_main() {
             r.has_cam = g_raw.has_cam;
             g_raw.full = false;
         }
+        // B86 TEST ONLY (SKYO_SPLIT_TEST_FRAC=<0..1>, never set by a launcher): makes the half-rate split frame of FAULT 43 offscreen: every second big flight field is dropped, the others are cut into a HEAD (the first FRAC of the records, camera build) and a TAIL (the rest,
+        // with the HUD; no camera build; the next field number), as the game's vblank cut does at half rate.
+        auto process = [&](Raw &r) {
         auto mesh = std::make_shared<Mesh>();
         build_mesh(r.bytes.data(), r.count, r.has_cam ? &r.cam : nullptr, world_scale(), *mesh);
         if (!r.has_cam) mesh->field = g.newest_field.load();
+        if (skyo::opt::live_on()) live_pause_build(r, *mesh);   // B79
         g.feedback_dropped += mesh->st.feedback;
         g.build_ns_sum += mesh->built_ns;
         g.flat_sat_sum += mesh->st.flat_sat, g.flat_other_sum += mesh->st.flat_other, g.near_kept_sum += mesh->st.near_kept;
@@ -302,7 +471,26 @@ void builder_main() {
             ps2::blk::Lock<std::mutex> tl(g_test_m, "g_test_m");
             for (std::uint64_t a : g_test_fields) if (mesh->field == a || mesh->field == a + 1) g_test_meshes[mesh->field] = mesh;
         }
-        {
+        static SplitSt split_st;   // B77
+        std::shared_ptr<Mesh> flushed;
+        bool hold_this = false;
+        const Mesh *const built_mesh = mesh.get();   // B86: a joined pair is a new mesh
+        if (split_enabled()) split_step(split_st, r, mesh, flushed, hold_this);
+        static std::shared_ptr<const Mesh> prev_pub;   // B86: the mesh published before this one
+        if (flushed) {
+            prev_pub = flushed;
+            ps2::blk::Lock<std::mutex> l(g.m, "g.m");
+            g.latest = std::move(flushed);
+            g.latest_time = Clock::now();
+        }
+        if (!hold_this) {
+            if (early_hud_on() && prev_pub && mesh.get() == built_mesh && early_hud_swap(*mesh, *prev_pub)) {
+                static unsigned n_swap = 0;
+                ++n_swap;
+                if (n_swap <= 12 || n_swap % 100 == 0) std::fprintf(stderr, "[skyo-vr] PAUSE_EARLY_HUD: field %llu: no camera build and the mesh before it (field %llu) showed no pop-up: its HUD / 2D tiles are those of that mesh, one field late (%u HUD prims; %u times so far; SKYO_PAUSE_EARLY_HUD=0 = this field's own)\n",
+                                                   static_cast<unsigned long long>(mesh->field), static_cast<unsigned long long>(prev_pub->field), mesh->st.hud_prims, n_swap);
+            }
+            prev_pub = mesh;
             ps2::blk::Lock<std::mutex> l(g.m, "g.m");
             g.latest = std::move(mesh);
             g.latest_time = Clock::now();
@@ -311,6 +499,21 @@ void builder_main() {
             ps2::blk::Lock<std::mutex> l(g_raw_m, "g_raw_m");
             if (g_raw.bytes.capacity() < r.bytes.capacity()) g_raw.bytes.swap(r.bytes);
         }
+        };
+        static const float test_frac = [] { const char *v = std::getenv("SKYO_SPLIT_TEST_FRAC"); return v && *v ? static_cast<float>(std::atof(v)) : 0.0f; }();
+        if (test_frac > 0.0f && test_frac < 1.0f && r.count >= 1000 && r.has_cam && r.cam.built_valid && r.cam.built) {
+            static std::uint64_t k = 0;
+            if (k++ & 1) continue;
+            const std::size_t stride = r.bytes.size() / r.count, nh = static_cast<std::size_t>(static_cast<float>(r.count) * test_frac);
+            Raw h, t;
+            h.bytes.assign(r.bytes.begin(), r.bytes.begin() + nh * stride), h.count = static_cast<std::uint32_t>(nh), h.cam = r.cam, h.has_cam = true;
+            t.bytes.assign(r.bytes.begin() + nh * stride, r.bytes.end()), t.count = r.count - static_cast<std::uint32_t>(nh), t.cam = r.cam, t.has_cam = true;
+            t.cam.built = 0, t.cam.field = r.cam.field + 1;
+            if (k <= 3) std::fprintf(stderr, "[skyo-split] TEST: SKYO_SPLIT_TEST_FRAC=%.2f: field %llu cut into a head of %zu and a tail of %u records (stride %zu bytes)\n", static_cast<double>(test_frac), static_cast<unsigned long long>(r.cam.field), nh, t.count, stride);
+            process(h), process(t);
+            continue;
+        }
+        process(r);
     }
 }
 
@@ -371,6 +574,7 @@ struct SteerRec {
     float fwd = 0;   // slice step 4: the eye's move along the view direction made by the right stick in first person (game metres), written by the flight-loop camera build
     float lockR[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};   // B25: the view lock's rotation (plane camera frame -> locked base frame, OpenXR axes, row-major); identity when lock_on is 0
     std::uint32_t lock_on = 0;
+    std::uint32_t built = 1;   // B85 (SKYO_PAUSE_EARLY_POPUP): 1 = the flight loop built the camera in this field's interval (1 also when not known: steering gate off)
 };
 SteerRec g_ring[8];
 std::mutex g_ring_m;
@@ -1075,6 +1279,7 @@ void steer_view(const float *pre, float a, float b, float *out) {   // view_post
 
 // at a vblank (all-views steering): the camera of the interval that just ended. Corrects what the renderer is told about it (the ring entry of the previous
 // field) and puts the unsteered view back when the screen froze with a steered one in RAM.
+bool frozen_tag_on() { static const bool on = [] { const char *v = std::getenv("SKYO_VR_FROZEN_TAG"); return !(v && v[0] == '0' && !v[1]); }(); return on; }   // B85 (default 1; 0 = B84)
 void rig_finalize_prev(std::uint64_t frame, std::uint8_t *ram) {
     const bool built = g_build_cnt != g_seen_cnt;
     g_seen_cnt = g_build_cnt;
@@ -1091,6 +1296,7 @@ void rig_finalize_prev(std::uint64_t frame, std::uint8_t *ram) {
         keep_lock = true;
         ++g_frozen;
         if (g_frozen >= 2) {   // not a 30 fps pass of the flight loop: a frozen screen
+            if (frozen_tag_on()) ua = g_used_a, ub = g_used_b;   // B85 (SKYO_VR_FROZEN_TAG): the steered view was still in RAM while this field was drawn: its world is anchored with the angles that were in it (the restore below is for the next field)
             if (std::fabs(g_used_a) + std::fabs(g_used_b) > 1e-6f || g_pb_last) {   // the exact matrices the game's LookAt made
                 std::memcpy(ram + kView, g_unst, 64);
                 if (g_t_state == 1) std::memcpy(ram + kViewT, g_unst_t, 64);
@@ -1106,7 +1312,7 @@ void rig_finalize_prev(std::uint64_t frame, std::uint8_t *ram) {
         ps2::blk::Lock<std::mutex> l(g_ring_m, "g_ring_m");
         SteerRec &r = g_ring[(frame - 1) & 7u];
         if (r.frame == frame - 1 && r.valid == 1) {
-            r.a = ua, r.b = ub;
+            r.a = ua, r.b = ub, r.built = built ? 1u : 0u;
             if (keep_lock && g_used_lock_on) { std::memcpy(r.lockR, g_used_lockR, sizeof r.lockR); r.lock_on = 1; } else { const float id[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1}; std::memcpy(r.lockR, id, sizeof r.lockR); r.lock_on = 0; }
             if (!built) r.fwd = g_used_fwd, r.seatfwd = g_used_seatfwd, r.up = g_used_up, r.seatup = g_used_seatup;   // no build in this interval (a 30 fps flight loop, a frozen screen): the view on screen is still the last built one
         }
@@ -1818,6 +2024,7 @@ static int pad_filter_inner(uint16_t *buttons, uint8_t *axes, uint64_t frame) { 
         const bool r3 = c.stick_cam && ((*buttons & 4u) != 0 || frame == r3_test);
         if (r3 && !r3_last && !l3) {
             for (ModeOff &m : g_off) m = ModeOff{};
+            skyo::sports::g_r3_req = true;   // B74 SKYO_SPORTS_R3SNAP: the Sports Model's chase point goes back behind the craft too (taken at its next step; ignored when it does not fly)
             g_look_a = g_look_b = 0.0f, ++g_fs_resets;   // skyo_flat4: first person looks straight ahead at once
             if (fog_edge()) { float fs, fe; fog_edge_defaults(&fs, &fe); g_fog_start.store(fs), g_fog_end.store(fe); std::fprintf(stderr, "[skyo-vr] fog edge start %.0f end %.0f (R3 reset to defaults)\n", fs, fe); }
             std::fprintf(stderr, "[skyo-vr] view reset at field %llu (R3: distance, height, orbit and first-person offset back to the defaults)\n", static_cast<unsigned long long>(frame));
@@ -2045,7 +2252,9 @@ struct ClockState {
     int idx = 0;
     std::uint64_t gap = 0, writes = 0, last_log = 0;
     std::vector<int> ev;   // 1 faster, 2 slower, 3 hour later, 4 back to the mission
+    bool tod_dirty = false;   // B79: an event of this round changed the time of day itself (3 hour later, 4 mission time): in the pause the clock word is written at once and the game's light function runs once (SKYO_OPT_LIVE)
 } g_ck;
+std::atomic<bool> g_light_req{false};   // B79: set by clock_vblank_inner in the pause; the pause loop's cave (system call 0xE4, tools\pnr_patches\pause_cave) takes it: skyo_vr_pause_step
 const double kCkSpeeds[5] = {0.0, 1.0, 60.0, 600.0, 3600.0};
 double ck_wrap(double x) { x = std::fmod(x, 86400.0); if (x < 0) x += 86400.0; if (!(x >= 0.0 && x < 86400.0)) x = 0.0; return x; }
 void ck_fmt(double t, char *b, std::size_t n) { const int s = static_cast<int>(ck_wrap(t)); std::snprintf(b, n, "%02d:%02d:%02d", s / 3600, s / 60 % 60, s % 60); }
@@ -2094,7 +2303,7 @@ void ck_events(std::uint64_t frame, std::uint8_t *ram, double rate) {
         if (e == 4) {
             if (c.active) {
                 wr<float>(ram, kClock, static_cast<float>(c.M));
-                c.active = false, c.pend = 0;
+                c.active = false, c.pend = 0, c.tod_dirty = true;
                 ck_fmt(c.M, b, sizeof b);
                 std::fprintf(stderr, "[skyo-clock] field %llu: %s: back to the mission's own time %s (written once, we stop writing)\n", static_cast<unsigned long long>(frame), menu ? "menu: MISSION TIME" : "Delete", b);
             }
@@ -2107,7 +2316,7 @@ void ck_events(std::uint64_t frame, std::uint8_t *ram, double rate) {
             if (e == 3) { c.idx = 0; for (int i = 0; i < 5; ++i) if (std::fabs(kCkSpeeds[i] - c.speed) < std::fabs(kCkSpeeds[c.idx] - c.speed)) c.idx = i; }
         } else if (e == 1) { c.idx = std::min(4, c.idx + 1), c.speed = kCkSpeeds[c.idx]; }
         else if (e == 2) { c.idx = std::max(0, c.idx - 1), c.speed = kCkSpeeds[c.idx]; }
-        if (e == 3) c.pend += 3600.0;
+        if (e == 3) c.pend += 3600.0, c.tod_dirty = true;
         ck_fmt(c.T, b, sizeof b);
         std::fprintf(stderr, "[skyo-clock] field %llu: %s: clock %s, speed %gx%s (mission's own time %.0f s)\n", static_cast<unsigned long long>(frame), src, b, c.speed, e == 3 ? ", one hour later over about 1 s" : "", c.M);
     }
@@ -2124,8 +2333,20 @@ void clock_vblank_inner(std::uint64_t frame, std::uint8_t *ram) {
         if (!c.ev.empty()) {
             if (skyo::opt::g_open.load() && skyo::opt::g_ctx.load() == skyo::opt::kCtxPause && wok) {   // B71: the menu opened from the pause
                 if (!c.active) c.M = w;
+                c.tod_dirty = false;
                 ck_events(frame, ram, rate);
                 if (c.active && !c.have_w) c.last_w = w, c.have_w = true;   // so that the check at the flight's return sees the held mission clock, not a new mission
+                if (c.tod_dirty && skyo::opt::live_on()) {   // B79 (SKYO_OPT_LIVE): the new time of day shows behind the open menu: the clock word is written now (the hour in one step, no easing), and the game's light function runs once in the pause loop (cave, 0xE4)
+                    if (c.active) {
+                        if (c.pend > 0.0) c.T = ck_wrap(c.T + c.pend), c.pend = 0.0;
+                        wr<float>(ram, kClock, static_cast<float>(c.T));
+                        c.last_w = c.T, c.have_w = true;   // the flight's return then sees our clock, as after a normal flight vblank of ours (the game steps it by `rate` once before the next check)
+                    }
+                    g_light_req.store(true);
+                    char b[16];
+                    ck_fmt(c.active ? c.T : rd<float>(ram, kClock), b, sizeof b);
+                    std::fprintf(stderr, "[skyo-live] field %llu: TIME OF DAY changed in the pause: the clock word is now %s, the light function will run once in the pause loop\n", static_cast<unsigned long long>(frame), b);
+                }
             } else if (!c.active) c.ev.clear();   // a key outside flight does nothing (no mission clock to start from)
         }
         return;
@@ -2177,6 +2398,18 @@ void clock_vblank(std::uint64_t frame, std::uint8_t *ram) {
     skyo::opt::g_clk_active.store(act), skyo::opt::g_clk_idx.store(idx), skyo::opt::g_clk_sec.store(sec);
     if (ch && skyo::opt::g_open.load()) skyo::opt::g_version.fetch_add(1);
 }
+}  // namespace
+}  // namespace skyovr
+// B79: the pause loops' draw call goes through a 4-word cave (tools\pnr_patches\pause_cave) that issues system call 0xE4 first (runtime patch skyo_pause_step.patch, kernel.cpp). 1 = the runtime runs the game's light function 0x1B1108 now (from the clock word we wrote).
+extern "C" int skyo_vr_pause_step(uint8_t *ram) {
+    (void)ram;
+    if (!skyo::opt::live_on() || !skyovr::g_light_req.exchange(false)) return 0;
+    skyo::opt::g_live_since.store(std::max<std::uint64_t>(1, skyo::opt::g_field.load()));
+    std::fprintf(stderr, "[skyo-live] pause loop: the light function 0x1B1108 runs now (game field %llu): the pause fields from field %llu on are lit by the new time\n", static_cast<unsigned long long>(skyo::opt::g_field.load()), static_cast<unsigned long long>(skyo::opt::g_field.load() + 3));
+    return 1;
+}
+namespace skyovr {
+namespace {
 void clock_menu_cmd(int e) { if (ck_cfg()) g_ck.ev.push_back(e + 10); }
 struct ClockMenuHook { ClockMenuHook() { skyo::opt::g_clock_cmd = &clock_menu_cmd; } } g_clock_menu_hook;
 }  // namespace
@@ -2240,9 +2473,76 @@ extern "C" const std::uint8_t *skyo_vu0_code_ptr();   // runtime/src/memory.cpp 
 namespace skyovr {
 // SKYO_FAR=<game metres> (0 / unset = the stock game; docs\FAR_BUILD.md): the far distance of the game (stock 2000 m), run-time switchable in a build made with
 // tools\pnr_patches\far_cave (the skyo_vf test build). SKYO_FAR_VU0=0 leaves the VU0 micro-program constants (2000.0 x2, reject 3000.0) alone (default 1).
+static constexpr float kMaxGameFar = 12000.0f;   // B75: DRAW DISTANCE = MAX: the game side stays at the beta's 12 km
 float skyo_far_m() {
-    static const float v = [] { const float f = env_f("SKYO_FAR", 0.0f); return f > 0.0f ? std::min(f, 30000.0f) : 0.0f; }();
+    { const int lv = skyo::opt::live(skyo::opt::L_FAR); if (lv >= 0) return lv > 0 ? std::min(static_cast<float>(lv), 30000.0f) : 0.0f; }   // B73: the PC OPTIONS menu (DISTANCE page); -1 = never set (SKYO_OPT_VIEW=0 or untouched)
+    static const float v = [] { const char *e = std::getenv("SKYO_FAR"); if (e && (!std::strcmp(e, "max") || !std::strcmp(e, "smart"))) return kMaxGameFar; const float f = env_f("SKYO_FAR", 0.0f); return f > 0.0f ? std::min(f, 30000.0f) : 0.0f; }();   // B75: "max" = the beta's built-in 12 km for the game
     return v;
+}
+// B75: the draw limit of OUR passes. DRAW DISTANCE = MAX (the default; SKYO_FAR unset or "max"): none. A number: that number (the menu row or the settings file; SKYO_FAR=0 = STOCK = 2000 m). SKYO_OPT_VIEW_OWN=0: none.
+float own_limit_m() {
+    if (!skyo::opt::view_on() || !skyo::opt::view_own_on()) return 0.0f;
+    const int lv = skyo::opt::live(skyo::opt::L_VLIM);
+    if (lv >= 0) return static_cast<float>(lv);
+    static const float v = [] { const char *e = std::getenv("SKYO_FAR"); if (!e || !*e || !std::strcmp(e, "max") || !std::strcmp(e, "smart")) return 0.0f; const float f = env_f("SKYO_FAR", 0.0f); return f > 0.0f ? std::min(f, 30000.0f) : 2000.0f; }();
+    return v;
+}
+// B76: SKYO_FOG_MODEL (default 1; 0 = B75). The ORIGINAL fog (game code 0x1B1700): vis = float 0x284310 (0..100), K = clamp((100 - vis) * 20 / 65536, 0.001, 0.03), far_s = 2000 - 10 * vis,
+// Z = 16777000 * (far_s - w) / (w * (far_s - 1)) (near 1), clear share = clamp(K * Z / 255), w = distance. Here w = d * 2000 / D (D = the chosen draw distance, 30000 for MAX), so every distance of the
+// original is stretched by D / 2000; the share is 0 at d = D * far_s / 2000 = the limit. K * Z = K * (B + A / w): share = clamp(kk * B + kk * A * (D / 2000) / d), kk = K / 255.
+std::atomic<float> g_fog_vis{0.0f};
+namespace {
+float fog_vis_now() {
+    static const float test = [] { const char *e = std::getenv("SKYO_FOG_TEST_VIS"); return e && *e ? static_cast<float>(std::atof(e)) : -1.0f; }();   // TEST ONLY (build checks): a fixed vis instead of the game's; never set in a shipped launcher
+    float v = test >= 0.0f ? test : g_fog_vis.load();
+    if (!(v >= 0.0f)) v = 0.0f;
+    return std::min(v, 100.0f);
+}
+}  // namespace
+// B77: SKYO_FOG_LOG_CAP=1 brings back the old cap of 80 / 40 lines (default: every change is logged, no cap)
+static bool fog_log_uncapped() { static const bool v = !(std::getenv("SKYO_FOG_LOG_CAP") && std::getenv("SKYO_FOG_LOG_CAP")[0] == '1'); return v; }
+bool fog_row_hidden() { return !skyo::opt::fog_row_shown(); }
+bool fog_stock_step() { const float l = own_limit_m(); return l > 0.0f && l <= 2000.5f; }
+FogModel fog_model() {
+    FogModel m;
+    m.inv_scale = 1.0f / std::max(0.01f, world_scale());
+    static int state = -1;
+    static float last_d = -1.0f, last_vis = -100.0f;
+    static int nlog = 0;
+    const bool on = skyo::opt::fog_model_on();
+    const bool row_hidden = on && fog_row_hidden();
+    // B78: with the FOG row hidden (default) the saved / env / menu FOG value is ignored: fog only at the STOCK step
+    const bool off = row_hidden ? !fog_stock_step() : (skyo::opt::live(skyo::opt::L_NOFOG) >= 0 ? skyo::opt::live(skyo::opt::L_NOFOG) != 0 : fog_off_now());
+    const float lim = own_limit_m();
+    {   // B78: one line at the start and at every change of the draw distance or of the fog state, saying what is in effect and why
+        static float s_d = -2.0f; static int s_f = -1;
+        const int fe = (on && !off) ? 1 : 0;
+        if (s_d != lim || s_f != fe) {
+            s_d = lim, s_f = fe;
+            char dtxt[96]; if (lim > 0.0f) std::snprintf(dtxt, sizeof dtxt, "%.0f m%s", static_cast<double>(lim), lim <= 2000.5f ? " (STOCK)" : ""); else std::snprintf(dtxt, sizeof dtxt, "MAX (no limit of our own; the game's far word %.0f m)", static_cast<double>(kMaxGameFar));
+            const char *why = !on ? "the fog model is off (SKYO_FOG_MODEL=0 / page off): the B75 paths"
+                            : row_hidden ? (fe ? "STOCK step: the original game's fog (the fog function with D = 2000 m)" : "no fog function at this step (FOG row removed, SKYO_OPT_FOG_ROW=0; a saved FOG value is ignored); the draw limit ends in the soft fade of the last 20 % in our own passes (game meshes end at the game's own cut)")
+                            : (fe ? "FOG row on (SKYO_OPT_FOG_ROW=1): FOG = ON" : "FOG row on (SKYO_OPT_FOG_ROW=1): FOG = OFF");
+            std::fprintf(stderr, "[skyo-fog] B78 [%s] draw distance %s: fog %s: %s\n", skyo::opt::where_text().c_str(), dtxt, fe ? "IN EFFECT" : "NONE", why);
+        }
+    }
+    const float D = lim > 0.0f ? lim : 30000.0f;   // MAX (no limit for our passes): the fog ends at 30 km
+    const float vis = fog_vis_now();
+    if (on && !off) {
+        const float K = std::min(0.03f, std::max(0.001f, (100.0f - vis) * 20.0f / 65536.0f)), fs = 2000.0f - 10.0f * vis, kk = K / 255.0f;
+        const float A = 16777000.0f * fs / (fs - 1.0f), B = -16777000.0f / (fs - 1.0f);
+        m.active = true, m.a = kk * B, m.b = kk * A * (D / 2000.0f), m.limit = D * fs / 2000.0f;
+        if ((state != 1 || last_d != D || std::fabs(vis - last_vis) >= 5.0f) && (nlog < 80 || fog_log_uncapped())) {
+            auto at = [&](float s) { return s > m.a ? m.b / (s - m.a) : 0.0f; };   // distance where the clear share is s
+            std::fprintf(stderr, "[skyo-fog] SKYO_FOG_MODEL=1 active [%s]: draw distance D %.0f m%s, vis %.1f%s (K %.5f, far %.0f m): fog starts (1%%) %.0f m, half %.0f m, full (99%%) %.0f m, nothing drawn beyond %.0f m\n", skyo::opt::where_text().c_str(), static_cast<double>(D), lim > 0.0f ? "" : " (MAX: the fog function ends at 30000 m; the game's own far word is 12000 m)", static_cast<double>(vis),
+                         std::getenv("SKYO_FOG_TEST_VIS") ? " (TEST OVERRIDE)" : "", static_cast<double>(K), static_cast<double>(fs), static_cast<double>(at(0.99f)), static_cast<double>(at(0.5f)), static_cast<double>(at(0.01f)), static_cast<double>(m.limit));
+            ++nlog, state = 1, last_d = D, last_vis = vis;
+        }
+    } else if (state != (on ? 0 : 2) && (nlog < 80 || fog_log_uncapped())) {
+        std::fprintf(stderr, "[skyo-fog] [%s] %s\n", skyo::opt::where_text().c_str(), on ? "SKYO_FOG_MODEL=1, FOG = OFF: no fog from the model (the game's meshes get none; our passes keep the draw limit)" : "fog model off (SKYO_FOG_MODEL=0, or the DISTANCE page / own passes off): the B75 fog paths apply");
+        ++nlog, state = on ? 0 : 2, last_vis = -100.0f;
+    }
+    return m;
 }
 namespace {
 bool far_vu0() { static const bool on = env_on("SKYO_FAR_VU0", true); return on; }
@@ -2263,12 +2563,45 @@ void far_vblank(std::uint64_t frame, std::uint8_t *ram) {
         std::fprintf(stderr, "[skyo-far] SKYO_FAR=%.1f m (0 = stock), SKYO_FAR_VU0=%d, cave installed: %s (ELF words 0x1B1768 = %08X, 0x1DA16C = %08X; installed = 3C010022 / 3C090022)%s\n", far_m, far_vu0() ? 1 : 0,
                      cave ? "YES" : "NO", w1768, w1da16c, (far_m > 0.0f && !cave) ? "; SKYO_FAR has NO effect on this build (not a skyo_vf ELF)" : "");
     }
-    if (far_m > 0.0f && cave) {
-        wr<float>(ram, 0x225744, far_m);                                              // far base, read by 0x1B1768 (far = base - 10 * visibility)
-        wr<std::uint32_t>(ram, 0x225748, static_cast<std::uint32_t>(far_m) << 16);    // terrain chunk range (stock 2000 << 16)
+    {   // B73: the DISTANCE page of the PC OPTIONS menu: the log line proves the switch and the start value, and every later change
+        static int last_live = -2;
+        const int lv = skyo::opt::live(skyo::opt::L_FAR);
+        if (last_live == -2) std::fprintf(stderr, "[skyo-options] DISTANCE page (draw distance, fog): %s; start values SKYO_FAR=%.0f m (0 = stock 2000), SKYO_VR_NO_FOG=%s, SKYO_VR_FOG_SCALE=%s; draw distance %s\n", skyo::opt::view_on() ? "ON (SKYO_OPT_VIEW=0 hides it)" : "OFF (SKYO_OPT_VIEW=0)",
+                                           far_m, std::getenv("SKYO_VR_NO_FOG") ? std::getenv("SKYO_VR_NO_FOG") : "unset", std::getenv("SKYO_VR_FOG_SCALE") ? std::getenv("SKYO_VR_FOG_SCALE") : "unset", !skyo::opt::view_on() ? "stays as set at the start (page off)" : cave ? "can change at run time (far cave installed)" : "has NO effect on this build (no far cave)");
+        else if (lv != last_live) std::fprintf(stderr, "[skyo-options] draw distance now: game far word %.0f m (0 = stock 2000), our passes limit %.0f m (0 = none = MAX, fog then ends at 30000 m), written to the game at every vblank from field %llu [%s]%s\n", far_m, own_limit_m(), static_cast<unsigned long long>(frame), skyo::opt::where_text().c_str(), cave ? "" : " (no far cave: no effect)");
+        if (last_live == -2) std::fprintf(stderr, "[skyo-options] own passes (own land, far land, sea, far objects) follow the DISTANCE page: %s (SKYO_OPT_VIEW_OWN=0 = off); draw limit at start %.0f m (0 = none = MAX)\n", skyo::opt::view_on() && skyo::opt::view_own_on() ? "ON" : "OFF", own_limit_m());
+        last_live = lv;
+    }
+    if ((far_m > 0.0f || skyo::opt::live(skyo::opt::L_FAR) >= 0) && cave) {   // after a menu change back to STOCK the stock values are written again (2000 m)
+        float fm = far_m > 0.0f ? far_m : 2000.0f;
+        float fm_chunk = fm;   // B87: the value written to the terrain chunk range 0x225748 (= fm unless SKYO_FAR_ALT_CAP_MODE=terrain)
+        {   // B86 EXPERIMENT (SKYO_FAR_ALT_CAP=<metres>, default unset = off; SKYO_FAR_ALT_FROM=<altitude m> default 6000): above that altitude (float 0x3766D4, game metres) the game's OWN far word is capped at the cap value (our far land still draws beyond),
+            // to test whether the game's prims per frame and the half rate drop at height. 500 m hysteresis; the state is logged at each change.
+            static const float cap = env_f("SKYO_FAR_ALT_CAP", 0.0f), from = env_f("SKYO_FAR_ALT_FROM", 6000.0f);
+            static bool capped = false, said = false;
+            if (cap > 0.0f && !said) { said = true; std::fprintf(stderr, "[skyo-far] SKYO_FAR_ALT_CAP=%.0f m is ON (experiment): above %.0f m the game's far word is capped\n", static_cast<double>(cap), static_cast<double>(from)); }
+            if (cap > 0.0f) {
+                const float alt = rd<float>(ram, 0x3766D4);
+                const bool want = capped ? alt > from - 500.0f : alt > from;
+                if (want != capped) {
+                    capped = want;
+                    std::fprintf(stderr, "[skyo-far] SKYO_FAR_ALT_CAP: field %llu: altitude %.0f m (threshold %.0f m): the game's far word is now %.0f m%s (SKYO_FAR_ALT_CAP unset = off)\n", static_cast<unsigned long long>(frame), static_cast<double>(alt), static_cast<double>(from), static_cast<double>(capped ? std::min(fm, cap) : fm), capped ? " (CAPPED)" : " (uncapped)");
+                }
+                if (capped) {
+                    // B87: SKYO_FAR_ALT_CAP_MODE=terrain (default unset = the whole cap): only the terrain chunk range 0x225748 takes the cap; the far word 0x225744 and the VU0 words stay at the draw distance
+                    static const bool terrain_only = [] { const char *m = std::getenv("SKYO_FAR_ALT_CAP_MODE"); return m && std::strcmp(m, "terrain") == 0; }();
+                    static bool said_mode = false;
+                    if (!said_mode) { said_mode = true; std::fprintf(stderr, "[skyo-far] SKYO_FAR_ALT_CAP_MODE=%s: %s\n", terrain_only ? "terrain" : "(unset)", terrain_only ? "only the terrain chunk range 0x225748 is capped; far word and VU0 words stay at the draw distance" : "the far word, the chunk range and the VU0 words are all capped"); }
+                    fm_chunk = std::min(fm, cap);
+                    if (!terrain_only) fm = fm_chunk;
+                }
+            }
+        }
+        wr<float>(ram, 0x225744, fm);                                             // far base, read by 0x1B1768 (far = base - 10 * visibility)
+        wr<std::uint32_t>(ram, 0x225748, static_cast<std::uint32_t>(fm_chunk) << 16);    // terrain chunk range (stock 2000 << 16)
         if (far_vu0()) {
-            wr<float>(ram, 0x22DA78, far_m), wr<float>(ram, 0x22DC40, far_m);         // VU0 micro-program: the "2000.0" limit (two LOI words)
-            wr<float>(ram, 0x22DCF0, far_m + 1000.0f);                                // the "rejected" marker (stock 3000.0) must stay above far
+            wr<float>(ram, 0x22DA78, fm), wr<float>(ram, 0x22DC40, fm);         // VU0 micro-program: the "2000.0" limit (two LOI words)
+            wr<float>(ram, 0x22DCF0, fm + 1000.0f);                                // the "rejected" marker (stock 3000.0) must stay above far
         }
     }
     // SKYO_RING_DIST=<metres> (unset/0 = stock 1800 m; docs\COURSE_MARKERS.md): the course-ring (and classes 0x60/0x61/0x66, same routine 0x1B3918) draw cut. Needs the skyo_vf ELF patch (0x1B3950 = 3C010022).
@@ -2629,6 +2962,18 @@ void opt_bridge_apply(const char *k, const char *v) {
     else if (is("SKYO_VR_SMOOTH")) { if (smooth::available()) smooth::mode_atomic().store(iv != 0 ? 1 : 0); }
     else if (is("SKYO_VR_HIDE_PARTS")) { if (hp_on()) g_hp_mod = iv == 1; }
     else if (is("SKYO_VR_HORIZON_LOCK")) { if (vl_enabled()) { g_vl_h = iv != 0; vl_save(); } }
+    else if (is("SKYO_FAR")) {   // B73
+        if (!skyo::opt::view_on()) return;
+        const bool smart = !std::strcmp(v, "smart") && skyo::opt::smart_step_on();   // B80: SMART = MAX's distance, plus the map clean-up (skirts / mist, see vr_options.h smart_selected)
+        const bool mx = !std::strcmp(v, "max") || smart;   // B75: MAX = the game at the beta's 12 km, no limit for our passes; a number = both
+        skyo::opt::set_live(skyo::opt::L_SMART, smart ? 1 : 0);
+        { static int last_s = -1; if (last_s != (smart ? 1 : 0)) { last_s = smart ? 1 : 0; std::fprintf(stderr, "[skyo-smart] DRAW DISTANCE %s: map skirts to the sea %s, mist map %s (SKYO_FAR_SKIRT_SEA / SKYO_FOG_SMART override)\n", smart ? "SMART" : "not SMART", skyo::opt::smart_skirts_on() ? "ON" : "off", skyo::opt::smart_fog_on() ? "ON" : "off"); } }
+        skyo::opt::set_live(skyo::opt::L_FAR, mx ? static_cast<int>(kMaxGameFar) : std::max(0, std::min(iv, 30000)));
+        skyo::opt::set_live(skyo::opt::L_VLIM, mx ? 0 : (iv > 0 ? std::min(iv, 30000) : 2000));
+        if (g_fog_end.load() > 0.0f) { float fs, fe; fog_edge_defaults(&fs, &fe); g_fog_start.store(fs), g_fog_end.store(fe); }   // the edge fog follows the far distance (0.6 / 0.97 x far)
+    }
+    else if (is("SKYO_VR_NO_FOG")) { if (skyo::opt::view_on()) { skyo::opt::set_live(skyo::opt::L_NOFOG, iv != 0 ? 1 : 0); std::fprintf(stderr, "[skyo-options] fog now %s (the next mesh is built so)\n", iv != 0 ? "OFF" : "ON"); } }
+    else if (is("SKYO_VR_FOG_SCALE")) { if (skyo::opt::view_on()) { const float x = static_cast<float>(std::atof(v)); skyo::opt::set_live(skyo::opt::L_FOGSCALE, static_cast<int>(std::lround(std::min(8.0f, std::max(0.25f, x)) * 100.0f))); std::fprintf(stderr, "[skyo-options] fog density scale now %.2f (the next mesh is built so)\n", x); } }
     else if (is("SKYO_VR_SCALE")) { const float x = static_cast<float>(std::atof(v)); if (x >= 0.5f && x <= 2.0f) g_world_scale.store(x); }
 }
 struct OptHook { OptHook() { skyo::opt::g_bridge_apply = &opt_bridge_apply; } } g_opt_hook;
@@ -2704,6 +3049,11 @@ extern "C" void skyo_vr_vblank(uint64_t frame, uint8_t *ram) {
         std::memcpy(&k, ram + 0x26E21C, 4);
         if (!(k >= 0.0005f && k <= 1.0f)) k = 0.03f;
         g_fog_k.store(k), g_fog_near.store(near_m);
+        {   // B76: the weather word (0 clear .. 100), read for the fog function
+            float vis = 0.0f;
+            std::memcpy(&vis, ram + 0x284310, 4);
+            g_fog_vis.store(vis >= 0.0f && vis <= 100.0f ? vis : 0.0f);
+        }
         static bool fl = false;
         if (!fl) {
             fl = true;
@@ -2840,7 +3190,7 @@ extern "C" void skyo_vr_vblank(uint64_t frame, uint8_t *ram) {
     {
         ps2::blk::Lock<std::mutex> l(g_ring_m, "g_ring_m");
         SteerRec &r = g_ring[frame & 7u];
-        r.frame = frame, r.a = a, r.b = b, r.w = W, r.h = H, r.fwd = 0, r.mode = static_cast<std::uint32_t>(mode), r.valid = 1, r.t_ns = static_cast<std::uint64_t>(now);
+        r.frame = frame, r.a = a, r.b = b, r.w = W, r.h = H, r.fwd = 0, r.built = 1, r.mode = static_cast<std::uint32_t>(mode), r.valid = 1, r.t_ns = static_cast<std::uint64_t>(now);
     }
     if (gated) rig_finalize_prev(frame, ram);
     {
@@ -2862,6 +3212,7 @@ extern "C" void skyo_vr_fill_steer(SkyoVrCamera *cam) {
     using namespace skyovr;
     if (!cam || !skyo_vr_enabled()) return;
     cam->lock_on = 0;
+    cam->built_valid = 0, cam->built = 1;
     cam->far_reused = 0;
     cam->own_valid = 0;
     { static const float id[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1}; std::memcpy(cam->lock_R, id, sizeof id); }
@@ -2898,6 +3249,7 @@ extern "C" void skyo_vr_fill_steer(SkyoVrCamera *cam) {
     cam->eye_up_m = ctl_fixed_on() ? r.up : 0.0f, cam->seat_up_m = ctl_fixed_on() ? r.seatup : 0.0f;
     if (r.valid != 1) return;                        // steering off: only the camera mode is known
     cam->steer_valid = 1;
+    cam->built_valid = 1, cam->built = r.built;
     cam->steer_a = r.a, cam->steer_b = r.b, cam->clip_w = r.w, cam->clip_h = r.h;
     if (r.lock_on) cam->lock_on = 1, std::memcpy(cam->lock_R, r.lockR, sizeof r.lockR);
     cam->t_write_ns = r.t_ns;

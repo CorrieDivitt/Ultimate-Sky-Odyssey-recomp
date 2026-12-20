@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <vector>
 
 namespace skyovr {
@@ -17,6 +18,10 @@ namespace skyovr {
 extern std::atomic<float> g_fog_k, g_fog_near;
 // SKYO_VR_FOG_EDGE (default 1; 0 = NO_FOG / FOG_FIX exactly as before): our own distance fog, 0 up to START metres, linear to the full fog colour at END (game metres, view depth w).
 // SKYO_VR_FOG_START / _END override the defaults (0.6 / 0.97 x far, far = SKYO_FAR or 2000). Live: g_fog_start / g_fog_end (vr_bridge.cpp pad filter).
+// B78 (SKYO_OPT_FOG_ROW=0, default): the FOG row is gone. fog_row_hidden() = the row is not shown (the fog model is on and SKYO_OPT_FOG_ROW is not 1); then fog_stock_step() = the draw distance is the STOCK step (2000 m for our passes) = the only step with fog.
+bool fog_row_hidden();
+bool fog_stock_step();
+bool fog_off_now();                                 // B76: FOG = OFF now (the DISTANCE page row, else SKYO_VR_NO_FOG; the beta's default is OFF)
 bool fog_edge();                                    // false while the far land is drawn (it replaces the edge fog)
 // SKYO_VR_FARLAND (docs\FAR_LAND.md): far terrain drawn by our renderer from build\farland\farland.bin. requested = the switch (default 1 in the skyo_vf defaults); active = requested and the file loaded
 bool farland_requested();
@@ -139,9 +144,13 @@ struct MeshStats {
 };
 
 struct Mesh {
+    bool nobuild = false;   // B85 (SKYO_PAUSE_EARLY_POPUP): no flight-loop camera build in this field's interval (a pause already started, or a split frame)
     std::uint64_t field = 0;
     std::uint64_t built_ns = 0;
     bool has_bg = false;           // the game's clear colour of this field (first full-screen opaque sprite)
+    float own_fog_a = 1.0f, own_fog_b = 0.0f;   // B75 (PC OPTIONS, DISTANCE): the game's fog curve for our own passes: clear share = clamp(a + b / distance in game metres); a = 1, b = 0: no fog (FOG = OFF, or SKYO_OPT_VIEW_OWN=0)
+    std::uint32_t own_fog_col = 0;              // B75: the game's fog colour (GS FOGCOL, r | g << 8 | b << 16) of the first fogged prim of this field
+    bool own_fog_col_ok = false;
     std::uint32_t bg_rgba = 0;
     std::vector<Vertex> verts;
     std::vector<Draw> sky, world;
@@ -176,6 +185,16 @@ struct Mesh {
     bool cp_seen = false, trick_group = false;   // HUD2 (build state / result): the "Checkpoint!" strips were seen in this field; the trick letters of this field were gathered into the pop-up group
     std::uint32_t owner_mask = 0;   // HUD2: bit i = a panel prim of this field is owned by gauge tile i (the new tiles are shown only when their bit is set)
     float popup_rect[4] = {};  // B18: bounding box of `popup` in the 960 x 672 picture (x0 y0 x1 y1)
+    // B78 (SKYO_PAUSE_OURS, docs\PC_OPTIONS.md "B78"): the game's pause screen in our look. Set only for a non-flight field that has a frozen 3D scene (PATH1 prims) and whose 2D tail (after the last PATH1 prim) splits by the pause rule:
+    // pause_ui = the pause's own 2D prims, pause_dim = the dim sprite (mission pause). Both are slices of `panel` (same vertices). pause_n2d = 2D prims after the last PATH1 prim, pause_nui = of those taken as pause UI.
+    bool pause_valid = false, pause_dim_found = false;
+    std::uint8_t pause_dim_a = 0;     // the dim sprite's alpha byte (PS2 scale, 128 = opaque)
+    std::uint32_t pause_n2d = 0, pause_nui = 0, pause_hud_n = 0;
+    std::vector<Draw> pause_ui, pause_dim;
+    // B79 (SKYO_OPT_LIVE, docs\PC_OPTIONS.md "B79"): the same pause field built a second time as a flight picture (the world from its PATH1 prims with the frozen camera of the pause, the flight HUD part of the 2D tail, no pause UI): the pause redraws the frozen scene every field with the
+    // game's current state and our current settings, so this is "one new flight field" while the flight stays frozen. Built only for a pause mesh with a valid pause rule, in the windows the renderer asks for (vr_bridge.cpp builder_main).
+    std::shared_ptr<const Mesh> live;
+    std::uint64_t live_rgb_sum = 0;   // test log only
     std::vector<Draw> fade;    // full-screen NDC triangles (additive, subtractive): the game's full-screen add / subtract sprite pair, applied to the world and the panel
     float fade_add[3] = {}, fade_sub[3] = {};
 
@@ -229,6 +248,10 @@ inline bool hud_enabled() {
 // B60 (FAULT 37): called by the bridge for every texture that arrives: the bright line per row of the small ones (the lightning bolt sheets), for the glow's path (vr_mesh.cpp)
 // scale: metres per game unit. Logs each unsupported GS state once (stderr, "[skyo-vr] unsupported ...").
 void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCamera *cam, float scale, Mesh &out);
+// B79: the builder thread's request for the live pause variant of the NEXT build_mesh call (the caller passes a camera copy with flight = 1): on = no pause rule is run on it (its HUD structure must not enter the flight HUD list),
+// hud_cut = the flight HUD's length (2D prims after the last PATH1 prim kept as HUD; the pause UI prims behind them are dropped), -1 = no cut. Reset by build_mesh itself.
+struct LiveBuild { bool on = false; int hud_cut = -1; };
+LiveBuild &live_build();
 
 }  // namespace skyovr
 #endif

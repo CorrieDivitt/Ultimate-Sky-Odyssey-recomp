@@ -24,6 +24,7 @@
 #include <string>
 #include <thread>
 
+#include "vr_snap.h"   // B80: `snap`
 #include "vr_sports.h"   // B65: the `sin` / `sports` / `dump` commands
 
 namespace skyo {
@@ -119,7 +120,10 @@ inline void worker(std::string path) {
             double v = 0;
             is >> a >> v;
             const int n = C.setf_n.load();
-            if (n < 8) { C.setf_addr[n] = static_cast<std::uint32_t>(std::strtoul(a.c_str(), nullptr, 16)), C.setf_val[n] = static_cast<float>(v), C.setf_n = n + 1; }
+            const std::uint32_t av = static_cast<std::uint32_t>(std::strtoul(a.c_str(), nullptr, 16));
+            bool reused = false;   // B80: the same address again = the same slot (a script can change the clock more than 8 times)
+            for (int k = 0; k < n; ++k) if (C.setf_addr[k].load() == av) { C.setf_val[k] = static_cast<float>(v), reused = true; break; }
+            if (!reused && n < 8) { C.setf_addr[n] = static_cast<std::uint32_t>(std::strtoul(a.c_str(), nullptr, 16)), C.setf_val[n] = static_cast<float>(v), C.setf_n = n + 1; }
         } else if (c == "setw") {   // B58: `setw <hex address> <value>`: a 32-bit word written ONCE (a float value when it has a decimal point), at this point of the script (the game's flash word 0x28432C)
             std::string a2, v;
             is >> a2 >> v;
@@ -156,6 +160,12 @@ inline void worker(std::string path) {
             C.cam = n;
         } else if (c == "unfly") {
             C.hold_att = false;
+        } else if (c == "snap") {   // B80 TEST: `snap <n> <label>`: the next n presented pictures are dumped (needs SKYO_FLAT_DUMP / SKYO_VR_DUMP), files named <label>_...
+            int n = 1;
+            std::string lb = "snap";
+            is >> n >> lb;
+            skyo::snap::request(n, lb.c_str());
+            wait_ticks(static_cast<std::uint64_t>(n) + 3);
         } else if (c == "key") {
             detail::toggle("the scripted key press", C.frame.load());
         } else if (c == "status") {

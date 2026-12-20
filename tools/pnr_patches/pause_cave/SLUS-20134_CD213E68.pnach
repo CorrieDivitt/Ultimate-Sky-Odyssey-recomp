@@ -1,0 +1,13 @@
+gametitle=Sky Odyssey (USA) (SLUS-20134)
+
+// Sky Odyssey PC port, B79 (SKYO_OPT_LIVE; docs\PC_OPTIONS.md "B79"): the live preview of the PC OPTIONS menu over a pause.
+// The game's three pause loops (0x12FE20 mission pause, 0x12FB38, 0x12F8A0) redraw the frozen 3D scene every field with `jal 0x1000C0` (the flight loop's own draw call is the same function at 0x10091C: NOT touched).
+// They now call the unused library syscall stub at 0x1F9DE0 (syscall 14: no `jal` and no data word in the ELF refers to it; checked) whose four words become
+//   addiu v1,zero,0xE4 ; syscall ; j 0x1000C0 ; nop
+// The runtime (tools\pnr_patches\skyo_pause_step.patch, kernel.cpp) answers 0xE4: when the menu changed the time of day it runs the game's light function 0x1B1108 once (as the developers' Time Set page does), else it returns at once.
+// ra still points into the pause loop (the `jal` set it), so 0x1000C0 returns there as before. Without SKYO_VR / SKYO_OPT_LIVE=0 the call does nothing and the draw runs as it always did.
+patch=1,EE,001F9DE0,word,240300E4
+patch=1,EE,001F9DE8,word,08040030
+patch=1,EE,00130020,word,0C07E778
+patch=1,EE,0012FD14,word,0C07E778
+patch=1,EE,0012FA40,word,0C07E778

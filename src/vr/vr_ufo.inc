@@ -35,7 +35,7 @@
     float ufo_pool_rel_[3] = {}, ufo_pool_k_now_ = 0.0f;
 
     void create_ufo() {
-        const bool want = skyovr::ufo::look() > 0;
+        const bool want = skyovr::ufo::look() > 0 || (skyo::opt::live_on() && skyo::opt::enabled());   // B79: with the menu the resources exist even when the game started with the UFO look off (the menu may switch it on; nothing is drawn while it is off)
         skyovr::ufo::glow_on();
         if (!want) { std::fprintf(stderr, "[skyo-ufo] UFO look OFF (SKYO_UFO_LOOK=0): the game's own UFO draw, output unchanged\n"); return; }
         ufo_glow_ = skyovr::ufo::glow_on();
@@ -135,6 +135,7 @@
     // once per picture, before the shadow frame: the eased glow (from the engine rpm, by fields: no flicker, no pulsing) and the pool's place
     void ufo_frame_update() {
         ufo_pool_on_ = false;
+        if (skyo::opt::live_on()) ufo_glow_ = skyovr::ufo::glow_on();   // B79: UFO GLOW from the menu applies at once (it was read once at the start)
         ufo_warp_ = skyo_vr_sports_glow();
         if (!ufo_on_ || !mesh_ || stale_ || !mesh_->ufo.valid || !ufo_has_) return;
         const Mesh &ms = *mesh_;

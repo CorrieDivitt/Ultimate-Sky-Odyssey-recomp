@@ -283,7 +283,7 @@ def rasterise(tx, tz, ty, R):
     idx = np.nonzero(good)[0]
     cs = np.cumsum(cnt[idx])
     start = 0
-    LIM = 3_000_000
+    LIM = 200_000   # B88: 3M -> 200k pixels per batch: byte-identical output (checked on all 802 chunks), about 15% faster (less memory traffic)
     while start < len(idx):
         base = cs[start - 1] if start else 0
         end = int(np.searchsorted(cs, base + LIM, side='right'))
@@ -358,9 +358,9 @@ def bake_albedo(pos, uvc, bcol, tex_id, wrapc, tint, texmem, texoff, texw, texh)
 
 # ---------------------------------------------------------------------------------------------- pass 2: one chunk
 G = {}
-def init_worker(flat_path, offs, ws, hs, means, split=False):
+def init_worker(flat_path, offs, ws, hs, means, split=False, noalb=False):
     G['mem'] = np.memmap(flat_path, dtype='<u4', mode='r')
-    G['off'] = offs; G['w'] = ws; G['h'] = hs; G['mean'] = means; G['split'] = split
+    G['off'] = offs; G['w'] = ws; G['h'] = hs; G['mean'] = means; G['split'] = split; G['noalb'] = noalb
 
 VDT = np.dtype([('p', '<f4', 3), ('uv', '<f4', 2), ('c', 'u1', 4), ('n', 'i1', 4)])
 assert VDT.itemsize == 28
@@ -451,7 +451,7 @@ def build_chunk(a):
         levels.append((pack_vertices(p2, uv, att2[:, :3], att2[:, 3:]), t2.astype('<u4')))
     # ---- albedo map from the full-detail textured mesh (no skirts)
     pos3 = Pv[pi]; uv3 = Uv[ui]; b3 = Cv[ci]
-    alb = bake_albedo(pos3, uv3, b3, tid, wrap, tint, G['mem'], G['off'], G['w'], G['h'])
+    alb = np.zeros(0, np.uint8) if G['noalb'] else bake_albedo(pos3, uv3, b3, tid, wrap, tint, G['mem'], G['off'], G['w'], G['h'])   # B88 --heights-only: no albedo map
     ymin = float(vpos[:, 1].min()); ymax = float(vpos[:, 1].max())
     return x, z, ymin, ymax, levels, groups, alb, T, int(odd.sum()), time.time() - t0
 
@@ -464,6 +464,7 @@ def main():
     ap.add_argument('--jobs', type=int, default=12)
     ap.add_argument('--dump-albedo', default='')
     ap.add_argument('--split-skirts', action='store_true', help='version 3 file (the ring file of docs/SHADOWS.md Gate A): L0 groups hold the decoded triangles first, then the skirts by chunk side; plus a table of the untextured / undecodable triangles per chunk')
+    ap.add_argument('--heights-only', action='store_true', help='B88: skip the albedo maps (the slow part; they are left out of the file, header ALB = 0): the file is NOT a far land for the game, only the input of build_heightmap.py (terrain heights for the landing guide) when the far land is not installed')
     ap.add_argument('--odd-tsv', default='', help='write x, z, triangles, odd triangles per chunk')
     a = ap.parse_args()
     f = open(a.mpd, 'rb'); tab = struct.unpack('<%dI' % (0x5800 // 4), f.read(0x5800))
@@ -521,7 +522,7 @@ def main():
     def gen2():
         for k, (x, z, d) in enumerate(gen()):
             yield (x, z, d, per_chunk_ids[k])
-    with Pool(a.jobs, initializer=init_worker, initargs=(flat_path, offs, ws, hs, means, a.split_skirts)) as pool:
+    with Pool(a.jobs, initializer=init_worker, initargs=(flat_path, offs, ws, hs, means, a.split_skirts, a.heights_only)) as pool:
         for k, r in enumerate(pool.imap(build_chunk, gen2(), chunksize=1)):
             x, z, ymin, ymax, levels, groups, alb, T, nodd, dt = r
             alb_off = outf.tell(); outf.write(alb.tobytes())
@@ -541,7 +542,7 @@ def main():
                 except Exception as ex: print('dump failed', ex)
             if k % 50 == 0: print('%d/%d  %.0fs  last chunk (%d,%d) %d tris %.1fs' % (k, n, time.time() - t0, x, z, T, dt), flush=True)
     outf.seek(0)
-    outf.write(b'SKFL' + struct.pack('<IIIIIII', 3 if a.split_skirts else 2, n, ntex, ALB, 0, 0, 0))
+    outf.write(b'SKFL' + struct.pack('<IIIIIII', 3 if a.split_skirts else 2, n, ntex, 0 if a.heights_only else ALB, 0, 0, 0))
     for i, (w, h, b) in enumerate(tex_list): outf.write(struct.pack('<HHIQ', w, h, 0, tex_file_off[i]))
     for x, z, ymin, ymax, alb_off, e, ng, goff in ents:
         outf.write(struct.pack('<HHffQ', x, z, ymin, ymax, alb_off))

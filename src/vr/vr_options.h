@@ -32,6 +32,26 @@ inline const char *envs(const char *n) { const char *v = std::getenv(n); return 
 inline bool env_is0(const char *n) { const char *v = envs(n); return v && v[0] == '0' && !v[1]; }
 inline bool enabled() { static const bool v = !env_is0("SKYO_PC_OPTIONS"); return v; }   // SKYO_PC_OPTIONS=0: nothing of this file does anything
 inline bool log_on() { static const bool v = envs("SKYO_PC_OPTIONS_LOG") != nullptr; return v; }
+// B73: SKYO_OPT_VIEW=0 hides the DISTANCE page (draw distance, fog) and leaves the old readers of SKYO_FAR / SKYO_VR_NO_FOG / SKYO_VR_FOG_SCALE exactly as before (the live table is never set for them)
+inline bool view_on() { static const bool v = !env_is0("SKYO_OPT_VIEW"); return v; }
+// B75: SKYO_OPT_VIEW_OWN=0: our own passes (own land, far land, sea, far objects) ignore the DISTANCE page (the B73 behaviour: only the game-drawn meshes and the game's far words follow it)
+inline bool view_own_on() { static const bool v = !env_is0("SKYO_OPT_VIEW_OWN"); return v; }
+// B76: SKYO_FOG_MODEL (default 1; 0 = exactly the B75 fog and DISTANCE page): ONE fog function from the distance of every pixel (docs\FOG.md "B76"); needs the DISTANCE page and our own passes (SKYO_OPT_VIEW, SKYO_OPT_VIEW_OWN)
+inline bool fog_model_on() { static const bool v = !env_is0("SKYO_FOG_MODEL") && !env_is0("SKYO_OPT_VIEW") && !env_is0("SKYO_OPT_VIEW_OWN"); return v; }
+// B77: SKYO_FOG_OWN_LIVE (default 1; 0 = as B76): while the fog model is in charge, the fog curve baked into a mesh at its build (own_fog_a / own_fog_b, B75) is NOT used by our own passes: FOG = OFF takes effect on a held picture at once
+inline bool fog_own_live_on() { static const bool v = !env_is0("SKYO_FOG_OWN_LIVE"); return v; }
+// B78: SKYO_OPT_FOG_ROW (default 0; 1 = the FOG row is back on the DISTANCE page and FOG ON / OFF acts as in B77). Default: no FOG row; at every draw distance except STOCK there is no fog function (the draw limit ends in the soft fade of the own passes), at STOCK the original's fog (the B76 function with D = 2000); a saved FOG value is ignored.
+inline bool fog_row_on() { static const bool v = [] { const char *e = envs("SKYO_OPT_FOG_ROW"); return e && e[0] == '1'; }(); return v; }
+inline bool fog_row_shown() { return !fog_model_on() || fog_row_on(); }   // without the fog model (B75 paths) the row stays as it was
+// B78: SKYO_PAUSE_OURS (default 1; 0 = the pause screen exactly as before): the game's pause is shown in our look (the held flight frame, full width) with only the pause's own 2D on top
+inline bool pause_ours_on() { static const bool v = !env_is0("SKYO_PAUSE_OURS") && enabled(); return v; }
+inline bool pause_nofit_log() { static const bool v = !env_is0("SKYO_PAUSE_NOFIT_LOG"); return v; }   // B83: always-on, once per pause entry: the pause field the HUD-signature rule found no fit for (FAULT 40); 0 = silent
+inline bool pause_nofit_diff() { static const bool v = !env_is0("SKYO_PAUSE_NOFIT_DIFF"); return v; }   // B84: on the first no-fit field of a pause entry, the decoded difference to the stored flight HUD sequences (+ pause_nofit_dump.txt); 0 = off
+inline bool pause_fit_len() { static const bool v = !env_is0("SKYO_PAUSE_FIT_LEN"); return v; }   // B84: no prefix fits: take the newest stored HUD length when the rest of the tail matches stored entry N-1 or the remembered pause-UI signatures; 0 = as B83
+inline bool pause_log() { static const bool v = envs("SKYO_PAUSE_LOG") != nullptr; return v; }   // test: the pause rule's result per mesh
+// B79: SKYO_OPT_LIVE (default 1; 0 = the menu rows act as before B79: on resume): while the menu is open over a paused flight, a change of a row that the game's code or the mesh build decides (TIME OF DAY, UFO LOOK, WORLD SCALE, ...)
+// makes the renderer take the next field of the game's pause as the held background (the pause redraws the frozen scene every field, vr_mesh.cpp / vr_bridge.cpp "live pause mesh") and, for TIME OF DAY, lets the game's light function run once in the pause (cave + system call 0xE4)
+inline bool live_on() { static const bool v = !env_is0("SKYO_OPT_LIVE") && enabled(); return v; }
 inline bool flat_mode() { const char *v = envs("SKYO_FLAT"); return v && !(v[0] == '0' && !v[1]); }
 inline void put_env(const char *n, const char *v) {
 #ifdef _WIN32
@@ -42,11 +62,36 @@ inline void put_env(const char *n, const char *v) {
 }
 
 // ---- live overrides: the old readers (vr_landing.h, vr_ufo.h, vr_sports.h, vr_bridge.cpp) are static-const reads of the environment; they ask live() first. -1 = the menu never set it.
-enum LiveId { L_OPENWORLD, L_CEILING, L_DENSITY, L_UFOLOOK, L_UFOGLOW, L_SPORTS, L_LIGHTNING, L_COUNT };
+enum LiveId { L_OPENWORLD, L_CEILING, L_DENSITY, L_UFOLOOK, L_UFOGLOW, L_SPORTS, L_LIGHTNING, L_FAR, L_NOFOG, L_FOGSCALE, L_VLIM, L_SMART, L_COUNT };   // B73: L_FAR game metres (0 = stock 2000), L_NOFOG 1 = fog off, L_FOGSCALE = SKYO_VR_FOG_SCALE x 100; B75: L_VLIM = the draw limit of our own passes in game metres (0 = none = MAX)
 struct LiveTable { std::atomic<int> v[L_COUNT]; LiveTable() { for (auto &x : v) x.store(-1); } };
 inline LiveTable &live_table() { static LiveTable t; return t; }
 inline int live(LiveId id) { return live_table().v[id].load(std::memory_order_relaxed); }
 inline void set_live(LiveId id, int x) { live_table().v[id].store(x, std::memory_order_relaxed); }
+inline bool fd_from_file_cliff();
+// B80: DRAW DISTANCE step SMART (between 30 KM and MAX): MAX's drawing distance plus the map clean-up (docs\FOG.md "B80"). SKYO_OPT_SMART=0 hides the step.
+// The two parts have their own switches: SKYO_FAR_SKIRT_SEA (cliff faces down to the sea on the cut walls) and SKYO_FOG_SMART (the generated mist map). Each: 1 = always on, 0 = always off, unset = on exactly while SMART is chosen
+// AND the part is one of SMART's defaults (kSmartSkirtDefault / kSmartFogDefault, chosen from the pictures, docs\FOG.md B80).
+inline bool smart_step_on() { static const bool v = !env_is0("SKYO_OPT_SMART") && enabled() && view_on(); return v; }
+inline bool smart_selected() { const int l = live(L_SMART); if (l >= 0) return l != 0; static const bool e = [] { const char *v = envs("SKYO_FAR"); return v && !std::strcmp(v, "smart"); }(); return e && smart_step_on(); }
+constexpr bool kSmartSkirtDefault = false, kSmartFogDefault = true;   // B82 (owner: "smart was just a fog cover"): fog ON under SMART, skirts off (B80 had skirts on, fog off; SKYO_FAR_SKIRT_SEA=1 / SKYO_FOG_SMART=0 bring it back)
+inline int part_switch(const char *n) { const char *e = envs(n); if (!e) return -1; return (e[0] == '0' && !e[1]) ? 0 : 1; }
+// B83 (owner decision 2026-12-19b): the cliff faces are their own PC OPTIONS row (CLIFF FACES, default OFF), no longer a part of SMART. The row sets SKYO_FAR_SKIRT_SEA (menu / settings file); SKYO_OPT_CLIFF=0 hides the row.
+// A SKYO_FAR_SKIRT_SEA set in the real environment overrides the row (the row is then not shown). kSmartSkirtDefault is unused since B83.
+inline bool smart_skirts_on() { return part_switch("SKYO_FAR_SKIRT_SEA") > 0; }
+inline std::atomic<bool> g_far_missing{false};            // B88: the renderer found no far land file (build\farland\farland_ring.bin): SHADOWS, CLIFF FACES and the SMART step are hidden, MAX's help line says so. SKYO_OPT_FAR_HIDE=0 keeps them
+inline bool far_hidden() { static const bool keep = env_is0("SKYO_OPT_FAR_HIDE"); return !keep && g_far_missing.load(); }   // B88
+inline bool cliff_row_on() { return !env_is0("SKYO_OPT_CLIFF") && enabled() && view_on(); }
+inline bool cliff_env_forced() { return envs("SKYO_FAR_SKIRT_SEA") && !fd_from_file_cliff(); }
+// the data file is loaded at the start unless the real environment says 0 (a 0 from the settings file still loads it: the row can switch it on later)
+inline bool cliff_data_wanted() { return part_switch("SKYO_FAR_SKIRT_SEA") != 0 || fd_from_file_cliff(); }
+// B82: SKYO_FOG_SMART_RAY (default 1; 0 = the B81 lookup at the surface point), SKYO_FOG_SMART_MAP (default 2 = farland_smartfog2.bin; 1 = the B80 map farland_smartfog.bin),
+// SKYO_FOG_SMART_STEPS (most ray steps, default 20), SKYO_FOG_SMART_K (1/m, default 0.004)
+inline bool smart_ray_on() { return part_switch("SKYO_FOG_SMART_RAY") != 0; }
+inline int smart_map_version() { const char *e = envs("SKYO_FOG_SMART_MAP"); return (e && e[0] == '1' && !e[1]) ? 1 : 2; }
+inline int smart_ray_steps() { const char *e = envs("SKYO_FOG_SMART_STEPS"); const int v = e ? std::atoi(e) : 20; return v < 4 ? 4 : (v > 48 ? 48 : v); }
+inline float smart_ray_k() { const char *e = envs("SKYO_FOG_SMART_K"); const double v = e ? std::atof(e) : 0.004; return static_cast<float>(v > 0.0 ? v : 0.004); }
+inline bool smart_bgcol_on() { return part_switch("SKYO_FOG_SMART_BGCOL") != 0; }
+inline bool smart_fog_on() { const int s = part_switch("SKYO_FOG_SMART"); return s >= 0 ? s != 0 : (smart_selected() && kSmartFogDefault); }
 
 // ---- the settings file ---------------------------------------------------------------------------------------------------------------------------------------------------------
 struct FileData {
@@ -107,6 +152,7 @@ inline int load_settings(const std::string &memcard_dir, bool flat) {
     std::fprintf(stderr, "[skyo-settings] settings file %s: %d value(s) applied (section [common] and [%s]; a variable set in the environment wins over the file)\n", d.path.c_str(), d.applied, mode);
     return d.applied;
 }
+inline bool fd_from_file_cliff() { return fd().from_file.count("SKYO_FAR_SKIRT_SEA") > 0; }
 inline const char *src_tag(const char *name) { return fd().from_file.count(name) ? "(file)" : "(env)"; }
 inline std::string file_summary() {   // every value that came from the settings file, in the effective-settings line (the lines above mark the ones of the built-in tables)
     FileData &d = fd();
@@ -136,8 +182,10 @@ struct Item {
     When when = kLive;
     const char *help = "";
     bool needs_pack = false;
+    bool needs_far = false;       // B88: the row is hidden while the far land file is missing (g_far_missing; the launcher's far-land tick was off)
+    bool needs_step = false;      // B79: the row is decided by the game or the mesh build: shown at once only through the live pause mesh (g_live_ok), else on resume
 };
-struct Page { const char *name; std::vector<int> items; bool flat = true, vr = true, clk = false; };
+struct Page { const char *name; std::vector<int> items; bool flat = true, vr = true, clk = false, view = false; };
 
 struct Model {
     std::vector<Item> items;
@@ -159,19 +207,19 @@ struct Model {
             items.push_back(std::move(it)); return static_cast<int>(items.size()) - 1;
         };
         const std::vector<Choice> offon = {{"0", "OFF"}, {"1", "ON"}};
-        Page aids{"FLIGHT AIDS", {}}, pic{"PICTURE", {}}, view{"VIEW", {}, true, false}, vrp{"VR", {}, false, true}, tod{"TIME OF DAY", {}, true, true, true};
+        Page aids{"FLIGHT AIDS", {}}, pic{"PICTURE", {}}, view{"VIEW", {}, true, false}, vrp{"VR", {}, false, true}, tod{"TIME OF DAY", {}, true, true, true}, dist{"DISTANCE", {}, true, true, false, true};
         aids.items = {
-            C("SKYO_LANDING_GUIDE", "common", "LANDING GUIDE", {{"off", "OFF"}, {"trial", "TRIAL"}, {"any", "ANY"}}, "off", kLive, "Glowing plates in the air that lead down to the runway. ANY: every runway. TRIAL: the trial's rules."),
+            C("SKYO_LANDING_GUIDE", "common", "LANDING GUIDE", {{"off", "OFF"}, {"trial", "TRIAL"}, {"any", "ANY"}}, "off", kOnResume, "Glowing plates in the air that lead down to the runway. ANY: every runway. TRIAL: the trial's rules."),
             C("SKYO_OPEN_WORLD", "common", "OPEN WORLD", offon, "0", kLive, "Free Flight: the aircraft is no longer turned back at the edge of the game's areas."),
             C("SKYO_FLIGHT_CEILING", "common", "HIGH FLIGHT", {{"0", "OFF"}, {"15000", "15 KM"}, {"30000", "30 KM"}}, "0", kLive, "Free Flight: the engine keeps its power above 3000 m (15 or 30 km ceiling)."),
             C("SKYO_SPORTS_MODEL", "common", "SPORTS MODEL", offon, "0", kAfterRestart, "The extra UFO at the end of the Select Aircraft list (Free Flight)."),
         };
         pic.items = {
             C("SKYO_VR_SHADOW_START", "common", "SHADOWS", offon, "1", kLive, "Sun shadows of the land and the aircraft."),
-            C("SKYO_LIGHTNING", "common", "LIGHTNING", {{"0", "OFF"}, {"reduced", "LOW"}, {"full", "FULL"}}, "0", kLive, "Storm lightning lights the land and the clouds."),
+            C("SKYO_LIGHTNING", "common", "LIGHTNING", {{"0", "OFF"}, {"reduced", "LOW"}, {"full", "FULL"}}, "0", kOnResume, "Storm lightning lights the land and the clouds."),
             C("SKYO_VR_TEXPACK_START", "common", "TEXTURE PACKS", offon, "1", kLive, "Sharper textures from the texture packs (docs\\TEXPACK.md)."),
             C("SKYO_VR_SMOOTH", "common", "SMOOTH MOTION", offon, "0", kLive, "The picture is drawn at your screen's rate, not the game's 60 fields a second."),
-            C("SKYO_UFO_LOOK", "common", "UFO LOOK", {{"0", "OFF"}, {"2", "ON"}}, "0", kOnResume, "Round shiny silver and gold UFOs. Applies to the next picture of the flight."),
+            C("SKYO_UFO_LOOK", "common", "UFO LOOK", {{"0", "OFF"}, {"2", "ON"}}, "0", kOnResume, "Round shiny silver and gold UFOs (OFF: the game's own UFO)."),
             C("SKYO_UFO_GLOW", "common", "UFO GLOW", offon, "0", kLive, "The blue glow under the UFOs' engines."),
         };
         view.items = {
@@ -182,14 +230,37 @@ struct Model {
             C("SKYO_FLAT_SIDES", "flat", "SIDES", {{"black", "BLACK"}, {"edge", "EDGE"}, {"blur", "BLUR"}, {"auto", "AUTO"}}, "edge", kLive, "What fills the sides of the 4:3 menu pictures."),
             C("SKYO_FLAT_VSYNC", "flat", "VSYNC", offon, "1", kLive, "Locks the picture to the screen's refresh."),
         };
+        {   // B73: all rows act on the next picture of the flight. B76 (SKYO_FOG_MODEL=1, default): the fog and the draw limit are worked out per pixel at every frame from the distance, so DRAW DISTANCE and FOG show at once (also behind the open menu) and the FOG DENSITY row is gone
+            // (the item stays in the table: an old saved value is still read, kept in the file and ignored by the fog)
+            const bool fm = fog_model_on();
+            std::vector<Choice> dd_choices = {{"0", "STOCK"}, {"4000", "4 KM"}, {"8000", "8 KM"}, {"12000", "12 KM"}, {"20000", "20 KM"}, {"30000", "30 KM"}};
+            if (smart_step_on()) dd_choices.push_back({"smart", "SMART"});
+            dd_choices.push_back({"max", "MAX"});
+            const int dd = C("SKYO_FAR", "common", "DRAW DISTANCE", dd_choices, "max", fm ? kLive : kOnResume,
+                             fm ? (fog_row_shown() ? "How far the land, sea and objects are drawn, and where the fog ends (the game's own fog, stretched to this distance). MAX: the whole far land (fog ends at 30 km). Needs the beta's far-distance build."
+                                    : "How far the world is drawn. STOCK: the game's own. MAX: the whole far land. SMART: MAX plus fog over map edges.")
+                                : "How far the land, sea and objects are drawn. MAX: as far as the game goes (the beta's 12 km for the game, the whole far land for us). Needs the beta's far-distance build.");
+            const int ff = C("SKYO_VR_NO_FOG", "common", "FOG", {{"1", "OFF"}, {"0", "ON"}}, "1", fm ? kLive : kOnResume,
+                             fm ? "ON: fog as in the original game, in proportion to the draw distance (weather makes it thicker). OFF: none." : "The haze in the distance. ON: the fog as the game draws it. OFF: none.");
+            const int fs = C("SKYO_VR_FOG_SCALE", "common", "FOG DENSITY", {{"0.5", "HEAVY"}, {"1", "NORMAL"}, {"2", "LIGHT"}, {"4", "THIN"}}, "1", kOnResume, "How far away the fog starts when FOG is ON. NORMAL: as the game draws it.");
+            dist.items = fm ? (fog_row_shown() ? std::vector<int>{dd, ff} : std::vector<int>{dd}) : std::vector<int>{dd, ff, fs};
+            if (cliff_row_on() && !cliff_env_forced()) {   // B83: own row, independent of every other row (needs the far land and the skirt file; faces show only above 1.5 km and inside the draw distance)
+                const int cf = C("SKYO_FAR_SKIRT_SEA", "common", "CLIFF FACES", offon, "0", kOnResume, "Cliff faces on the far land's cut walls, seen from 1.5 km up. Needs DRAW DISTANCE 20 KM or more.");
+                items[static_cast<size_t>(cf)].needs_step = true;
+                dist.items.push_back(cf);
+            }   // B78: no FOG row by default (SKYO_OPT_FOG_ROW=1 brings it back)
+        }
         vrp.items = {
             N("SKYO_VR_HUD_DIST", "vr", "HUD DISTANCE", 0.8, 4.0, 0.1, 1, "1.8", kLive, "How far in front of you the instruments hang (metres)."),
             N("SKYO_VR_HUD_SIZE", "vr", "HUD SIZE", 0.8, 4.0, 0.1, 1, "1.8", kLive, "Width of the instrument panel (metres)."),
-            N("SKYO_VR_SCALE", "vr", "WORLD SCALE", 0.50, 2.00, 0.05, 2, "1.25", kLive, "Size of the world. Larger makes everything feel bigger."),
+            N("SKYO_VR_SCALE", "vr", "WORLD SCALE", 0.50, 2.00, 0.05, 2, "1.25", kOnResume, "Size of the world. Larger makes everything feel bigger."),
             C("SKYO_VR_HIDE_PARTS", "vr", "HIDE COCKPIT PARTS", {{"2", "OFF"}, {"1", "ON"}}, "2", kOnResume, "First person: hides frame, glass, propeller and struts. Applies from the next camera of the flight."),
-            C("SKYO_VR_HORIZON_LOCK", "vr", "HORIZON LOCK", offon, "0", kLive, "First person: keeps the horizon level while the aircraft rolls."),
+            C("SKYO_VR_HORIZON_LOCK", "vr", "HORIZON LOCK", offon, "0", kOnResume, "First person: keeps the horizon level while the aircraft rolls."),
         };
         for (Item &it : items) if (!std::strcmp(it.key, "SKYO_VR_TEXPACK_START")) it.needs_pack = true;
+        for (Item &it : items) for (const char *k : {"SKYO_VR_SHADOW_START", "SKYO_FAR_SKIRT_SEA"}) if (!std::strcmp(it.key, k)) it.needs_far = true;   // B88
+        // B79: the rows the game's code or the mesh build decides (SKYO_OPT_LIVE): through the live pause mesh they show at once behind the open menu (help line, g_live_ok); `when` stays what happens without it. Which of them really work is in docs\PC_OPTIONS.md "B79".
+        for (Item &it : items) for (const char *k : {"SKYO_UFO_LOOK", "SKYO_FAR"}) if (!std::strcmp(it.key, k)) it.needs_step = true;
         const int recentre = A("RECENTRE", "RECENTRE", "Takes your present head position and direction as straight ahead.");
         vrp.items.push_back(recentre);
         {   // B71: the time of day rows send the same events as Page Up / Page Down / Insert / Delete (vr_bridge.cpp clock_vblank)
@@ -200,13 +271,22 @@ struct Model {
             tod.items.push_back(A("CLOCK_HOUR", "ONE HOUR LATER", "Moves the time of day on by one hour. Also Insert while flying."));
             tod.items.push_back(A("CLOCK_MISSION", "MISSION TIME", "Back to the mission's own time of day. Also Delete while flying."));
         }
-        pages = {aids, pic, view, vrp, tod};
+        pages = {aids, pic, dist, view, vrp, tod};
         val.assign(items.size(), std::string());
         for (size_t i = 0; i < items.size(); ++i) {
             const char *e = items[i].kind >= kAction ? nullptr : envs(items[i].key);
             val[i] = e ? e : items[i].def;
         }
         normalise();
+    }
+    // B88: no far land file: DRAW DISTANCE loses its SMART step (the mist map and the cliff faces are far-land files) and MAX's help line says what MAX is then (guess: the game's own land only)
+    void apply_far_missing(bool missing) {
+        if (!missing) return;
+        for (Item &it : items) {
+            if (std::strcmp(it.key, "SKYO_FAR")) continue;
+            for (size_t k = 0; k < it.ch.size(); ++k) if (!std::strcmp(it.ch[k].val, "smart")) { it.ch.erase(it.ch.begin() + static_cast<std::ptrdiff_t>(k)); break; }
+            it.help = "How far the world is drawn. STOCK: the game's own. MAX: the game's land only (no far land installed: launcher, Build far land).";
+        }
     }
     // texture packs and smoothing live under other env names: their start values come from the real settings
     void normalise() {
@@ -220,6 +300,8 @@ struct Model {
                     else if (!std::strcmp(it.key, "SKYO_LANDING_GUIDE") && (val[i] == "1" || val[i] == "on" || val[i] == "anyplane")) val[i] = "any";
                     else if (!std::strcmp(it.key, "SKYO_UFO_LOOK") && val[i] != "0") val[i] = "2";
                     else if (!std::strcmp(it.key, "SKYO_FLAT_HUD_SAFE")) val[i] = (val[i] == "16:9" || val[i] == "21:9") ? val[i] : "0";
+                    else if (!std::strcmp(it.key, "SKYO_FAR")) { if (val[i] == "smart") val[i] = "max"; else if (val[i] != "max") { const double f = std::atof(val[i].c_str()); const char *best = "0"; double bd = 1e9; for (const Choice &c : it.ch) { if (!std::strcmp(c.val, "max")) continue; const double d = std::fabs(std::atof(c.val) - (f < 3000 ? 0 : f)); if (d < bd) bd = d, best = c.val; } val[i] = best; } }
+                    else if (!std::strcmp(it.key, "SKYO_VR_FOG_SCALE")) { const double f = std::atof(val[i].c_str()); val[i] = f < 0.75 ? "0.5" : f < 1.5 ? "1" : f < 3 ? "2" : "4"; }
                     else if (!std::strcmp(it.key, "SKYO_FLIGHT_CEILING")) val[i] = std::atof(val[i].c_str()) >= 20000 ? "30000" : std::atof(val[i].c_str()) > 3000 ? "15000" : "0";
                     else if (it.ch.size() == 2 && it.ch[0].val[0] == '0') val[i] = (val[i] == "0" || val[i] == "off") ? "0" : "1";
                     else val[i] = it.def;
@@ -233,7 +315,7 @@ struct Model {
             }
         }
     }
-    bool page_visible(const Page &p) const { return (flat ? p.flat : p.vr) && (!p.clk || g_clk_on.load()); }
+    bool page_visible(const Page &p) const { return (flat ? p.flat : p.vr) && (!p.clk || g_clk_on.load()) && (!p.view || view_on()); }
 };
 
 // ---- the live state ----------------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -265,6 +347,19 @@ inline std::atomic<bool> g_options_page{false};          // the newest non-fligh
 constexpr std::uint64_t kOptionsBannerTex = 0x32a4943ab1d78b7eull;   // texture hash of the OPTIONS banner of the Options page (observed in the panel draws of the page; a fingerprint, no game data)
 inline std::atomic<bool> g_hint{false};                  // the hint "SELECT: PC OPTIONS" is wanted (closed menu, pause or Options page)
 inline std::atomic<std::uint64_t> g_close_count{0};
+inline std::atomic<std::uint64_t> g_field{0};                // B77: the newest game vblank seen by note_game (for log lines)
+// B79: the live pause mesh (docs\PC_OPTIONS.md "B79"). g_live_since = the game vblank at which the last row that needs a new field changed (0 = none); the renderer holds the first pause mesh built from a field 3 or more after it.
+// g_live_ok = the renderer has seen a sane live pause mesh in this pause (the help line then says "Shown at once" for those rows).
+inline std::atomic<std::uint64_t> g_live_since{0};
+inline std::atomic<bool> g_live_ok{false};
+inline std::atomic<bool> g_live_pause{false};   // the pause is on screen and the live mesh path is running (flight paused, not the Options page)
+// B77: where a change happens, for the log: "field N, PC OPTIONS open|closed, context pause|options page|none"
+inline std::string where_text() {
+    char b[120];
+    const int c = g_ctx.load();
+    std::snprintf(b, sizeof b, "field %llu, PC OPTIONS %s, context %s", static_cast<unsigned long long>(g_field.load()), g_open.load() ? "OPEN" : "closed", c == kCtxPause ? "pause" : c == kCtxOptions ? "options page" : "flight / none");
+    return b;
+}
 
 inline bool hint_wanted() { return enabled() && !g_open.load() && g_ctx.load() != kCtxNone; }
 inline bool wanted() { return enabled() && (g_open.load() || hint_wanted()); }
@@ -286,6 +381,9 @@ inline bool save_file() {   // temp file, then rename (a crash never leaves half
         if (!s.model.flat && !std::strcmp(it.sect, "flat")) continue;
         if (s.model.flat && !std::strcmp(it.sect, "vr")) continue;
         setkv(it.sect, it.key, s.model.val[i]);
+        // B90: the game reads [common] first and then its own mode section, which wins. A line of the same key in the mode section (the launcher used to write SKYO_LIGHTNING there) would hide this change at the next start: the last change wins, so it is updated too (SKYO_OPT_MODE_SYNC=0 = off).
+        if (std::strcmp(it.sect, s.model.flat ? "flat" : "vr") && !env_is0("SKYO_OPT_MODE_SYNC"))
+            for (auto &e : out) if (e.first == (s.model.flat ? "flat" : "vr") && e.second.first == it.key) e.second.second = s.model.val[i];
     }
     std::string tmp = d.path + ".tmp";
     std::FILE *f = std::fopen(tmp.c_str(), "wb");
@@ -328,8 +426,12 @@ inline void note_change(State &s, int idx) {
     // follow-ups: the ceiling carries the air density hold with it (above 15.4 km), as the launchers did
     if (!std::strcmp(it.key, "SKYO_FLIGHT_CEILING")) put_env("SKYO_FLIGHT_DENSITY_HOLD", std::atof(s.model.val[static_cast<size_t>(idx)].c_str()) >= 30000 ? "1" : "0");
     if (g_bridge_apply && it.kind < kAction) g_bridge_apply(it.key, s.model.val[static_cast<size_t>(idx)].c_str());
+    if (it.needs_step && live_on() && s.ctx_at_open == kCtxPause) {   // B79: the next pause field built after this is the new background
+        g_live_since.store(std::max<std::uint64_t>(1, g_field.load()));
+        std::fprintf(stderr, "[skyo-live] %s changed at game field %llu: the first pause mesh built from field %llu on becomes the held background\n", it.key, static_cast<unsigned long long>(g_live_since.load()), static_cast<unsigned long long>(g_live_since.load() + 3));
+    }
     g_version.fetch_add(1);
-    std::fprintf(stderr, "[skyo-options] %s = %s (%s)\n", it.key, s.model.val[static_cast<size_t>(idx)].c_str(), it.when == kLive ? "shown at once" : it.when == kOnResume ? "applies on resume" : it.when == kAtSelect ? "applies at aircraft select" : "applies after restart");
+    std::fprintf(stderr, "[skyo-options] %s = %s (%s) | %s\n", it.key, s.model.val[static_cast<size_t>(idx)].c_str(), it.when == kLive ? "shown at once" : it.when == kOnResume ? "applies on resume" : it.when == kAtSelect ? "applies at aircraft select" : "applies after restart", where_text().c_str());
 }
 inline void change_value(State &s, int idx, int dir) {   // dir -1 / +1
     Item &it = s.model.items[static_cast<size_t>(idx)];
@@ -374,7 +476,7 @@ inline std::vector<int> visible_pages(const Model &m) {
 inline std::vector<int> rows_of(State &s) {
     std::vector<int> r;
     if (s.page < 0) { for (int p : visible_pages(s.model)) r.push_back(1000 + p); r.push_back(-2); }
-    else { for (int i : s.model.pages[static_cast<size_t>(s.page)].items) if (!(s.model.items[static_cast<size_t>(i)].needs_pack && !g_have_packs.load())) r.push_back(i); r.push_back(-3); }
+    else { for (int i : s.model.pages[static_cast<size_t>(s.page)].items) if (!(s.model.items[static_cast<size_t>(i)].needs_pack && !g_have_packs.load()) && !(s.model.items[static_cast<size_t>(i)].needs_far && far_hidden())) r.push_back(i); r.push_back(-3); }
     return r;
 }
 
@@ -384,6 +486,7 @@ inline void do_open(int ctx, std::uint64_t frame) {
     {
         std::lock_guard<std::mutex> l(s.m);
         s.open = true, s.page = -1, s.cur = 0, s.top = 0, s.ctx_at_open = ctx, s.opened_frame = frame;
+        s.model.apply_far_missing(far_hidden());
         s.model.normalise();
     }
     g_preview.store(ctx == kCtxPause ? 1 : 0);
@@ -460,7 +563,7 @@ inline bool pad(std::uint16_t *buttons, std::uint8_t *axes, std::uint64_t frame)
         if (row >= 0 && row < 1000) {   // an item
             Item &it = s.model.items[static_cast<size_t>(row)];
             auto clk = [&](int e, const char *what) {
-                if (s.ctx_at_open == kCtxPause && g_clock_cmd) { g_clock_cmd(e); std::fprintf(stderr, "[skyo-options] TIME OF DAY: %s (sent to the clock control; it is applied when the flight resumes)\n", what); }
+                if (s.ctx_at_open == kCtxPause && g_clock_cmd) { g_clock_cmd(e); std::fprintf(stderr, "[skyo-options] TIME OF DAY: %s (sent to the clock control; shown at once behind the menu, kept when the flight resumes)\n", what); }
                 else std::fprintf(stderr, "[skyo-options] TIME OF DAY: %s ignored (the menu was not opened from the pause screen of a flight)\n", what);
             };
             if (it.kind == kClockSpeed) { if (act & kLeft) clk(2, "slower"); if (act & (kRight | kCross)) clk(1, "faster"); }
@@ -503,6 +606,7 @@ inline unsigned pad2(std::uint16_t *buttons2, std::uint8_t *axes2) {
 // ---- the game's context, read at the vblank on the EE thread -----------------------------------------------------------------------------------------------------------
 // the modal pause loops (0x12FE20, 0x12FB38, 0x12F8A0) set 0x282E8C and 0x283F48; the stage word 0x282EA4 is 10 on the game's Options page (the help text picker 0x1136C8)
 inline void note_game(const std::uint8_t *ram, std::uint64_t frame) {
+    g_field.store(frame);
     if (!enabled()) return;
     auto rd = [&](std::uint32_t a) { std::uint32_t v; std::memcpy(&v, ram + a, 4); return v; };
     const std::uint32_t w8c = rd(0x282E8C), w48 = rd(0x283F48), scr = rd(0x282EA4), mode = rd(0x283F7C);
@@ -577,6 +681,11 @@ struct Canvas {
 
 inline const char *when_text(int w) {
     return w == kLive ? "Shown at once." : w == kOnResume ? "Applies on resume: the next picture of the flight." : w == kAtSelect ? "Applies at the next aircraft select." : "Applies after a restart.";
+}
+// B79: the line that says when a row shows: the live pause mesh makes the rows with `step` show at once while the menu is open over a pause (and the renderer has a sane live mesh)
+inline const char *when_text_for(const Item &it, int ctx_at_open) {
+    if (it.needs_step && live_on() && ctx_at_open == kCtxPause && g_live_ok.load()) return "Shown at once.";
+    return when_text(it.when);
 }
 inline const char *clk_speed_name(int i) { static const char *n[5] = {"STOP", "1X", "60X", "600X", "3600X"}; return n[i < 0 ? 0 : i > 4 ? 4 : i]; }
 inline std::string clk_hhmm() { const int t = g_clk_sec.load(); char b[16]; std::snprintf(b, sizeof b, "%02d:%02d", (t / 3600) % 24, (t / 60) % 60); return b; }
@@ -682,8 +791,8 @@ inline bool compose(Canvas &cv, bool full) {
     {
         std::string l1, l2;
         const int row = s.cur >= 0 && s.cur < n ? rows[static_cast<size_t>(s.cur)] : -2;
-        if (row >= 0 && row < 1000) { const Item &it = s.model.items[static_cast<size_t>(row)]; l1 = it.help; l2 = it.kind == kAction ? "Press CROSS." : when_text(it.when);
-            if (it.kind == kClockSpeed || !std::strncmp(it.key, "CLOCK_", 6)) l2 = s.ctx_at_open != kCtxPause ? "Open this menu from the pause screen of a flight." : it.kind == kClockSpeed ? "Shown when you resume. LEFT / RIGHT changes it." : "Shown when you resume. Press CROSS."; }
+        if (row >= 0 && row < 1000) { const Item &it = s.model.items[static_cast<size_t>(row)]; l1 = it.help; l2 = it.kind == kAction ? "Press CROSS." : when_text_for(it, s.ctx_at_open);
+            if (it.kind == kClockSpeed || !std::strncmp(it.key, "CLOCK_", 6)) l2 = s.ctx_at_open != kCtxPause ? "Open this menu from the pause screen of a flight." : it.kind == kClockSpeed ? "Applies when you resume. LEFT / RIGHT changes it." : (live_on() && g_live_ok.load()) ? "Shown at once. Press CROSS." : "Shown when you resume. Press CROSS."; }
         else if (row >= 1000) { l1 = std::string("Settings: ") + s.model.pages[static_cast<size_t>(row - 1000)].name + "."; l2 = "Press CROSS."; }
         else if (row == -2) { l1 = "Save the settings and go back to the game."; l2 = "Press CROSS (or SELECT / TRIANGLE)."; }
         else { l1 = "Back to the list of pages."; l2 = ""; }

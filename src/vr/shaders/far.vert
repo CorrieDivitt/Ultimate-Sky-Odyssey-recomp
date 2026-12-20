@@ -6,6 +6,8 @@ layout(push_constant) uniform PC {
     mat4 vp;
     vec4 q;      // x: 1 = output linear (sRGB swapchain), y: added to the local y (unused, 0), z: albedo-map scale (> 0 = map mode), w: depth bias (the RING test overlay: z *= 1 + w, nearer)
     vec4 tint;   // rgb: multiplier of the lit colour when no texture is sampled (mean texture colour / 128), a: 1 = sample the texture
+    vec4 org;    // xyz: the chunk's origin relative to the game's eye (game metres)
+    vec4 fog;    // B75: see far.frag
 } pc;
 layout(set = 2, binding = 0) uniform Lights {
     vec4 q0, q1, q2, c0, c1, c2, amb;
@@ -16,6 +18,8 @@ layout(location = 2) in vec4 in_base;
 layout(location = 3) in vec4 in_nrm;
 layout(location = 0) out vec2 uv;
 layout(location = 1) out vec4 col;
+layout(location = 2) out float fdist;
+layout(location = 3) out vec3 frel;   // B80: position relative to the eye (game metres), for the SMART mist   // B75: distance from the game's eye (game metres), for the PC OPTIONS fog and draw limit
 void main() {
     vec3 p = in_pos;
     p.y += pc.q.y;
@@ -33,4 +37,6 @@ void main() {
     else vc = floor(in_base.rgb * 255.0 * lit);   // the VU1 truncates (FTOI0)
     col = vec4(vc / 255.0, in_base.a);
     uv = in_uv;
+    fdist = length(pc.org.xyz + in_pos);
+    frel = pc.org.xyz + in_pos;
 }

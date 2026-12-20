@@ -57,5 +57,8 @@ MM=(); [ "${SKYO_MINIMAP_PNACH:-0}" = 1 ] && MM=(--pnach "$ROOT/tools/pnr_patche
 # B66: the body-velocity clamp cave (tools/pnr_patches/speed_cave, runtime patch skyo_speed_cap.patch): the *sports builds (or SKYO_SPEED_PNACH=1)
 [ "${SKYO_SPEED_PNACH:-0}" = 1 ] || case "$GAME" in *sports*|skyo_flat_beta) SKYO_SPEED_PNACH=1;; esac
 [ "${SKYO_SPEED_PNACH:-0}" = 1 ] && MM+=(--pnach "$ROOT/tools/pnr_patches/speed_cave/SLUS-20134_CD213E68.pnach")
+# B79: the pause cave (tools/pnr_patches/pause_cave, runtime patch skyo_pause_step.patch, kernel.cpp system call 0xE4): on by default for skyo_flat_beta, SKYO_PAUSE_PNACH=0 = off
+[ "$GAME" = skyo_flat_beta ] && SKYO_PAUSE_PNACH="${SKYO_PAUSE_PNACH:-1}"
+[ "${SKYO_PAUSE_PNACH:-0}" = 1 ] && MM+=(--pnach "$ROOT/tools/pnr_patches/pause_cave/SLUS-20134_CD213E68.pnach")
 bash scripts/port.sh "$GAME" games/$GAME/disc.iso --native-only --no-explore \
   --pnach "$ROOT/tools/pnr_patches/steer_cave/SLUS-20134_CD213E68.pnach" --pnach "$ROOT/tools/pnr_patches/far_cave/SLUS-20134_CD213E68.pnach" "${MM[@]}"

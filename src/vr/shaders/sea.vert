@@ -14,6 +14,10 @@ layout(set = 0, binding = 0, std140) uniform SeaU {
     vec4 lay_r[4];      // per wave layer: x cos, y sin of the layer's rotation
     vec4 bed;           // sea bed map: x0, z0 (world m), 1 / width, 1 / height (1/m); z <= 0: no map
     vec4 misc;          // x: time (s), y: gust scale, z: base roughness^2, w: unused
+    vec4 fogp;          // B75: x, y: fog clear share a + b / dist (1, 0 = none), z: draw limit (m, 0 = none), w: fog colour bits (sea.frag)
+    vec4 smart0;        // B80 SMART mist: x, z: the game eye's world x, z (m), y: enabled (1), w: 1 / texel
+    vec4 smart1;        // B80: x, y: the map's corner (world x, z), z, w: map width, height (texels)
+    vec4 smart2;        // B82: ray parameters (sea.frag)
 } u;
 layout(location = 0) out vec3 lp;
 

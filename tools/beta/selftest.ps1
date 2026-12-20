@@ -7,7 +7,7 @@
 param(
     [string]$Root = '',
     [ValidateSet('vr', 'flat')][string]$Mode = 'flat',
-    [int]$Frames = 900,
+    [int]$Frames = 240,   # B88: 900 -> 240 frames (both check lines, the settings line and the vector-program line, are written in the first seconds)
     [int]$TimeoutSec = 300
 )
 Set-StrictMode -Version 2
