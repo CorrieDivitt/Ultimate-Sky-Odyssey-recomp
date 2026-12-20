@@ -145,7 +145,18 @@ function Show-Fatal([string]$title, [string]$text) {
         try { Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop; [void][Windows.Forms.MessageBox]::Show($msg, $title, 'OK', 'Error') } catch { }
     }
 }
+# B92: every nested exception (type, HResult, message, stack; AggregateException.InnerExceptions too) as text lines
+function Get-ExceptionChain($ex) {
+    $o = New-Object Collections.ArrayList; $q = New-Object Collections.Queue; $q.Enqueue($ex); $n = 0
+    while ($q.Count -gt 0 -and $n -lt 50) {
+        $x = $q.Dequeue(); $n++
+        [void]$o.Add(('EXCEPTION ' + $x.GetType().FullName + ' HResult=0x' + $x.HResult.ToString('X8') + ': ' + $x.Message)); [void]$o.Add('  stack: ' + $x.StackTrace)
+        if ($x -is [AggregateException]) { foreach ($y in $x.InnerExceptions) { $q.Enqueue($y) } } elseif ($x.InnerException) { $q.Enqueue($x.InnerException) }
+    }
+    $o
+}
 trap {
+    try { $chain = (Get-ExceptionChain $_.Exception) -join "`r`n"; Write-LLog ("exception chain:`r`n" + $chain); [Console]::Error.WriteLine($chain) } catch { }
     Show-Fatal 'Sky Odyssey beta' ("The launcher stopped: " + $_.Exception.Message + "`r`n" + $_.ScriptStackTrace)
     exit 1
 }

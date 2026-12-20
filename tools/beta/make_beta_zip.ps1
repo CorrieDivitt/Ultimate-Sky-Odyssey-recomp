@@ -101,7 +101,7 @@ try {
         '@echo off', 'rem Sky Odyssey beta: opens the launcher.', 'setlocal', 'set "HERE=%~dp0"', 'set "T1=%HERE:.zip\=#%"',
         'if not "%T1%"=="%HERE%" goto :unzipfirst',
         'if not exist "%HERE%tools\beta\SkyOdysseyBeta.cmd" goto :unzipfirst',
-        'call "%HERE%tools\beta\SkyOdysseyBeta.cmd"', 'exit /b %ERRORLEVEL%', '', ':unzipfirst', 'echo.',
+        'rem no CALL here: CALL doubles a caret in the path (B92)', '"%HERE%tools\beta\SkyOdysseyBeta.cmd"', 'exit /b %ERRORLEVEL%', '', ':unzipfirst', 'echo.',
         'echo The launcher files are not next to this file: you started it from INSIDE the zip.',
         'echo Unzip first: right-click the zip, Extract All, into a folder of its own with a short path (for example C:\SkyOdyssey),',
         'echo then double-click "Start Sky Odyssey Beta.cmd" in that folder.',
