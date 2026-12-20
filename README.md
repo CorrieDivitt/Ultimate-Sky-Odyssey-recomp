@@ -77,7 +77,9 @@ Keys the port adds:
 | F12 | Landing guide on / off (remembered between runs) | Flight; flat and VR |
 | Shift + F10 | Sun shadows on / off | Flat and VR |
 | F10 | Texture packs on / off (only does something if you built the texture packs) | Flat and VR |
-| Shift + F8 | Lightning light on / off | Flat and VR |
+| Shift + F8 | Lightning light on / off. It no longer also loads the quick save (it did before B101) | Flat and VR |
+| F5 | Quick save: the whole game, from anywhere in a level (about 56 MB, the newest 20 are kept in `states\` beside the memory card). A message shows for 2 seconds: over the picture in flat, on the HUD board in VR | Flat and VR |
+| F8 | Quick load of the newest quick save. Pilot, cockpit parts, the Sports Model and the day-night clock control are put right. A quick save made by another build is refused with a message | Flat and VR |
 | Home | New look (birds, rain, new sea) all on / all off, to compare with the original | Flight; flat and VR |
 | End | New sea on / off on its own (needs the far-land file) | Flight; flat and VR |
 | Page Up / Page Down | Day-night clock faster / slower: stopped, 1x, 60x, 600x, 3600x | Flight; flat and VR |
@@ -87,7 +89,7 @@ Keys the port adds:
 | Scroll Lock | Changes what is drawn in the side bars of a wide window: black, edge, blur, auto | Flat, menus only |
 
 Notes:
-- F3, F4, F6, F7, F9, F10, F12, Home, End and Shift + F8 are read even when the game window is not in front. The clock keys need the window in front in flat; in VR any window will do.
+- F3, F4, F6, F7, F9, F10, F12, Home, End, Shift + F8 and, in VR, F5 and F8 are read even when the game window is not in front (in flat, F5 and F8 need the window in front). The clock keys need the window in front in flat; in VR any window will do.
 - The runtime keeps its own F1 (quick menu), F2 (picture look) and F11 (full screen; flat is borderless).
 - Page Up, Page Down, Insert and Delete also have rows on the PC OPTIONS page TIME OF DAY. The page DISTANCE has the draw distance (stock 2 km up to 30 km) and the fog (off, on, how thick); `SKYO_OPT_VIEW=0` hides it.
 
@@ -108,6 +110,8 @@ The game's own buttons are unchanged. The port adds the following.
 | L3 held + D-pad right | Pitch lock on / off | VR, first-person flight |
 | L3 held + D-pad up | Smooth motion: off, interpolate, extrapolate | First-person flight |
 | L3 held + D-pad down | New look (birds, rain, new sea) all on / all off | Flight; flat and VR |
+| L3 held + L1 | Quick save (on the press). The game does not see L1 while L3 is held | Anywhere; flat and VR |
+| L3 held + R1, for half a second | Quick load of the newest quick save (once; let go and press again for another). The game does not see R1 while L3 is held | Anywhere; flat and VR |
 | R2 / L2 | Sports Model: straight up / straight down (100 m/s). Going down with L2 slows near the ground or sea for a soft landing. The game does not see these two buttons while the Sports Model flies | Free Flight, Sports Model only |
 | R2 and L2 together | Sports Model: ten times faster (1,000 m/s), in the direction of the button you pressed first | Free Flight, Sports Model only |
 | Hold L2 for 2 s, then tap R2 | Sports Model warp drive: charge while L2 is held, then R2 lifts you 15,240 m (50,000 ft) in about 2 seconds. Level 2: keep holding L2 for 2 more seconds, until the ring of light is at its biggest, then tap R2 to go up to 90,000 ft in about 1 second | Free Flight, Sports Model only, on the ground or on the sea (within 3 m of it). Lifting more than 10 m, or letting go of L2 early or for more than 3 s, cancels |
@@ -135,7 +139,7 @@ On by default; set `SKYO_HOTAS=0` to turn it off. The default mapping is `config
 | Button 8 | Select: opens PC OPTIONS in the pause screen and on the Options page |
 | Button 9 | L2 |
 | Button 10 | R2 |
-| Button 11 | Select (the same as button 8) |
+| Button 11 | Quick save / quick load: a tap saves, holding it for half a second loads (Select is on button 8). With `SKYO_QUICKSAVE_FIX=0` it is Select again |
 | Button 12 | Start (pause) |
 
 In Free Flight with the Sports Model, buttons 9 and 10 are the down and up of the Sports Model, and the warp is button 9 held for 2 seconds, then a tap of button 10.

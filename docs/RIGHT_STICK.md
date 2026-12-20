@@ -30,6 +30,10 @@ The "TYPE A..F", "TYPE A Plus" and similar strings at 0x248FC0..0x24901C are **h
 ## PNR host
 `external\ps2-native-recomp\host\window.cpp:826` maps SDL RIGHTX/RIGHTY to PS2 rx/ry, and `:77` maps the right-stick click to R3. Keyboard: right stick on I J K L (`docs\PNR_WINDOWED_BUILD.md:67`). `mouse_stick` (`:775-781`) can also drive rx/ry.
 
+## Quick save / quick load chords (B101)
+
+L3 + L1 = quick save, L3 + R1 held 0.5 s = quick load (docs\QUICKSAVE.md). Both were free in our code; the game reads L1 / R1 as its rudder, so the bridge removes L1 / R1 from the pad while L3 is held with either of them, and the short-L3 hide-parts toggle is blocked for that press. `SKYO_QUICKSAVE_FIX=0` turns the chords off.
+
 ## Conflict
 psxdatacenter (docs\RESOURCES.md:7) lists "Move camera - Right Analog Stick". The code contradicts it: no reader of RX/RY exists. This is unconfirmed on screen.
 

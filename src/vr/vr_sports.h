@@ -226,6 +226,43 @@ inline void release(std::uint8_t *ram, const char *why, std::uint64_t frame) {
     M.w_state = 0, M.w_charge = 0, M.w_charge2 = 0, M.w_first = 0, M.w_level = 0, M.w_prev_up = false, g_warp_glow = 0.0f, g_warp_size = 1.0f;   // B67 (B94: level 2 and the 3x order too)
 }
 
+// B101 (SKYO_QUICKSAVE_FIX): a state that is written out holds the game's own mass, weight and gains, never our 1e30 / 0 / 0 (a new process loading it would never find the originals again: have_orig stays false).
+// before_save puts them back for the serializing, after_save sets ours again so the game's next step runs as before.
+inline bool g_qs_held = false;
+inline void qs_before_save(std::uint8_t *ram) {
+    g_qs_held = false;
+    if (!ram || !M.act || !M.have_orig || !(ldf(ram, kMass) >= 1e20f)) return;
+    stf(ram, kMass, M.orig_mass), stf(ram, kWeight, M.orig_weight);
+    for (int i = 0; i < 3; ++i) stf(ram, kGain + 4u * static_cast<std::uint32_t>(i), M.orig_gain[i]);
+    g_qs_held = true;
+    std::fprintf(stderr, "[skyo-sports] quick save: the game's own mass %.4g, weight %.4g and stick gains are in the state (ours come back after the serializing)\n", static_cast<double>(M.orig_mass), static_cast<double>(M.orig_weight));
+}
+inline void qs_after_save(std::uint8_t *ram) {
+    if (!g_qs_held || !ram) return;
+    g_qs_held = false;
+    stf(ram, kMass, 1e30f), stf(ram, kWeight, 0.0f);
+    for (int i = 0; i < 3; ++i) stf(ram, kGain + 4u * static_cast<std::uint32_t>(i), 0.0f);
+}
+// A state was loaded: the model lets go WITHOUT writing (release() would write the old craft's mass into whatever the state holds: another plane, another mode). The next step takes hold again from the loaded memory
+// if the flag, Free Flight and the Sports Model's aircraft are still there; that memory holds the game's own values (a state of this build), so the originals are read afresh.
+// A state of an older exe (it was saved while the model held the craft: mass >= 1e20) is put right from the originals this process knows, if it knows them.
+inline void qs_loaded(std::uint8_t *ram, std::uint64_t frame) {
+    const bool was = M.act;
+    if (ram && ldf(ram, kMass) >= 1e20f && M.have_orig) {
+        stf(ram, kMass, M.orig_mass), stf(ram, kWeight, M.orig_weight);
+        for (int i = 0; i < 3; ++i) stf(ram, kGain + 4u * static_cast<std::uint32_t>(i), M.orig_gain[i]);
+        std::fprintf(stderr, "[skyo-sports] quick load: the state held the model's mass 1e30 (saved by an older exe): the originals of this process were put back\n");
+    }
+    M.act = false, M.inited = false, M.steps = 0, M.last_step = 0;
+    g_qs_held = false;
+    g_fly = false;
+    skyovr::smooth::jump_extra() = 0.0;
+    skyovr::smooth::sports_no_outside() = false;
+    g_speed_cap = 600.0f;
+    M.w_state = 0, M.w_charge = 0, M.w_charge2 = 0, M.w_first = 0, M.w_level = 0, M.w_prev_up = false, g_warp_glow = 0.0f, g_warp_size = 1.0f;
+    std::fprintf(stderr, "[skyo-sports] vblank/step %llu: state loaded: the Sports Model's state dropped (it was %s); it takes hold again from the loaded memory when the flag, Free Flight and the silver UFO are there\n", static_cast<unsigned long long>(frame), was ? "holding the craft" : "not holding the craft");
+}
+
 // once per game step, from the flight loop's camera build (skyo_vr_eye_hook phase 0): the aircraft's step has just run; the next one has not.
 typedef int (*TerrainFn)(void *ctx, int op, std::int64_t x, std::int64_t y, std::int64_t z, std::int64_t *out);   // the runtime's terrain query (op 0: is the point under the ground; y down, 1/32768 m)
 inline void flight_step(std::uint8_t *ram, std::uint64_t frame, TerrainFn terrain = nullptr, void *tctx = nullptr) {

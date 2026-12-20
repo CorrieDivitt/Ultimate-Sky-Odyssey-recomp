@@ -1,0 +1,437 @@
+diff --git a/runtime/include/ps2/system.hpp b/runtime/include/ps2/system.hpp
+index 4097c0a..bef92c7 100644
+--- a/runtime/include/ps2/system.hpp
++++ b/runtime/include/ps2/system.hpp
+@@ -184,6 +184,7 @@ std::uint64_t frames_run();
+ std::uint32_t read_guest_u32(std::uint32_t addr);
+ int skyo_flight_state();
+ void skyo_request_recentre();   // B66: a HOTAS button mapped to 'recentre' (host\window.cpp): the VR view recentre, as F9 (src\vr\vr_bridge.cpp); nothing in builds without the VR renderer
++bool skyo_quicksave_fix();   // B101: SKYO_QUICKSAVE_FIX (default 1; 0 = quick save / load as before); host\window.cpp reads it for the HOTAS quick button
+ // SKYO_FLAT (the flat-screen build, docs\FLAT_MODE.md): our own Vulkan renderer owns the window's swapchain and PNR hands over its finished picture. All of this does nothing in the VR build.
+ bool skyo_flat_on();
+ void skyo_flat_start_size(int &width, int &height);                                              // the window's size at start (SKYO_FLAT_W / SKYO_FLAT_H)
+diff --git a/runtime/src/iop/sio2.hpp b/runtime/src/iop/sio2.hpp
+index 7060b01..8da8618 100644
+--- a/runtime/src/iop/sio2.hpp
++++ b/runtime/src/iop/sio2.hpp
+@@ -25,6 +25,7 @@ std::uint16_t rumble(int pad);
+ void flush_cards();
+ void flush_cards_now(bool hurry);
+ bool card_image(std::vector<std::uint8_t> &out, bool wait);
++void force_next_backup();   // B101: the next write of the card file copies the file there into the backups folder first (a quick load asks for it)
+ // a card image (16384 pages of 528 bytes): what is wrong with it, empty when it is whole; the 16 spare bytes of a page's 512 data bytes
+ std::string card_problem(const std::uint8_t *data, std::size_t size);
+ void page_ecc(const std::uint8_t *data, std::uint8_t *spare);
+diff --git a/runtime/src/iop/sio2.cpp b/runtime/src/iop/sio2.cpp
+index df31611..993f9b5 100644
+--- a/runtime/src/iop/sio2.cpp
++++ b/runtime/src/iop/sio2.cpp
+@@ -743,6 +743,8 @@ void reset() {
+ 
+ namespace {
+ 
++std::atomic<bool> g_force_backup{false};   // B101 (SKYO_QUICKSAVE_FIX): set by a quick load, taken by the next write of the card file
++
+ // Writes the card to its file so that the file is always a whole card, the old one or the new one: the bytes go to
+ // "<file>.tmp", are forced to the disk, and the finished file then replaces the old one in one step (os::replace_file). A crash,
+ // a kill, a power cut or a full disk in the middle leaves the old card where it was (and a stray .tmp file that the next write
+@@ -756,7 +758,8 @@ bool write_card_file(Card &c, bool hurry) {
+     static bool said = false;
+     if (!problem.empty() && !said) std::fprintf(stderr, "[mc] warning: the card the game has now fails the check (%s); the card file is copied before it is replaced\n", problem.c_str());
+     said = said || !problem.empty();
+-    if (!hurry || !problem.empty()) back_up(c, !problem.empty());
++    const bool forced = g_force_backup.exchange(false);   // B101: the first card write after a quick load keeps the card that is on the disk, whatever the time since the last copy
++    if (!hurry || forced || !problem.empty()) back_up(c, forced || !problem.empty());
+     return os::replace_file(c.file, c.data.data(), c.data.size());
+ }
+ 
+@@ -859,6 +862,8 @@ int save_card_after_crash(const char **where) {
+     return 1;
+ }
+ 
++void force_next_backup() { g_force_backup = true; }
++
+ // A copy of the card as the game sees it now: the file is written 50 frames after a change, so it can be behind. With wait false the
+ // card is given up after a moment when a card command holds it (the report of a hanging game must not hang too).
+ bool card_image(std::vector<std::uint8_t> &out, bool wait) {
+diff --git a/runtime/src/quick_keys.inc b/runtime/src/quick_keys.inc
+index 69be48f..7b7aee5 100644
+--- a/runtime/src/quick_keys.inc
++++ b/runtime/src/quick_keys.inc
+@@ -40,6 +40,9 @@ void notice(int kind, const std::string &text) {
+         g_notice_fresh = true;
+     }
+     std::fprintf(stderr, "[keys] %s\n", text.c_str());
++#ifdef SKYO_VR_BUILD
++    if (skyo_qs::on()) skyo_vr_qs_notice(kind, text.c_str());   // B101: the same text over the picture (flat) / on the HUD board (VR), about 2 s (src\vr\vr_options.h toast)
++#endif
+ }
+ 
+ // ---- frame times, for the speed line of a report ----
+@@ -197,10 +200,17 @@ int g_tries[3] = {};
+ 
+ enum class Serialized { done, busy, failed };
+ 
+-Serialized serialize(state::Writer &w, std::string &why) {
++// clean: a state that is written out (B101: our native side puts the game's own values back for the moment of the serializing); false for the safety copy
++// a quick load takes of the machine it replaces (that one must hold the machine as it is, so a failed load can be undone exactly)
++Serialized serialize(state::Writer &w, std::string &why, bool clean = true) {
+     w.out.clear();
+     w.out.reserve(g_size_hint);
+     try {
++        struct Clean {
++            bool active;
++            explicit Clean(bool c) : active(c && skyo_qs::on()) { if (active) skyo_qs::before_save(); }
++            ~Clean() { if (active) skyo_qs::after_save(); }
++        } guard(clean);
+         machine_state(w);
+     } catch (const std::exception &e) {
+         why = e.what();
+@@ -547,6 +557,7 @@ void prune() {
+     for (std::size_t i = 0; i + kKeepQuick < all.size(); ++i) {
+         fs::remove(all[i], error);
+         fs::remove(with_suffix(all[i], ".ps2"), error);
++        fs::remove(with_suffix(all[i], ".skyo"), error);
+         fs::remove(with_suffix(all[i], ".inputs"), error);
+         fs::remove(with_suffix(all[i], ".prev.inputs"), error);
+         fs::remove(with_suffix(all[i], ".inputs.ps2"), error);
+@@ -618,8 +629,12 @@ void save() {
+     const bool has_card = memory_card_image(card, true);
+     const fs::path file = dir / (name + ".state");
+     record_for_state(file, CardAt::state);  // the pad recording of the time after this save; its card is the copy beside the save
+-    worker().post([file, bytes = std::move(w.out), card = std::move(card), has_card]() {
++    // B101: the id of this build beside the state (<state>.skyo), written first, so a state that is there always has it; the next quick load checks it
++    const std::string build_text = skyo_qs::on() ? "skyo-quick 1\nbuild " + skyo_qs::build_id() + "\n" : std::string();
++    if (!build_text.empty()) std::fprintf(stderr, "[skyo-quick] quick save: build id %s\n", build_text.substr(build_text.find("build ") + 6, build_text.size() - build_text.find("build ") - 7).c_str());
++    worker().post([file, bytes = std::move(w.out), card = std::move(card), has_card, build_text]() {
+         std::string why;
++        if (!build_text.empty() && !write_whole(with_suffix(file, ".skyo"), build_text.data(), build_text.size(), why)) std::fprintf(stderr, "[keys] the build id file was not written: %s\n", why.c_str());
+         if (!write_whole(file, bytes.data(), bytes.size(), why)) {
+             notice(4, "Could not save (F5): " + why);
+             return;
+@@ -645,10 +660,31 @@ void load() {
+         notice(4, "The newest quick save cannot be used: " + os::utf8(file.filename()));
+         return;
+     }
++    // B101: a state made by another build (another patched program, another set of code caves and patches) is not loaded: its memory holds that build's code caves and
++    // data words, which would run with this build's code. No id file = a state of an older exe: loaded, with a line in the log (nothing to compare).
++    const bool qs = skyo_qs::on();
++    if (qs) {
++        std::vector<std::uint8_t> id;
++        const fs::path id_file = with_suffix(file, ".skyo");
++        if (!read_whole(id_file, id)) {
++            std::fprintf(stderr, "[skyo-quick] %s has no build id (made by an older exe): loaded without the check\n", os::utf8(file.filename()).c_str());
++        } else {
++            const std::string text(id.begin(), id.end());
++            const std::size_t at = text.find("build ");
++            const std::string saved = at == std::string::npos ? std::string() : text.substr(at + 6, text.find('\n', at) - at - 6);
++            const std::string now_id = skyo_qs::build_id();
++            if (saved != now_id) {
++                std::fprintf(stderr, "[skyo-quick] REFUSED: %s was saved by another build (id %s, this build %s); nothing was loaded\n", os::utf8(file.filename()).c_str(), saved.c_str(), now_id.c_str());
++                notice(4, "This quick save is from another build. Save again with F5");
++                return;
++            }
++            std::fprintf(stderr, "[skyo-quick] build id of %s matches this build (%s)\n", os::utf8(file.filename()).c_str(), now_id.c_str());
++        }
++    }
+     // What the machine is now, so a load that fails half way (a bug, not a damaged file: that was checked above) can be undone.
+     state::Writer before;
+     std::string why;
+-    if (serialize(before, why) != Serialized::done) before.out.clear();
++    if (serialize(before, why, false) != Serialized::done) before.out.clear();
+     try {
+         state::Reader r(data.data(), data.size());
+         machine_state(r);
+@@ -665,7 +701,15 @@ void load() {
+         }
+         return;
+     }
++    if (qs) {   // B101: what load_state does too: the program the state was saved in, and the patches that hold every frame, before the first frame runs
++        program_after_load();
++        apply_patches(false);
++    }
+     g_resumed = true;
++    if (qs) {
++        skyo_qs::loaded("quick load");
++        skyo_qs::card_guard();
++    }
+     record_for_state(file, CardAt::own);  // a new recording from this state; the card is the one in use now, not the copy beside the state
+     std::fprintf(stderr, "[state] quick load %s (frame %llu)\n", os::utf8(file).c_str(), static_cast<unsigned long long>(g_frames));
+     const std::string note = card_note(file);
+@@ -975,6 +1019,7 @@ std::vector<TestKey> &test_keys() {
+ // every frame, on the emulation thread: true when a key is waiting to be served
+ bool vblank_tick() {
+     note_frame();
++    skyo_qs::on();   // B101: says SKYO_QUICKSAVE_FIX at the first frame
+     for (TestKey &k : test_keys())
+         if (!k.done && k.frame == g_frames) {
+             k.done = true;
+@@ -1096,6 +1141,13 @@ void quick_request(QuickKey key) {
+         }
+         quick::g_shot_wanted = true;
+     }
++    if (bit != quick::kReport && skyo_qs::on()) {   // B101: the same key reaches us from the window (SDL), the VR bridge's key poll and the pad chord: one request
++        static std::atomic<std::int64_t> last[2];
++        std::atomic<std::int64_t> &l = last[bit == quick::kLoad ? 1 : 0];
++        const std::int64_t t = quick::now_ms();
++        const std::int64_t before = l.exchange(t);
++        if (t - before < 300) return;
++    }
+     if (quick::g_requests.fetch_or(bit) == 0) quick::g_asked_at.store(quick::now_ms());
+     quick::notice(0, text);
+ }
+diff --git a/runtime/src/system.cpp b/runtime/src/system.cpp
+index bc9551f..13e363d 100644
+--- a/runtime/src/system.cpp
++++ b/runtime/src/system.cpp
+@@ -789,10 +789,66 @@ void machine_state(state::Stream &s) {
+ 
+ }
+ 
++// ---- B101: quick save / quick load anywhere in a level (SKYO_QUICKSAVE_FIX, default 1; 0 = exactly as before) ----
++// What our native side (src\vr) keeps outside the machine state must not go stale when a state is loaded, and must not leak into a state that is saved:
++// a save puts the game's own values back for the moment of the serializing (before_save / after_save: Sports Model mass and gains, hidden pilot and cockpit parts),
++// a load drops the native state (loaded) and marks both pads as changed, so that a held stick or button of the saved moment does not stay.
++namespace skyo_qs {
++bool on() {
++    static std::atomic<int> cached{-1};
++    const int c = cached.load();
++    if (c >= 0) return c != 0;
++    const std::string v = os::env("SKYO_QUICKSAVE_FIX");
++    const bool r = v != "0";
++    if (g_frames > 0) {   // before the first frame the settings may not be in the environment yet: not remembered, not said
++        cached = r ? 1 : 0;
++        std::fprintf(stderr, "[skyo-quick] SKYO_QUICKSAVE_FIX=%d (default 1; 0 = quick save / load exactly as before: no hooks into the VR bridge, no build id, no card guard, no message over the picture, no pad refresh)\n", r ? 1 : 0);
++    }
++    return r;
++}
++void mark_pads_changed() {
++    std::lock_guard<std::mutex> hold(g_pad_lock);
++    g_pad_dirty |= 3u;
++}
++void before_save() {
++#ifdef SKYO_VR_BUILD
++    skyo_vr_qs_before_save(g_ram);
++#endif
++}
++void after_save() {
++#ifdef SKYO_VR_BUILD
++    skyo_vr_qs_after_save(g_ram);
++#endif
++}
++struct SaveGuard {   // around the serializing of a state that is written out (not around the safety copy a quick load takes of the machine it replaces)
++    bool active;
++    SaveGuard() : active(on()) { if (active) before_save(); }
++    ~SaveGuard() { if (active) after_save(); }
++};
++std::string build_id();   // defined after g_boot_program (below)
++// Career safety: a quick load puts the game's career data in memory back to the saved moment; the game's own save after it writes that older data over the card. The card file is brought
++// up to date now and copied into the card's backups folder before the next write replaces it (sio2.cpp back_up, forced once), whatever the time since the last copy.
++void card_guard() {
++    iop::sio2::flush_cards_now(false);
++    iop::sio2::force_next_backup();
++    std::fprintf(stderr, "[skyo-quick] card guard: the memory card file is copied to its backups folder before the game's next card save replaces it\n");
++}
++void loaded(const char *how) {
++    mark_pads_changed();
++#ifdef SKYO_VR_BUILD
++    skyo_vr_qs_loaded(g_ram, g_frames);
++#endif
++    std::fprintf(stderr, "[skyo-quick] state loaded (%s) at frame %llu: native state dropped, both pads marked changed\n", how, static_cast<unsigned long long>(g_frames));
++}
++}
++
+ bool save_state(const std::string &path) {
+     try {
+         state::Writer w;
+-        machine_state(w);
++        {
++            skyo_qs::SaveGuard guard;
++            machine_state(w);
++        }
+         // temp file + rename: a crash, a kill or a full disk during the write keeps the state that was there before
+         std::string why;
+         if (!os::replace_file(path, w.out.data(), w.out.size(), &why)) throw std::runtime_error(why);
+@@ -813,6 +869,7 @@ bool load_state(const std::uint8_t *data, std::size_t size) {
+         // every frame back now, before the first frame runs, not at its end.
+         apply_patches(false);
+         g_resumed = true;
++        if (skyo_qs::on()) skyo_qs::loaded("load_state");
+         std::fprintf(stderr, "[state] loaded frame %llu\n", static_cast<unsigned long long>(g_frames));
+         return true;
+     } catch (const std::exception &e) {
+@@ -901,6 +958,21 @@ void note_boot_program(std::span<const std::uint8_t> data) {
+ 
+ }
+ 
++// B101: an id of the build a quick save was made by: the file of the program that booted (the patched ELF, with our code caves in it) and the patch list of the run
++// (order does not matter: the flat and the VR exe list the same patches in another order). Written beside a quick save (<state>.skyo), checked by the next quick load.
++std::string skyo_qs::build_id() {
++    const auto mix = [](std::uint64_t h, std::uint64_t v) { h ^= v + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2); return h * 0xFF51AFD7ED558CCDull; };
++    std::uint64_t sum = 0;
++    for (const Patch &p : g_options.patches) {
++        std::uint64_t h = 0x1234567ull;
++        h = mix(h, p.address), h = mix(h, static_cast<std::uint64_t>(p.bytes)), h = mix(h, p.value), h = mix(h, static_cast<std::uint64_t>(p.place));
++        sum += h;
++    }
++    char text[40];
++    std::snprintf(text, sizeof text, "%016llx-%016llx", static_cast<unsigned long long>(g_boot_program.hash), static_cast<unsigned long long>(sum));
++    return text;
++}
++
+ bool load_elf(std::span<const std::uint8_t> data, std::uint32_t &entry) {
+     if (data.size() < 52 || std::memcmp(data.data(), "\x7f" "ELF", 4) != 0) return false;
+     const auto u32 = [&](std::size_t o) { std::uint32_t v; std::memcpy(&v, data.data() + o, 4); return v; };
+@@ -1639,6 +1711,8 @@ int skyo_flight_state() {
+     return -1;
+ #endif
+ }
++bool skyo_quicksave_fix() { return skyo_qs::on(); }   // B101: SKYO_QUICKSAVE_FIX (host\window.cpp: the HOTAS quick button)
++extern "C" void skyo_quick_request(int kind) { quick_request(kind == 1 ? QuickKey::load : QuickKey::save); }   // B101: the VR bridge's pad chord and key poll (src\vr\vr_bridge.cpp): 0 = quick save, 1 = quick load
+ void skyo_request_recentre() {
+ #ifdef SKYO_VR_BUILD
+     skyo_vr_request_recentre();
+diff --git a/host/window.cpp b/host/window.cpp
+index 78b332a..cd8dfaa 100644
+--- a/host/window.cpp
++++ b/host/window.cpp
+@@ -808,6 +808,7 @@ struct HotasCfg {
+     std::uint16_t btn_menu[32] = {};   // what it sends outside flight (menus, pause, state unknown); equals btn[] unless 'flight:x menu:y'
+     std::uint16_t hat[4] = {kUp, kRight, kDown, kLeft};
+     std::uint16_t rock_neg = 0, rock_pos = 0;
++    std::uint32_t quick = 0;      // B101 (SKYO_QUICKSAVE_FIX): bit i = button i+1 is mapped to 'quick': a tap = quick save, held 0.5 s = quick load (not a pad button)
+     std::uint32_t recentre = 0;   // B66: bit i = button i+1 (Windows number minus 1) is mapped to 'recentre' = the VR view recentre, the same as F9 (not a pad button)
+     bool hat_rs_flight = true, hat_rs_menu = false;   // hat = flight:rightstick menu:dpad: the hat moves the right stick (VR camera) instead of the D-pad
+ };
+@@ -857,7 +858,7 @@ const char *kHotasDefaultIni =
+     "#   throttle -> lever; the host presses Square/Cross until the game's throttle (0..100) equals the lever (full forward = 100). Flight only.\n"
+     "#   twist -> rudder: past twist_threshold hold R1 (right) / L1 (left).  rocker -> unused unless rocker_neg / rocker_pos name a button.\n"
+     "# Buttons: 'buttonN = name' where N is the Windows number (joy.cpl, 1-based); SDL index = N-1. Names: select l3 r3 start up right down left\n"
+-    "#   l2 r2 l1 r1 triangle circle cross square, airbrake (= L1+R1 together), gear (= triangle), recentre (B66: the VR view recentre, as F9), none.\n"
++    "#   l2 r2 l1 r1 triangle circle cross square, airbrake (= L1+R1 together), gear (= triangle), recentre (B66: the VR view recentre, as F9), quick (B101: a tap = quick save, held 0.5 s = quick load), none.\n"
+     "#   horizon_lock / pitch_lock (B25, VR first person view lock) = L3 + D-pad left / right together: use the context form 'flight:horizon_lock menu:none'.\n"
+     "#   Context form: 'buttonN = flight:<name> menu:<name>' sends the first in flight (the game's flight loop is running) and the second in menus, hangar,\n"
+     "#   briefing, PAUSE and when the state is unknown. 'circle_flight_cross_menu' = 'flight:circle menu:cross' (trigger: Circle in flight, Cross = confirm in menus).\n"
+@@ -884,7 +885,7 @@ const char *kHotasDefaultIni =
+     "# button8 = none\n"
+     "button9 = l2\n"
+     "button10 = r2\n"
+-    "button11 = select\n"
++    "button11 = quick\n"
+     "button12 = start\n"
+     "# hat = flight:rightstick menu:dpad -> in flight the hat moves the camera like the right stick; 'hat = dpad' = always the D-pad.\n"
+     "hat = flight:rightstick menu:dpad\n"
+@@ -942,7 +943,11 @@ void hotas_load(bool first) {
+             const std::string lv = h_lower(v);
+             std::uint16_t mm = 0;
+             ok = n >= 1 && n <= 32;
+-            if (ok && lv == "recentre") { c.recentre |= 1u << (n - 1); m = mm = 0; }   // B66: 'button7 = recentre'
++            if (ok && lv == "quick") {   // B101: 'button11 = quick'; with SKYO_QUICKSAVE_FIX=0 the word means Select, as that button did before
++                if (ps2::skyo_quicksave_fix()) { c.quick |= 1u << (n - 1); m = mm = 0; }
++                else m = mm = kSelect;
++            }
++            else if (ok && lv == "recentre") { c.recentre |= 1u << (n - 1); m = mm = 0; }   // B66: 'button7 = recentre'
+             else if (ok && lv == "circle_flight_cross_menu") m = kCircle, mm = kCross;
+             else if (ok && lv.rfind("flight:", 0) == 0) {   // flight:<name> menu:<name>
+                 const auto mp = lv.find("menu:");
+@@ -980,6 +985,11 @@ void hotas_load(bool first) {
+             std::fprintf(stderr, "[hotas] button%d is context-dependent: flight sends mask 0x%04X, menu/pause/unknown sends mask 0x%04X (Circle=0x2000 Cross=0x4000)\n", i + 1, c.btn[i], c.btn_menu[i]);
+         }
+     }
++    if (c.quick) {
++        std::string l;
++        for (int i = 0; i < 32; ++i) if (c.quick & (1u << i)) l += (l.empty() ? "" : ", ") + std::to_string(i + 1);
++        std::fprintf(stderr, "[hotas] button %s = quick (a tap = quick save, held 0.5 s = quick load; Windows numbering)\n", l.c_str());
++    }
+     if (c.recentre) {
+         std::string l;
+         for (int i = 0; i < 32; ++i) if (c.recentre & (1u << i)) l += (l.empty() ? "" : ", ") + std::to_string(i + 1);
+@@ -1065,6 +1075,25 @@ void hotas_apply(std::uint16_t &pressed, std::uint8_t &lx, std::uint8_t &ly, std
+         const int nb = std::min(32, SDL_JoystickNumButtons(g_hjoy));
+         for (int i = 0; i < nb; ++i)
+             if (SDL_JoystickGetButton(g_hjoy, i)) { raw_buttons |= 1u << i; add |= in_flight ? c.btn[i] : c.btn_menu[i]; }
++        if (c.quick) {   // B101: a button mapped to 'quick': a tap (let go within 0.5 s) = quick save; held for 0.5 s = quick load, once, while it is still down
++            static Uint32 prev_q = 0, down_at[32] = {};
++            static bool fired[32] = {};
++            const Uint32 q = raw_buttons & c.quick;
++            for (int i = 0; i < 32; ++i) {
++                const Uint32 bit = 1u << i;
++                if ((q & bit) && !(prev_q & bit)) down_at[i] = now, fired[i] = false;
++                if ((q & bit) && !fired[i] && now - down_at[i] >= 500) {
++                    fired[i] = true;
++                    std::fprintf(stderr, "[hotas] quick button %d held 0.5 s: quick load (frame %llu)\n", i + 1, static_cast<unsigned long long>(ps2::frames_run()));
++                    ps2::quick_request(ps2::QuickKey::load);
++                }
++                if (!(q & bit) && (prev_q & bit) && !fired[i]) {
++                    std::fprintf(stderr, "[hotas] quick button %d tapped (%u ms): quick save (frame %llu)\n", i + 1, static_cast<unsigned>(now - down_at[i]), static_cast<unsigned long long>(ps2::frames_run()));
++                    ps2::quick_request(ps2::QuickKey::save);
++                }
++            }
++            prev_q = q;
++        }
+         {   // B66: a button mapped to 'recentre': one request per press
+             static Uint32 prev_rc = 0;
+             const Uint32 rc = raw_buttons & c.recentre;
+@@ -1760,6 +1789,44 @@ bool menu_event(const SDL_Event &e) {
+     }
+ }
+ 
++// TEST ONLY (B101): SKYO_QUICK_TEST_SDLKEY=<frame>:<f5|f8|shift+f8>[,...] pushes that key press into the window's own event queue at that game frame, so the real key handling below
++// runs without anyone pressing a key (the run is hidden). Not for players.
++void quick_test_keys() {
++    struct K { unsigned long long frame; SDL_Scancode sc; Uint16 mod; const char *name; bool done; };
++    static std::vector<K> keys = [] {
++        std::vector<K> list;
++        const std::string spec = ps2::os::env("SKYO_QUICK_TEST_SDLKEY");
++        std::size_t at = 0;
++        while (at < spec.size()) {
++            std::size_t end = spec.find(',', at);
++            if (end == std::string::npos) end = spec.size();
++            const std::string item = spec.substr(at, end - at);
++            const std::size_t colon = item.find(':');
++            if (colon != std::string::npos) {
++                const std::string what = item.substr(colon + 1);
++                const unsigned long long f = std::strtoull(item.c_str(), nullptr, 10);
++                if (what == "f5") list.push_back({f, SDL_SCANCODE_F5, 0, "F5", false});
++                else if (what == "f8") list.push_back({f, SDL_SCANCODE_F8, 0, "F8", false});
++                else if (what == "shift+f8") list.push_back({f, SDL_SCANCODE_F8, static_cast<Uint16>(KMOD_LSHIFT), "Shift+F8", false});
++            }
++            at = end + 1;
++        }
++        return list;
++    }();
++    for (K &k : keys) {
++        if (k.done || ps2::frames_run() < k.frame) continue;
++        k.done = true;
++        SDL_Event ev{};
++        ev.type = SDL_KEYDOWN;
++        ev.key.state = SDL_PRESSED;
++        ev.key.repeat = 0;
++        ev.key.keysym.scancode = k.sc;
++        ev.key.keysym.mod = k.mod;
++        SDL_PushEvent(&ev);
++        std::fprintf(stderr, "[keys] test: %s pushed into the window's event queue at game frame %llu\n", k.name, static_cast<unsigned long long>(ps2::frames_run()));
++    }
++}
++
+ void show_notice() {
+     ps2::QuickNotice n;
+     if (ps2::quick_notice(n)) {
+@@ -1858,6 +1925,7 @@ void poll() {
+     if (!g_script.empty()) play_pad_script();
+     ps2::quick_watchdog();
+     take_key_card_answer();
++    quick_test_keys();
+     SDL_Event e;
+     while (timed_poll_event(e)) {
+         window_stage("handling a window event");
+@@ -1877,7 +1945,9 @@ void poll() {
+             if (is_help_key(e.key.keysym.scancode))
+                 show_key_card((std::string("key ") + SDL_GetScancodeName(e.key.keysym.scancode) + " went down").c_str());
+             if (e.key.keysym.scancode == SDL_SCANCODE_F2) cycle_look();
++            if (e.key.keysym.scancode == SDL_SCANCODE_F8) std::fprintf(stderr, "[keys] F8 key down (Shift %s)\n", (e.key.keysym.mod & KMOD_SHIFT) ? "HELD" : "not held");   // B101: proof for Shift+F8 (our lightning switch)
+             if (e.key.keysym.scancode == SDL_SCANCODE_F5) ps2::quick_request(ps2::QuickKey::save);
++            else if (e.key.keysym.scancode == SDL_SCANCODE_F8 && (e.key.keysym.mod & KMOD_SHIFT)) std::fprintf(stderr, "[keys] Shift+F8 is not a quick load (it is the lightning switch of the VR build): ignored\n");   // B101: always, whatever SKYO_QUICKSAVE_FIX says
+             else if (e.key.keysym.scancode == SDL_SCANCODE_F8) ps2::quick_request(ps2::QuickKey::load);
+             else if (e.key.keysym.scancode == SDL_SCANCODE_F9 && f9_writes_report(e)) ps2::quick_request(ps2::QuickKey::report);
+         }

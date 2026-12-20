@@ -167,6 +167,16 @@ typedef int (*SkyoTerrainFn)(void *ctx, int op, int64_t x, int64_t y, int64_t z,
 int64_t skyo_vr_eye_hook(int phase, uint8_t *ram, uint32_t record, SkyoTerrainFn terrain, void *ctx);
 // B79 (SKYO_OPT_LIVE): system call 0xE4 of the cave in front of the pause loops' draw call (tools\pnr_patches\pause_cave). Returns 1 when the runtime should run the game's light function 0x1B1108 once now (the PC OPTIONS menu changed the time of day in the pause), else 0.
 int skyo_vr_pause_step(uint8_t *ram);
+// B101 (SKYO_QUICKSAVE_FIX, docs\QUICKSAVE.md): quick save / quick load anywhere in a level. The runtime (quick_keys.inc, system.cpp; patch skyo_quicksave) calls these on the emulation thread only, at its safe point.
+// before_save / after_save wrap the serializing of a state that is written out: our values in the game's memory (Sports Model mass / weight / gains, hidden pilot and cockpit part lists) are put back for that moment and set again after it,
+// so a state always holds the game's own values. qs_loaded: a state was loaded (quick load or --load-state): our native state (Sports Model, hidden lists, day / night clock control) is dropped without writing into the loaded memory.
+void skyo_vr_qs_before_save(uint8_t *ram);
+void skyo_vr_qs_after_save(uint8_t *ram);
+void skyo_vr_qs_loaded(uint8_t *ram, uint64_t frame);
+// the runtime's quick notice (kind 1 = saved, 2 = loaded, 4 = failed; 0 and 3 are ignored): shown for about 2 s, in flat over the picture, in VR on the HUD board (vr_options.h toast)
+void skyo_vr_qs_notice(int kind, const char *text);
+// the runtime's own request (system.cpp): 0 = quick save, 1 = quick load; used by the pad chord and the key poll of the bridge
+void skyo_quick_request(int kind);
 
 #ifdef __cplusplus
 }

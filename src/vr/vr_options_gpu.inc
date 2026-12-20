@@ -123,7 +123,7 @@
         ovl_have_ = false;
         if (!ovl_wanted()) return;
         const bool open = skyo::opt::g_open.load();
-        const int mode = open ? (skyo::opt::g_preview.load() ? 2 : 3) : 1;
+        const int mode = open ? (skyo::opt::g_preview.load() ? 2 : 3) : (skyo::opt::hint_wanted() ? 1 : 4);   // 4: B101 the quick save / load message (no menu, no pause hint)
         const std::uint64_t ver = skyo::opt::g_version.load();
         try {
             if (!ovl_img_) ovl_create();
@@ -148,7 +148,7 @@
                 ovl_layout_ready_ = true;
                 ++ovl_composed_;
                 if (skyo::opt::log_on() || ovl_composed_ <= 3)
-                    std::fprintf(stderr, "[skyo-options] picture %llu composed: %s, %.1f ms\n", static_cast<unsigned long long>(ovl_composed_), mode == 1 ? "hint" : mode == 2 ? "menu over the flight picture" : "menu on black", ms_between(t0, Clock::now()));
+                    std::fprintf(stderr, "[skyo-options] picture %llu composed: %s, %.1f ms\n", static_cast<unsigned long long>(ovl_composed_), mode == 1 ? "hint" : mode == 4 ? "quick message" : mode == 2 ? "menu over the flight picture" : "menu on black", ms_between(t0, Clock::now()));
             }
             ovl_have_ = ovl_layout_ready_;
         } catch (const std::exception &e) {

@@ -2419,6 +2419,67 @@ struct ClockMenuHook { ClockMenuHook() { skyo::opt::g_clock_cmd = &clock_menu_cm
 // B69: port 2 neutral while the menu is open (a second pad reaches the game on port 2), and the ports the runtime must hand over this frame (bit 0 = port 1 even when the host changed nothing, bit 1 = port 2)
 extern "C" unsigned skyo_vr_pad_menu(uint16_t *buttons2, uint8_t *axes2) { return skyo::opt::pad2(buttons2, axes2); }
 
+// B101 (SKYO_QUICKSAVE_FIX, default 1; 0 = off: no chords, no key poll, no hooks; docs\QUICKSAVE.md): quick save / quick load from the controller and, in VR, from the keyboard without the window in front.
+//   L3 + L1 = quick save (on the press). L3 + R1 held 0.5 s (30 fields) = quick load (once; let go and press again for another). While L3 is held with L1 or R1 the game never sees L1 / R1 (they are its rudder), and the
+//   short-L3 hide-parts toggle does not fire (g_vl_combo, as for the L3 + D-pad chords). No other chord of ours uses L1 / R1 (L3 + D-pad 4 ways, L3 + right stick, a short L3, R3 are the others).
+//   VR only: F5 / F8 (not with Shift: Shift + F8 is the lightning switch) are polled with GetAsyncKeyState, as F3 / F4 / F6 / F7 are, so they work with any window in front. The window's own F5 / F8 stay; the runtime
+//   takes two requests of one key within 0.3 s as one. Test only: SKYO_QUICK_PAD_TEST=<from>-<to>:<hex buttons>[,...] ORs those pad bits into the pad at those fields (L3 = 2, R3 = 4, L1 = 400, R1 = 800).
+extern "C" __attribute__((weak)) void skyo_quick_request(int) {}   // the runtime defines the real one (system.cpp); the offline test harness (build_replay.sh) has none
+namespace skyovr {
+namespace {
+bool qs_env_on() {
+    static const bool on = [] { const char *v = std::getenv("SKYO_QUICKSAVE_FIX"); return !(v && v[0] == '0' && !v[1]); }();
+    return on;
+}
+int quick_pad(std::uint16_t *buttons, std::uint64_t frame) {
+    struct Test { unsigned long long from, to; unsigned mask; };
+    static bool init = false;
+    static std::vector<Test> tests;
+    static bool save_last = false, load_last = false, load_fired = false, f5_last = false, f8_last = false;
+    static std::uint64_t load_from = 0;
+    if (!qs_env_on()) return 0;
+    if (!init) {
+        init = true;
+        if (const char *t = std::getenv("SKYO_QUICK_PAD_TEST"))
+            for (const char *q = t; *q;) {
+                char *e = nullptr;
+                const unsigned long long a = std::strtoull(q, &e, 10);
+                if (e == q || *e != '-') break;
+                const unsigned long long b = std::strtoull(e + 1, &e, 10);
+                if (*e != ':') break;
+                const unsigned long m = std::strtoul(e + 1, &e, 16);
+                tests.push_back({a, b, static_cast<unsigned>(m)});
+                while (*e && *e != ',') ++e;
+                q = *e == ',' ? e + 1 : e;
+            }
+        std::fprintf(stderr, "[skyo-quick] SKYO_QUICKSAVE_FIX=1 in the bridge: L3 + L1 = quick save, L3 + R1 held 0.5 s = quick load%s; %zu scripted pad test span(s)\n",
+                     flat::Settings::get().on ? "" : ", F5 / F8 polled without the window in front (VR)", tests.size());
+    }
+    for (const Test &t : tests) if (frame >= t.from && frame <= t.to) *buttons = static_cast<std::uint16_t>(*buttons | t.mask);
+    if (!flat::Settings::get().on) {   // VR: the keys without the window in front (the window's own handling stays; the runtime joins two requests of one press)
+        const bool shift = (GetAsyncKeyState(0x10) & 0x8000) != 0;
+        const bool f5 = (GetAsyncKeyState(0x74) & 0x8000) != 0, f8 = (GetAsyncKeyState(0x77) & 0x8000) != 0 && !shift;
+        if (f5 && !f5_last) { std::fprintf(stderr, "[skyo-quick] key F5 polled (field %llu): quick save\n", static_cast<unsigned long long>(frame)); skyo_quick_request(0); }
+        if (f8 && !f8_last) { std::fprintf(stderr, "[skyo-quick] key F8 polled (field %llu): quick load\n", static_cast<unsigned long long>(frame)); skyo_quick_request(1); }
+        f5_last = f5, f8_last = f8;
+    }
+    const bool l3 = (*buttons & 2u) != 0, l1 = (*buttons & 0x400u) != 0, r1 = (*buttons & 0x800u) != 0;
+    const bool cs = l3 && l1 && !r1, cl = l3 && r1 && !l1;
+    if (cs && !save_last) { std::fprintf(stderr, "[skyo-quick] pad chord L3 + L1 (field %llu): quick save\n", static_cast<unsigned long long>(frame)); skyo_quick_request(0); }
+    save_last = cs;
+    if (cl && !load_last) load_from = frame, load_fired = false;
+    if (cl && !load_fired && frame - load_from >= 30) { load_fired = true; std::fprintf(stderr, "[skyo-quick] pad chord L3 + R1 held 0.5 s (field %llu): quick load\n", static_cast<unsigned long long>(frame)); skyo_quick_request(1); }
+    load_last = cl;
+    if (l3 && (l1 || r1)) {
+        g_vl_combo = true;   // the short-L3 hide-parts toggle must not fire for this press
+        *buttons = static_cast<std::uint16_t>(*buttons & ~0xC00u);   // the game does not see L1 / R1 (its rudder) while the chord is held
+        return 1;
+    }
+    return 0;
+}
+}  // namespace
+}  // namespace skyovr
+
 extern "C" int skyo_vr_pad_filter(uint16_t *buttons, uint8_t *axes, uint64_t frame) {
     using namespace skyovr;
     if (!skyo_vr_enabled() || !buttons || !axes) return 0;
@@ -2427,6 +2488,7 @@ extern "C" int skyo_vr_pad_filter(uint16_t *buttons, uint8_t *axes, uint64_t fra
     int vl_sw = vl_pad(buttons, frame);   // B25: view lock presses (L3 + D-pad), first person only
     vl_sw |= smooth_pad(buttons, frame);   // SKYO_VR_SMOOTH: F6 / L3 + D-pad up
     vl_sw |= pic_pad(buttons, frame);   // docs\NEXT_BUILD.md: Home / End / L3 + D-pad down
+    vl_sw |= quick_pad(buttons, frame);   // B101: L3 + L1 = quick save, L3 + R1 held 0.5 s = quick load; F5 / F8 polled in VR
     vl_sw |= skyo::sports::pad(buttons, axes, frame);   // B65 SKYO_SPORTS_MODEL: the list entry, R2 / L2 and the stick for the Sports Model
     if (!hp_on()) { const int r0 = pad_filter_inner(buttons, axes, frame); return r0 | vl_sw; }
     static bool l3_last = false, moved = false, key_last = false, init = false;
@@ -3408,3 +3470,62 @@ uint32_t skyo_vr_far_anim_get(uint64_t *frame, SkyoFoLive *out, uint32_t max) {
     return k;
 }
 }  // extern "C"
+
+// ---- B101 (SKYO_QUICKSAVE_FIX): what our native side does when the runtime saves or loads a whole-machine state (the hooks are only called with the switch on) ----
+namespace {
+struct QsZero { std::uint32_t list; std::uint16_t count; };
+std::vector<QsZero> g_qs_zeroed;   // part lists whose count word was put back for the serializing: set to 0 again afterwards
+}
+extern "C" void skyo_vr_qs_before_save(uint8_t *ram) {
+    using namespace skyovr;
+    if (!ram) return;
+    skyo::sports::qs_before_save(ram);
+    g_qs_zeroed.clear();
+    // the hidden pilot and the hidden cockpit parts: their lists have count 0 in the game's memory while hidden (first person); the state must hold the real counts
+    for (int i = 0; i < g_pilot_n; ++i) {
+        const PilotPatch &q = g_pilot[i];
+        if (q.count && rd<std::uint16_t>(ram, q.list) == q.type && rd<std::uint16_t>(ram, q.list + 2) == 0) { wr<std::uint16_t>(ram, q.list + 2, q.count); g_qs_zeroed.push_back({q.list, q.count}); }
+    }
+    for (int i = 0; i < g_hp_n; ++i) {
+        const HpPatch &q = g_hp[i];
+        if (q.count && rd<std::uint16_t>(ram, q.list) == q.type && rd<std::uint16_t>(ram, q.list + 2) == 0) { wr<std::uint16_t>(ram, q.list + 2, q.count); g_qs_zeroed.push_back({q.list, q.count}); }
+    }
+    if (!g_qs_zeroed.empty()) std::fprintf(stderr, "[skyo-quick] quick save: %zu hidden pilot / cockpit part list(s) are in the state with their real counts (hidden again after the serializing)\n", g_qs_zeroed.size());
+}
+extern "C" void skyo_vr_qs_after_save(uint8_t *ram) {
+    using namespace skyovr;
+    skyo::sports::qs_after_save(ram);
+    if (!ram) { g_qs_zeroed.clear(); return; }
+    for (const QsZero &z : g_qs_zeroed) if (rd<std::uint16_t>(ram, z.list + 2) == z.count) wr<std::uint16_t>(ram, z.list + 2, 0);
+    g_qs_zeroed.clear();
+}
+extern "C" void skyo_vr_qs_loaded(uint8_t *ram, uint64_t frame) {
+    using namespace skyovr;
+    skyo::sports::qs_loaded(ram, frame);
+    // hidden lists: the loaded memory holds the real counts (a state of this build); nothing is written, the lists are found and hidden again at the next first-person camera build
+    const int had = g_pilot_n + g_hp_n;
+    g_pilot_n = 0, g_hp_n = 0, g_hp_want = 0, g_hp_air = -1, g_hp_next_search = 0;
+    g_qs_zeroed.clear();
+    // the day / night clock control: its held time T would overwrite the loaded clock at the next vblank, and its "mission's own time" would be the one of the save moment: it is switched off, the loaded clock runs
+    if (g_ck.active) {
+        char b[16];
+        ck_fmt(rd<float>(ram, kClock), b, sizeof b);
+        std::fprintf(stderr, "[skyo-clock] field %llu: a state was loaded: the clock control is off (held time %.0f s dropped), the loaded clock %s runs; press Page Up / Page Down / Insert to start it again\n", static_cast<unsigned long long>(frame), g_ck.T, b);
+    }
+    g_ck.active = false, g_ck.pend = 0, g_ck.have_w = false, g_ck.tod_dirty = false;
+    g_ck.ev.clear();
+    std::fprintf(stderr, "[skyo-quick] state loaded at field %llu: %d hidden list(s) forgotten (found again in first person), Sports Model and clock control dropped\n", static_cast<unsigned long long>(frame), had);
+}
+extern "C" void skyo_vr_qs_notice(int kind, const char *text) {
+    if (!text || !skyo::opt::enabled()) return;
+    if (kind == 1) { skyo::opt::toast("QUICK SAVE", 1); return; }
+    if (kind == 2) { skyo::opt::toast("QUICK LOAD", 2); return; }
+    if (kind != 4) return;
+    std::string t = text;
+    if (t.find("No quick save") == 0) t = "NO QUICK SAVE YET - PRESS F5";
+    else {
+        for (char &c : t) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        if (t.size() > 46) t.resize(46);
+    }
+    skyo::opt::toast(t, 4);
+}

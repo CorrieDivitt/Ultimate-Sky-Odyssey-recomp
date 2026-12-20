@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -363,7 +364,23 @@ inline std::string where_text() {
 }
 
 inline bool hint_wanted() { return enabled() && !g_open.load() && g_ctx.load() != kCtxNone; }
-inline bool wanted() { return enabled() && (g_open.load() || hint_wanted()); }
+// B101 (SKYO_QUICKSAVE_FIX): a short message over the picture for about 2 s ("QUICK SAVE", "QUICK LOAD", "NO QUICK SAVE ..."): flat = a chip in the 4:3 board over the flight picture, VR = the same board on the HUD (seat-locked).
+// Only in flight (no menu / pause hint context: those pictures have their own place for the hint). Called from the emulation thread or the runtime's file worker; drawn by the renderer (mode 4 of the options bitmap).
+inline std::mutex g_toast_m;
+inline std::string g_toast_text;
+inline int g_toast_kind = 0;
+inline std::atomic<std::int64_t> g_toast_until{0};   // steady clock, ms
+inline std::int64_t steady_ms() { return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+inline void toast(const std::string &text, int kind, int ms = 2000) {
+    {
+        std::lock_guard<std::mutex> l(g_toast_m);
+        g_toast_text = text, g_toast_kind = kind;
+    }
+    g_toast_until.store(steady_ms() + ms);
+    g_version.fetch_add(1);
+}
+inline bool toast_active() { return enabled() && g_toast_until.load() > steady_ms(); }
+inline bool wanted() { return enabled() && (g_open.load() || hint_wanted() || toast_active()); }
 
 // ---- writing the file ------------------------------------------------------------------------------------------------------------------------------------------------------------
 inline bool save_file() {   // temp file, then rename (a crash never leaves half a file)
@@ -702,7 +719,20 @@ inline bool compose(Canvas &cv, bool full) {
     const int ctx = g_ctx.load();
     const bool open = g_open.load();
     if (!open) {
-        if (!hint_wanted()) return false;
+        if (!hint_wanted()) {
+            if (!toast_active()) return false;
+            std::string t;
+            int kind;
+            { std::lock_guard<std::mutex> l(g_toast_m); t = g_toast_text, kind = g_toast_kind; }
+            const float sc = 0.62f * 1.25f;
+            const int tw = cv.width(kFontBold, t.c_str(), sc * 1.05f);
+            const int cx = kW / 2, y0 = 150;
+            const int r = kind == 4 ? 255 : 235, g = kind == 4 ? 190 : 235, b = kind == 4 ? 120 : 235;
+            cv.rrect(cx - tw / 2 - 30, y0, cx + tw / 2 + 30, y0 + 66, 12, 0, 0, 0, 0.66f);
+            cv.text(kFontBold, t.c_str(), cx - tw / 2 + 2, y0 + 49, sc * 1.05f, sc * 1.1f, 0, 0, 0, 0.8f);
+            cv.text(kFontBold, t.c_str(), cx - tw / 2, y0 + 47, sc * 1.05f, sc * 1.1f, r, g, b, 1.0f);
+            return true;
+        }
         // the hint chip: top, centred a little left (the pause picture's time and gauges sit at the corners)
         const char *t = "SELECT: PC OPTIONS";
         const int tw = cv.width(kFontBold, t, 0.62f * 1.05f);
