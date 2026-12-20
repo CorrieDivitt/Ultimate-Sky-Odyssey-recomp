@@ -33,6 +33,8 @@
 //                            along the step and, when one is under the ground, shortens the step so that it ends there (the game then crashes it as it would have)
 //   SKYO_SPORTS_WARP=0|1     (B67 default 1) warp drive: on the ground / at the sea floor (height above ground <= 3 m) hold L2 for 2 s = charge (the ring of light brightens), it stays charged while L2 is held and 3 s
 //                            after; then a tap on R2 = straight up 15,240 m (50,000 ft) in 2 s (smoothstep); lifting more than 10 m before firing cancels the charge
+//   B94 (docs\SPORTS_MODEL.md "B94"): SKYO_SPORTS_WARP_GLOW=<k> (default 2.0, 1.0 = B67) scales the extra glow level of the ring of light; SKYO_SPORTS_WARP2=0|1 (default 1) warp level 2: once CHARGED, L2 held 2 more s = MAX charge,
+//                            R2 then rises to 90,000 ft (27,432 m above the sea) in 2 s; SKYO_SPORTS_UPDOWN3X=0|1 (default 1) R2 and L2 both held = 3 x the climb / descent rate, in the direction of the button held first
 //   SKYO_SPORTS_LOG=<n>      TEST: one log line every n game steps while it flies
 #ifndef SKYO_VR_SPORTS_H
 #define SKYO_VR_SPORTS_H
@@ -81,6 +83,8 @@ inline bool enabled() {
 
 struct Cfg {
     bool list, name, updown, water, comfort, force_flag, liftoff, warp, sweep;
+    bool warp2, updown3x;   // B94
+    double warp_glow;       // B94: scale of the extra glow level (1 = B67)
     int camspeed;    // B72/B74: 0 = off, 1 = B72 (the speed term's non-nose part taken out, from our |v|), 2 = B74 (the game's own speed word P+0x614 against our speed along the nose; default)
     bool camfollow_vz, r3snap, nosmooth;   // B74: vertical follow only of the R2 / L2 part; R3 snaps the chase point; no outside smoothing in flat while it flies
     double campull;  // B74: the chase point is pulled toward the craft by k * speed along the nose / 60 per step
@@ -105,6 +109,9 @@ inline const Cfg &cfg() {
         r.camfollow = static_cast<int>(env_num("SKYO_SPORTS_CAMFOLLOW", 1.0)), r.warp = env_flag("SKYO_SPORTS_WARP", true), r.camspeed = static_cast<int>(env_num("SKYO_SPORTS_CAMSPEED", 2.0)), r.camfollow_vz = env_flag("SKYO_SPORTS_CAMFOLLOW_VZ", true), r.campull = env_num("SKYO_SPORTS_CAMPULL", 0.11), r.r3snap = env_flag("SKYO_SPORTS_R3SNAP", true), r.nosmooth = env_flag("SKYO_SPORTS_NOSMOOTH", true);
         if (r.campull < 0.0) r.campull = 0.0;
         if (r.campull > 0.5) r.campull = 0.5;
+        r.warp2 = env_flag("SKYO_SPORTS_WARP2", true), r.updown3x = env_flag("SKYO_SPORTS_UPDOWN3X", true), r.warp_glow = env_num("SKYO_SPORTS_WARP_GLOW", 2.0);
+        if (!(r.warp_glow >= 0.0)) r.warp_glow = 0.0;
+        if (r.warp_glow > 8.0) r.warp_glow = 8.0;
         r.log_every = static_cast<int>(env_num("SKYO_SPORTS_LOG", 0.0));
         return r;
     }();
@@ -150,8 +157,10 @@ struct Model {
     std::uint64_t miss_sum = 0;
     double dmax_nose = 0;   // largest angle between the nose the game reports and the one our angles predict (log)
     bool crash_logged = false;
-    // B67 warp drive: 0 = idle, 1 = charging, 2 = charged, 3 = rising
+    // B67 warp drive: 0 = idle, 1 = charging, 2 = charged, 3 = rising; B94: 4 = charging level 2, 5 = MAX charged
     int w_state = 0;
+    int w_lvl = 1, w_first = 0;   // B94: the level of the rise now going (1 or 2); which of R2 (+1) / L2 (-1) was held first (0 = none)
+    double w_charge2 = 0, w_H = 15240.0;   // B94: seconds of the level-2 charge; the height of the rise in metres
     double w_charge = 0, w_grace = 0, w_alt0 = 0, w_level = 0, w_start_alt = 0;
     std::uint32_t w_fire_step = 0;
     bool w_prev_up = false;
@@ -182,7 +191,7 @@ inline void release(std::uint8_t *ram, const char *why, std::uint64_t frame) {
     skyovr::smooth::jump_extra() = 0.0;   // B66: the VR smoothing's cut distance back to its own
     skyovr::smooth::sports_no_outside() = false;   // B74
     g_speed_cap = 600.0f;                 // B66: the game's own clamp again
-    M.w_state = 0, M.w_charge = 0, M.w_level = 0, M.w_prev_up = false, g_warp_glow = 0.0f;   // B67
+    M.w_state = 0, M.w_charge = 0, M.w_charge2 = 0, M.w_first = 0, M.w_level = 0, M.w_prev_up = false, g_warp_glow = 0.0f;   // B67 (B94: level 2 and the 3x order too)
 }
 
 // once per game step, from the flight loop's camera build (skyo_vr_eye_hook phase 0): the aircraft's step has just run; the next one has not.
@@ -238,6 +247,10 @@ inline void flight_step(std::uint8_t *ram, std::uint64_t frame, TerrainFn terrai
     if (g_test.on.load()) lx = g_test.lx.load(), ly = g_test.ly.load(), up = g_test.up.load(), dn = g_test.dn.load();
     else lx = g_pad.lx.load(), ly = g_pad.ly.load(), up = g_pad.up.load(), dn = g_pad.dn.load();
     if (!c.updown) up = dn = 0.0;
+    {   // B94 SKYO_SPORTS_UPDOWN3X: which of R2 / L2 was pressed first (kept while both are held)
+        const bool u_on = up > 0.5, d_on = dn > 0.5;
+        if (u_on && !d_on) M.w_first = 1; else if (d_on && !u_on) M.w_first = -1; else if (!u_on && !d_on) M.w_first = 0;
+    }
     lx = dz(lx, 0.10), ly = dz(ly, 0.10);   // ly > 0: stick pulled back = nose up (the game's convention: forward = nose down)
     const double thr = std::max(0.0, std::min(100.0, static_cast<double>(ldf(ram, kThrottle))));
     const double alt = -static_cast<double>(ld64(ram, kPosY)) / 32768.0, hag = static_cast<double>(ldf(ram, kHag));
@@ -249,7 +262,7 @@ inline void flight_step(std::uint8_t *ram, std::uint64_t frame, TerrainFn terrai
         const bool near_g = hag <= 3.0 || ld32(ram, kP + 0x634) != 0;
         const bool up_edge = up > 0.5 && !M.w_prev_up;
         M.w_prev_up = up > 0.5;
-        auto cancel = [&](const char *why) { std::fprintf(stderr, "[skyo-sports] WARP charge cancelled (%s) at step %u: alt %.1f m, charge %.2f s\n", why, step, alt, M.w_charge); M.w_state = 0, M.w_charge = 0.0; };
+        auto cancel = [&](const char *why) { std::fprintf(stderr, "[skyo-sports] WARP charge cancelled (%s) at step %u: alt %.1f m, charge %.2f s\n", why, step, alt, M.w_charge); M.w_state = 0, M.w_charge = 0.0, M.w_charge2 = 0.0; };
         if (M.w_state == 0 || M.w_state == 1) {
             if (dn > 0.5 && near_g && up < 0.5) {
                 if (M.w_state == 0) { M.w_state = 1, M.w_alt0 = alt, M.w_charge = std::max(M.w_charge, 0.0); std::fprintf(stderr, "[skyo-sports] WARP charge START at step %u: alt %.1f m, height above ground %.2f m, L2 held\n", step, alt, hag); }
@@ -261,16 +274,25 @@ inline void flight_step(std::uint8_t *ram, std::uint64_t frame, TerrainFn terrai
             }
             if (M.w_state == 1 && alt - M.w_alt0 > 10.0) cancel("lifted more than 10 m");
         }
-        if (M.w_state == 2) {
+        if (M.w_state == 2 || M.w_state == 4 || M.w_state == 5) {
             if (dn > 0.5) M.w_grace = 3.0; else M.w_grace -= dt;
+            if (c.warp2) {   // B94 warp level 2: L2 held on after CHARGED = the charge starts again; 2 s later MAX. L2 let go in between: level 1 stays charged (and its 3 s window).
+                if (M.w_state == 2 && dn > 0.5 && up < 0.5) { M.w_state = 4, M.w_charge2 = 0.0; std::fprintf(stderr, "[skyo-sports] WARP2 charge START at step %u: alt %.1f m (L2 still held after CHARGED; the ring builds up again, MAX in 2 s)\n", step, alt); }
+                else if (M.w_state == 4) {
+                    if (dn > 0.5) { M.w_charge2 += dt; if (M.w_charge2 >= 2.0) { M.w_charge2 = 2.0, M.w_state = 5; std::fprintf(stderr, "[skyo-sports] WARP2 CHARGED (MAX) at step %u: alt %.1f m (tap R2 to rise to 90,000 ft)\n", step, alt); } }
+                    else { M.w_state = 2, M.w_charge2 = 0.0; std::fprintf(stderr, "[skyo-sports] WARP2 charge stopped at step %u: L2 let go, level 1 stays charged (3 s window)\n", step); }
+                }
+            }
             if (alt - M.w_alt0 > 10.0) cancel("lifted more than 10 m before firing");
             else if (M.w_grace <= 0.0) cancel("3 s after L2 let go");
             else if (up_edge) {
+                const int lvl = M.w_state == 5 ? 2 : 1;
                 for (std::uint32_t i = 0; i < 3; ++i) M.w_rel0[i] = ld64(ram, kCamS + 8u * i) - ld64(ram, kA + 0x30 + 8u * i);
-                M.w_state = 3, M.w_fire_step = step, M.w_start_alt = alt, M.w_peak = 15240.0 * 1.5 / 2.0;
+                M.w_lvl = lvl, M.w_H = lvl == 2 ? std::max(1000.0, 27432.0 - alt) : 15240.0;   // level 2: to 90,000 ft ABSOLUTE (27,432 m above the sea); level 1: +15,240 m from where it stands
+                M.w_state = 3, M.w_charge2 = 0.0, M.w_fire_step = step, M.w_start_alt = alt, M.w_peak = M.w_H * 1.5 / 2.0;
                 if (env_flag("SKYO_SPORTS_SPEEDCAP", true)) g_speed_cap = static_cast<float>(std::max(static_cast<double>(g_speed_cap.load()), M.w_peak * 1.3));
                 skyovr::smooth::jump_extra() = static_cast<float>(std::max(static_cast<double>(skyovr::smooth::jump_extra()), M.w_peak / 60.0 * 1.7 + 2.0));
-                std::fprintf(stderr, "[skyo-sports] WARP FIRE at step %u: alt %.1f m, rising 15240 m in 2 s (peak %.0f m/s, %.0f m per step); body-velocity clamp answer %.0f; VR smoothing cut %.0f m per field\n", step, alt, M.w_peak, M.w_peak / 60.0, static_cast<double>(g_speed_cap.load()), static_cast<double>(skyovr::smooth::jump_extra()));
+                std::fprintf(stderr, "[skyo-sports] %s at step %u: alt %.1f m, rising %.0f m in 2 s (peak %.0f m/s, %.0f m per step); body-velocity clamp answer %.0f; VR smoothing cut %.0f m per field\n", lvl == 2 ? "WARP2 FIRE (MAX)" : "WARP FIRE", step, alt, M.w_H, M.w_peak, M.w_peak / 60.0, static_cast<double>(g_speed_cap.load()), static_cast<double>(skyovr::smooth::jump_extra()));
             }
         }
         if (M.w_state == 3) {
@@ -280,18 +302,20 @@ inline void flight_step(std::uint8_t *ram, std::uint64_t frame, TerrainFn terrai
                 M.w_state = 0, M.w_charge = 0.0, M.vz = 0.0, M.w_alt_end = alt;
                 g_speed_cap = static_cast<float>(c.vmax * 1.3 > 600.0 ? c.vmax * 1.3 : 600.0);
                 skyovr::smooth::jump_extra() = c.jump_m;
-                std::fprintf(stderr, "[skyo-sports] WARP END at step %u: height reached %.1f m (%.1f m above the start %.1f m), hovering; ring eases back\n", step, alt, alt - M.w_start_alt, M.w_start_alt);
+                std::fprintf(stderr, "[skyo-sports] WARP END%s at step %u: height reached %.1f m (%.1f m above the start %.1f m; HUD altitude word %.1f m = %.0f ft), hovering; ring eases back\n", M.w_lvl == 2 ? " (level 2)" : "", step, alt, alt - M.w_start_alt, M.w_start_alt, static_cast<double>(ldf(ram, 0x3766D4)), static_cast<double>(ldf(ram, 0x3766D4)) * 3.28084);
             } else {
                 warp_on = true;
-                warp_up = 15240.0 * (S(static_cast<double>(j) / 120.0) - S(static_cast<double>(j - 1) / 120.0)) * 60.0;
+                warp_up = M.w_H * (S(static_cast<double>(j) / 120.0) - S(static_cast<double>(j - 1) / 120.0)) * 60.0;
             }
         }
-        // the ring of light's level
+        // the ring of light's level (B94: level 2 builds on from 2.5 to 4.0 and flares to 6; the whole level is scaled by SKYO_SPORTS_WARP_GLOW)
         if (M.w_state == 1) M.w_level = 2.5 * M.w_charge / 2.0;
-        else if (M.w_state == 2) M.w_level += std::min(3.0 * dt, 2.5 - M.w_level);
-        else if (M.w_state == 3) { const double u = std::max(0.0, std::min(1.0, static_cast<double>(static_cast<std::int64_t>(step) - static_cast<std::int64_t>(M.w_fire_step)) / 120.0)); M.w_level = 2.5 + 1.5 * std::sin(3.14159265358979 * u); }
+        else if (M.w_state == 2) { if (M.w_level < 2.5) M.w_level += std::min(3.0 * dt, 2.5 - M.w_level); else M.w_level = std::max(2.5, M.w_level - 1.25 * dt); }
+        else if (M.w_state == 4) M.w_level = 2.5 + 1.5 * M.w_charge2 / 2.0;
+        else if (M.w_state == 5) M.w_level = 4.0;
+        else if (M.w_state == 3) { const double u = std::max(0.0, std::min(1.0, static_cast<double>(static_cast<std::int64_t>(step) - static_cast<std::int64_t>(M.w_fire_step)) / 120.0)); M.w_level = M.w_lvl == 2 ? 4.0 + 2.0 * std::sin(3.14159265358979 * u) : 2.5 + 1.5 * std::sin(3.14159265358979 * u); }
         else M.w_level = std::max(0.0, M.w_level - 1.25 * dt);
-        g_warp_glow = static_cast<float>(M.w_level);
+        g_warp_glow = static_cast<float>(M.w_level * c.warp_glow);
     }
     // ---- the model
     const double tau = 0.18, k = 1.0 - std::exp(-dt / tau);
@@ -303,7 +327,12 @@ inline void flight_step(std::uint8_t *ram, std::uint64_t frame, TerrainFn terrai
     M.roll += (roll_want - M.roll) * (1.0 - std::exp(-dt / 0.25));
     const double tspd = thr / 100.0 * c.vmax;
     M.spd += std::max(-c.accel * dt, std::min(c.accel * dt, tspd - M.spd));
-    const double tvz = warp_on ? 0.0 : (up - dn) * c.vert;
+    double tvz = warp_on ? 0.0 : (up - dn) * c.vert;
+    if (!warp_on && c.updown3x && up > 0.5 && dn > 0.5 && M.w_first != 0 && !(c.warp && (M.w_state == 2 || M.w_state == 4 || M.w_state == 5))) {   // B94 SKYO_SPORTS_UPDOWN3X: both held = 3 x the rate of the button held first (not while the warp is charged: R2 fires it)
+        tvz = 3.0 * c.vert * M.w_first;
+        static bool said3 = false;
+        if (!said3) { said3 = true; std::fprintf(stderr, "[skyo-sports] UPDOWN3X active at step %u: R2 and L2 both held, first %s: %.0f m/s %s\n", step, M.w_first > 0 ? "R2" : "L2", 3.0 * c.vert, M.w_first > 0 ? "up" : "down"); }
+    }
     M.vz += std::max(-c.accel * dt, std::min(c.accel * dt, tvz - M.vz));
     double f[3];
     nose_of(M.yaw, M.pitch, f);

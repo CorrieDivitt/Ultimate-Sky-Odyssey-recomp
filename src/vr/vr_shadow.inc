@@ -57,6 +57,7 @@ std::vector<std::uint64_t> sh_toggle_at_;
 bool sh_key_last_ = false;
 const char *sh_reason_ = "";
 VkDeviceSize sh_bytes_ = 0;
+bool sh_freed_ = false;   // B94 SKYO_VR_SHADOW_FREE: the shadows were off at start-up, so the three depth maps are 16 x 16 stand-ins (the shadow set needs valid views); turning them ON needs a restart
 static constexpr int kShUboFloats = 136;   // B63: + pl0, pl1 (the UFO's pool, shaders\shadow_common.glsl)
 // B58 lightning (docs\LIGHTNING.md): rides on the shadow pipelines (their shaders carry the eye-relative position); with the sun shadows off or faded out it runs them with strength 0 and no maps, only while a flash is on
 bool sh_lt_cfg_ = false, sh_lt_frame_ = false, sh_lay_done_ = false, sh_lt_logged_ = false;
@@ -271,7 +272,15 @@ void create_shadow() {
     sh_.edge_band = static_cast<float>(env_num("SKYO_VR_SHADOW_EDGE_BAND", 0.1)), sh_.slices = std::max(1, static_cast<int>(env_num("SKYO_VR_SHADOW_SLICES", 6)));
     std::fprintf(stderr, "[skyo-shadow] SKYO_VR_SHADOW_EDGE %d (default 1; 0 = the old single-texel strength; 1 = the strength from the blocked taps, only where the filter says partly shadowed, blended in over lit 0..%.2f = SKYO_VR_SHADOW_EDGE_BAND, 0 = everywhere) | first drawing in about %d slices per map (SKYO_VR_SHADOW_SLICES)\n", sh_.edge, static_cast<double>(sh_.edge_band), sh_.slices);
     if (sh_.alt) std::fprintf(stderr, "[skyo-shadow] SKYO_VR_SHADOW_ALT %d (test, default 0; 1 = by frame count, logged: bit 0 EDGE on, bit 1 debug view 2 else 0, bit 2 roof strength = strength)\n", sh_.alt);
-    const std::uint32_t nn[3] = {static_cast<std::uint32_t>(sh_.near_n), static_cast<std::uint32_t>(sh_.mid_n), static_cast<std::uint32_t>(sh_.world_n)};
+    std::uint32_t nn[3] = {static_cast<std::uint32_t>(sh_.near_n), static_cast<std::uint32_t>(sh_.mid_n), static_cast<std::uint32_t>(sh_.world_n)};
+    {   // B94 SKYO_VR_SHADOW_FREE (default 1; 0 = as before: the full maps are allocated even with the shadows off)
+        const std::uint64_t full = static_cast<std::uint64_t>(nn[0]) * nn[0] * 4u * (sh_.maps >= 1 ? 1u : 0u) + static_cast<std::uint64_t>(nn[1]) * nn[1] * 4u * (sh_.maps >= 2 ? 1u : 0u) + static_cast<std::uint64_t>(nn[2]) * nn[2] * 4u * (sh_.maps >= 3 ? 1u : 0u);
+        if (!sh_live_ && env_num("SKYO_VR_SHADOW_FREE", 1) != 0) {
+            sh_freed_ = true, nn[0] = nn[1] = nn[2] = 16;
+            skyo::opt::g_shadow_freed = true;
+            std::fprintf(stderr, "[skyo-shadow] SKYO_VR_SHADOW_FREE: the shadows are OFF at start-up: the three depth maps are NOT allocated (skipped about %.0f MB of D32 images, 3 x 16 x 16 texel stand-ins instead); turning SHADOWS on later needs a restart\n", static_cast<double>(full) / 1048576.0);
+        }
+    }
     { VkFormatProperties fp; vkGetPhysicalDeviceFormatProperties(gpu_, VK_FORMAT_D32_SFLOAT, &fp); if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT)) std::fprintf(stderr, "[skyo-shadow] WARNING: D32 has no linear filtering with depth compare on this device: the shadow edges will be hard\n"); }
     // shaders
     sh_cast_vs_ = shader(k_shcast_vert_spv, sizeof k_shcast_vert_spv);
@@ -421,6 +430,7 @@ void create_shadow() {
 
 // the Shift+F10 action (also called by the test switch SKYO_VR_SHADOW_KEY_TEST)
 void sh_toggle(const Mesh &ms, const char *who) {
+    if (sh_freed_) { std::fprintf(stderr, "[skyo-shadow] %s: ignored: the shadow memory was freed at start-up (SKYO_VR_SHADOW_FREE); restart with SHADOWS on\n", who); return; }
     sh_live_ = !sh_live_, sh_fade_t0_ = Clock::now(), sh_fade_t0_valid_ = true;
     std::fprintf(stderr, "[skyo-shadow] %s: sun shadows %s at field %llu\n", who, sh_live_ ? "ON" : "OFF", static_cast<unsigned long long>(ms.field));
 }

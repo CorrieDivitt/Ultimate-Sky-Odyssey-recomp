@@ -516,7 +516,8 @@
             if (skyo::opt::log_on()) std::fprintf(stderr, "[skyo-options] renderer: %s = %s\n", k.c_str(), v.c_str());
             auto is = [&](const char *n) { return k == n; };
             if (is("SKYO_VR_SHADOW_START")) {
-                if (sh_ready_ && sh_live_ != (d != 0)) { sh_live_ = d != 0, sh_fade_t0_ = Clock::now(), sh_fade_t0_valid_ = true; }
+                if (sh_freed_ && d != 0) std::fprintf(stderr, "[skyo-options] SKYO_VR_SHADOW_START = 1 ignored until a restart: the shadow memory was freed at start-up (SKYO_VR_SHADOW_FREE)\n");
+                else if (sh_ready_ && sh_live_ != (d != 0)) { sh_live_ = d != 0, sh_fade_t0_ = Clock::now(), sh_fade_t0_valid_ = true; }
             } else if (is("SKYO_VR_TEXPACK_START")) {
                 if (tp_.active() && tp_.on.load() != (d != 0)) tp_.on = d != 0;
             } else if (is("SKYO_FLAT_FOV")) { fset_.fov = std::clamp(d, 0.25, 3.0);

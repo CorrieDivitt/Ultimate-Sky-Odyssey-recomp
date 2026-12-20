@@ -78,6 +78,7 @@ inline int part_switch(const char *n) { const char *e = envs(n); if (!e) return 
 // B83 (owner decision 2026-12-19b): the cliff faces are their own PC OPTIONS row (CLIFF FACES, default OFF), no longer a part of SMART. The row sets SKYO_FAR_SKIRT_SEA (menu / settings file); SKYO_OPT_CLIFF=0 hides the row.
 // A SKYO_FAR_SKIRT_SEA set in the real environment overrides the row (the row is then not shown). kSmartSkirtDefault is unused since B83.
 inline bool smart_skirts_on() { return part_switch("SKYO_FAR_SKIRT_SEA") > 0; }
+inline std::atomic<bool> g_shadow_freed{false};          // B94 SKYO_VR_SHADOW_FREE: the shadows were off at start-up and their depth maps were not allocated: the SHADOWS row says ON needs a restart
 inline std::atomic<bool> g_far_missing{false};            // B88: the renderer found no far land file (build\farland\farland_ring.bin): SHADOWS, CLIFF FACES and the SMART step are hidden, MAX's help line says so. SKYO_OPT_FAR_HIDE=0 keeps them
 inline bool far_hidden() { static const bool keep = env_is0("SKYO_OPT_FAR_HIDE"); return !keep && g_far_missing.load(); }   // B88
 inline bool cliff_row_on() { return !env_is0("SKYO_OPT_CLIFF") && enabled() && view_on(); }
@@ -684,6 +685,7 @@ inline const char *when_text(int w) {
 }
 // B79: the line that says when a row shows: the live pause mesh makes the rows with `step` show at once while the menu is open over a pause (and the renderer has a sane live mesh)
 inline const char *when_text_for(const Item &it, int ctx_at_open) {
+    if (g_shadow_freed.load() && !std::strcmp(it.key, "SKYO_VR_SHADOW_START")) return "OFF is at once; ON needs a restart (memory was freed).";   // B94
     if (it.needs_step && live_on() && ctx_at_open == kCtxPause && g_live_ok.load()) return "Shown at once.";
     return when_text(it.when);
 }

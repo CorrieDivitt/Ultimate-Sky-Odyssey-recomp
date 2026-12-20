@@ -3015,7 +3015,7 @@ void dash_vblank(std::uint64_t frame, const std::uint8_t *ram) {
     const float nx = rd<float>(ram, 0x4572C0 + 32), ny = rd<float>(ram, 0x4572C0 + 36), nz = rd<float>(ram, 0x4572C0 + 40);   // third row = nose
     d.heading_deg = std::atan2(nx, nz) * 57.29578f, d.pitch_deg = -std::asin(std::fmax(-1.0f, std::fmin(1.0f, ny))) * 57.29578f;
     const auto fin = [](float &x, float lo, float hi) { if (!(x >= lo && x <= hi)) x = 0.0f; };
-    fin(d.throttle, 0.0f, 100.5f), fin(d.speed_kmh, -50.0f, 60000.0f), fin(d.alt_m, -500.0f, 100000.0f), fin(d.fuel, 0.0f, 100.5f);
+    fin(d.throttle, 0.0f, 100.5f), fin(d.speed_kmh, -50.0f, 150000.0f), fin(d.alt_m, -500.0f, 100000.0f), fin(d.fuel, 0.0f, 100.5f);   // B94: the speed filter 60,000 -> 150,000 km/h (warp level 2 peaks near 74,000)
     if (!(d.heading_deg > -400.0f && d.heading_deg < 400.0f)) d.heading_deg = 0.0f;
     if (!(d.pitch_deg > -400.0f && d.pitch_deg < 400.0f)) d.pitch_deg = 0.0f;
     ps2::blk::Lock<std::mutex> l(g_dash_m, "g_dash_m");
