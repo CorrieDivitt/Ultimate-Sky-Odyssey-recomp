@@ -392,6 +392,56 @@ bool is_flare_prim(const std::uint8_t *rec) {
     return false;
 }
 
+// B97 (SKYO_VR_STARS, default 1; 0 = no stars at all; 2 = the old B96 routing exactly: every PATH3 prim after the last PATH1 prim goes to the HUD panel). The game's night stars are PATH3 points (prim type 0,
+// untextured, GS depth z 321 = 0x141, TEST 0x50000), drawn by the game's own 2D code after the sky. Mode 1: each one becomes a small square in the steered view space at 100 m (like the sun flare: the sky list's rotation
+// only = at infinity, fixed in the sky for any head pose / camera), drawn right after the sky list and before the world, the far land and the sea, so land, sea, clouds and the aircraft cover them in painter's order.
+int star_mode() {
+    static const int m = [] { const char *v = std::getenv("SKYO_VR_STARS"); return v && v[0] >= '0' && v[0] <= '2' && !v[1] ? v[0] - '0' : 1; }();
+    return m;
+}
+float star_size() {   // SKYO_VR_STAR_SIZE: side of a star in game field pixels (default 0.8, 1 = the size of the game's own point; the angle is the same in every view: about 1.8 px at 1280 x 720, 2.7 px at 1080p, 5.5 px at 4K)
+    static const float s = [] { const char *v = std::getenv("SKYO_VR_STAR_SIZE"); const float f = v ? static_cast<float>(std::atof(v)) : 0.8f; return f > 0.05f && f < 20.0f ? f : 0.8f; }();
+    return s;
+}
+// the signature: PATH3 (record byte 4 == 3), prim type 0 (point), untextured, first vertex GS depth 321. Counted per field and per aircraft in the log; nothing else was found with it (docs\STARS.md).
+bool is_star_prim(const std::uint8_t *rec) {
+    if (rec[4] != 3 || rec[5] < 1) return false;
+    std::uint64_t attr;
+    std::memcpy(&attr, rec + 8, 8);
+    if ((attr & 7) != 0 || (attr & 0x10)) return false;
+    return read_vert(rec, 0).z == 321u;
+}
+// one star -> two triangles in the flare's space; colour and blend as the game's point (ALPHA, vertex rgba incl. its alpha); no depth
+void add_star_prim(Mesh &out, const std::uint8_t *rec, const FlareXf &f) {
+    std::uint64_t regs[13];
+    std::memcpy(regs, rec + 8, sizeof regs);
+    const std::uint64_t attr = regs[0], tex0 = regs[2], clamp = regs[3], tex1 = regs[4], alpha = regs[5], test = regs[6], frame = regs[7], zbuf = regs[8];
+    DrawKey k;
+    bool never = false;
+    if (!panel_key(attr, tex0, clamp, tex1, alpha, test, frame, zbuf, 0, false, k, never)) return;
+    k.depth_test = k.depth_write = 0;
+    const RecVert v = read_vert(rec, 0);
+    const float sx = static_cast<float>(v.x) / 16.0f - f.cx, sy = static_cast<float>(v.y) / 16.0f - f.cy;
+    const float X = sx / f.fx * f.dist_m, Y = -sy / f.fy * f.dist_m, h = 0.5f * star_size() / f.fx * f.dist_m;
+    static const bool pos_log = [] { const char *e = std::getenv("SKYO_VR_STAR_LOG"); return e && e[0] == '2'; }();   // test: every star's field position and colour
+    if (pos_log) std::fprintf(stderr, "[skyo-star] field %llu x %.2f y %.2f rgba %08x z %u\n", static_cast<unsigned long long>(out.field), static_cast<double>(sx), static_cast<double>(sy), v.rgba, v.z);
+    Vertex c[4];
+    for (int i = 0; i < 4; ++i) {
+        c[i] = Vertex{};
+        c[i].x = X + ((i & 1) ? h : -h), c[i].y = Y + ((i & 2) ? h : -h), c[i].z = -f.dist_m, c[i].rgba = v.rgba, c[i].fog = 1.0f;
+    }
+    if (out.stars.empty() || !(out.stars.back().key == k) || out.stars.back().first + out.stars.back().count != out.verts.size()) {
+        Draw d;
+        d.key = k;
+        d.first = static_cast<std::uint32_t>(out.verts.size());
+        out.stars.push_back(d);
+    }
+    out.stars.back().count += 6;
+    const Vertex q[6] = {c[0], c[1], c[2], c[1], c[3], c[2]};
+    out.verts.insert(out.verts.end(), q, q + 6);
+    ++out.st.star_prims;
+}
+
 // B18 (SKYO_VR_POPUP_TILE, default 1; 0 = the old routing). Rectangles (960 x 672 picture, = field x 1.5 / x 3) of the sphere gauge tiles; keep in step with default_gauges() in vr_render.cpp.
 // 2 = the bbox (field px) lies wholly inside one gauge tile, 1 = it overlaps a tile, 0 = it lies in no tile at all (a prim of that kind is lost on the sphere layout)
 int hud_tile_class(float fx0, float fy0, float fx1, float fy1) {
@@ -1242,7 +1292,7 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
     const auto t0 = std::chrono::steady_clock::now();
     out.verts.clear();
     out.sky.clear();
-    out.flare.clear(); out.sun_valid = false;
+    out.flare.clear(); out.stars.clear(); out.sun_valid = false;
     out.banner.clear();
     out.popup.clear();
     out.wash_game.clear();
@@ -1427,6 +1477,18 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
             const RecVert c = read_vert(rec, 1);
             const std::uint32_t x0 = read_vert(rec, 0).x, x1 = c.x;
             if (c.z <= 0x100 && (x1 > x0 ? x1 - x0 : x0 - x1) >= 600u * 16u) out.has_bg = true, out.bg_rgba = c.rgba;
+        }
+        if (hud && flight && path == 3 && type == 0 && !(attr & 0x10) && star_mode() != 2) {   // B97 (SKYO_VR_STARS): the game's night stars, wherever they sit in the record list (plane 1 draws prims after them)
+            std::uint64_t fr;
+            std::memcpy(&fr, rec + 8 + 8 * 7, 8);
+            if ((fr & 0x1ff) == main_fbp) {
+                if (is_star_prim(rec)) {
+                    if (star_mode() == 1 && true) add_star_prim(out, rec, fxf);
+                    else ++out.st.star_prims;   // mode 0: counted, not drawn
+                    continue;
+                }
+                ++out.st.star_other_points;
+            }
         }
         if (hud && (!flight || path != 1)) {
             std::uint64_t fr;
@@ -1906,6 +1968,16 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
         if (first) { first = false; std::fprintf(stderr, "[skyo-vr] FLARE_WORLD ON (SKYO_VR_FLARE_WORLD=0 = the flare prims go to the HUD panel as before): additive flare prims are drawn in each eye at infinity\n"); }
         if (out.st.flare_prims && (with <= 3 || with % 120 == 0)) std::fprintf(stderr, "[skyo-vr] FLARE_WORLD field %llu: %u flare prims redrawn in the eyes, %u prims left on the HUD panel (flight fields so far %llu, with flare %llu)\n", static_cast<unsigned long long>(out.field), out.st.flare_prims, out.st.hud_prims, static_cast<unsigned long long>(n), static_cast<unsigned long long>(with));
         (void)tot;
+    }
+    if (hud && flight) {   // B97: star lines: the first ones, then one per 240 flight fields; SKYO_VR_STAR_LOG=1: every flight field (aircraft, stars, other untextured PATH3 points)
+        static std::uint64_t n = 0, with = 0;
+        static const bool all = std::getenv("SKYO_VR_STAR_LOG") != nullptr;
+        ++n, with += out.st.star_prims ? 1 : 0;
+        static bool first = true;
+        if (first) { first = false; std::fprintf(stderr, "[skyo-vr] STARS mode %d (SKYO_VR_STARS: 1 = the night stars drawn as sky at infinity under land / sea / clouds / aircraft, 0 = none, 2 = the old routing to the HUD panel), size %.2f field px (SKYO_VR_STAR_SIZE)\n", star_mode(), static_cast<double>(star_size())); }
+        if (star_mode() != 2 && (all || (out.st.star_prims && with <= 3) || n % 240 == 0))
+            std::fprintf(stderr, "[skyo-vr] STARS field %llu aircraft %d: %u star points %s, %u other untextured PATH3 points (flight fields so far %llu, with stars %llu)\n", static_cast<unsigned long long>(out.field), cam && cam->ufo_valid ? static_cast<int>(cam->aircraft) : -1, out.st.star_prims,
+                         star_mode() == 1 ? "drawn in the sky" : "dropped", out.st.star_other_points, static_cast<unsigned long long>(n), static_cast<unsigned long long>(with));
     }
     if (sea_pts.size() >= 9 && std::getenv("SKYO_VR_SEA_DIAG")) {   // B13 diagnostic: the sea vertices (world x y z, u v), first mesh fields with a sea only
         static int shown = 0;

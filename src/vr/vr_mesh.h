@@ -141,6 +141,7 @@ struct MeshStats {
     std::uint32_t attached_prims = 0, shadow_prims = 0, trail_prims = 0;   // SKYO_VR_SMOOTH_OUTSIDE: see-through prims within 12 m of the aircraft: follow its pose (class 2) / its horizontal move (shadow, class 3)
     std::uint32_t land_prims = 0, land_recs = 0, land_interleaved = 0;   // SKYO_VR_LAND_OWN: prims kept in Mesh::land_game / records the runtime tagged as land (any path) / times a land prim followed a world prim after the first land prim
     std::uint32_t flare_prims = 0;   // B15: lens-flare prims drawn in the eyes (not on the panel)
+    std::uint32_t star_prims = 0, star_other_points = 0;   // B97 (SKYO_VR_STARS): night-star points drawn as sky / other untextured PATH3 points of the field (not stars: left to the old routing)
 };
 
 struct Mesh {
@@ -155,6 +156,7 @@ struct Mesh {
     std::vector<Vertex> verts;
     std::vector<Draw> sky, world;
     std::vector<Draw> flare;       // B15: the game's lens flare (additive 2D prims after the 3D), in the steered view space at 100 m, drawn rotation-only without depth after the world (SKYO_VR_FLARE_WORLD=0: not used)
+    std::vector<Draw> stars;       // B97 (SKYO_VR_STARS 1): the game's night stars (PATH3 points, z 321) as small sky squares in the steered view space at 100 m, drawn rotation-only after the sky list, before any world / land / sea (so everything hides them)
     bool sun_valid = false;        // SKYO_VR_SUN_OCCLUDE: the sun's place in the flare's space (view space at z = -100 m): the common start of the star's rays (first line of the flare); sun_x, sun_y in metres
     float sun_x = 0, sun_y = 0;
     MeshStats st;

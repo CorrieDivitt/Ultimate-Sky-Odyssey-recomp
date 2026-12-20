@@ -1645,6 +1645,7 @@ private:
                 const VkDeviceSize zero = 0;
                 vkCmdBindVertexBuffers(cmd_, 0, 1, &vb_, &zero);
                 if (!sm_only_own_) record_list(mesh_->sky, true, mul(proj[e], sky_view[e]));
+                if (!sm_only_own_ && !mesh_->stars.empty()) record_list(mesh_->stars, true, mul(proj[e], sky_view[e]));   // B97 (SKYO_VR_STARS): the night stars, at infinity, before the far land / sea / world so those hide them
                 wash_replaced_ = false, wash_late_n_ = 0;   // B16: set again by the far sea below
                 if (far_ready_ && !sm_only_own_) {   // far land under the game's own world (depth tested against it), then back to the mesh buffer
                     if (far_qp_) vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, far_qp_, 2 * e);
