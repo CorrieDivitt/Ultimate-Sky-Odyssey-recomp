@@ -90,6 +90,12 @@ bool flat_keep() {   // B19 (SKYO_VR_FLAT_KEEP, default 1; 0 = the old rule): a 
     static const bool on = [] { const char *v = std::getenv("SKYO_VR_FLAT_KEEP"); return !(v && v[0] == '0' && v[1] == 0); }();
     return on;
 }
+// B100 / FAULT 41 (SKYO_VR_SEA_WASHCELL, default 1; 0 = exactly as before): with the new sea replacing the game's, a stray corner cell of the game's glitter wash (TBP 0x1A40, one cell about 400 x 300 m, garbage UVs or one vertex above the 3 m test) is dropped too:
+// textured 0x1A40 triangle, all three world heights within 6 m of the sea plane and |cross product| > 100000 m2, whatever its UVs (docs\NEW_SEA.md). SKYO_VR_SEA_WASHCELL_LOG=1 logs each such drop.
+bool sea_washcell() {
+    static const bool on = [] { const char *v = std::getenv("SKYO_VR_SEA_WASHCELL"); return !(v && v[0] == '0' && v[1] == 0); }();
+    return on;
+}
 bool sea_wash_off() {
     static const bool off = [] { const char *v = std::getenv("SKYO_VR_SEA_WASH"); return v && v[0] == '0' && v[1] == 0; }();
     return off;
@@ -1434,7 +1440,7 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
     std::uint64_t own_h = 1469598103934665603ull;   // SKYO_VR_OWN_LOG: a hash of which prims (by their number among the drawn ones) were tagged own
     const bool sea2_drop = sea2_requested() && g_sea2_active.load() && out.far_valid;   // docs\NEW_SEA.md: the game's sea prims are dropped (our own sea is drawn instead)
     out.sea2_dropped_on = sea2_drop;
-    std::uint32_t sea2_dropped = 0;
+    std::uint32_t sea2_dropped = 0, sea2_washcell = 0;
     LtBoltAcc ltb;   // B59: the lightning bolt sheet of this field (glow, cut at the ground)
     {
         static const bool lt_glow = [] { const char *e = std::getenv("SKYO_LIGHTNING_GLOW"); return !(e && e[0] == '0'); }(), lt_cut = [] { const char *e = std::getenv("SKYO_LIGHTNING_CUT"); return !(e && e[0] == '0'); }();
@@ -1716,10 +1722,21 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
             bool drop = false;
             if (tme && (tex0 & 0x3FFF) == 0x3480) drop = std::fabs(wy[0]) < 3.0 && std::fabs(wy[1]) < 3.0 && std::fabs(wy[2]) < 3.0;   // the two translucent sea layers: textured TBP 0x3480 triangles lying in the sea plane (a lake or river above the sea keeps its own height)
             else if (is_wash) drop = true;                                                                                            // the glitter wash (planar TBP 0x1A40, the big lattice, UV density test above)
+            else if (sea_washcell() && tme && (tex0 & 0x3FFF) == 0x1A40 && !is_wash && std::fabs(wy[0]) < 6.0 && std::fabs(wy[1]) < 6.0 && std::fabs(wy[2]) < 6.0 &&
+                     std::fabs((wx[1] - wx[0]) * (wz[2] - wz[0]) - (wz[1] - wz[0]) * (wx[2] - wx[0])) > 100000.0) {   // B100 (SKYO_VR_SEA_WASHCELL): a stray cell of the wash lattice that failed the UV or 3 m test above
+                drop = true;
+                ++sea2_washcell;
+                static const bool lg = std::getenv("SKYO_VR_SEA_WASHCELL_LOG") != nullptr;
+                if (lg) std::fprintf(stderr, "[skyo-sea] WASHCELL field %llu: dropped 0x1A40 tri world y %.2f %.2f %.2f, |cross| %.0f m2, x %.0f %.0f %.0f z %.0f %.0f %.0f\n", static_cast<unsigned long long>(out.field), wy[0], wy[1], wy[2], std::fabs((wx[1] - wx[0]) * (wz[2] - wz[0]) - (wz[1] - wz[0]) * (wx[2] - wx[0])), wx[0], wx[1], wx[2], wz[0], wz[1], wz[2]);
+            }
             else if (!tme && v[0].rgba == 0x80000000u && v[1].rgba == 0x80000000u && v[2].rgba == 0x80000000u) {                      // the untextured black sheet 70..120 m under the sea (colour 0x80000000, edges 40..900 m)
                 const double e = std::max({std::hypot(wx[0] - wx[1], wz[0] - wz[1]), std::hypot(wx[1] - wx[2], wz[1] - wz[2]), std::hypot(wx[0] - wx[2], wz[0] - wz[2])});
                 drop = e >= 30.0;
                 for (int i = 0; i < 3; ++i) drop = drop && wy[i] > 40.0 && wy[i] < 260.0;
+            }
+            if (!drop && tme && (tex0 & 0x3FFF) == 0x1A40 && std::fabs(wy[0]) < 6.0 && std::fabs(wy[1]) < 6.0 && std::fabs(wy[2]) < 6.0) {   // B100 test aid: SKYO_VR_SEA_WASHCELL_LOG=2 also lists the low 0x1A40 triangles that are KEPT (ground / runway check)
+                static const bool lg2 = [] { const char *v = std::getenv("SKYO_VR_SEA_WASHCELL_LOG"); return v && v[0] == '2'; }();
+                if (lg2) std::fprintf(stderr, "[skyo-sea] WASHKEPT field %llu: kept 0x1A40 tri world y %.2f %.2f %.2f, |cross| %.0f m2, x %.0f %.0f %.0f z %.0f %.0f %.0f\n", static_cast<unsigned long long>(out.field), wy[0], wy[1], wy[2], std::fabs((wx[1] - wx[0]) * (wz[2] - wz[0]) - (wz[1] - wz[0]) * (wx[2] - wx[0])), wx[0], wx[1], wx[2], wz[0], wz[1], wz[2]);
             }
             if (drop) { ++sea2_dropped; continue; }
         }
@@ -1953,9 +1970,11 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
     if (fd) std::fclose(fd);
     if (own_on) { static const bool lg = std::getenv("SKYO_VR_OWN_LOG") != nullptr; if (lg && out.mode_valid && out.mode == 2) std::fprintf(stderr, "[skyo-own] field %llu drawn %u own %u hash %016llx\n", static_cast<unsigned long long>(out.field), out.st.prims, out.st.own_prims, static_cast<unsigned long long>(own_h)); }
     if (sea2_drop) {   // docs\NEW_SEA.md: how many of the game's sea prims were left out (first mesh with some, then every 1200 meshes)
-        static std::uint64_t meshes = 0, total = 0, with = 0;
-        ++meshes, total += sea2_dropped, with += sea2_dropped ? 1 : 0;
-        if ((sea2_dropped && with == 1) || meshes % 1200 == 0) std::fprintf(stderr, "[skyo-sea] field %llu: %u of the game's sea prims dropped (TBP 0x3480 layers in the sea plane, the black sheet, the planar glitter wash); %llu meshes so far, %llu with a sea, %llu prims dropped in all\n", static_cast<unsigned long long>(out.field), sea2_dropped, static_cast<unsigned long long>(meshes), static_cast<unsigned long long>(with), static_cast<unsigned long long>(total));
+        static std::uint64_t meshes = 0, total = 0, with = 0, cells = 0;
+        static bool washfirst = true;
+        if (washfirst) { washfirst = false; std::fprintf(stderr, "[skyo-sea] SKYO_VR_SEA_WASHCELL %d (B100: a stray cell of the game's glitter wash, TBP 0x1A40 within 6 m of the sea and over 100000 m2, is dropped whatever its UVs; 0 = as before)\n", sea_washcell() ? 1 : 0); }
+        ++meshes, total += sea2_dropped, with += sea2_dropped ? 1 : 0, cells += sea2_washcell;
+        if ((sea2_dropped && with == 1) || meshes % 1200 == 0) std::fprintf(stderr, "[skyo-sea] field %llu: %u of the game's sea prims dropped (TBP 0x3480 layers in the sea plane, the black sheet, the planar glitter wash); %llu meshes so far, %llu with a sea, %llu prims dropped in all; %u of them in this mesh and %llu in all by SKYO_VR_SEA_WASHCELL (stray wash cells)\n", static_cast<unsigned long long>(out.field), sea2_dropped, static_cast<unsigned long long>(meshes), static_cast<unsigned long long>(with), static_cast<unsigned long long>(total), sea2_washcell, static_cast<unsigned long long>(cells));
     }
     if (hud && flight && !flare_world()) {
         static bool first = true;
