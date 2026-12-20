@@ -1,11 +1,12 @@
 diff --git a/runtime/include/ps2/system.hpp b/runtime/include/ps2/system.hpp
-index 4097c0a..bef92c7 100644
+index 4097c0a..94ec42d 100644
 --- a/runtime/include/ps2/system.hpp
 +++ b/runtime/include/ps2/system.hpp
-@@ -184,6 +184,7 @@ std::uint64_t frames_run();
+@@ -184,6 +184,8 @@ std::uint64_t frames_run();
  std::uint32_t read_guest_u32(std::uint32_t addr);
  int skyo_flight_state();
  void skyo_request_recentre();   // B66: a HOTAS button mapped to 'recentre' (host\window.cpp): the VR view recentre, as F9 (src\vr\vr_bridge.cpp); nothing in builds without the VR renderer
++void skyo_quick_hint(int button, int state, unsigned ms);   // B102: the HOTAS quick button (host\window.cpp) -> the VR bridge's HOLD TO LOAD message; nothing without the VR renderer
 +bool skyo_quicksave_fix();   // B101: SKYO_QUICKSAVE_FIX (default 1; 0 = quick save / load as before); host\window.cpp reads it for the HOTAS quick button
  // SKYO_FLAT (the flat-screen build, docs\FLAT_MODE.md): our own Vulkan renderer owns the window's swapchain and PNR hands over its finished picture. All of this does nothing in the VR build.
  bool skyo_flat_on();
@@ -55,7 +56,7 @@ index df31611..993f9b5 100644
  // card is given up after a moment when a card command holds it (the report of a hanging game must not hang too).
  bool card_image(std::vector<std::uint8_t> &out, bool wait) {
 diff --git a/runtime/src/quick_keys.inc b/runtime/src/quick_keys.inc
-index 69be48f..7b7aee5 100644
+index 69be48f..77650be 100644
 --- a/runtime/src/quick_keys.inc
 +++ b/runtime/src/quick_keys.inc
 @@ -40,6 +40,9 @@ void notice(int kind, const std::string &text) {
@@ -87,7 +88,24 @@ index 69be48f..7b7aee5 100644
          machine_state(w);
      } catch (const std::exception &e) {
          why = e.what();
-@@ -547,6 +557,7 @@ void prune() {
+@@ -402,6 +412,16 @@ void pads_hook(PadSample (&pads)[2], unsigned &apply) {
+             }
+         }
+         apply = 0;
++        {   // B102 TEST ONLY (SKYO_QUICK_REPLAY_HOLD=1): the pad bridge also sees the recorded port 0 words on the frames between the recorded events, as it sees a held button live (a replay hands them over on event frames only)
++            static const bool hold = [] { const char *v = std::getenv("SKYO_QUICK_REPLAY_HOLD"); return v && v[0] == '1'; }();
++            static PadSample held{};
++            static bool have = false;
++            if (hold) {
++                const auto e0 = g_rep.pads.find(g_frames);
++                if (e0 != g_rep.pads.end()) for (const auto &entry : e0->second) if (entry.first == 0) held = entry.second, have = true;
++                if (have) pads[0] = held;
++            }
++        }
+         const auto it = g_rep.pads.find(g_frames);
+         if (it != g_rep.pads.end())
+             for (const auto &entry : it->second) {
+@@ -547,6 +567,7 @@ void prune() {
      for (std::size_t i = 0; i + kKeepQuick < all.size(); ++i) {
          fs::remove(all[i], error);
          fs::remove(with_suffix(all[i], ".ps2"), error);
@@ -95,7 +113,7 @@ index 69be48f..7b7aee5 100644
          fs::remove(with_suffix(all[i], ".inputs"), error);
          fs::remove(with_suffix(all[i], ".prev.inputs"), error);
          fs::remove(with_suffix(all[i], ".inputs.ps2"), error);
-@@ -618,8 +629,12 @@ void save() {
+@@ -618,8 +639,12 @@ void save() {
      const bool has_card = memory_card_image(card, true);
      const fs::path file = dir / (name + ".state");
      record_for_state(file, CardAt::state);  // the pad recording of the time after this save; its card is the copy beside the save
@@ -109,7 +127,7 @@ index 69be48f..7b7aee5 100644
          if (!write_whole(file, bytes.data(), bytes.size(), why)) {
              notice(4, "Could not save (F5): " + why);
              return;
-@@ -645,10 +660,31 @@ void load() {
+@@ -645,10 +670,31 @@ void load() {
          notice(4, "The newest quick save cannot be used: " + os::utf8(file.filename()));
          return;
      }
@@ -142,7 +160,7 @@ index 69be48f..7b7aee5 100644
      try {
          state::Reader r(data.data(), data.size());
          machine_state(r);
-@@ -665,7 +701,15 @@ void load() {
+@@ -665,7 +711,15 @@ void load() {
          }
          return;
      }
@@ -158,7 +176,7 @@ index 69be48f..7b7aee5 100644
      record_for_state(file, CardAt::own);  // a new recording from this state; the card is the one in use now, not the copy beside the state
      std::fprintf(stderr, "[state] quick load %s (frame %llu)\n", os::utf8(file).c_str(), static_cast<unsigned long long>(g_frames));
      const std::string note = card_note(file);
-@@ -975,6 +1019,7 @@ std::vector<TestKey> &test_keys() {
+@@ -975,6 +1029,7 @@ std::vector<TestKey> &test_keys() {
  // every frame, on the emulation thread: true when a key is waiting to be served
  bool vblank_tick() {
      note_frame();
@@ -166,7 +184,7 @@ index 69be48f..7b7aee5 100644
      for (TestKey &k : test_keys())
          if (!k.done && k.frame == g_frames) {
              k.done = true;
-@@ -1096,6 +1141,13 @@ void quick_request(QuickKey key) {
+@@ -1096,6 +1151,13 @@ void quick_request(QuickKey key) {
          }
          quick::g_shot_wanted = true;
      }
@@ -181,7 +199,7 @@ index 69be48f..7b7aee5 100644
      quick::notice(0, text);
  }
 diff --git a/runtime/src/system.cpp b/runtime/src/system.cpp
-index bc9551f..13e363d 100644
+index bc9551f..f062d9c 100644
 --- a/runtime/src/system.cpp
 +++ b/runtime/src/system.cpp
 @@ -789,10 +789,66 @@ void machine_state(state::Stream &s) {
@@ -282,17 +300,24 @@ index bc9551f..13e363d 100644
  bool load_elf(std::span<const std::uint8_t> data, std::uint32_t &entry) {
      if (data.size() < 52 || std::memcmp(data.data(), "\x7f" "ELF", 4) != 0) return false;
      const auto u32 = [&](std::size_t o) { std::uint32_t v; std::memcpy(&v, data.data() + o, 4); return v; };
-@@ -1639,6 +1711,8 @@ int skyo_flight_state() {
+@@ -1639,6 +1711,15 @@ int skyo_flight_state() {
      return -1;
  #endif
  }
 +bool skyo_quicksave_fix() { return skyo_qs::on(); }   // B101: SKYO_QUICKSAVE_FIX (host\window.cpp: the HOTAS quick button)
 +extern "C" void skyo_quick_request(int kind) { quick_request(kind == 1 ? QuickKey::load : QuickKey::save); }   // B101: the VR bridge's pad chord and key poll (src\vr\vr_bridge.cpp): 0 = quick save, 1 = quick load
++void skyo_quick_hint(int button, int state, unsigned ms) {
++#ifdef SKYO_VR_BUILD
++    if (skyo_qs::on()) skyo_vr_quick_hint(button, state, ms);
++#else
++    (void)button; (void)state; (void)ms;
++#endif
++}
  void skyo_request_recentre() {
  #ifdef SKYO_VR_BUILD
      skyo_vr_request_recentre();
 diff --git a/host/window.cpp b/host/window.cpp
-index 78b332a..cd8dfaa 100644
+index 78b332a..1e458e1 100644
 --- a/host/window.cpp
 +++ b/host/window.cpp
 @@ -808,6 +808,7 @@ struct HotasCfg {
@@ -346,23 +371,25 @@ index 78b332a..cd8dfaa 100644
      if (c.recentre) {
          std::string l;
          for (int i = 0; i < 32; ++i) if (c.recentre & (1u << i)) l += (l.empty() ? "" : ", ") + std::to_string(i + 1);
-@@ -1065,6 +1075,25 @@ void hotas_apply(std::uint16_t &pressed, std::uint8_t &lx, std::uint8_t &ly, std
+@@ -1065,6 +1075,27 @@ void hotas_apply(std::uint16_t &pressed, std::uint8_t &lx, std::uint8_t &ly, std
          const int nb = std::min(32, SDL_JoystickNumButtons(g_hjoy));
          for (int i = 0; i < nb; ++i)
              if (SDL_JoystickGetButton(g_hjoy, i)) { raw_buttons |= 1u << i; add |= in_flight ? c.btn[i] : c.btn_menu[i]; }
 +        if (c.quick) {   // B101: a button mapped to 'quick': a tap (let go within 0.5 s) = quick save; held for 0.5 s = quick load, once, while it is still down
 +            static Uint32 prev_q = 0, down_at[32] = {};
-+            static bool fired[32] = {};
++            static bool fired[32] = {}, hinted[32] = {};
 +            const Uint32 q = raw_buttons & c.quick;
 +            for (int i = 0; i < 32; ++i) {
 +                const Uint32 bit = 1u << i;
-+                if ((q & bit) && !(prev_q & bit)) down_at[i] = now, fired[i] = false;
++                if ((q & bit) && !(prev_q & bit)) down_at[i] = now, fired[i] = false, hinted[i] = false;
++                if ((q & bit) && !fired[i] && !hinted[i] && now - down_at[i] >= 250) { hinted[i] = true; ps2::skyo_quick_hint(i + 1, 1, 0); }   // B102: more than a quick tap: HOLD TO LOAD...
 +                if ((q & bit) && !fired[i] && now - down_at[i] >= 500) {
 +                    fired[i] = true;
 +                    std::fprintf(stderr, "[hotas] quick button %d held 0.5 s: quick load (frame %llu)\n", i + 1, static_cast<unsigned long long>(ps2::frames_run()));
 +                    ps2::quick_request(ps2::QuickKey::load);
 +                }
 +                if (!(q & bit) && (prev_q & bit) && !fired[i]) {
++                    ps2::skyo_quick_hint(i + 1, 2, static_cast<unsigned>(now - down_at[i]));   // B102: let go before the 0.5 s
 +                    std::fprintf(stderr, "[hotas] quick button %d tapped (%u ms): quick save (frame %llu)\n", i + 1, static_cast<unsigned>(now - down_at[i]), static_cast<unsigned long long>(ps2::frames_run()));
 +                    ps2::quick_request(ps2::QuickKey::save);
 +                }
@@ -372,7 +399,7 @@ index 78b332a..cd8dfaa 100644
          {   // B66: a button mapped to 'recentre': one request per press
              static Uint32 prev_rc = 0;
              const Uint32 rc = raw_buttons & c.recentre;
-@@ -1760,6 +1789,44 @@ bool menu_event(const SDL_Event &e) {
+@@ -1760,6 +1791,44 @@ bool menu_event(const SDL_Event &e) {
      }
  }
  
@@ -417,7 +444,7 @@ index 78b332a..cd8dfaa 100644
  void show_notice() {
      ps2::QuickNotice n;
      if (ps2::quick_notice(n)) {
-@@ -1858,6 +1925,7 @@ void poll() {
+@@ -1858,6 +1927,7 @@ void poll() {
      if (!g_script.empty()) play_pad_script();
      ps2::quick_watchdog();
      take_key_card_answer();
@@ -425,7 +452,7 @@ index 78b332a..cd8dfaa 100644
      SDL_Event e;
      while (timed_poll_event(e)) {
          window_stage("handling a window event");
-@@ -1877,7 +1945,9 @@ void poll() {
+@@ -1877,7 +1947,9 @@ void poll() {
              if (is_help_key(e.key.keysym.scancode))
                  show_key_card((std::string("key ") + SDL_GetScancodeName(e.key.keysym.scancode) + " went down").c_str());
              if (e.key.keysym.scancode == SDL_SCANCODE_F2) cycle_look();

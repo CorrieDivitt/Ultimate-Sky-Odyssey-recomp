@@ -9,8 +9,8 @@ The runtime already saves and loads the whole machine: F5 saves, F8 loads the ne
 | F5 | quick save (flat and VR; in VR also without the window in front: the bridge polls the key like F3, F4, F6, F7) |
 | F8 | quick load of the newest quick save (same). **Shift + F8 is the lightning switch and no longer loads** (item 1, stays on whatever the switch says) |
 | Gamepad L3 + L1 | quick save, on the press |
-| Gamepad L3 + R1, held 0.5 s | quick load, once per press |
-| HOTAS button 11 (`button11 = quick` in `hotas.ini`) | a tap saves, held 0.5 s loads. Select is still button 8, so nothing is lost; with the switch at 0 the word `quick` means `select` |
+| Gamepad L3 + R1, held 0.5 s | quick load, once per press. The screen says HOLD TO LOAD... from the first field of the press, then QUICK LOAD when the hold is complete. A shorter press loads nothing, the message goes away at once and the log says `[skyo-quick] L3 + R1 let go after N fields (hold 30)` |
+| HOTAS button 11 (`button11 = quick` in `hotas.ini`) | a tap saves, held 0.5 s loads (HOLD TO LOAD... shows once the button has been down 0.25 s, so a quick tap shows nothing; a slower tap flashes it, then QUICK SAVE; the log says `HOTAS button 11 let go after N ms (hold 500 ms)`). Select is still button 8, so nothing is lost; with the switch at 0 the word `quick` means `select` |
 
 L3 + L1 / L3 + R1 are new chords: the other L3 chords are the four D-pad directions, the right stick, a short press (hide parts) and R3 (docs\RIGHT_STICK.md, README). While L3 is held with L1 or R1 the game does not get L1 / R1 (its rudder) and the short-L3 hide-parts toggle does not fire. L3 is readable as a modifier: the bridge sees the raw pad word before it swallows L3.
 
@@ -40,4 +40,4 @@ A load never writes the card (that was already so). The game's career data is a 
 
 ## Not done / limits
 
-The HOTAS tap / hold is untested without the device. A state is 56 MB and is not compressed. The message is not drawn over the pause screens or menus. Saving in the pause or in a menu was not tested.
+Switch `SKYO_QUICKLOAD_HINT` (default 1; 0 = exactly as B101: no HOLD TO LOAD... message, no let-go lines; logged at start). B102 checks: the owner's recording of 20 Dec (`quick_..._f008006.state` with its `.inputs`, replayed with the test switch `SKYO_QUICK_REPLAY_HOLD=1`, which hands the bridge the recorded pad words between the recorded events as a held button gives them live) shows the hint from field 8188 and `let go after 6 / 11 / 13 fields` for the three short presses. The HOTAS tap / hold is untested without the device. A state is 56 MB and is not compressed. The message is not drawn over the pause screens or menus. Saving in the pause or in a menu was not tested.

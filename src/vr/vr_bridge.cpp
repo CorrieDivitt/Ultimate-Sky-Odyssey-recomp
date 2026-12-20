@@ -2427,6 +2427,10 @@ extern "C" unsigned skyo_vr_pad_menu(uint16_t *buttons2, uint8_t *axes2) { retur
 extern "C" __attribute__((weak)) void skyo_quick_request(int) {}   // the runtime defines the real one (system.cpp); the offline test harness (build_replay.sh) has none
 namespace skyovr {
 namespace {
+bool qs_hint_on() {   // B102: SKYO_QUICKLOAD_HINT (default 1; 0 = as B101: no HOLD TO LOAD message, no let-go log lines)
+    static const bool on = [] { const char *v = std::getenv("SKYO_QUICKLOAD_HINT"); return !(v && v[0] == '0' && !v[1]); }();
+    return on;
+}
 bool qs_env_on() {
     static const bool on = [] { const char *v = std::getenv("SKYO_QUICKSAVE_FIX"); return !(v && v[0] == '0' && !v[1]); }();
     return on;
@@ -2454,6 +2458,7 @@ int quick_pad(std::uint16_t *buttons, std::uint64_t frame) {
             }
         std::fprintf(stderr, "[skyo-quick] SKYO_QUICKSAVE_FIX=1 in the bridge: L3 + L1 = quick save, L3 + R1 held 0.5 s = quick load%s; %zu scripted pad test span(s)\n",
                      flat::Settings::get().on ? "" : ", F5 / F8 polled without the window in front (VR)", tests.size());
+        std::fprintf(stderr, "[skyo-quick] SKYO_QUICKLOAD_HINT=%d (default 1; 0 = no HOLD TO LOAD... message and no let-go lines)\n", qs_hint_on() ? 1 : 0);
     }
     for (const Test &t : tests) if (frame >= t.from && frame <= t.to) *buttons = static_cast<std::uint16_t>(*buttons | t.mask);
     if (!flat::Settings::get().on) {   // VR: the keys without the window in front (the window's own handling stays; the runtime joins two requests of one press)
@@ -2467,7 +2472,17 @@ int quick_pad(std::uint16_t *buttons, std::uint64_t frame) {
     const bool cs = l3 && l1 && !r1, cl = l3 && r1 && !l1;
     if (cs && !save_last) { std::fprintf(stderr, "[skyo-quick] pad chord L3 + L1 (field %llu): quick save\n", static_cast<unsigned long long>(frame)); skyo_quick_request(0); }
     save_last = cs;
-    if (cl && !load_last) load_from = frame, load_fired = false;
+    if (cl && !load_last) {
+        load_from = frame, load_fired = false;
+        if (qs_hint_on()) {   // B102: from the first field of the chord
+            std::fprintf(stderr, "[skyo-quick] L3 + R1 down (field %llu): HOLD TO LOAD... shown\n", static_cast<unsigned long long>(frame));
+            skyo::opt::toast("HOLD TO LOAD...", 5, 700);
+        }
+    }
+    if (!cl && load_last && !load_fired && qs_hint_on()) {   // B102: let go (or L1 added) before the hold was over
+        std::fprintf(stderr, "[skyo-quick] L3 + R1 let go after %llu fields (hold 30)\n", static_cast<unsigned long long>(frame - load_from));
+        skyo::opt::toast_clear(5);
+    }
     if (cl && !load_fired && frame - load_from >= 30) { load_fired = true; std::fprintf(stderr, "[skyo-quick] pad chord L3 + R1 held 0.5 s (field %llu): quick load\n", static_cast<unsigned long long>(frame)); skyo_quick_request(1); }
     load_last = cl;
     if (l3 && (l1 || r1)) {
@@ -3515,6 +3530,12 @@ extern "C" void skyo_vr_qs_loaded(uint8_t *ram, uint64_t frame) {
     g_ck.active = false, g_ck.pend = 0, g_ck.have_w = false, g_ck.tod_dirty = false;
     g_ck.ev.clear();
     std::fprintf(stderr, "[skyo-quick] state loaded at field %llu: %d hidden list(s) forgotten (found again in first person), Sports Model and clock control dropped\n", static_cast<unsigned long long>(frame), had);
+}
+extern "C" void skyo_vr_quick_hint(int button, int state, unsigned ms) {   // B102
+    if (!skyovr::qs_hint_on() || !skyo::opt::enabled()) return;
+    if (state == 1) { std::fprintf(stderr, "[skyo-quick] HOTAS button %d held past a tap: HOLD TO LOAD... shown\n", button); skyo::opt::toast("HOLD TO LOAD...", 5, 700); return; }
+    std::fprintf(stderr, "[skyo-quick] HOTAS button %d let go after %u ms (hold 500 ms)\n", button, ms);
+    skyo::opt::toast_clear(5);
 }
 extern "C" void skyo_vr_qs_notice(int kind, const char *text) {
     if (!text || !skyo::opt::enabled()) return;

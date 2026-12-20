@@ -379,6 +379,11 @@ inline void toast(const std::string &text, int kind, int ms = 2000) {
     g_toast_until.store(steady_ms() + ms);
     g_version.fetch_add(1);
 }
+inline void toast_clear(int kind) {   // B102: take the message away at once, only if it is still of that kind
+    bool hit;
+    { std::lock_guard<std::mutex> l(g_toast_m); hit = g_toast_kind == kind; }
+    if (hit && g_toast_until.load() > 0) { g_toast_until.store(0); g_version.fetch_add(1); }
+}
 inline bool toast_active() { return enabled() && g_toast_until.load() > steady_ms(); }
 inline bool wanted() { return enabled() && (g_open.load() || hint_wanted() || toast_active()); }
 

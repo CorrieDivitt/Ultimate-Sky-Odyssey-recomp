@@ -175,6 +175,8 @@ void skyo_vr_qs_after_save(uint8_t *ram);
 void skyo_vr_qs_loaded(uint8_t *ram, uint64_t frame);
 // the runtime's quick notice (kind 1 = saved, 2 = loaded, 4 = failed; 0 and 3 are ignored): shown for about 2 s, in flat over the picture, in VR on the HUD board (vr_options.h toast)
 void skyo_vr_qs_notice(int kind, const char *text);
+// B102 (SKYO_QUICKLOAD_HINT, default 1): the HOTAS quick button of host\window.cpp: state 1 = held long enough to be more than a tap (shows HOLD TO LOAD...), state 2 = let go before the load (ms held; logs, clears the hint)
+void skyo_vr_quick_hint(int button, int state, unsigned ms);
 // the runtime's own request (system.cpp): 0 = quick save, 1 = quick load; used by the pad chord and the key poll of the bridge
 void skyo_quick_request(int kind);
 
