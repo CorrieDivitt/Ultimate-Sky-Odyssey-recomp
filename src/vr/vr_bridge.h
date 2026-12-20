@@ -93,6 +93,7 @@ typedef struct SkyoVrDash {
     int32_t seat_kind;
     int32_t nocockpit;   // B67: 1 = the UFOs (aircraft 9, 10; SKYO_VR_UFO_NOCOCKPIT=0 turns it off): no virtual stick / throttle / pedals / dash in first person, the gauges stay on the HUD sphere
 } SkyoVrDash;
+float skyo_vr_sports_size(void);   // B95: size factor of the Sports Model ring of light (1 = B94 size)
 float skyo_vr_sports_glow(void);   // B67: extra ring-of-light level of the Sports Model's warp drive (0 = none)
 void skyo_vr_get_dash(SkyoVrDash *out);
 

@@ -14,6 +14,7 @@ layout(set = 0, binding = 0, std140) uniform UfoU {
     vec4 glow;
     vec4 ball[8];
     vec4 misc;
+    vec4 ringc;
 } u;
 layout(set = 1, binding = 0) uniform texture2D tex;
 layout(set = 2, binding = 0) uniform sampler smp;

@@ -20,6 +20,7 @@
     bool ufo_has_ = false;                              // the current mesh has a UFO to draw
     bool ufo_glow_ = false;
     float ufo_debug_ = 0.0f;   // B64 SKYO_UFO_DEBUG 0 / 1 / 2: test colours (back faces red; flat white)
+    float ufo_size_ = 1.0f;                             // B95: size factor of the ring of light (SKYO_SPORTS_WARP_SIZE; 1 = as built)
     float ufo_warp_ = 0.0f;                             // B67: the Sports Model's warp drive: extra ring-of-light level (0 = none), from the bridge
     float ufo_g_ = 0.06f;                               // the eased glow 0..1
     std::uint64_t ufo_g_field_ = ~0ull;
@@ -65,7 +66,7 @@
             make_buffer(kUfoStride * 2, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, ufo_ubo_, ufo_ubo_mem_, &mp);
             ufo_ubo_ptr_ = static_cast<std::uint8_t *>(mp);
             std::memset(ufo_ubo_ptr_, 0, kUfoStride * 2);
-            const VkDescriptorBufferInfo bi{ufo_ubo_, 0, 352};
+            const VkDescriptorBufferInfo bi{ufo_ubo_, 0, 368};   // B95: + ringc
             VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
             w.dstSet = ufo_set_, w.dstBinding = 0, w.descriptorCount = 1, w.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, w.pBufferInfo = &bi;
             vkUpdateDescriptorSets(dev_, 1, &w, 0, nullptr);
@@ -137,6 +138,12 @@
         ufo_pool_on_ = false;
         if (skyo::opt::live_on()) ufo_glow_ = skyovr::ufo::glow_on();   // B79: UFO GLOW from the menu applies at once (it was read once at the start)
         ufo_warp_ = skyo_vr_sports_glow();
+        ufo_size_ = skyo_vr_sports_size();   // B95
+        if (ufo_size_ > 1.0005f) {   // B95 proof line: the size factor the renderer is using, when it moves by 0.25 or more (at most 24 lines)
+            static float last_logged = 1.0f;
+            static int n_logged = 0;
+            if (std::fabs(ufo_size_ - last_logged) >= 0.25f && n_logged < 24) { last_logged = ufo_size_, ++n_logged; std::fprintf(stderr, "[skyo-ufo] ring of light size factor %.2f (SKYO_SPORTS_WARP_SIZE; the ring, its halos and the pool grow about the ring's centre), glow level %.2f\n", static_cast<double>(ufo_size_), static_cast<double>(ufo_warp_)); }
+        }
         if (!ufo_on_ || !mesh_ || stale_ || !mesh_->ufo.valid || !ufo_has_) return;
         const Mesh &ms = *mesh_;
         const float p = std::min(1.0f, std::max(0.0f, ms.ufo.rpm / 100.0f));
@@ -211,7 +218,7 @@
         if (sl > 1e-4f) for (float &x : sun) x /= sl;
         const std::uint32_t bg = ms.has_bg ? ms.bg_rgba : 0xFFD2AA96u;
         const float bgc[3] = {lin(static_cast<float>(bg & 255)), lin(static_cast<float>((bg >> 8) & 255)), lin(static_cast<float>((bg >> 16) & 255))};
-        float u[88] = {};
+        float u[92] = {};
         std::memcpy(u, vp.m, 64);
         u[16] = iv.m[12], u[17] = iv.m[13], u[18] = iv.m[14], u[19] = srgb_ ? 1.0f : 0.0f;
         u[20] = up[0], u[21] = up[1], u[22] = up[2], u[23] = ufo_contrast_;
@@ -234,6 +241,12 @@
         }
         u[44] = ufo_glow_ ? ufo_g_ + ufo_warp_ : 0.0f, u[45] = ufo_glow_ ? ufo_halo_k_ : 0.0f, u[46] = ufo_glow_ ? ufo_hull_k_ : 0.0f; u[47] = ufo_debug_;   // B64: SKYO_UFO_DEBUG (test only)
         for (int i = 0; i < ud.nballs && i < 8; ++i) for (int k = 0; k < 4; ++k) u[48 + i * 4 + k] = ud.ball[i][k];
+        u[91] = 1.0f;
+        if (ud.kind == 3 && ufo_size_ > 1.0005f && ufo_size_ < 16.0f) {   // B95 SKYO_SPORTS_WARP_SIZE: the ring of light, its halos and its light on the hull grow about the ring's centre (ud.centre); the tube is grown in the vertex shader
+            const float s = ufo_size_;
+            for (int i = 0; i < ud.nballs && i < 8; ++i) { for (int k = 0; k < 3; ++k) u[48 + i * 4 + k] = ud.centre[k] + (ud.ball[i][k] - ud.centre[k]) * s; u[48 + i * 4 + 3] = ud.ball[i][3] * s; }
+            u[88] = ud.centre[0], u[89] = ud.centre[1], u[90] = ud.centre[2], u[91] = s;
+        }
         u[80] = static_cast<float>(ud.nballs), u[81] = 3.2f, u[82] = 0.0f, u[83] = ud.kind == 3 ? 3.0f : ud.kind == 2 ? 2.0f : 1.0f;   // B65: 3 = the Sports Model
         std::uint64_t ctex = ud.cloud_tex;
         VkDescriptorSet tset = white_.set;

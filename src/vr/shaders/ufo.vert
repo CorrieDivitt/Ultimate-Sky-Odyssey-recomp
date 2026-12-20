@@ -13,6 +13,7 @@ layout(set = 0, binding = 0, std140) uniform UfoU {
     vec4 glow;      // x: glow 0..1, y: halo strength, z: hull light strength, w: unused
     vec4 ball[8];   // xyz: centre, w: radius
     vec4 misc;      // x: balls, y: halo size (x radius), z: 1 = the cloud texture is bound, w: kind (1 silver, 2 gold)
+    vec4 ringc;     // B95: xyz: the ring of light's centre, w: its size factor (1 = as built; the Sports Model's warp drive grows it)
 } u;
 layout(push_constant) uniform PC { int mode; } pc;
 layout(location = 0) in vec3 in_pos;
@@ -33,11 +34,13 @@ void main() {
         const vec3 r = normalize(cross(f, helper));
         const vec3 uu = cross(r, f);
         const float R = B.w * u.misc.y;
-        const vec3 p = B.xyz + (r * q.x + uu * q.y) * R;
+        const vec3 p = B.xyz + (r * q.x + uu * q.y) * R;   // (B95: the balls' centres and radii arrive already grown by the size factor)
         wp = p, wn = vec3(0.0), uv = vec2(0.0), bidx = b, quv = q;
         gl_Position = u.vp * vec4(p, 1.0);
     } else {
-        wp = in_pos, wn = in_n, uv = in_uv, bidx = int(in_uv.x + 0.5), quv = vec2(0.0);
-        gl_Position = u.vp * vec4(in_pos, 1.0);
+        vec3 P = in_pos;
+        if (pc.mode == 1 && u.misc.w > 2.5 && u.ringc.w != 1.0) P = u.ringc.xyz + (in_pos - u.ringc.xyz) * u.ringc.w;   // B95: the Sports Model's ring of light grown about its centre (radius and tube alike) by the warp drive
+        wp = P, wn = in_n, uv = in_uv, bidx = int(in_uv.x + 0.5), quv = vec2(0.0);
+        gl_Position = u.vp * vec4(P, 1.0);
     }
 }

@@ -71,7 +71,8 @@ void sh_fill_lt(float *u, const Mesh &ms) {
 void sh_fill_pool(float *u) {   // B63 (docs\UFO_LOOK.md): the UFO's blue pool on land and sea: place relative to the eye, strength, radius at the UFO, the height it is gone at
     if (!ufo_pool_on_) return;
     u[128] = ufo_pool_rel_[0], u[129] = ufo_pool_rel_[1], u[130] = ufo_pool_rel_[2], u[131] = 0.0f;
-    u[132] = ufo_pool_k_now_, u[133] = 3.0f, u[134] = 25.0f, u[135] = 0.0f;
+    u[132] = ufo_pool_k_now_, u[133] = 3.0f * std::max(1.0f, ufo_size_),   // B95: the pool grows with the ring
+    u[134] = 25.0f, u[135] = 0.0f;
 }
 void sh_fill_game(float *u, const Mesh &ms) {   // the game's prims: mesh -> eye-relative world (columns), and the game's lights (the same as the main path)
     const float sc = ms.far_scale;
@@ -273,9 +274,9 @@ void create_shadow() {
     std::fprintf(stderr, "[skyo-shadow] SKYO_VR_SHADOW_EDGE %d (default 1; 0 = the old single-texel strength; 1 = the strength from the blocked taps, only where the filter says partly shadowed, blended in over lit 0..%.2f = SKYO_VR_SHADOW_EDGE_BAND, 0 = everywhere) | first drawing in about %d slices per map (SKYO_VR_SHADOW_SLICES)\n", sh_.edge, static_cast<double>(sh_.edge_band), sh_.slices);
     if (sh_.alt) std::fprintf(stderr, "[skyo-shadow] SKYO_VR_SHADOW_ALT %d (test, default 0; 1 = by frame count, logged: bit 0 EDGE on, bit 1 debug view 2 else 0, bit 2 roof strength = strength)\n", sh_.alt);
     std::uint32_t nn[3] = {static_cast<std::uint32_t>(sh_.near_n), static_cast<std::uint32_t>(sh_.mid_n), static_cast<std::uint32_t>(sh_.world_n)};
-    {   // B94 SKYO_VR_SHADOW_FREE (default 1; 0 = as before: the full maps are allocated even with the shadows off)
+    {   // B94 SKYO_VR_SHADOW_FREE (B95: default 0 = as before B94: the full maps are allocated even with the shadows off, ON needs no restart; 1 = the B94 behaviour: not allocated, ON needs a restart)
         const std::uint64_t full = static_cast<std::uint64_t>(nn[0]) * nn[0] * 4u * (sh_.maps >= 1 ? 1u : 0u) + static_cast<std::uint64_t>(nn[1]) * nn[1] * 4u * (sh_.maps >= 2 ? 1u : 0u) + static_cast<std::uint64_t>(nn[2]) * nn[2] * 4u * (sh_.maps >= 3 ? 1u : 0u);
-        if (!sh_live_ && env_num("SKYO_VR_SHADOW_FREE", 1) != 0) {
+        if (!sh_live_ && env_num("SKYO_VR_SHADOW_FREE", 0) != 0) {
             sh_freed_ = true, nn[0] = nn[1] = nn[2] = 16;
             skyo::opt::g_shadow_freed = true;
             std::fprintf(stderr, "[skyo-shadow] SKYO_VR_SHADOW_FREE: the shadows are OFF at start-up: the three depth maps are NOT allocated (skipped about %.0f MB of D32 images, 3 x 16 x 16 texel stand-ins instead); turning SHADOWS on later needs a restart\n", static_cast<double>(full) / 1048576.0);
