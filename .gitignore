@@ -22,3 +22,4 @@ docs/**/*.webp
 /docs/OWNER_FLIGHT_RUN1.md
 /docs/dashboard.html
 src/vr/vr_build_flags.h
+/logs/

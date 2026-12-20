@@ -7,7 +7,8 @@
 # exoteric33; licence text in tools\beta\vendor\LICENSE-ps2-native-recomp.txt).
 # Keep this file plain ASCII: Windows PowerShell 5.1 reads a file without a byte order mark in the ANSI code page.
 #
-# B90: the launcher keeps a log (%LOCALAPPDATA%\SkyOdysseyBeta\launcher.log, a copy in <install>\build\beta\logs\launcher.log). The first lines of this file
+# B90/B91: the launcher keeps a log in the logs folder of the install (<install>\logs\launcher.log, the folder with 'Start Sky Odyssey Beta.cmd'; only when that
+# cannot be written: %LOCALAPPDATA%\SkyOdysseyBeta, and the log says so). The first lines of this file
 # write it before anything else can fail. Test hooks: SKYO_BETA_FAIL=early (an error before the window) | handler (an error in a button handler),
 # SKYO_BETA_NOBOX=1 (no message boxes, text in the console), SKYO_BETA_LOGDIR=<folder> (log folder for tests), SKYO_BETA_GUITEST=<file.png>.
 #
@@ -39,6 +40,7 @@ $ErrorActionPreference = 'Stop'
 $script:LogDir = ''
 $script:LogFile = ''
 $script:LogFiles = @()
+$script:LogFallbackNote = ''
 function Get-SafeText([string]$t) {   # the player's folder and user name stay out of the log
     try {
         if ($env:USERPROFILE) { $t = $t.Replace($env:USERPROFILE, '~') }
@@ -60,25 +62,38 @@ function Rotate-Log([string]$f) {   # launcher.log -> launcher.1.log -> launcher
         Move-Item -LiteralPath $f -Destination "$base.1.log" -Force
     } catch { }
 }
+function Test-FolderWritable([string]$dir) {
+    try {
+        New-Item -ItemType Directory -Force -Path $dir -ErrorAction Stop | Out-Null
+        $t = Join-Path $dir ('.write_test_' + [guid]::NewGuid().ToString('N'))
+        [IO.File]::WriteAllText($t, 'x'); Remove-Item -LiteralPath $t -Force
+        return $true
+    } catch { return $false }
+}
+# B91: the log goes to <install>\logs (the install folder = the folder the zip was unpacked into = the parent of tools\ = where "Start Sky Odyssey Beta.cmd" is).
+# SKYO_BETA_LOGDIR (set by the .cmd after its own write test, or by a test) wins; if it cannot be written, or the install folder cannot, %LOCALAPPDATA%\SkyOdysseyBeta is used
+# and the first log lines say so.
 function Initialize-LLog {
+    $fallbackNote = ''
     $dir = $env:SKYO_BETA_LOGDIR
-    if (-not $dir) { $dir = $(if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'SkyOdysseyBeta' } else { Join-Path $env:TEMP 'SkyOdysseyBeta' }) }
+    if ($dir -and -not (Test-FolderWritable $dir)) { $fallbackNote = "SKYO_BETA_LOGDIR '$dir' cannot be written"; $dir = '' }
+    if (-not $dir) {
+        $want = Join-Path $script:RootGuess 'logs'
+        if (Test-FolderWritable $want) { $dir = $want }
+        else {
+            $fb = $(if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'SkyOdysseyBeta' } else { Join-Path $env:TEMP 'SkyOdysseyBeta' })
+            $fallbackNote = "FALLBACK: the install's logs folder '$want' cannot be written; the log is in $fb instead"
+            $dir = $fb
+        }
+    }
     try { New-Item -ItemType Directory -Force -Path $dir | Out-Null; $script:LogDir = $dir; $script:LogFile = Join-Path $dir 'launcher.log'; Rotate-Log $script:LogFile; $script:LogFiles = @($script:LogFile) } catch { }
     try { Start-Transcript -Path (Join-Path $dir 'launcher_transcript.log') -Force | Out-Null } catch { }
-}
-function Add-InstallLogCopy([string]$root) {   # a second copy in the install, when that folder can be written
-    try {
-        $d = Join-Path $root 'build\beta\logs'
-        New-Item -ItemType Directory -Force -Path $d | Out-Null
-        $f = Join-Path $d 'launcher.log'
-        Rotate-Log $f
-        Add-Content -LiteralPath $f -Value '' -Encoding ASCII -ErrorAction Stop
-        $script:LogFiles = @($script:LogFiles + $f)
-    } catch { Write-LLog "(no copy of the log in the install folder: $($_.Exception.Message))" }
+    if ($fallbackNote) { $script:LogFallbackNote = $fallbackNote }
 }
 function Write-EnvironmentLog([string]$root) {
     Write-LLog '================================================================ launcher start'
     Write-LLog ("log file: {0}" -f $script:LogFile)
+    if ($script:LogFallbackNote) { Write-LLog $script:LogFallbackNote }
     try { Write-LLog ("PowerShell {0} ({1}), 64-bit process: {2}, 64-bit Windows: {3}, UI culture {4}" -f $PSVersionTable.PSVersion, $PSVersionTable.PSEdition, [Environment]::Is64BitProcess, [Environment]::Is64BitOperatingSystem, $PSUICulture) } catch { Write-LLog "(PowerShell version unreadable: $($_.Exception.Message))" }
     try { Write-LLog ("language mode: {0}" -f $ExecutionContext.SessionState.LanguageMode) } catch { }
     try { Write-LLog ("OS: {0}" -f [Environment]::OSVersion.VersionString) } catch { }
@@ -150,7 +165,6 @@ Set-StrictMode -Version 2
 $ProgressPreference = 'SilentlyContinue'
 if (-not $Root) { $Root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot) }
 $Root = [IO.Path]::GetFullPath($Root).TrimEnd('\')
-Add-InstallLogCopy $Root
 . (Join-Path $PSScriptRoot 'beta_common.ps1')
 if ($env:SKYO_BETA_FAIL -eq 'early') { throw 'forced failure before the window (SKYO_BETA_FAIL=early)' }
 
@@ -197,6 +211,7 @@ function Start-Play($changed, [string]$mode, [bool]$fullscreen, [bool]$hidden, [
     $out = Join-Path $Root ('runs\' + (Get-Date -Format 'yyyy-MM-dd_HH-mm-ss') + '_' + $mode)
     $cfg = @{ OutDir = $out; Fullscreen = $fullscreen; SteamVr = ($now.steamvr -ne '0'); Ini = $IniFile; Card = $CardFile; SelfTest = $hidden; Frames = $(if ($hidden) { $frames } else { 0 }) }
     $launch = New-GameLaunch $Root $mode $cfg
+    foreach ($n in $launch.Notes) { Write-LLog "launch note: $n" }
     New-Item -ItemType Directory -Force -Path $out | Out-Null
     $desc = @("launch: $($launch.Exe) $($launch.Args)", "in: $($launch.Cwd)", 'per-process environment:')
     foreach ($k in $launch.Env.Keys) { $desc += "  $k=$($launch.Env[$k])" }
@@ -509,6 +524,16 @@ function Sync-FromFile {
 $onChange = { param($s, $e) if (-not $script:Loading) { $script:Dirty[[string]$s.Tag] = $true } }
 foreach ($c in @($script:Ctl.Values) + @($cmbRt, $cmbRes)) { if ($c -is [Windows.Forms.ComboBox]) { $c.Add_SelectedIndexChanged($onChange) } }
 $cmbRes.Add_TextChanged($onChange)
+function Update-DeskLabel {   # B91: Window mode with a size that does not fit the work area gets 80 % of it: say so next to the box
+    $t = "(desktop $($desk.W)x$($desk.H))"
+    if ($rbWin.Checked -and $cmbRes.Text -match '^\s*(\d{3,5})\s*[xX]\s*(\d{3,5})\s*$') {
+        $f = Get-FlatWindowSize ([int]$Matches[1]) ([int]$Matches[2])
+        if (-not $f.Fits) { $t = "window: $($f.W)x$($f.H)" }
+    }
+    $lblDesk.Text = $t
+}
+$cmbRes.Add_TextChanged({ Invoke-Handler 'Resolution label' { Update-DeskLabel } })
+$rbWin.Add_CheckedChanged({ Invoke-Handler 'Window label' { Update-DeskLabel } })
 $chkHotas.Add_CheckedChanged($onChange)
 
 $script:FarAll = @($script:Choices['far'])
@@ -773,7 +798,7 @@ Write-LLog ("window built; installed: VR {0}, flat {1}, far land {2}; settings f
 if ($env:SKYO_BETA_GUITEST) {   # test hook: the window is built and filled, but never shown
     Write-Host ("GUITEST: form '{0}' built with {1} controls; Play enabled={2}; Install enabled={3}; iso box='{4}'; runtime choices={5}; status='{6}'" -f $form.Text, $form.Controls.Count, $btnPlay.Enabled, $btnInstall.Enabled, $txtIso.Text, $cmbRt.Items.Count, $lblStatus.Text)
     Write-Host ("GUITEST: far land box={0} remove-tools box={1} Build-far-land button visible={2} shadows enabled={3}" -f $chkFar.Checked, $chkTools.Checked, $btnFar.Visible, $script:Ctl['shadows'].Enabled)
-    Write-Host ("GUITEST: settings: play={0} fullscreen={1} runtime='{2}' resolution='{3}' hotas={4}" -f (Get-PlayMode), $rbFull.Checked, $cmbRt.Text, $cmbRes.Text, $chkHotas.Checked)
+    Write-Host ("GUITEST: settings: play={0} fullscreen={1} runtime='{2}' resolution='{3}' hotas={4}" -f (Get-PlayMode), $rbFull.Checked, $cmbRt.Text, $cmbRes.Text, $chkHotas.Checked); Write-Host ('GUITEST: resolution label: ' + $lblDesk.Text)
     Write-Host ("GUITEST: graphics: " + ((@('far', 'lightning', 'smooth', 'ufo', 'shadows', 'cliff', 'texpack', 'discram', 'vrres', 'vrmsaa', 'vraniso', 'flatmsaa', 'flatscale', 'flataniso') | ForEach-Object { "$_=" + (Get-OptionControlValue $_) }) -join ' '))
     Write-Host ("GUITEST: window {0}x{1} (working area of this screen {2}x{3})" -f $form.Width, $form.Height, $wa0.Width, $wa0.Height)
     if ($env:SKYO_BETA_FAIL -eq 'handler') { Invoke-Handler 'Play' { Do-Play } }

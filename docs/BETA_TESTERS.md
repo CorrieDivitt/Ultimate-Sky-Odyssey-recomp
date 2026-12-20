@@ -51,7 +51,7 @@ A **new** settings file starts on the low-end choices, so the beta runs on a mod
 | VR sharpness (`SKYO_VR_RES`) | 1.0 | 1.2, 1.4, 1.6 |
 | VR edge smoothing (`SKYO_VR_MSAA`) | 2x | Off, 4x, 8x |
 | VR texture detail (`SKYO_VR_ANISO`) | 4x | Off, 8x, 16x |
-| Flat: window | full screen (borderless) at your desktop's size | window, any resolution |
+| Flat: window / full screen | full screen (borderless) at your desktop's size | Window: a normal movable window; its size is the Resolution box if that fits the desktop minus the task bar, otherwise 80 % of it (the box then says `window: WxH`). Full screen ignores the box. |
 | Flat: edge smoothing (`SKYO_FLAT_MSAA`) | 2x | Off, 4x, 8x |
 | Flat: render scale (`SKYO_FLAT_SCALE`) | 1.00 | 0.50 to 2.00 |
 | Flat: texture detail (`SKYO_FLAT_ANISO`) | 4x | Off, 8x, 16x |
@@ -68,17 +68,17 @@ The launcher never changes the system's OpenXR runtime or any Windows setting; t
 
 ## If the launcher does not start (B90)
 
-The launcher keeps a log: **`%LOCALAPPDATA%\SkyOdysseyBeta\launcher.log`** (paste that into the Explorer address bar), with the last three logs kept, and a copy in `build\beta\logs\launcher.log` inside the install folder. It starts with your PowerShell and Windows versions, the execution policy, whether the file came from the internet, free disk space and your graphics card (no user name: it is replaced by `<user>` and `~`).
+The launcher keeps a log in the **`logs` folder next to `Start Sky Odyssey Beta.cmd`** (the folder you unzipped, the install folder): **`logs\launcher.log`**, with the last three logs kept, `launcher_transcript.log` and, if PowerShell itself failed, `launcher_stderr.txt`. Only if that folder cannot be written (for example a read-only folder), the log is in `%LOCALAPPDATA%\SkyOdysseyBeta` (paste that into the Explorer address bar) and its first lines say `FALLBACK`. It starts with your PowerShell and Windows versions, the execution policy, whether the file came from the internet, free disk space and your graphics card (no user name: it is replaced by `<user>` and `~`).
 - Nothing happens at all: look for the black console window in the task bar; it shows the error and the log path and waits for a key. Also check you unzipped the whole zip first.
 - A window "Something went wrong" appears: the same text is in the log. The launcher window stays open.
-- Please send `launcher.log` (and `launcher_stderr.txt` from the same folder if it exists) to the tester contact. Inside the launcher the **Copy log** button puts the launcher log, the last install log, the last game start log and your settings on the clipboard (paste it into a message); **Open log folder** opens the folder.
+- Please send `launcher.log` (and `launcher_stderr.txt` from the same `logs` folder if it exists) to the tester contact. Inside the launcher the **Copy log** button puts the launcher log, the last install log, the last game start log and your settings on the clipboard (paste it into a message); **Open log folder** opens the folder.
 
 ## Reporting a problem
 
 0. For a quick report press **Copy log** and paste it into your message.
 1. Press **Make bug report**. It makes a zip in the `reports` folder of the install and opens that folder. **Nothing is sent anywhere.**
 2. Send the zip to whoever gave you the beta, together with a few words: what you did, what you saw on the screen, what you expected.
-   The zip holds: the text logs of your last game start, the last install log, `saves\skyo_settings.ini`, the version stamp (which version and which patches), and a list of your Windows version, graphics card, driver and OpenXR runtimes.
+   The zip holds: the launcher log (`logs` folder), the text logs of your last game start, the last install log, `saves\skyo_settings.ini`, the version stamp (which version and which patches), and a list of your Windows version, graphics card, driver and OpenXR runtimes.
    It does **not** hold your save card, the disc, pictures or any game data. Your user name and folder names are replaced by `~` or `<user>` in the text. Open the zip and read it before you send it if you like.
 3. If the install itself fails, send the report too: it includes the install log. Run Install again first; it often just needs a second try after a network hiccup.
 

@@ -111,6 +111,32 @@ function Get-DesktopSize {
     @{ W = 1920; H = 1080 }
 }
 
+# B91: the folder of the launcher log: the one this launcher run is writing to ($script:LogDir), else <install>\logs, else %LOCALAPPDATA%\SkyOdysseyBeta (the fallback).
+function Get-LauncherLogDir([string]$root) {
+    $d = ''
+    try { $d = [string]$script:LogDir } catch { }
+    if ($d -and (Test-Path -LiteralPath $d)) { return $d }
+    $a = Join-Path $root 'logs'
+    if (Test-Path -LiteralPath (Join-Path $a 'launcher.log')) { return $a }
+    $b = Join-Path ([string]$env:LOCALAPPDATA) 'SkyOdysseyBeta'
+    if (Test-Path -LiteralPath (Join-Path $b 'launcher.log')) { return $b }
+    $a
+}
+
+# B91: the size the flat game's WINDOW gets. The game (host/window.cpp, window_size_fits_work_area) turns a "window" into borderless full screen when its client
+# size plus the frame (16 x 47 px) does not fit the primary monitor's WORK AREA (the desktop minus the task bar); the launcher's first start wrote the monitor's own
+# pixels (e.g. 3440x1440 with a 3440x1400 work area), so Window was always full screen (B90 fault). A requested size that fits is kept; otherwise 80 % of the
+# work area. SKYO_BETA_WINDOW_FIT=0 = off (the requested size goes through as before). Returns @{ W; H; Fits; Work } .
+function Get-FlatWindowSize([int]$w, [int]$h) {
+    $wa = $null
+    try { Add-Type -AssemblyName System.Windows.Forms; $r = [Windows.Forms.Screen]::PrimaryScreen.WorkingArea; if ($r.Width -ge 640 -and $r.Height -ge 480) { $wa = $r } } catch { }
+    if ($w -lt 320 -or $h -lt 240) { $w = 1600; $h = 900 }
+    if (-not $wa) { return @{ W = $w; H = $h; Fits = $true; Work = 'unknown' } }
+    $work = "$($wa.Width)x$($wa.Height)"
+    if (($w + 16) -le $wa.Width -and ($h + 47) -le $wa.Height) { return @{ W = $w; H = $h; Fits = $true; Work = $work } }
+    @{ W = [int]([math]::Floor($wa.Width * 0.8 / 2) * 2); H = [int]([math]::Floor($wa.Height * 0.8 / 2) * 2); Fits = $false; Work = $work }
+}
+
 # The settings of a NEW file (no settings file exists yet): the non-speed settings of the beta plus the LOW-END value of every speed option (B90).
 function Get-BetaDefaults {
     $c = [ordered]@{
@@ -340,6 +366,14 @@ function New-GameLaunch([string]$root, [string]$mode, $cfg) {
         $ini = Read-SettingsIni $env_['SKYO_SETTINGS_FILE']
         foreach ($sec in @('common', $mode)) { foreach ($k in $ini[$sec].Keys) { if (-not $env_.Contains($k)) { $env_[$k] = $ini[$sec][$k] } } }
     }
+    if ($mode -eq 'flat' -and -not $cfg.Fullscreen -and $env:SKYO_BETA_WINDOW_FIT -ne '0') {   # B91: Window = a bordered window that fits the work area
+        $ini2 = Read-SettingsIni $env_['SKYO_SETTINGS_FILE']
+        $rw = 0; $rh = 0
+        [void][int]::TryParse([string]$ini2['flat']['SKYO_FLAT_W'], [ref]$rw); [void][int]::TryParse([string]$ini2['flat']['SKYO_FLAT_H'], [ref]$rh)
+        $fit = Get-FlatWindowSize $rw $rh
+        $env_['SKYO_FLAT_W'] = [string]$fit.W; $env_['SKYO_FLAT_H'] = [string]$fit.H   # (the shell's own SKYO_* variables are cleared before the start, so this is the only source)
+        $notes.Add(("Window mode: asked {0}x{1}, work area {2}, the game gets {3}x{4}{5}" -f $rw, $rh, $fit.Work, $fit.W, $fit.H, $(if ($fit.Fits) { ' (as asked)' } else { ' (80 % of the work area: the asked size does not fit, which would make the game start in full screen)' })))
+    }
     $win = if ($mode -eq 'flat' -and $cfg.Fullscreen) { '--fullscreen' } else { '--window' }
     $argl = "games/$game/patched/SLUS_201.34 --disc games/$game/disc.iso $win --game-dir games/$game --memcard `"$card`" --patches games/$game/patches.txt"
     if ($cfg.Frames) { $argl += " --frames $($cfg.Frames)" }
@@ -446,11 +480,10 @@ function New-BugReport([string]$root, [string]$outDir) {
         if (Test-Path -LiteralPath $vt) { [IO.File]::WriteAllText((Join-Path $tmp 'build_version.txt'), (Hide-Private ([IO.File]::ReadAllText($vt)))) }
         # the newest build log and the newest run folder (its text logs; frames.txt cut to its last 3000 lines)
         foreach ($bl in @(Get-ChildItem -LiteralPath (Join-Path $root 'build\beta\logs') -Filter '*.log' -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike 'launcher*' } | Sort-Object LastWriteTime | Select-Object -Last 2)) { $lines = @(Get-Content -LiteralPath $bl.FullName -Tail 4000); [IO.File]::WriteAllText((Join-Path $tmp ('build_' + $bl.Name)), (Hide-Private ($lines -join "`r`n"))) }
-        # B90: the launcher's own log (and the older ones): %LOCALAPPDATA%\SkyOdysseyBeta, else the copy in the install
-        $ll = Join-Path ([string]$env:LOCALAPPDATA) 'SkyOdysseyBeta'
-        if (-not (Test-Path -LiteralPath (Join-Path $ll 'launcher.log'))) { $ll = Join-Path $root 'build\beta\logs' }
+        # B91: the launcher's own logs (and the older ones, the transcript is left out) and the .cmd's stderr file: <install>\logs, or the fallback folder
+        $ll = Get-LauncherLogDir $root
         foreach ($lf in @(Get-ChildItem -LiteralPath $ll -Filter 'launcher*.log' -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike '*transcript*' } | Sort-Object LastWriteTime | Select-Object -Last 3)) { $lines = @(Get-Content -LiteralPath $lf.FullName -Tail 3000); [IO.File]::WriteAllText((Join-Path $tmp ('launcher_log_' + $lf.Name)), (Hide-Private ($lines -join "`r`n"))) }
-        $se = Join-Path ([string]$env:LOCALAPPDATA) 'SkyOdysseyBeta\launcher_stderr.txt'
+        $se = Join-Path $ll 'launcher_stderr.txt'
         if (Test-Path -LiteralPath $se) { [IO.File]::WriteAllText((Join-Path $tmp 'launcher_stderr.txt'), (Hide-Private ([IO.File]::ReadAllText($se)))) }
         $run = Get-ChildItem -LiteralPath (Join-Path $root 'runs') -Directory -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1
         if ($run) {

@@ -105,8 +105,9 @@ try {
         'echo The launcher files are not next to this file: you started it from INSIDE the zip.',
         'echo Unzip first: right-click the zip, Extract All, into a folder of its own with a short path (for example C:\SkyOdyssey),',
         'echo then double-click "Start Sky Odyssey Beta.cmd" in that folder.',
+        'rem inside a zip nothing can be written next to this file: the log goes to %LOCALAPPDATA%\SkyOdysseyBeta (B91)',
         'if not exist "%LOCALAPPDATA%\SkyOdysseyBeta" mkdir "%LOCALAPPDATA%\SkyOdysseyBeta" >nul 2>&1',
-        'echo %date% %time% cmd: started from inside a zip (%HERE%) >> "%LOCALAPPDATA%\SkyOdysseyBeta\launcher.log" 2>nul',
+        'echo %date% %time% cmd: FALLBACK log folder (inside a zip): started from inside a zip (%HERE%) >> "%LOCALAPPDATA%\SkyOdysseyBeta\launcher.log" 2>nul',
         'echo.', 'pause', 'exit /b 4') -join "`r`n"
     $start += "`r`n"
     [IO.File]::WriteAllText((Join-Path $tmp 'Start Sky Odyssey Beta.cmd'), $start)
