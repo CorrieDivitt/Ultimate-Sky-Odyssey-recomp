@@ -179,7 +179,8 @@ function Write-SettingsIni([string]$file, $settings) {
 
 # The value the game will use for an option in this mode: [mode] section > [common] > the beta's built-in value. $f = Read-SettingsIni result.
 function Get-OptionValue($f, $o, [string]$mode) {
-    foreach ($sec in @($mode, 'common')) { if ($f.ContainsKey($sec) -and $f[$sec].Contains($o.Key) -and [string]$f[$sec][$o.Key] -ne '') { return [string]$f[$sec][$o.Key] } }
+    $first = $(if ($o.Sec -eq 'common') { $mode } else { $o.Sec })   # a headset / window option is read from its own section whatever mode is shown
+    foreach ($sec in @($first, 'common')) { if ($f.ContainsKey($sec) -and $f[$sec].Contains($o.Key) -and [string]$f[$sec][$o.Key] -ne '') { return [string]$f[$sec][$o.Key] } }
     if ($mode -eq 'vr' -and $o.Contains('BuiltVr')) { return $o.BuiltVr }
     $o.Built
 }
@@ -444,7 +445,13 @@ function New-BugReport([string]$root, [string]$outDir) {
         $vt = Join-Path $root 'build\beta\version.txt'
         if (Test-Path -LiteralPath $vt) { [IO.File]::WriteAllText((Join-Path $tmp 'build_version.txt'), (Hide-Private ([IO.File]::ReadAllText($vt)))) }
         # the newest build log and the newest run folder (its text logs; frames.txt cut to its last 3000 lines)
-        foreach ($bl in @(Get-ChildItem -LiteralPath (Join-Path $root 'build\beta\logs') -Filter '*.log' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 2)) { $lines = @(Get-Content -LiteralPath $bl.FullName -Tail 4000); [IO.File]::WriteAllText((Join-Path $tmp ('build_' + $bl.Name)), (Hide-Private ($lines -join "`r`n"))) }
+        foreach ($bl in @(Get-ChildItem -LiteralPath (Join-Path $root 'build\beta\logs') -Filter '*.log' -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike 'launcher*' } | Sort-Object LastWriteTime | Select-Object -Last 2)) { $lines = @(Get-Content -LiteralPath $bl.FullName -Tail 4000); [IO.File]::WriteAllText((Join-Path $tmp ('build_' + $bl.Name)), (Hide-Private ($lines -join "`r`n"))) }
+        # B90: the launcher's own log (and the older ones): %LOCALAPPDATA%\SkyOdysseyBeta, else the copy in the install
+        $ll = Join-Path ([string]$env:LOCALAPPDATA) 'SkyOdysseyBeta'
+        if (-not (Test-Path -LiteralPath (Join-Path $ll 'launcher.log'))) { $ll = Join-Path $root 'build\beta\logs' }
+        foreach ($lf in @(Get-ChildItem -LiteralPath $ll -Filter 'launcher*.log' -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike '*transcript*' } | Sort-Object LastWriteTime | Select-Object -Last 3)) { $lines = @(Get-Content -LiteralPath $lf.FullName -Tail 3000); [IO.File]::WriteAllText((Join-Path $tmp ('launcher_log_' + $lf.Name)), (Hide-Private ($lines -join "`r`n"))) }
+        $se = Join-Path ([string]$env:LOCALAPPDATA) 'SkyOdysseyBeta\launcher_stderr.txt'
+        if (Test-Path -LiteralPath $se) { [IO.File]::WriteAllText((Join-Path $tmp 'launcher_stderr.txt'), (Hide-Private ([IO.File]::ReadAllText($se)))) }
         $run = Get-ChildItem -LiteralPath (Join-Path $root 'runs') -Directory -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1
         if ($run) {
             $rd = Join-Path $tmp ('run_' + $run.Name); New-Item -ItemType Directory -Force -Path $rd | Out-Null

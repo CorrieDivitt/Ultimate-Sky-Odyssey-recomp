@@ -511,6 +511,20 @@ foreach ($c in @($script:Ctl.Values) + @($cmbRt, $cmbRes)) { if ($c -is [Windows
 $cmbRes.Add_TextChanged($onChange)
 $chkHotas.Add_CheckedChanged($onChange)
 
+$script:FarAll = @($script:Choices['far'])
+function Update-FarList([bool]$hasFar) {   # SMART needs the far land: without it the step is not offered (unless the file already has it)
+    $c = $script:Ctl['far']
+    $keep = $(if ($c.SelectedIndex -ge 0) { Get-OptionControlValue 'far' } else { '' })
+    $list = @($script:FarAll | Where-Object { $hasFar -or $_[0] -ne 'smart' -or $keep -eq 'smart' })
+    if ($list.Count -eq @($script:Choices['far']).Count -and $c.Items.Count -eq $list.Count) { return }
+    $script:Loading = $true
+    try {
+        $c.Items.Clear(); foreach ($ch in $list) { [void]$c.Items.Add($ch[1]) }
+        $script:Choices['far'] = $list
+        if ($keep -ne '') { Set-OptionControl 'far' $keep }
+    }
+    finally { $script:Loading = $false }
+}
 function Refresh-Built {
     $st = Get-InstallState $Root
     $lblBuilt.Text = ("Installed:  VR {0},  flat {1},  far land {2}.   Version stamp: build\beta\version.txt" -f $(if ($st.VrBuilt) { 'yes' } else { 'no' }), $(if ($st.FlatBuilt) { 'yes' } else { 'no' }), $(if ($st.FarBuilt) { 'yes' } else { 'no (the game runs without it)' }))
@@ -523,6 +537,7 @@ function Refresh-Built {
     $btnFar.Enabled = ($null -eq $Child)
     $farOk = ($st.FarBuilt -or -not ($st.VrBuilt -or $st.FlatBuilt))   # B88: sun shadows, cliff faces and SMART need the far land
     $script:Ctl['shadows'].Enabled = $farOk; $script:Ctl['cliff'].Enabled = $farOk
+    Update-FarList $farOk
     $lblGfxHelp.Visible = $true
     $isFlat = $rbPlayFlat.Checked
     foreach ($c in @($pnWin, $cmbRes, $lblFlat, $lblRes, $lblDesk, $pnFlatG)) { $c.Visible = $isFlat }
@@ -762,6 +777,23 @@ if ($env:SKYO_BETA_GUITEST) {   # test hook: the window is built and filled, but
     Write-Host ("GUITEST: graphics: " + ((@('far', 'lightning', 'smooth', 'ufo', 'shadows', 'cliff', 'texpack', 'discram', 'vrres', 'vrmsaa', 'vraniso', 'flatmsaa', 'flatscale', 'flataniso') | ForEach-Object { "$_=" + (Get-OptionControlValue $_) }) -join ' '))
     Write-Host ("GUITEST: window {0}x{1} (working area of this screen {2}x{3})" -f $form.Width, $form.Height, $wa0.Width, $wa0.Height)
     if ($env:SKYO_BETA_FAIL -eq 'handler') { Invoke-Handler 'Play' { Do-Play } }
+    if ($env:SKYO_BETA_GUITEST_B2) {   # test: the launcher and the in-game menu share one file; the last change wins (B90)
+        $sayB = { param($t) Write-Host "B2TEST: $t" }
+        $showIni = { param($pat) Get-Content -LiteralPath $IniFile | Where-Object { $_ -match $pat } | ForEach-Object { $_ } }
+        & $sayB ("start: far=" + (Get-OptionControlValue 'far') + " smooth=" + (Get-OptionControlValue 'smooth') + " lightning=" + (Get-OptionControlValue 'lightning') + " (play mode " + (Get-PlayMode) + ")")
+        $script:Ctl['far'].SelectedIndex = 2      # the user picks 8 km in the launcher window
+        $script:Ctl['lightning'].SelectedIndex = 1 # and lightning Low
+        & $sayB ("user changed in the window: dirty = " + (($script:Dirty.Keys | Sort-Object) -join ','))
+        $f = Read-SettingsIni $IniFile             # meanwhile the game's menu writes smooth and a different draw distance, and shadows
+        $f.common['SKYO_VR_SMOOTH'] = '1'; $f.common['SKYO_FAR'] = '12000'; $f.common['SKYO_VR_SHADOW_START'] = '1'; Write-SettingsIni $IniFile $f
+        Sync-FromFile                              # the window comes to the front again
+        & $sayB ("after the window is activated: far=" + (Get-OptionControlValue 'far') + " (the user's own change stays) smooth=" + (Get-OptionControlValue 'smooth') + " shadows=" + (Get-OptionControlValue 'shadows') + " (taken from the file)")
+        Save-Options $IniFile (Get-DirtyValues); $script:Dirty = @{}     # Play (the part that writes)
+        & $sayB 'file after Play #1:'; & $showIni 'FAR|SMOOTH|SHADOW_START|LIGHTNING|^\[' | ForEach-Object { & $sayB "   $_" }
+        $f = Read-SettingsIni $IniFile; $f.common['SKYO_FAR'] = '0'; $f.common['SKYO_LIGHTNING'] = 'full'; Write-SettingsIni $IniFile $f   # the game's menu again, after Play #1
+        Save-Options $IniFile (Get-DirtyValues)    # Play #2 in the same window without touching anything
+        & $sayB 'file after Play #2 (game changes since Play #1 must survive: far=0 lightning=full):'; & $showIni 'FAR|SMOOTH|SHADOW_START|LIGHTNING|^\[' | ForEach-Object { & $sayB "   $_" }
+    }
     if ($env:SKYO_BETA_GUITEST -like '*.png') {
         $form.Show(); $form.Location = New-Object Drawing.Point(-3000, -3000)
         foreach ($pair in @(@($tabInstall, $env:SKYO_BETA_GUITEST), @($tabPlay, ($env:SKYO_BETA_GUITEST -replace '\.png$', '_play.png')), @($tabPlay, ($env:SKYO_BETA_GUITEST -replace '\.png$', '_vr.png')))) {

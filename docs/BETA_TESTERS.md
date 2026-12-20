@@ -20,6 +20,8 @@ You make it on your own PC from your own disc, once. The launcher does this for 
 1. Unpack `SkyOdysseyBeta-<version>.zip` into a folder **of its own with a short path**, for example `C:\SkyOdyssey`.
    (Long paths can break the compiler. Do not use a folder inside OneDrive.)
 2. Double-click **`Start Sky Odyssey Beta.cmd`**. The launcher window opens. (If Windows shows a blue "protected your PC" box, press More info, then Run anyway: the file is a plain text script, you can read it.)
+   A black console window opens first and goes to the task bar when the launcher window is up; leave it there, it shows any error.
+   Open the zip with Extract All first: starting the file from inside the zip does not work (the launcher says "unzip first").
 3. **Disc**: press Browse and choose your `.iso`. The launcher checks it and says so in green or red.
 4. **Install**: choose VR and flat, VR only, or Flat only, then press **Install**. A progress bar and a text box show the steps. You can close the window or stop (Cancel) at any time; pressing Install again continues where it stopped.
    Two ticks belong to the install:
@@ -28,8 +30,33 @@ You make it on your own PC from your own disc, once. The launcher does this for 
    - **Remove build tools after install** (off by default): deletes the compiler, CMake and Git of the install (about 0.9 GB). Installing again or updating downloads them again when a step needs them.
    At the end the launcher starts the program once without a window as a self-test (a few seconds).
    When the install has finished it also deletes its unpacked disc files (`extracted`), its downloads and the build leftovers; they are made again if a later step needs them.
-5. **Settings** (saved in `saves\skyo_settings.ini`): VR or flat to play; flat: window or full screen and the resolution; VR: SteamVR or the system's default OpenXR runtime; HOTAS on or off; sun shadows; lightning light.
+5. **Settings** (tab 2, saved in `saves\skyo_settings.ini`): VR or flat to play; flat: window or full screen and the resolution; VR: SteamVR or the system's default OpenXR runtime; HOTAS on or off; and the **Graphics** choices below.
+   The in-game PC OPTIONS menu (SELECT in the pause screen) changes the same file. The last change wins: what you change in the menu is not undone by the launcher, and the launcher re-reads the file whenever its window comes to the front.
 6. Press **Play**. The first start is slow while the game builds its caches; the first minute can stutter.
+
+## The settings and their defaults (B90)
+
+A **new** settings file starts on the low-end choices, so the beta runs on a modest PC. Raise them one at a time. A settings file that already exists keeps your choices (the launcher only writes what you change; **Reset to low-end defaults** sets all the speed choices to the values below).
+
+| Choice | Default | Other choices |
+|---|---|---|
+| Draw distance (`SKYO_FAR`) | STOCK (the game's own 2 km) | 4, 8, 12, 20, 30 km, SMART (needs far land), MAX |
+| Sun shadows (`SKYO_VR_SHADOW_START`) | Off | On (needs far land) |
+| Cliff faces (`SKYO_FAR_SKIRT_SEA`) | Off | On (needs far land) |
+| Lightning light (`SKYO_LIGHTNING`) | Off | Low, Full |
+| Smooth motion (`SKYO_VR_SMOOTH`) | Off | On |
+| UFO look and glow (`SKYO_UFO_LOOK`, `SKYO_UFO_GLOW`) | Off | On |
+| Texture packs (`SKYO_VR_TEXPACK_START`) | Off | On |
+| Disc in memory (`SKYO_DISC_RAM`) | Off | On (keeps the 2.3 GB disc image in memory: smoother loading, needs 8 GB free) |
+| VR sharpness (`SKYO_VR_RES`) | 1.0 | 1.2, 1.4, 1.6 |
+| VR edge smoothing (`SKYO_VR_MSAA`) | 2x | Off, 4x, 8x |
+| VR texture detail (`SKYO_VR_ANISO`) | 4x | Off, 8x, 16x |
+| Flat: window | full screen (borderless) at your desktop's size | window, any resolution |
+| Flat: edge smoothing (`SKYO_FLAT_MSAA`) | 2x | Off, 4x, 8x |
+| Flat: render scale (`SKYO_FLAT_SCALE`) | 1.00 | 0.50 to 2.00 |
+| Flat: texture detail (`SKYO_FLAT_ANISO`) | 4x | Off, 8x, 16x |
+
+The far land is still ticked by default at install (it only costs disk space and install time); nothing that needs it is on at run time until you choose it.
 
 Your save card is `saves\skyo_card.ps2` inside the install folder; the launcher makes an empty one if it is missing. Keep a copy of it if you care about your progress, because this is a beta.
 The launcher never changes the system's OpenXR runtime or any Windows setting; the SteamVR choice only applies to the game process it starts.
@@ -39,8 +66,16 @@ The launcher never changes the system's OpenXR runtime or any Windows setting; t
 - The landing guide inside caves, and the sharper texture packs (both need data this install cannot make).
 - A few vector programs that only come from playing the game run in a slower mode at first.
 
+## If the launcher does not start (B90)
+
+The launcher keeps a log: **`%LOCALAPPDATA%\SkyOdysseyBeta\launcher.log`** (paste that into the Explorer address bar), with the last three logs kept, and a copy in `build\beta\logs\launcher.log` inside the install folder. It starts with your PowerShell and Windows versions, the execution policy, whether the file came from the internet, free disk space and your graphics card (no user name: it is replaced by `<user>` and `~`).
+- Nothing happens at all: look for the black console window in the task bar; it shows the error and the log path and waits for a key. Also check you unzipped the whole zip first.
+- A window "Something went wrong" appears: the same text is in the log. The launcher window stays open.
+- Please send `launcher.log` (and `launcher_stderr.txt` from the same folder if it exists) to the tester contact. Inside the launcher the **Copy log** button puts the launcher log, the last install log, the last game start log and your settings on the clipboard (paste it into a message); **Open log folder** opens the folder.
+
 ## Reporting a problem
 
+0. For a quick report press **Copy log** and paste it into your message.
 1. Press **Make bug report**. It makes a zip in the `reports` folder of the install and opens that folder. **Nothing is sent anywhere.**
 2. Send the zip to whoever gave you the beta, together with a few words: what you did, what you saw on the screen, what you expected.
    The zip holds: the text logs of your last game start, the last install log, `saves\skyo_settings.ini`, the version stamp (which version and which patches), and a list of your Windows version, graphics card, driver and OpenXR runtimes.
