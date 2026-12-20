@@ -6,6 +6,14 @@
 
 Set-StrictMode -Version 2
 
+# Started from a PowerShell 7 window, Windows PowerShell 5.1 inherits PowerShell 7's module folders and then does not find its own commands
+# (Get-FileHash: the install stopped at step 1). Use Windows' own module folders, for this process and its children only. SKYO_BETA_MODPATH_OLD=1 = as before.
+if ($PSVersionTable.PSVersion.Major -le 5 -and $env:SKYO_BETA_MODPATH_OLD -ne '1') {
+    $mp = [Environment]::GetEnvironmentVariable('PSModulePath', 'Machine')
+    if (-not $mp) { $mp = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\Modules' }
+    $env:PSModulePath = $mp
+}
+
 # ---------------------------------------------------------------- what is pinned (one place)
 $Beta = @{
     IsoSize   = 2298281984
