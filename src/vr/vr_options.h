@@ -381,6 +381,9 @@ inline bool save_file() {   // temp file, then rename (a crash never leaves half
         if (!s.model.flat && !std::strcmp(it.sect, "flat")) continue;
         if (s.model.flat && !std::strcmp(it.sect, "vr")) continue;
         setkv(it.sect, it.key, s.model.val[i]);
+        // B90: the game reads [common] first and then its own mode section, which wins. A line of the same key in the mode section (the launcher used to write SKYO_LIGHTNING there) would hide this change at the next start: the last change wins, so it is updated too (SKYO_OPT_MODE_SYNC=0 = off).
+        if (std::strcmp(it.sect, s.model.flat ? "flat" : "vr") && !env_is0("SKYO_OPT_MODE_SYNC"))
+            for (auto &e : out) if (e.first == (s.model.flat ? "flat" : "vr") && e.second.first == it.key) e.second.second = s.model.val[i];
     }
     std::string tmp = d.path + ".tmp";
     std::FILE *f = std::fopen(tmp.c_str(), "wb");

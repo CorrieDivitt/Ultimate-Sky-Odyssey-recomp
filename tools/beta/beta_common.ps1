@@ -67,31 +67,88 @@ function Test-IsoImage([string]$path, [switch]$SkipMd5) {
 }
 
 # ---------------------------------------------------------------- settings file (contract with the game: <install>\saves\skyo_settings.ini)
-# Sections [common] [flat] [vr]; keys = environment variable names (SKYO_*, PS2_*), values as the environment value. env > file > built-in.
+# Sections [common] [flat] [vr], keys = environment variable names (SKYO_*, PS2_*), values as the environment value. env > [mode] section > [common] > built-in.
+# The in-game PC OPTIONS menu and this launcher read and write the SAME keys in the SAME section (the menu writes a row into its own section: [common] for
+# most rows, [flat] / [vr] for the window and headset rows). The last change wins. B90.
+#
+# The option table: every option that affects speed or that the launcher manages.
+#   Id      short name used by the launcher
+#   Key     the environment name in the file
+#   Sec     the section the in-game menu writes it to (and the launcher too)
+#   Low     the LOW-END value: written into a NEW settings file (vanilla look, cheapest)
+#   Built   the value the game uses when an EXISTING file does not have the key (the beta's built-in default); BuiltVr where VR differs
+#   Also    a second key that moves with it: name -> @(off value, on value)
+function Get-BetaOptions {
+    @(
+        @{ Id = 'hotas';     Key = 'SKYO_HOTAS';             Sec = 'common'; Low = '1';      Built = '1' },
+        @{ Id = 'steamvr';   Key = 'SKYO_VR_STEAMVR';        Sec = 'vr';     Low = '1';      Built = '1' },
+        @{ Id = 'far';       Key = 'SKYO_FAR';               Sec = 'common'; Low = '0';      Built = 'max' },
+        @{ Id = 'shadows';   Key = 'SKYO_VR_SHADOW_START';   Sec = 'common'; Low = '0';      Built = '1' },
+        @{ Id = 'cliff';     Key = 'SKYO_FAR_SKIRT_SEA';     Sec = 'common'; Low = '0';      Built = '0' },
+        @{ Id = 'lightning'; Key = 'SKYO_LIGHTNING';         Sec = 'common'; Low = '0';      Built = 'full'; BuiltVr = 'reduced' },
+        @{ Id = 'smooth';    Key = 'SKYO_VR_SMOOTH';         Sec = 'common'; Low = '0';      Built = '1' },
+        @{ Id = 'ufo';       Key = 'SKYO_UFO_LOOK';          Sec = 'common'; Low = '0';      Built = '2'; Also = @{ SKYO_UFO_GLOW = @('0', '1') } },
+        @{ Id = 'texpack';   Key = 'SKYO_VR_TEXPACK_START';  Sec = 'common'; Low = '0';      Built = '1' },
+        @{ Id = 'discram';   Key = 'SKYO_DISC_RAM';          Sec = 'common'; Low = '0';      Built = '1' },
+        @{ Id = 'vrres';     Key = 'SKYO_VR_RES';            Sec = 'vr';     Low = '1.0';    Built = '1.4' },
+        @{ Id = 'vrmsaa';    Key = 'SKYO_VR_MSAA';           Sec = 'vr';     Low = '2';      Built = '8' },
+        @{ Id = 'vraniso';   Key = 'SKYO_VR_ANISO';          Sec = 'vr';     Low = '4';      Built = '16' },
+        @{ Id = 'flatmsaa';  Key = 'SKYO_FLAT_MSAA';         Sec = 'flat';   Low = '2';      Built = '8' },
+        @{ Id = 'flatscale'; Key = 'SKYO_FLAT_SCALE';        Sec = 'flat';   Low = '1.00';   Built = '1.00' },
+        @{ Id = 'flataniso'; Key = 'SKYO_FLAT_ANISO';        Sec = 'flat';   Low = '4';      Built = '16' },
+        @{ Id = 'resw';      Key = 'SKYO_FLAT_W';            Sec = 'flat';   Low = '';       Built = '1600' },
+        @{ Id = 'resh';      Key = 'SKYO_FLAT_H';            Sec = 'flat';   Low = '';       Built = '900' }
+    )
+}
+
+# The size of the primary monitor in pixels (the desktop). Needs Windows Forms and a DPI-aware process (the launcher window sets that); falls back to 1920x1080.
+function Get-DesktopSize {
+    try {
+        Add-Type -AssemblyName System.Windows.Forms
+        $b = [Windows.Forms.Screen]::PrimaryScreen.Bounds
+        if ($b.Width -ge 640 -and $b.Height -ge 480) { return @{ W = [int]$b.Width; H = [int]$b.Height } }
+    } catch { }
+    @{ W = 1920; H = 1080 }
+}
+
+# The settings of a NEW file (no settings file exists yet): the non-speed settings of the beta plus the LOW-END value of every speed option (B90).
 function Get-BetaDefaults {
-    # What the owner's launchers set for the "sports" builds (play_skyo_vr.ps1 / play_skyo_flat.ps1), which is the beta configuration.
     $c = [ordered]@{
         SKYO_HOTAS               = '1'
         SKYO_LANDING_GUIDE       = 'any'
         SKYO_OPEN_WORLD          = '1'
         SKYO_VR_LAND_OWN         = '1'
         SKYO_VR_SUN_SHADOWS      = '1'
-        SKYO_VR_SHADOW_START     = '1'
         SKYO_FLIGHT_CEILING      = '30000'
-        SKYO_UFO_LOOK            = '2'
-        SKYO_UFO_GLOW            = '1'
         SKYO_FLIGHT_DENSITY_HOLD = '1'
         SKYO_SPORTS_MODEL        = '1'
     }
-    $f = [ordered]@{ SKYO_FLAT_W = '1600'; SKYO_FLAT_H = '900'; SKYO_LIGHTNING = 'full' }
-    $v = [ordered]@{ SKYO_LIGHTNING = 'reduced'; SKYO_VR_STEAMVR = '1' }
+    $f = [ordered]@{}
+    $v = [ordered]@{ SKYO_VR_STEAMVR = '1' }
+    $d = Get-DesktopSize
+    foreach ($o in (Get-BetaOptions)) {
+        if ($o.Id -eq 'hotas' -or $o.Id -eq 'steamvr') { continue }
+        $low = $o.Low
+        if ($o.Id -eq 'resw') { $low = [string]$d.W } elseif ($o.Id -eq 'resh') { $low = [string]$d.H }
+        $sec = $(if ($o.Sec -eq 'common') { $c } elseif ($o.Sec -eq 'flat') { $f } else { $v })
+        $sec[$o.Key] = $low
+        if ($o.Contains('Also')) { foreach ($k in $o.Also.Keys) { $sec[$k] = $o.Also[$k][0] } }
+    }
     @{ common = $c; flat = $f; vr = $v }
+}
+# The non-speed settings only (what an EXISTING file gets when it lacks them: a newer version's keys; the speed options of an existing file are never added).
+function Get-BetaNonSpeedDefaults {
+    $d = Get-BetaDefaults
+    $s = @{ common = [ordered]@{}; flat = [ordered]@{}; vr = [ordered]@{} }
+    foreach ($k in @('SKYO_HOTAS', 'SKYO_LANDING_GUIDE', 'SKYO_OPEN_WORLD', 'SKYO_VR_LAND_OWN', 'SKYO_VR_SUN_SHADOWS', 'SKYO_FLIGHT_CEILING', 'SKYO_FLIGHT_DENSITY_HOLD', 'SKYO_SPORTS_MODEL')) { $s.common[$k] = $d.common[$k] }
+    $s.vr['SKYO_VR_STEAMVR'] = '1'
+    $s
 }
 
 function Read-SettingsIni([string]$file) {
     $s = @{ common = [ordered]@{}; flat = [ordered]@{}; vr = [ordered]@{} }
     if (-not (Test-Path -LiteralPath $file)) { return $s }
-    $sec = ''
+    $sec = 'common'   # the game reads lines before any section header as [common]
     foreach ($line in (Get-Content -LiteralPath $file)) {
         $t = $line.Trim()
         if ($t -eq '' -or $t.StartsWith(';') -or $t.StartsWith('#')) { continue }
@@ -106,22 +163,65 @@ function Write-SettingsIni([string]$file, $settings) {
     $dir = Split-Path -Parent $file
     if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
     $o = New-Object 'Collections.Generic.List[string]'
-    $o.Add('; Sky Odyssey beta settings. Written by the launcher (SkyOdysseyBeta). Keys are the game''s environment variable names.')
+    $o.Add('; Sky Odyssey beta settings. Written by the launcher (SkyOdysseyBeta) and by the in-game PC OPTIONS menu. Keys are the game''s environment variable names.')
     $o.Add('; An environment variable of the same name overrides this file; this file overrides the built-in value. Delete a line to get the built-in value.')
-    foreach ($sec in @('common', 'flat', 'vr')) {
+    $secs = @('common', 'flat', 'vr') + @($settings.Keys | Where-Object { $_ -notin @('common', 'flat', 'vr') })   # sections of other names are kept
+    foreach ($sec in $secs) {
         $o.Add('')
         $o.Add("[$sec]")
         if ($settings.ContainsKey($sec)) { foreach ($k in $settings[$sec].Keys) { $o.Add("$k=$($settings[$sec][$k])") } }
     }
-    # ASCII, LF-free of surprises: CRLF lines, no BOM
-    [IO.File]::WriteAllLines($file, $o.ToArray(), (New-Object Text.ASCIIEncoding))
+    # ASCII, CRLF lines, no BOM; written to a temporary file and moved over the old one (a crash never leaves half a file)
+    $tmp = $file + '.tmp'
+    [IO.File]::WriteAllLines($tmp, $o.ToArray(), (New-Object Text.ASCIIEncoding))
+    Move-Item -LiteralPath $tmp -Destination $file -Force
 }
 
-# Does this install's game code read the settings file? (the source of src\vr is in the install folder; B69 adds SKYO_SETTINGS_FILE to vr_bridge.cpp)
+# The value the game will use for an option in this mode: [mode] section > [common] > the beta's built-in value. $f = Read-SettingsIni result.
+function Get-OptionValue($f, $o, [string]$mode) {
+    foreach ($sec in @($mode, 'common')) { if ($f.ContainsKey($sec) -and $f[$sec].Contains($o.Key) -and [string]$f[$sec][$o.Key] -ne '') { return [string]$f[$sec][$o.Key] } }
+    if ($mode -eq 'vr' -and $o.Contains('BuiltVr')) { return $o.BuiltVr }
+    $o.Built
+}
+# All options as the file says (an absent file = the low-end values, B90). Returns id -> value text.
+function Get-AllChoices([string]$file, [string]$mode) {
+    $r = @{}
+    $exists = Test-Path -LiteralPath $file
+    $f = Read-SettingsIni $file
+    $low = Get-BetaDefaults
+    foreach ($o in (Get-BetaOptions)) {
+        if ($exists) { $r[$o.Id] = Get-OptionValue $f $o $mode }
+        else {
+            $sec = $(if ($o.Sec -eq 'common') { $low.common } elseif ($o.Sec -eq 'flat') { $low.flat } else { $low.vr })
+            $r[$o.Id] = $(if ($sec.Contains($o.Key)) { [string]$sec[$o.Key] } else { $o.Low })
+        }
+    }
+    $r
+}
+# Writes the CHANGED options only (id -> value): a new file starts from the low-end defaults, an existing file keeps every other line and only gets the
+# non-speed keys it lacks. A [common] option is also removed from [flat] / [vr] so the value written here wins in both modes (the game reads [mode] after [common]).
+function Save-Options([string]$file, $changed) {
+    $exists = Test-Path -LiteralPath $file
+    $s = Read-SettingsIni $file
+    $base = $(if ($exists) { Get-BetaNonSpeedDefaults } else { Get-BetaDefaults })
+    foreach ($sec in @('common', 'flat', 'vr')) { foreach ($k in $base[$sec].Keys) { if (-not $s[$sec].Contains($k)) { $s[$sec][$k] = $base[$sec][$k] } } }
+    foreach ($o in (Get-BetaOptions)) {
+        if (-not $changed.ContainsKey($o.Id)) { continue }
+        $v = [string]$changed[$o.Id]
+        $s[$o.Sec][$o.Key] = $v
+        if ($o.Sec -eq 'common') { foreach ($m in @('flat', 'vr')) { if ($s[$m].Contains($o.Key)) { $s[$m].Remove($o.Key) } } }
+        if ($o.Contains('Also')) { foreach ($k in $o.Also.Keys) { $s[$o.Sec][$k] = $(if ($v -eq '0') { $o.Also[$k][0] } else { $o.Also[$k][1] }); if ($o.Sec -eq 'common') { foreach ($m in @('flat', 'vr')) { if ($s[$m].Contains($k)) { $s[$m].Remove($k) } } } } }
+    }
+    Write-SettingsIni $file $s
+}
+
+# Does this install's game code read the settings file? (the source of src\vr is in the install folder; B69 adds SKYO_SETTINGS_FILE to vr_bridge.cpp, the menu is in vr_options.h)
 function Test-GameReadsSettingsFile([string]$root) {
-    $f = Join-Path $root 'src\vr\vr_bridge.cpp'
-    if (-not (Test-Path -LiteralPath $f)) { return $false }
-    [bool](Select-String -LiteralPath $f -SimpleMatch 'SKYO_SETTINGS_FILE' -Quiet)
+    foreach ($n in @('vr_bridge.cpp', 'vr_options.h')) {
+        $f = Join-Path $root "src\vr\$n"
+        if ((Test-Path -LiteralPath $f) -and (Select-String -LiteralPath $f -SimpleMatch 'SKYO_SETTINGS_FILE' -Quiet)) { return $true }
+    }
+    $false
 }
 
 # ---------------------------------------------------------------- SteamVR

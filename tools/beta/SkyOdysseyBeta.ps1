@@ -1,4 +1,4 @@
-# Sky Odyssey beta launcher (Windows PowerShell 5.1 + WinForms; both are part of Windows 10/11). Double-click SkyOdysseyBeta.cmd.
+# Sky Odyssey beta launcher (Windows PowerShell 5.1 + WinForms; both are part of Windows 10/11). Double-click "Start Sky Odyssey Beta.cmd".
 #
 # One window: 1. pick and check your disc image, 2. install (build) the VR program, the flat-screen program, or both on this PC,
 # 3. choose a few settings, 4. Play, or make a bug report. Nothing here sends anything anywhere: the bug report is a local zip.
@@ -7,12 +7,17 @@
 # exoteric33; licence text in tools\beta\vendor\LICENSE-ps2-native-recomp.txt).
 # Keep this file plain ASCII: Windows PowerShell 5.1 reads a file without a byte order mark in the ANSI code page.
 #
+# B90: the launcher keeps a log (%LOCALAPPDATA%\SkyOdysseyBeta\launcher.log, a copy in <install>\build\beta\logs\launcher.log). The first lines of this file
+# write it before anything else can fail. Test hooks: SKYO_BETA_FAIL=early (an error before the window) | handler (an error in a button handler),
+# SKYO_BETA_NOBOX=1 (no message boxes, text in the console), SKYO_BETA_LOGDIR=<folder> (log folder for tests), SKYO_BETA_GUITEST=<file.png>.
+#
 # Test mode without a window:
-#   -NoGui -Action Status | Check -Iso <file> | Settings | Launch | Play | Report | Install     (Play with -Hidden: no window, muted, ends after -Frames frames, log checked;
-#   Install runs build_beta.ps1 in the console with the same options as the Install button: -NoFarLand = far land unticked, -RemoveTools = tools box ticked)
+#   -NoGui -Action Status | Check -Iso <file> | Settings | Launch | Play | Report | Install | Defaults     (Play with -Hidden: no window, muted, ends after -Frames frames, log checked;
+#   Install runs build_beta.ps1 in the console with the same options as the Install button: -NoFarLand = far land unticked, -RemoveTools = tools box ticked;
+#   -Set "far=4000,smooth=1" changes options by id (see Get-BetaOptions in beta_common.ps1) before Settings / Launch / Play)
 param(
     [switch]$NoGui,
-    [ValidateSet('Status', 'Check', 'Settings', 'Launch', 'Play', 'Report', 'Install')][string]$Action = 'Status',
+    [ValidateSet('Status', 'Check', 'Settings', 'Launch', 'Play', 'Report', 'Install', 'Defaults')][string]$Action = 'Status',
     [string]$Root = '',
     [string]$Iso = '',
     [ValidateSet('vr', 'flat')][string]$Mode = '',
@@ -22,17 +27,132 @@ param(
     [switch]$NoShadows,
     [switch]$NoLightning,
     [string]$Resolution = '',
+    [string]$Set = '',
     [switch]$Hidden,
     [switch]$NoFarLand,
     [switch]$RemoveTools,
     [int]$Frames = 240
 )
-Set-StrictMode -Version 2
+
+# ================================================================== B90: the log, before anything else can fail
 $ErrorActionPreference = 'Stop'
+$script:LogDir = ''
+$script:LogFile = ''
+$script:LogFiles = @()
+function Get-SafeText([string]$t) {   # the player's folder and user name stay out of the log
+    try {
+        if ($env:USERPROFILE) { $t = $t.Replace($env:USERPROFILE, '~') }
+        if ($env:USERNAME -and $env:USERNAME.Length -ge 3) { $t = $t -ireplace [regex]::Escape($env:USERNAME), '<user>' }
+    } catch { }
+    $t
+}
+function Write-LLog([string]$msg) {
+    $line = '{0} {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), (Get-SafeText $msg)
+    foreach ($f in $script:LogFiles) { try { Add-Content -LiteralPath $f -Value $line -Encoding ASCII -ErrorAction Stop } catch { } }
+}
+function Rotate-Log([string]$f) {   # launcher.log -> launcher.1.log -> launcher.2.log (three kept) when it is over 200 KB
+    try {
+        if (-not (Test-Path -LiteralPath $f)) { return }
+        if ((Get-Item -LiteralPath $f).Length -le 200KB) { return }
+        $base = $f -replace '\.log$', ''
+        if (Test-Path -LiteralPath "$base.2.log") { Remove-Item -LiteralPath "$base.2.log" -Force }
+        if (Test-Path -LiteralPath "$base.1.log") { Move-Item -LiteralPath "$base.1.log" -Destination "$base.2.log" -Force }
+        Move-Item -LiteralPath $f -Destination "$base.1.log" -Force
+    } catch { }
+}
+function Initialize-LLog {
+    $dir = $env:SKYO_BETA_LOGDIR
+    if (-not $dir) { $dir = $(if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'SkyOdysseyBeta' } else { Join-Path $env:TEMP 'SkyOdysseyBeta' }) }
+    try { New-Item -ItemType Directory -Force -Path $dir | Out-Null; $script:LogDir = $dir; $script:LogFile = Join-Path $dir 'launcher.log'; Rotate-Log $script:LogFile; $script:LogFiles = @($script:LogFile) } catch { }
+    try { Start-Transcript -Path (Join-Path $dir 'launcher_transcript.log') -Force | Out-Null } catch { }
+}
+function Add-InstallLogCopy([string]$root) {   # a second copy in the install, when that folder can be written
+    try {
+        $d = Join-Path $root 'build\beta\logs'
+        New-Item -ItemType Directory -Force -Path $d | Out-Null
+        $f = Join-Path $d 'launcher.log'
+        Rotate-Log $f
+        Add-Content -LiteralPath $f -Value '' -Encoding ASCII -ErrorAction Stop
+        $script:LogFiles = @($script:LogFiles + $f)
+    } catch { Write-LLog "(no copy of the log in the install folder: $($_.Exception.Message))" }
+}
+function Write-EnvironmentLog([string]$root) {
+    Write-LLog '================================================================ launcher start'
+    Write-LLog ("log file: {0}" -f $script:LogFile)
+    try { Write-LLog ("PowerShell {0} ({1}), 64-bit process: {2}, 64-bit Windows: {3}, UI culture {4}" -f $PSVersionTable.PSVersion, $PSVersionTable.PSEdition, [Environment]::Is64BitProcess, [Environment]::Is64BitOperatingSystem, $PSUICulture) } catch { Write-LLog "(PowerShell version unreadable: $($_.Exception.Message))" }
+    try { Write-LLog ("language mode: {0}" -f $ExecutionContext.SessionState.LanguageMode) } catch { }
+    try { Write-LLog ("OS: {0}" -f [Environment]::OSVersion.VersionString) } catch { }
+    try { $os = Get-CimInstance Win32_OperatingSystem -OperationTimeoutSec 5; Write-LLog ("Windows: {0}, version {1}, build {2}" -f $os.Caption, $os.Version, $os.BuildNumber) } catch { Write-LLog "(Windows caption unreadable: $($_.Exception.Message))" }
+    try { $rel = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full' -Name Release).Release; Write-LLog (".NET Framework release: $rel (528040 or more = 4.8)") } catch { Write-LLog "(.NET release unreadable: $($_.Exception.Message))" }
+    try { foreach ($e in @(Get-ExecutionPolicy -List)) { Write-LLog ("execution policy {0,-14} {1}" -f $e.Scope, $e.ExecutionPolicy) } } catch { Write-LLog "(execution policy unreadable: $($_.Exception.Message))" }
+    Write-LLog ("script: {0}" -f $PSCommandPath)
+    Write-LLog ("install folder: {0}" -f $root)
+    Write-LLog ("working folder: {0}" -f (Get-Location).Path)
+    try {
+        $z = Get-Item -LiteralPath $PSCommandPath -Stream Zone.Identifier -ErrorAction SilentlyContinue
+        if ($z) { Write-LLog ("Zone.Identifier (the file came from the internet): present: " + ((Get-Content -LiteralPath $PSCommandPath -Stream Zone.Identifier -ErrorAction SilentlyContinue) -join ' ')) } else { Write-LLog 'Zone.Identifier: none' }
+    } catch { Write-LLog "(Zone.Identifier not readable: $($_.Exception.Message))" }
+    try { $dr = New-Object IO.DriveInfo ($root.Substring(0, 1)); Write-LLog ("free space on {0}: {1:N1} GB" -f $dr.Name, ($dr.AvailableFreeSpace / 1GB)) } catch { Write-LLog "(free space unreadable: $($_.Exception.Message))" }
+    try { foreach ($g in @(Get-CimInstance Win32_VideoController -OperationTimeoutSec 5)) { Write-LLog ("graphics: {0}, driver {1}" -f $g.Name, $g.DriverVersion) } } catch { Write-LLog "(graphics card unreadable: $($_.Exception.Message))" }
+    Write-LLog ("arguments: NoGui={0} Action={1} Mode={2}" -f $NoGui, $Action, $Mode)
+}
+
+# the install folder is the parent of tools\ (also when the script was started from a temporary unpack of a zip)
+$script:RootGuess = $(if ($Root) { $Root } elseif ($PSScriptRoot) { Split-Path -Parent (Split-Path -Parent $PSScriptRoot) } else { (Get-Location).Path })
+Initialize-LLog
+try { $Host.UI.RawUI.WindowTitle = 'Sky Odyssey beta launcher (you can minimise this window; it shows errors)' } catch { }
+
+# the console window of the .cmd stays (minimised once the launcher window is up) so that a failure is never hidden; plus DPI awareness (true pixel sizes)
+$script:NativeOk = $false
+try {
+    Add-Type -Namespace SkyBeta -Name Native -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+[System.Runtime.InteropServices.DllImport("kernel32.dll")] public static extern System.IntPtr GetConsoleWindow();
+[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool ShowWindow(System.IntPtr h, int n);
+[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool SetForegroundWindow(System.IntPtr h);
+'@
+    [void][SkyBeta.Native]::SetProcessDPIAware()
+    $script:NativeOk = $true
+} catch { Write-LLog "(native helpers not available: $($_.Exception.Message))" }
+function Set-ConsoleWindow([int]$cmd) {   # 6 = minimise, 9 = restore
+    if (-not $script:NativeOk) { return }
+    try { $h = [SkyBeta.Native]::GetConsoleWindow(); if ($h -ne [IntPtr]::Zero) { [void][SkyBeta.Native]::ShowWindow($h, $cmd) } } catch { }
+}
+
+# a failure the player must see: log, console text, message box (not in test mode)
+function Show-Fatal([string]$title, [string]$text) {
+    Write-LLog "FATAL: $text"
+    Set-ConsoleWindow 9
+    $msg = "$text`r`n`r`nThe log file is:`r`n$($script:LogFile)`r`nPlease send that file to the person who gave you the beta."
+    Write-Host ''
+    Write-Host $msg -ForegroundColor Red
+    if (-not $env:SKYO_BETA_NOBOX) {
+        try { Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop; [void][Windows.Forms.MessageBox]::Show($msg, $title, 'OK', 'Error') } catch { }
+    }
+}
+trap {
+    Show-Fatal 'Sky Odyssey beta' ("The launcher stopped: " + $_.Exception.Message + "`r`n" + $_.ScriptStackTrace)
+    exit 1
+}
+
+Write-EnvironmentLog $script:RootGuess
+if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') {
+    Show-Fatal 'Sky Odyssey beta' ("Windows runs PowerShell in a restricted mode here ({0}) and the launcher cannot work in it. This is a security setting of this PC (AppLocker / Device Guard / Smart App Control). The command line install still works: see docs\BETA_TESTERS.md." -f $ExecutionContext.SessionState.LanguageMode)
+    exit 3
+}
+if (-not (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'beta_common.ps1'))) {
+    Show-Fatal 'Sky Odyssey beta' "The launcher files are not complete: beta_common.ps1 is missing next to the launcher ($PSScriptRoot). If you started it from inside the zip, unzip the whole zip into a folder of its own first (for example C:\SkyOdyssey), then start 'Start Sky Odyssey Beta.cmd' from there."
+    exit 4
+}
+if ($PSScriptRoot -match '(?i)\\Temp\\|\.zip\\|\\Temp[0-9]+_') { Write-LLog 'WARNING: the launcher runs from a temporary folder (inside a zip?). Unzip the whole zip first.' }
+
+Set-StrictMode -Version 2
 $ProgressPreference = 'SilentlyContinue'
 if (-not $Root) { $Root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot) }
 $Root = [IO.Path]::GetFullPath($Root).TrimEnd('\')
+Add-InstallLogCopy $Root
 . (Join-Path $PSScriptRoot 'beta_common.ps1')
+if ($env:SKYO_BETA_FAIL -eq 'early') { throw 'forced failure before the window (SKYO_BETA_FAIL=early)' }
 
 $BetaDir = Join-Path $Root 'build\beta'
 $StateFile = Join-Path $BetaDir 'launcher_state.txt'
@@ -41,7 +161,8 @@ $CardFile = Join-Path $Root 'saves\skyo_card.ps2'
 
 # ------------------------------------------------------------------ the launcher's own little memory (disc path, last choices)
 function Read-State {
-    $s = @{ iso = ''; play = 'flat'; fullscreen = '0'; build = 'both'; far = '1'; rmtools = '0' }
+    # a first start (no state file) chooses full screen (borderless, at the desktop's size); a launcher memory that exists keeps its own choice
+    $s = @{ iso = ''; play = 'flat'; fullscreen = $(if (Test-Path -LiteralPath $StateFile) { '0' } else { '1' }); build = 'both'; far = '1'; rmtools = '0' }
     if (Test-Path -LiteralPath $StateFile) {
         foreach ($l in (Get-Content -LiteralPath $StateFile)) { $i = $l.IndexOf('='); if ($i -gt 0) { $s[$l.Substring(0, $i)] = $l.Substring($i + 1) } }
     }
@@ -52,46 +173,29 @@ function Save-State($s) {
     [IO.File]::WriteAllLines($StateFile, @($s.Keys | ForEach-Object { "$_=$($s[$_])" }))
 }
 
-# ------------------------------------------------------------------ settings: the choices <-> saves\skyo_settings.ini
-# choices: Hotas, Shadows, Lightning (bool); SteamVr (bool); W, H (int). Keys not managed here stay as they are in the file.
-function Get-Choices {
-    $d = Get-BetaDefaults
-    $f = Read-SettingsIni $IniFile
-    $get = { param($sec, $key, $def) if ($f[$sec].Contains($key)) { $f[$sec][$key] } else { $def } }
-    @{
-        Hotas     = ((& $get 'common' 'SKYO_HOTAS' '1') -ne '0')
-        Shadows   = ((& $get 'common' 'SKYO_VR_SHADOW_START' '1') -ne '0')
-        Lightning = (((& $get 'flat' 'SKYO_LIGHTNING' 'full') -ne '0') -and ((& $get 'vr' 'SKYO_LIGHTNING' 'reduced') -ne '0'))
-        SteamVr   = ((& $get 'vr' 'SKYO_VR_STEAMVR' '1') -ne '0')
-        W         = [int](& $get 'flat' 'SKYO_FLAT_W' '1600')
-        H         = [int](& $get 'flat' 'SKYO_FLAT_H' '900')
-    }
-}
-function Save-Choices($c) {
-    $s = Read-SettingsIni $IniFile
-    $d = Get-BetaDefaults
-    foreach ($sec in @('common', 'flat', 'vr')) { foreach ($k in $d[$sec].Keys) { if (-not $s[$sec].Contains($k)) { $s[$sec][$k] = $d[$sec][$k] } } }   # new keys of a newer version
-    $s.common['SKYO_HOTAS'] = $(if ($c.Hotas) { '1' } else { '0' })
-    $s.common['SKYO_VR_SHADOW_START'] = $(if ($c.Shadows) { '1' } else { '0' })
-    $s.flat['SKYO_LIGHTNING'] = $(if ($c.Lightning) { 'full' } else { '0' })
-    $s.vr['SKYO_LIGHTNING'] = $(if ($c.Lightning) { 'reduced' } else { '0' })
-    $s.vr['SKYO_VR_STEAMVR'] = $(if ($c.SteamVr) { '1' } else { '0' })
-    $s.flat['SKYO_FLAT_W'] = [string]$c.W
-    $s.flat['SKYO_FLAT_H'] = [string]$c.H
-    Write-SettingsIni $IniFile $s
+# ------------------------------------------------------------------ settings: options <-> saves\skyo_settings.ini (option table: beta_common.ps1 Get-BetaOptions)
+# Reading: id -> value as the game will see it (an absent file = the low-end values). Writing: only the options that were changed (Save-Options).
+function Convert-SetText([string]$text) {   # "far=4000,smooth=1" -> id -> value
+    $h = @{}
+    foreach ($p in ($text -split '[,;]')) { $i = $p.IndexOf('='); if ($i -gt 0) { $h[$p.Substring(0, $i).Trim()] = $p.Substring($i + 1).Trim() } }
+    $h
 }
 
 # ------------------------------------------------------------------ Play
-# $c = choices, $mode = vr|flat, $fullscreen. Returns @{ Process; Launch }. -Hidden (tests): no window, muted, ends after $frames frames.
-function Start-Play($c, [string]$mode, [bool]$fullscreen, [bool]$hidden, [int]$frames) {
+# $changed = options to write first (id -> value), $mode = vr|flat, $fullscreen. Returns @{ Process; Launch }. -Hidden (tests): no window, muted, ends after $frames frames.
+function Start-Play($changed, [string]$mode, [bool]$fullscreen, [bool]$hidden, [int]$frames) {
     $st = Get-InstallState $Root
     $exe = if ($mode -eq 'vr') { $st.VrExe } else { $st.FlatExe }
     if (-not (Test-Path -LiteralPath $exe)) { throw "The $mode program is not installed yet. Press 'Install' first." }
     # B88: the far land is optional; without it the game runs (far land OFF, no shadows / cliff faces / SMART mist; the landing guide needs only the terrain heights)
-    Save-Choices $c
+    $isNew = -not (Test-Path -LiteralPath $IniFile)
+    Save-Options $IniFile $changed
+    $now = Get-AllChoices $IniFile $mode
+    Write-LLog ("Play {0}: settings file {1} ({2}); written now: {3}; in effect: {4}" -f $mode, $IniFile, $(if ($isNew) { 'NEW: low-end defaults written' } else { 'existing, other lines kept' }),
+        (($changed.Keys | Sort-Object | ForEach-Object { "$_=$($changed[$_])" }) -join ' '), (($now.Keys | Sort-Object | ForEach-Object { "$_=$($now[$_])" }) -join ' '))
     $created = Ensure-Card $CardFile
     $out = Join-Path $Root ('runs\' + (Get-Date -Format 'yyyy-MM-dd_HH-mm-ss') + '_' + $mode)
-    $cfg = @{ OutDir = $out; Fullscreen = $fullscreen; SteamVr = $c.SteamVr; Ini = $IniFile; Card = $CardFile; SelfTest = $hidden; Frames = $(if ($hidden) { $frames } else { 0 }) }
+    $cfg = @{ OutDir = $out; Fullscreen = $fullscreen; SteamVr = ($now.steamvr -ne '0'); Ini = $IniFile; Card = $CardFile; SelfTest = $hidden; Frames = $(if ($hidden) { $frames } else { 0 }) }
     $launch = New-GameLaunch $Root $mode $cfg
     New-Item -ItemType Directory -Force -Path $out | Out-Null
     $desc = @("launch: $($launch.Exe) $($launch.Args)", "in: $($launch.Cwd)", 'per-process environment:')
@@ -100,6 +204,7 @@ function Start-Play($c, [string]$mode, [bool]$fullscreen, [bool]$hidden, [int]$f
     if ($created) { $desc += "a new empty save card was created: $CardFile" }
     Set-Content -LiteralPath (Join-Path $out 'launch.txt') -Value (Hide-Private ($desc -join "`r`n"))
     $p = Start-GameProcess $launch
+    Write-LLog "game started: pid $($p.Id), logs $out"
     @{ Process = $p; Launch = $launch; Out = $out; Desc = $desc }
 }
 
@@ -118,13 +223,14 @@ function Get-Latest-Version { (Get-VersionInfo $Root).Describe }
 if ($NoGui) {
     $st = Get-InstallState $Root
     $state = Read-State
-    $c = Get-Choices
-    if ($PSBoundParameters.ContainsKey('NoHotas')) { $c.Hotas = -not $NoHotas }
-    if ($NoShadows) { $c.Shadows = $false }
-    if ($NoLightning) { $c.Lightning = $false }
-    if ($SystemRuntime) { $c.SteamVr = $false }
-    if ($Resolution -match '^(\d+)x(\d+)$') { $c.W = [int]$Matches[1]; $c.H = [int]$Matches[2] }
     $mode = if ($Mode) { $Mode } else { $state.play }
+    $changed = @{}
+    if ($PSBoundParameters.ContainsKey('NoHotas')) { $changed['hotas'] = $(if ($NoHotas) { '0' } else { '1' }) }
+    if ($NoShadows) { $changed['shadows'] = '0' }
+    if ($NoLightning) { $changed['lightning'] = '0' }
+    if ($SystemRuntime) { $changed['steamvr'] = '0' }
+    if ($Resolution -match '^(\d+)x(\d+)$') { $changed['resw'] = $Matches[1]; $changed['resh'] = $Matches[2] }
+    foreach ($kv in (Convert-SetText $Set).GetEnumerator()) { $changed[$kv.Key] = $kv.Value }
     switch ($Action) {
         'Status' {
             Write-Host "install folder : $Root"
@@ -137,7 +243,9 @@ if ($NoGui) {
             Write-Host "SteamVR runtime: $(if ($rt.SteamVr) { $rt.SteamVr } else { '(not found)' })"
             Write-Host "active runtime : $(if ($rt.Active) { $rt.Active } else { '(none registered)' })"
             Write-Host "game reads settings file: $(Test-GameReadsSettingsFile $Root)"
-            Write-Host ("choices        : " + (($c.Keys | Sort-Object | ForEach-Object { "$_=$($c[$_])" }) -join ' '))
+            $c = Get-AllChoices $IniFile $mode
+            Write-Host ("settings file  : $(if (Test-Path -LiteralPath $IniFile) { 'exists' } else { 'not there yet (a new file gets the low-end values)' })")
+            Write-Host ("choices ($mode) : " + (($c.Keys | Sort-Object | ForEach-Object { "$_=$($c[$_])" }) -join ' '))
         }
         'Check' {
             $f = if ($Iso) { $Iso } else { $state.iso }
@@ -146,16 +254,19 @@ if ($NoGui) {
             if ($t.Ok) { $state.iso = $f; Save-State $state }
             exit $(if ($t.Ok) { 0 } else { 2 })
         }
-        'Settings' { Save-Choices $c; Get-Content -LiteralPath $IniFile }
+        'Defaults' { $d = Get-BetaDefaults; foreach ($sec in @('common', 'flat', 'vr')) { Write-Host "[$sec]"; foreach ($k in $d[$sec].Keys) { Write-Host "$k=$($d[$sec][$k])" } } }
+        'Settings' { Save-Options $IniFile $changed; Get-Content -LiteralPath $IniFile }
         'Launch' {
-            $cfg = @{ OutDir = (Join-Path $Root 'runs\(not started)'); Fullscreen = [bool]$Fullscreen; SteamVr = $c.SteamVr; Ini = $IniFile; Card = $CardFile }
+            $c = Get-AllChoices $IniFile $mode
+            foreach ($k in $changed.Keys) { $c[$k] = $changed[$k] }
+            $cfg = @{ OutDir = (Join-Path $Root 'runs\(not started)'); Fullscreen = [bool]$Fullscreen; SteamVr = ($c.steamvr -ne '0'); Ini = $IniFile; Card = $CardFile }
             $l = New-GameLaunch $Root $mode $cfg
             Write-Host "$($l.Exe) $($l.Args)"; Write-Host "in $($l.Cwd)"
             foreach ($k in $l.Env.Keys) { Write-Host "  env $k=$($l.Env[$k])" }
             foreach ($n in $l.Notes) { Write-Host "  $n" }
         }
         'Play' {
-            $r = Start-Play $c $mode ([bool]$Fullscreen) ([bool]$Hidden) $Frames
+            $r = Start-Play $changed $mode ([bool]$Fullscreen) ([bool]$Hidden) $Frames
             foreach ($n in $r.Launch.Notes) { Write-Host "  $n" }
             Write-Host "started $($r.Launch.Game) (pid $($r.Process.Id)); logs: $($r.Out)"
             if ($Hidden) {
@@ -183,14 +294,31 @@ if ($NoGui) {
 # ================================================================== the window
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
-trap { [void][Windows.Forms.MessageBox]::Show(('The launcher stopped: ' + $_.Exception.Message + "`r`n`r`n" + $_.ScriptStackTrace), 'Sky Odyssey beta'); exit 1 }
-try { Add-Type -Namespace SkyBeta -Name Native -MemberDefinition '[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool SetProcessDPIAware();'; [void][SkyBeta.Native]::SetProcessDPIAware() } catch { }
 [Windows.Forms.Application]::EnableVisualStyles()
+# B90: an error inside any event (a handler we did not wrap, the timer) is logged and shown, not lost
+[Windows.Forms.Application]::SetUnhandledExceptionMode([Windows.Forms.UnhandledExceptionMode]::CatchException)
+[Windows.Forms.Application]::add_ThreadException({ param($s, $e) Write-LLog ("ERROR (unhandled in the window): " + $e.Exception.Message + "`r`n" + $e.Exception.StackTrace); if (-not $env:SKYO_BETA_NOBOX) { try { [void][Windows.Forms.MessageBox]::Show(("Something went wrong: " + $e.Exception.Message + "`r`n`r`nThe log file is:`r`n" + $script:LogFile), 'Sky Odyssey beta', 'OK', 'Error') } catch { } } else { Write-Host ("ERROR: " + $e.Exception.Message) } })
 
 $State = Read-State
 $Child = $null
 $Game = $null
 $Seq = 0
+$script:Loading = $false
+$script:Dirty = @{}            # option id -> $true: changed in this window and not written yet
+$script:LastTickError = ''
+$script:Ctl = @{}              # option id -> its control
+
+# B90: ONE wrapper for every button handler: an error is logged, shown in the status line and in a message box; the window stays up
+function Invoke-Handler([string]$name, [scriptblock]$body, $arg = $null) {
+    try { & $body $arg }
+    catch {
+        $m = $_.Exception.Message
+        Write-LLog ("ERROR in '$name': $m`r`n" + $_.ScriptStackTrace)
+        try { Set-Status ("Something went wrong ($name): $m`r`nThe details are in the launcher log. Press 'Copy log' and send it.") } catch { }
+        if ($env:SKYO_BETA_NOBOX) { Write-Host "HANDLER ERROR ($name): $m" }
+        else { try { [void][Windows.Forms.MessageBox]::Show("Something went wrong ($name):`r`n$m`r`n`r`nThe log file is:`r`n$($script:LogFile)", 'Sky Odyssey beta', 'OK', 'Warning') } catch { } }
+    }
+}
 
 function New-Ctl($type, $parent, [int]$x, [int]$y, [int]$w, [int]$h, [string]$text = '') {
     $c = New-Object $type
@@ -203,7 +331,7 @@ function New-Ctl($type, $parent, [int]$x, [int]$y, [int]$w, [int]$h, [string]$te
 
 $form = New-Object Windows.Forms.Form
 $form.Text = "Sky Odyssey beta  ($(Get-Latest-Version))"
-$form.ClientSize = New-Object Drawing.Size(700, 746)
+$form.ClientSize = New-Object Drawing.Size(700, 616)
 $form.StartPosition = 'CenterScreen'
 $form.FormBorderStyle = 'FixedSingle'
 $form.MaximizeBox = $false
@@ -211,65 +339,178 @@ $form.Font = New-Object Drawing.Font('Segoe UI', 9)
 $form.AutoScaleDimensions = New-Object Drawing.SizeF(96, 96)
 $form.AutoScaleMode = 'Dpi'
 
+$tabs = New-Ctl Windows.Forms.TabControl $form 8 6 684 472
+$tabInstall = New-Object Windows.Forms.TabPage; $tabInstall.Text = '1. Disc and install'; $tabs.TabPages.Add($tabInstall)
+$tabPlay = New-Object Windows.Forms.TabPage; $tabPlay.Text = '2. Settings and play'; $tabs.TabPages.Add($tabPlay)
+
 # 1. disc ------------------------------------------------------------
-$g1 = New-Ctl Windows.Forms.GroupBox $form 10 8 680 92 '1. Your game disc (Sky Odyssey, USA version, as one .iso file)'
-$txtIso = New-Ctl Windows.Forms.TextBox $g1 12 24 540 24
-$btnBrowse = New-Ctl Windows.Forms.Button $g1 560 22 108 27 'Browse...'
-$lblIso = New-Ctl Windows.Forms.Label $g1 12 54 656 34 'Not checked yet.'
+$g1 = New-Ctl Windows.Forms.GroupBox $tabInstall 6 6 660 88 '1. Your game disc (Sky Odyssey, USA version, as one .iso file)'
+$txtIso = New-Ctl Windows.Forms.TextBox $g1 12 24 524 24
+$btnBrowse = New-Ctl Windows.Forms.Button $g1 544 22 104 27 'Browse...'
+$lblIso = New-Ctl Windows.Forms.Label $g1 12 54 640 32 'Not checked yet.'
 
 # 2. install ---------------------------------------------------------
-$g2 = New-Ctl Windows.Forms.GroupBox $form 10 106 680 278 '2. Install on this PC (builds the game from your disc; the first time takes 10 to 60 minutes)'
+$g2 = New-Ctl Windows.Forms.GroupBox $tabInstall 6 100 660 334 '2. Install on this PC (builds the game from your disc; the first time takes 10 to 60 minutes)'
 $pnBuild = New-Ctl Windows.Forms.Panel $g2 6 20 400 28
 $rbBoth = New-Ctl Windows.Forms.RadioButton $pnBuild 6 4 150 22 'VR and flat'
 $rbVrB = New-Ctl Windows.Forms.RadioButton $pnBuild 162 4 100 22 'VR only'
 $rbFlatB = New-Ctl Windows.Forms.RadioButton $pnBuild 268 4 120 22 'Flat only'
-$btnInstall = New-Ctl Windows.Forms.Button $g2 480 20 90 28 'Install'
-$btnCancel = New-Ctl Windows.Forms.Button $g2 578 20 90 28 'Cancel'
+$btnInstall = New-Ctl Windows.Forms.Button $g2 468 20 90 28 'Install'
+$btnCancel = New-Ctl Windows.Forms.Button $g2 562 20 90 28 'Cancel'
 $btnCancel.Enabled = $false
-$chkFar = New-Ctl Windows.Forms.CheckBox $g2 12 52 460 22 'Far land (recommended, about 0.7 GB, a few minutes)'
-$btnFar = New-Ctl Windows.Forms.Button $g2 480 50 188 26 'Build far land'
-$chkTools = New-Ctl Windows.Forms.CheckBox $g2 12 76 660 22 'Remove build tools after install (saves about 0.9 GB; updating downloads them again)'
-$bar = New-Ctl Windows.Forms.ProgressBar $g2 12 102 656 16
-$lblStep = New-Ctl Windows.Forms.Label $g2 12 122 656 18 ''
-$txtLog = New-Ctl Windows.Forms.TextBox $g2 12 144 656 100
+$chkFar = New-Ctl Windows.Forms.CheckBox $g2 12 52 440 22 'Far land (recommended, about 0.7 GB, a few minutes)'
+$btnFar = New-Ctl Windows.Forms.Button $g2 468 50 184 26 'Build far land'
+$chkTools = New-Ctl Windows.Forms.CheckBox $g2 12 76 640 22 'Remove build tools after install (saves about 0.9 GB; updating downloads them again)'
+$bar = New-Ctl Windows.Forms.ProgressBar $g2 12 104 640 16
+$lblStep = New-Ctl Windows.Forms.Label $g2 12 124 640 18 ''
+$txtLog = New-Ctl Windows.Forms.TextBox $g2 12 146 640 150
 $txtLog.Multiline = $true; $txtLog.ReadOnly = $true; $txtLog.ScrollBars = 'Vertical'; $txtLog.Font = New-Object Drawing.Font('Consolas', 8)
-$lblBuilt = New-Ctl Windows.Forms.Label $g2 12 250 656 22 ''
+$lblBuilt = New-Ctl Windows.Forms.Label $g2 12 302 640 28 ''
 
 # 3. settings --------------------------------------------------------
-$g3 = New-Ctl Windows.Forms.GroupBox $form 10 390 680 224 '3. Settings (saved in saves\skyo_settings.ini when you press Play)'
-$lblWhat = New-Ctl Windows.Forms.Label $g3 12 26 80 20 'Play:'
-$pnPlay = New-Ctl Windows.Forms.Panel $g3 90 22 400 26   # radio buttons that belong together sit in their own panel
+$gP = New-Ctl Windows.Forms.GroupBox $tabPlay 6 6 660 92 'What to play'
+$lblWhat = New-Ctl Windows.Forms.Label $gP 12 24 80 20 'Play:'
+$pnPlay = New-Ctl Windows.Forms.Panel $gP 90 20 400 26   # radio buttons that belong together sit in their own panel
 $rbPlayVr = New-Ctl Windows.Forms.RadioButton $pnPlay 6 2 160 22 'VR (headset)'
 $rbPlayFlat = New-Ctl Windows.Forms.RadioButton $pnPlay 172 2 200 22 'Flat (screen)'
-$lblFlat = New-Ctl Windows.Forms.Label $g3 12 58 80 20 'Flat:'
-$pnWin = New-Ctl Windows.Forms.Panel $g3 90 54 220 26
+$lblVr = New-Ctl Windows.Forms.Label $gP 12 54 80 20 'VR runtime:'
+$cmbRt = New-Ctl Windows.Forms.ComboBox $gP 96 50 300 24
+$cmbRt.DropDownStyle = 'DropDownList'; $cmbRt.Tag = 'steamvr'
+$chkHotas = New-Ctl Windows.Forms.CheckBox $gP 408 22 246 22 'HOTAS / joystick input on'; $chkHotas.Tag = 'hotas'
+$lblFlat = New-Ctl Windows.Forms.Label $gP 12 54 80 20 'Flat:'
+$pnWin = New-Ctl Windows.Forms.Panel $gP 90 50 220 26
 $rbWin = New-Ctl Windows.Forms.RadioButton $pnWin 6 2 90 22 'Window'
 $rbFull = New-Ctl Windows.Forms.RadioButton $pnWin 100 2 110 22 'Full screen'
-$lblRes = New-Ctl Windows.Forms.Label $g3 316 58 70 20 'Resolution:'
-$cmbRes = New-Ctl Windows.Forms.ComboBox $g3 392 54 130 24
+$lblRes = New-Ctl Windows.Forms.Label $gP 316 54 70 20 'Resolution:'
+$cmbRes = New-Ctl Windows.Forms.ComboBox $gP 392 50 120 24; $cmbRes.Tag = 'res'
 $cmbRes.DropDownStyle = 'DropDown'
-[void]$cmbRes.Items.AddRange(@('1280x720', '1600x900', '1920x1080', '2560x1440', '3840x2160'))
-$lblVr = New-Ctl Windows.Forms.Label $g3 12 92 80 20 'VR runtime:'
-$cmbRt = New-Ctl Windows.Forms.ComboBox $g3 96 88 400 24
-$cmbRt.DropDownStyle = 'DropDownList'
-$chkHotas = New-Ctl Windows.Forms.CheckBox $g3 96 124 500 22 'HOTAS / joystick input on (turn off if a stick or throttle confuses the game)'
-$chkShadows = New-Ctl Windows.Forms.CheckBox $g3 96 150 500 22 'Sun shadows of the land (a bit slower; Shift+F10 in flight)'
-$chkLight = New-Ctl Windows.Forms.CheckBox $g3 96 176 500 22 'Lightning light (Shift+F8 in flight)'
-$lblIni = New-Ctl Windows.Forms.Label $g3 12 200 656 20 ''
+$lblDesk = New-Ctl Windows.Forms.Label $gP 518 54 138 20 ''
+
+$gG = New-Ctl Windows.Forms.GroupBox $tabPlay 6 104 660 330 'Graphics (a new settings file starts on the low-end choices; the in-game PC OPTIONS menu changes the same file)'
+
+# every choice list: id -> (value, label) pairs. Values are what goes into the settings file.
+$script:Choices = @{
+    far       = @(@('0', 'STOCK (the game''s own, 2 km)'), @('4000', '4 km'), @('8000', '8 km'), @('12000', '12 km'), @('20000', '20 km'), @('30000', '30 km'), @('smart', 'SMART (needs far land)'), @('max', 'MAX'))
+    lightning = @(@('0', 'Off'), @('reduced', 'Low'), @('full', 'Full'))
+    smooth    = @(@('0', 'Off'), @('1', 'On'))
+    ufo       = @(@('0', 'Off (the game''s own UFO)'), @('2', 'On'))
+    shadows   = @(@('0', 'Off'), @('1', 'On'))
+    cliff     = @(@('0', 'Off'), @('1', 'On'))
+    texpack   = @(@('0', 'Off'), @('1', 'On'))
+    discram   = @(@('0', 'Off'), @('1', 'On (uses 2.3 GB of memory)'))
+    vrres     = @(@('1.0', '1.0 (the headset''s size)'), @('1.2', '1.2'), @('1.4', '1.4'), @('1.6', '1.6'))
+    vrmsaa    = @(@('1', 'Off'), @('2', '2x'), @('4', '4x'), @('8', '8x'))
+    vraniso   = @(@('1', 'Off'), @('4', '4x'), @('8', '8x'), @('16', '16x'))
+    flatmsaa  = @(@('1', 'Off'), @('2', '2x'), @('4', '4x'), @('8', '8x'))
+    flatscale = @(@('0.50', '0.50'), @('0.75', '0.75'), @('1.00', '1.00 (the window size)'), @('1.25', '1.25'), @('1.50', '1.50'), @('2.00', '2.00'))
+    flataniso = @(@('1', 'Off'), @('4', '4x'), @('8', '8x'), @('16', '16x'))
+}
+function Add-Opt([string]$id, $parent, [int]$lx, [int]$cx, [int]$y, [string]$label, [int]$lw = 130, [int]$cw = 170) {
+    [void](New-Ctl Windows.Forms.Label $parent $lx ($y + 3) $lw 20 $label)
+    $c = New-Ctl Windows.Forms.ComboBox $parent $cx $y $cw 24
+    $c.DropDownStyle = 'DropDownList'; $c.Tag = $id
+    foreach ($ch in $script:Choices[$id]) { [void]$c.Items.Add($ch[1]) }
+    $script:Ctl[$id] = $c
+}
+Add-Opt 'far' $gG 12 144 24 'Draw distance:' 130 190
+Add-Opt 'lightning' $gG 350 456 24 'Lightning light:' 100 190
+Add-Opt 'smooth' $gG 12 144 54 'Smooth motion:' 130 190
+Add-Opt 'ufo' $gG 350 456 54 'UFO look, glow:' 100 190
+Add-Opt 'shadows' $gG 12 144 84 'Sun shadows:' 130 190
+Add-Opt 'cliff' $gG 350 456 84 'Cliff faces:' 100 190
+Add-Opt 'texpack' $gG 12 144 114 'Texture packs:' 130 190
+Add-Opt 'discram' $gG 350 456 114 'Disc in memory:' 100 190
+$pnVrG = New-Ctl Windows.Forms.Panel $gG 4 146 648 80
+$pnFlatG = New-Ctl Windows.Forms.Panel $gG 4 146 648 80
+Add-Opt 'vrres' $pnVrG 8 140 4 'VR sharpness:' 130 190
+Add-Opt 'vrmsaa' $pnVrG 8 140 34 'VR edge smoothing:' 130 190
+Add-Opt 'vraniso' $pnVrG 346 452 4 'Texture detail:' 100 190
+Add-Opt 'flatmsaa' $pnFlatG 8 140 4 'Edge smoothing:' 130 190
+Add-Opt 'flatscale' $pnFlatG 346 452 4 'Render scale:' 100 190
+Add-Opt 'flataniso' $pnFlatG 8 140 34 'Texture detail:' 130 190
+$lblGfxHelp = New-Ctl Windows.Forms.Label $gG 12 230 636 62 ''
+$lblGfxHelp.Text = "STOCK draw distance is the game's own 2 km; the other steps need a stronger PC. SMART and the far-land steps need the far land (tab 1). Sun shadows and cliff faces need the far land too. Higher VR sharpness and edge smoothing are the biggest cost in the headset; the flat version has render scale and edge smoothing."
+$btnLow = New-Ctl Windows.Forms.Button $gG 12 296 230 28 'Reset to low-end defaults'
+$lblIni = New-Ctl Windows.Forms.Label $gG 252 300 400 24 'Settings file: saves\skyo_settings.ini (last change wins)'
 
 # 4. play ------------------------------------------------------------
-$btnPlay = New-Ctl Windows.Forms.Button $form 10 622 220 44 'Play'
+$btnPlay = New-Ctl Windows.Forms.Button $form 10 484 220 42 'Play'
 $btnPlay.Font = New-Object Drawing.Font('Segoe UI', 12, [Drawing.FontStyle]::Bold)
-$btnReport = New-Ctl Windows.Forms.Button $form 240 622 220 44 'Make bug report'
-$btnFolder = New-Ctl Windows.Forms.Button $form 470 622 220 44 'Open install folder'
-$lblStatus = New-Ctl Windows.Forms.Label $form 10 676 680 60 ''
+$btnReport = New-Ctl Windows.Forms.Button $form 240 484 220 42 'Make bug report'
+$btnFolder = New-Ctl Windows.Forms.Button $form 470 484 220 42 'Open install folder'
+$btnCopyLog = New-Ctl Windows.Forms.Button $form 10 532 220 26 'Copy log'
+$btnLogFolder = New-Ctl Windows.Forms.Button $form 240 532 220 26 'Open log folder'
+$lblStatus = New-Ctl Windows.Forms.Label $form 10 562 680 50 ''
 $lblStatus.AutoSize = $false
 
 $rt = Get-OpenXrRuntimes
 [void]$cmbRt.Items.Add($(if ($rt.SteamVr) { 'SteamVR (found on this PC)' } else { 'SteamVR (not found: install SteamVR first)' }))
 [void]$cmbRt.Items.Add('The system default OpenXR runtime')
+$desk = Get-DesktopSize
+$lblDesk.Text = "(desktop $($desk.W)x$($desk.H))"
+[void]$cmbRes.Items.AddRange(@("$($desk.W)x$($desk.H)", '1280x720', '1600x900', '1920x1080', '2560x1440', '3840x2160'))
 
 function Set-Status([string]$text) { $lblStatus.Text = $text; $form.Update() }
+function Get-PlayMode { if ($rbPlayVr.Checked) { 'vr' } else { 'flat' } }
+
+# ---- the controls <-> the option values
+function Set-OptionControl([string]$id, [string]$v) {
+    switch ($id) {
+        'hotas' { $chkHotas.Checked = ($v -ne '0'); return }
+        'steamvr' { $cmbRt.SelectedIndex = $(if ($v -ne '0') { 0 } else { 1 }); return }
+        'resw' { return }
+        'resh' { return }
+    }
+    $c = $script:Ctl[$id]
+    $list = @($script:Choices[$id])
+    $i = -1
+    for ($k = 0; $k -lt $list.Count; $k++) { if ([string]$list[$k][0] -eq $v) { $i = $k } }
+    if ($i -lt 0) {   # a value the list lacks (typed into the file by hand, or a menu step): keep it visible
+        $script:Choices[$id] = @($list + , @($v, "$v (from the settings file)"))
+        [void]$c.Items.Add("$v (from the settings file)")
+        $i = $c.Items.Count - 1
+    }
+    $c.SelectedIndex = $i
+}
+function Get-OptionControlValue([string]$id) {
+    switch ($id) {
+        'hotas' { return $(if ($chkHotas.Checked) { '1' } else { '0' }) }
+        'steamvr' { return $(if ($cmbRt.SelectedIndex -eq 0) { '1' } else { '0' }) }
+    }
+    $c = $script:Ctl[$id]
+    [string]$script:Choices[$id][$c.SelectedIndex][0]
+}
+# What to write: every option the user changed since the last write (resolution is two options)
+function Get-DirtyValues {
+    $h = @{}
+    foreach ($id in @($script:Dirty.Keys)) {
+        if ($id -eq 'res') {
+            if ($cmbRes.Text -match '^\s*(\d{3,5})\s*[xX]\s*(\d{3,5})\s*$') { $h['resw'] = $Matches[1]; $h['resh'] = $Matches[2] }
+            continue
+        }
+        $h[$id] = Get-OptionControlValue $id
+    }
+    $h
+}
+# Fills every control the user has NOT changed since the last write from the file (B90: the launcher never overwrites what the game's menu wrote since)
+function Sync-FromFile {
+    $c = Get-AllChoices $IniFile (Get-PlayMode)
+    $script:Loading = $true
+    try {
+        foreach ($id in @($c.Keys)) {
+            if ($script:Dirty.ContainsKey($id)) { continue }
+            if ($id -eq 'resw' -or $id -eq 'resh') { continue }
+            Set-OptionControl $id ([string]$c[$id])
+        }
+        if (-not $script:Dirty.ContainsKey('res')) { $cmbRes.Text = "$($c['resw'])x$($c['resh'])" }
+    }
+    finally { $script:Loading = $false }
+}
+$onChange = { param($s, $e) if (-not $script:Loading) { $script:Dirty[[string]$s.Tag] = $true } }
+foreach ($c in @($script:Ctl.Values) + @($cmbRt, $cmbRes)) { if ($c -is [Windows.Forms.ComboBox]) { $c.Add_SelectedIndexChanged($onChange) } }
+$cmbRes.Add_TextChanged($onChange)
+$chkHotas.Add_CheckedChanged($onChange)
+
 function Refresh-Built {
     $st = Get-InstallState $Root
     $lblBuilt.Text = ("Installed:  VR {0},  flat {1},  far land {2}.   Version stamp: build\beta\version.txt" -f $(if ($st.VrBuilt) { 'yes' } else { 'no' }), $(if ($st.FlatBuilt) { 'yes' } else { 'no' }), $(if ($st.FarBuilt) { 'yes' } else { 'no (the game runs without it)' }))
@@ -280,23 +521,28 @@ function Refresh-Built {
     $btnInstall.Enabled = ($null -eq $Child)
     $btnFar.Visible = (($st.VrBuilt -or $st.FlatBuilt) -and -not $st.FarBuilt)   # B88: add the far land later
     $btnFar.Enabled = ($null -eq $Child)
-    $chkShadows.Enabled = ($st.FarBuilt -or -not ($st.VrBuilt -or $st.FlatBuilt))   # B88: sun shadows of the land need the far land
-    $chkShadows.Text = $(if ($chkShadows.Enabled) { 'Sun shadows of the land (a bit slower; Shift+F10 in flight)' } else { 'Sun shadows of the land (needs the far land: press Build far land)' })
+    $farOk = ($st.FarBuilt -or -not ($st.VrBuilt -or $st.FlatBuilt))   # B88: sun shadows, cliff faces and SMART need the far land
+    $script:Ctl['shadows'].Enabled = $farOk; $script:Ctl['cliff'].Enabled = $farOk
+    $lblGfxHelp.Visible = $true
     $isFlat = $rbPlayFlat.Checked
-    foreach ($c in @($pnWin, $cmbRes, $lblFlat, $lblRes)) { $c.Enabled = $isFlat }
-    foreach ($c in @($cmbRt, $lblVr)) { $c.Enabled = -not $isFlat }
+    foreach ($c in @($pnWin, $cmbRes, $lblFlat, $lblRes, $lblDesk, $pnFlatG)) { $c.Visible = $isFlat }
+    foreach ($c in @($cmbRt, $lblVr, $pnVrG)) { $c.Visible = -not $isFlat }
 }
-function Load-Choices {
-    $c = Get-Choices
-    $chkHotas.Checked = $c.Hotas; $chkShadows.Checked = $c.Shadows; $chkLight.Checked = $c.Lightning
-    $cmbRt.SelectedIndex = $(if ($c.SteamVr) { 0 } else { 1 })
-    $cmbRes.Text = "$($c.W)x$($c.H)"
-    $lblIni.Text = "Settings file: saves\skyo_settings.ini"
-}
-function Read-Choices {
-    $w = 1600; $h = 900
-    if ($cmbRes.Text -match '^\s*(\d{3,5})\s*[xX]\s*(\d{3,5})\s*$') { $w = [int]$Matches[1]; $h = [int]$Matches[2] }
-    @{ Hotas = $chkHotas.Checked; Shadows = $chkShadows.Checked; Lightning = $chkLight.Checked; SteamVr = ($cmbRt.SelectedIndex -eq 0); W = $w; H = $h }
+function Load-Choices { Sync-FromFile }
+function Reset-LowEnd {   # B90: every speed option to its low-end value; written when Play is pressed
+    $low = Get-BetaDefaults
+    $script:Loading = $true
+    try {
+        foreach ($o in (Get-BetaOptions)) {
+            if ($o.Id -eq 'hotas' -or $o.Id -eq 'steamvr' -or $o.Id -eq 'resw' -or $o.Id -eq 'resh') { continue }
+            $sec = $(if ($o.Sec -eq 'common') { $low.common } elseif ($o.Sec -eq 'flat') { $low.flat } else { $low.vr })
+            Set-OptionControl $o.Id ([string]$sec[$o.Key])
+            $script:Dirty[$o.Id] = $true
+        }
+        $cmbRes.Text = "$($desk.W)x$($desk.H)"; $script:Dirty['res'] = $true
+        $rbFull.Checked = $true
+    }
+    finally { $script:Loading = $false }
 }
 
 $txtIso.Text = $State.iso
@@ -305,8 +551,9 @@ $chkFar.Checked = ($State.far -ne '0'); $chkTools.Checked = ($State.rmtools -eq 
 switch ($State.build) { 'vr' { $rbVrB.Checked = $true } 'flat' { $rbFlatB.Checked = $true } default { $rbBoth.Checked = $true } }
 if ($State.play -eq 'vr') { $rbPlayVr.Checked = $true } else { $rbPlayFlat.Checked = $true }
 if ($State.fullscreen -eq '1') { $rbFull.Checked = $true } else { $rbWin.Checked = $true }
-Load-Choices
 if (-not (Get-InstallState $Root).FlatBuilt -and (Get-InstallState $Root).VrBuilt) { $rbPlayVr.Checked = $true }
+Sync-FromFile
+$script:Dirty = @{}
 
 function Check-Iso {
     $lblIso.ForeColor = [Drawing.Color]::Black
@@ -315,16 +562,17 @@ function Check-Iso {
     try { $t = Test-IsoImage $txtIso.Text.Trim('"', ' ') } finally { $form.Cursor = [Windows.Forms.Cursors]::Default }
     $lblIso.Text = $t.Message
     $lblIso.ForeColor = $(if ($t.Ok) { [Drawing.Color]::DarkGreen } else { [Drawing.Color]::Firebrick })
+    Write-LLog ("disc image check: " + $(if ($t.Ok) { 'OK' } else { 'REJECTED: ' + $t.Message }))
     if ($t.Ok) { $State.iso = $txtIso.Text.Trim('"', ' '); Save-State $State }
     $t.Ok
 }
-$btnBrowse.Add_Click({
+$btnBrowse.Add_Click({ Invoke-Handler 'Browse' {
     $d = New-Object Windows.Forms.OpenFileDialog
     $d.Filter = 'Disc image (*.iso)|*.iso|All files|*.*'
     $d.Title = 'Choose your Sky Odyssey (USA) disc image'
     if ($d.ShowDialog() -eq 'OK') { $txtIso.Text = $d.FileName; [void](Check-Iso) }
-})
-$txtIso.Add_Leave({ if ($txtIso.Text.Trim() -ne '' -and $txtIso.Text.Trim('"', ' ') -ne $State.iso) { [void](Check-Iso) } })
+} })
+$txtIso.Add_Leave({ Invoke-Handler 'Disc box' { if ($txtIso.Text.Trim() -ne '' -and $txtIso.Text.Trim('"', ' ') -ne $State.iso) { [void](Check-Iso) } } })
 
 # ---- child process (the build), after the app of ps2-native-recomp
 function Start-Child([string]$exe, [string]$arguments) {
@@ -368,95 +616,164 @@ function Start-Install([bool]$farOverride = $false) {
     $txtLog.Clear(); $bar.Value = 0; $lblStep.Text = 'Starting...'
     $ps = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
     $args_ = Get-InstallArgs $State.iso $b $chkFar.Checked $chkTools.Checked $true
+    Write-LLog "install started: build $b, far land $($chkFar.Checked), remove tools $($chkTools.Checked)"
     $script:Child = Start-Child $ps $args_
     $btnCancel.Enabled = $true
     Refresh-Built
     Set-Status 'Installing. You can leave this window open and do something else; it takes a while the first time.'
 }
-$btnInstall.Add_Click({ Start-Install $false })
-$btnFar.Add_Click({ Start-Install $true })   # B88: the same install with the far land ticked: finished steps are skipped, only the far land is made
-$btnCancel.Add_Click({
+$btnInstall.Add_Click({ Invoke-Handler 'Install' { Start-Install $false } })
+$btnFar.Add_Click({ Invoke-Handler 'Build far land' { Start-Install $true } })   # B88: the same install with the far land ticked: finished steps are skipped, only the far land is made
+$btnCancel.Add_Click({ Invoke-Handler 'Cancel' {
     Stop-Child $script:Child; $script:Child = $null
     $btnCancel.Enabled = $false
+    Write-LLog 'install cancelled by the user'
     Set-Status 'Stopped. Press Install again to continue where it stopped.'
     Refresh-Built
-})
+} })
 
 $timer = New-Object Windows.Forms.Timer
 $timer.Interval = 400
 $timer.Add_Tick({
-    if ($null -ne $script:Child) {
-        $lines = Read-ChildOutput $script:Child
-        foreach ($l in $lines) {
-            if ($l -match '^@beta step (\d+) (\d+) (\S+)') {
-                $bar.Maximum = [int]$Matches[2]; $bar.Value = [Math]::Min([int]$Matches[1] - 1, $bar.Maximum)
-                continue
+    try {
+        if ($null -ne $script:Child) {
+            $lines = Read-ChildOutput $script:Child
+            foreach ($l in $lines) {
+                if ($l -match '^@beta step (\d+) (\d+) (\S+)') {
+                    $bar.Maximum = [int]$Matches[2]; $bar.Value = [Math]::Min([int]$Matches[1] - 1, $bar.Maximum)
+                    continue
+                }
+                if ($l -match '^@') { continue }
+                if ($l -match '^\[BETA (\d+)/(\d+)\] (.*)$') { $lblStep.Text = "Step $($Matches[1]) of $($Matches[2]): $($Matches[3])" }
+                $txtLog.AppendText((Hide-Private $l) + "`r`n")
             }
-            if ($l -match '^@') { continue }
-            if ($l -match '^\[BETA (\d+)/(\d+)\] (.*)$') { $lblStep.Text = "Step $($Matches[1]) of $($Matches[2]): $($Matches[3])" }
-            $txtLog.AppendText((Hide-Private $l) + "`r`n")
+            if ($txtLog.TextLength -gt 60000) { $txtLog.Text = $txtLog.Text.Substring($txtLog.TextLength - 40000); $txtLog.SelectionStart = $txtLog.TextLength; $txtLog.ScrollToCaret() }
+            if ($script:Child.Process.HasExited) {
+                Start-Sleep -Milliseconds 300
+                $rest = Read-ChildOutput $script:Child
+                foreach ($l in $rest) { if ($l -notmatch '^@') { $txtLog.AppendText((Hide-Private $l) + "`r`n") } }
+                $code = $script:Child.Process.ExitCode
+                Stop-Child $script:Child; $script:Child = $null
+                $btnCancel.Enabled = $false
+                Write-LLog "install ended with exit code $code"
+                if ($code -eq 0) { $bar.Value = $bar.Maximum; $lblStep.Text = 'Done.'; Set-Status 'Installed. Choose your settings (tab 2) and press Play.'; $tabs.SelectedTab = $tabPlay }
+                elseif ($code -eq 2) { $lblStep.Text = 'The disc image was not accepted (see the box above).'; Set-Status 'The disc image was not accepted.' }
+                else { $lblStep.Text = 'Stopped with an error (see the box above).'; Set-Status "The install stopped with an error. Nothing is lost: press Install to continue. If it happens again, press 'Copy log' or 'Make bug report'." }
+                Refresh-Built
+            }
         }
-        if ($txtLog.TextLength -gt 60000) { $txtLog.Text = $txtLog.Text.Substring($txtLog.TextLength - 40000); $txtLog.SelectionStart = $txtLog.TextLength; $txtLog.ScrollToCaret() }
-        if ($script:Child.Process.HasExited) {
-            Start-Sleep -Milliseconds 300
-            $rest = Read-ChildOutput $script:Child
-            foreach ($l in $rest) { if ($l -notmatch '^@') { $txtLog.AppendText((Hide-Private $l) + "`r`n") } }
-            $code = $script:Child.Process.ExitCode
-            Stop-Child $script:Child; $script:Child = $null
-            $btnCancel.Enabled = $false
-            if ($code -eq 0) { $bar.Value = $bar.Maximum; $lblStep.Text = 'Done.'; Set-Status 'Installed. Choose your settings and press Play.' }
-            elseif ($code -eq 2) { $lblStep.Text = 'The disc image was not accepted (see the box above).'; Set-Status 'The disc image was not accepted.' }
-            else { $lblStep.Text = 'Stopped with an error (see the box above).'; Set-Status "The install stopped with an error. Nothing is lost: press Install to continue. If it happens again, press 'Make bug report'." }
+        if ($null -ne $script:Game -and $script:Game.Process.HasExited) {
+            $code = $script:Game.Process.ExitCode
+            Write-LLog "game ended: exit code $code"
+            Set-Status "The game closed (exit code $code). Logs: $($script:Game.Out)"
+            $script:Game = $null
             Refresh-Built
+            Sync-FromFile   # B90: the game's PC OPTIONS menu may have changed the file
         }
+        $script:LastTickError = ''
     }
-    if ($null -ne $script:Game -and $script:Game.Process.HasExited) {
-        $code = $script:Game.Process.ExitCode
-        Set-Status "The game closed (exit code $code). Logs: $($script:Game.Out)"
-        $script:Game = $null
-        Refresh-Built
+    catch {
+        $m = $_.Exception.Message
+        if ($m -ne $script:LastTickError) { $script:LastTickError = $m; Write-LLog ("ERROR in the timer: $m`r`n" + $_.ScriptStackTrace) }   # once per message: the timer runs every 0.4 s
     }
 })
 $timer.Start()
 
-$btnPlay.Add_Click({
+function Do-Play {
+    if ($env:SKYO_BETA_FAIL -eq 'handler') { throw 'forced failure in the Play handler (SKYO_BETA_FAIL=handler)' }
+    $mode = Get-PlayMode
+    $State.play = $mode; $State.fullscreen = $(if ($rbFull.Checked) { '1' } else { '0' }); Save-State $State
+    $changed = Get-DirtyValues
+    $r = Start-Play $changed $mode $rbFull.Checked $false 0
+    $script:Dirty = @{}
+    $script:Game = $r
+    $note = ($r.Launch.Notes -join ' ')
+    Set-Status "Started $mode. $note`r`nLogs: $($r.Out)"
+    Refresh-Built
+    Sync-FromFile
+}
+function Get-DiagnosticText {
+    $t = New-Object 'Collections.Generic.List[string]'
+    $t.Add('==== launcher.log (last 300 lines) ====')
+    foreach ($l in @(Get-Content -LiteralPath $script:LogFile -Tail 300 -ErrorAction SilentlyContinue)) { $t.Add($l) }
+    $bl = Get-ChildItem -LiteralPath (Join-Path $Root 'build\beta\logs') -Filter '*.log' -ErrorAction SilentlyContinue | Where-Object { $_.Name -ne 'launcher.log' } | Sort-Object LastWriteTime | Select-Object -Last 1
+    if ($bl) { $t.Add(''); $t.Add("==== install log $($bl.Name) (last 120 lines) ===="); foreach ($l in @(Get-Content -LiteralPath $bl.FullName -Tail 120)) { $t.Add($l) } }
+    $run = Get-ChildItem -LiteralPath (Join-Path $Root 'runs') -Directory -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1
+    if ($run) {
+        foreach ($n in @('launch.txt', 'stderr.txt')) { $f = Join-Path $run.FullName $n; if (Test-Path -LiteralPath $f) { $t.Add(''); $t.Add("==== $($run.Name)\$n (last 120 lines) ===="); foreach ($l in @(Get-Content -LiteralPath $f -Tail 120)) { $t.Add($l) } } }
+    }
+    if (Test-Path -LiteralPath $IniFile) { $t.Add(''); $t.Add('==== saves\skyo_settings.ini ===='); foreach ($l in @(Get-Content -LiteralPath $IniFile)) { $t.Add($l) } }
+    Hide-Private ($t -join "`r`n")
+}
+$btnPlay.Add_Click({ Invoke-Handler 'Play' { Do-Play } })
+$btnReport.Add_Click({ Invoke-Handler 'Make bug report' {
+    $z = New-BugReport $Root ''
+    Write-LLog "bug report made: $z"
+    Set-Status "Bug report saved (nothing was sent): $z`r`nPlease send this file to the tester contact."
+    Start-Process explorer.exe -ArgumentList "/select,`"$z`""
+} })
+$btnFolder.Add_Click({ Invoke-Handler 'Open install folder' { Start-Process explorer.exe -ArgumentList "`"$Root`"" } })
+$btnCopyLog.Add_Click({ Invoke-Handler 'Copy log' {
+    $text = Get-DiagnosticText
+    [Windows.Forms.Clipboard]::SetText($text)
+    Set-Status ("The log is on the clipboard ({0:N0} characters: the launcher log, the last install log, the last game start, your settings). Paste it into a message to the tester contact.`r`nThe log file itself: {1}" -f $text.Length, $script:LogFile)
+} })
+$btnLogFolder.Add_Click({ Invoke-Handler 'Open log folder' { Start-Process explorer.exe -ArgumentList "`"$($script:LogDir)`"" } })
+$btnLow.Add_Click({ Invoke-Handler 'Reset to low-end defaults' { Reset-LowEnd; Set-Status 'Low-end choices selected for every speed option (draw distance STOCK, no shadows, lightning, smooth motion; VR sharpness 1.0 with 2x edge smoothing; flat at the desktop size). They are saved when you press Play.' } })
+foreach ($c in @($rbPlayVr, $rbPlayFlat)) { $c.Add_CheckedChanged({ Invoke-Handler 'Play mode' { Refresh-Built; Sync-FromFile } }) }
+$form.Add_Activated({ Invoke-Handler 'Window activated' { if ($null -eq $script:Child) { Sync-FromFile } } })   # B90: the in-game menu may have changed the file while another window was in front
+$form.Add_FormClosing({ param($s, $e)
     try {
-        $mode = if ($rbPlayVr.Checked) { 'vr' } else { 'flat' }
-        $State.play = $mode; $State.fullscreen = $(if ($rbFull.Checked) { '1' } else { '0' }); Save-State $State
-        $r = Start-Play (Read-Choices) $mode $rbFull.Checked $false 0
-        $script:Game = $r
-        $note = ($r.Launch.Notes -join ' ')
-        Set-Status "Started $mode. $note`r`nLogs: $($r.Out)"
-        Refresh-Built
-    }
-    catch { Set-Status ("Cannot start: " + $_.Exception.Message) }
+        if ($null -ne $script:Child) {
+            $a = [Windows.Forms.MessageBox]::Show('The install is still running. Stop it and close? (You can continue later.)', 'Sky Odyssey beta', 'YesNo', 'Question')
+            if ($a -ne 'Yes') { $e.Cancel = $true; return }
+            Stop-Child $script:Child
+        }
+        $timer.Stop()
+        Write-LLog 'launcher window closed'
+    } catch { Write-LLog "ERROR while closing: $($_.Exception.Message)" }
 })
-$btnReport.Add_Click({
-    try {
-        $z = New-BugReport $Root ''
-        Set-Status "Bug report saved (nothing was sent): $z`r`nPlease send this file to the tester contact."
-        Start-Process explorer.exe -ArgumentList "/select,`"$z`""
-    }
-    catch { Set-Status ("The report failed: " + $_.Exception.Message) }
-})
-$btnFolder.Add_Click({ Start-Process explorer.exe -ArgumentList "`"$Root`"" })
-foreach ($c in @($rbPlayVr, $rbPlayFlat)) { $c.Add_CheckedChanged({ Refresh-Built }) }
-$form.Add_FormClosing({
-    if ($null -ne $script:Child) {
-        $a = [Windows.Forms.MessageBox]::Show('The install is still running. Stop it and close? (You can continue later.)', 'Sky Odyssey beta', 'YesNo', 'Question')
-        if ($a -ne 'Yes') { $_.Cancel = $true; return }
-        Stop-Child $script:Child
-    }
-    $timer.Stop()
-})
+$form.Add_Shown({ Invoke-Handler 'Window shown' {
+    # bring it to the front and keep it on a screen (a window behind others or off-screen looks like "nothing happened")
+    $wa = [Windows.Forms.Screen]::FromControl($form).WorkingArea
+    $x = [Math]::Max($wa.Left, [Math]::Min($form.Left, $wa.Right - $form.Width)); $y = [Math]::Max($wa.Top, [Math]::Min($form.Top, $wa.Bottom - $form.Height))
+    $form.Location = New-Object Drawing.Point($x, $y)
+    $form.TopMost = $true; $form.Activate(); $form.TopMost = $false
+    if ($script:NativeOk) { [void][SkyBeta.Native]::SetForegroundWindow($form.Handle) }
+    Write-LLog ("window shown at {0},{1} size {2}x{3}; working area {4}x{5}" -f $form.Left, $form.Top, $form.Width, $form.Height, $wa.Width, $wa.Height)
+    Set-ConsoleWindow 6   # the console of the .cmd goes to the task bar; it comes back if something fails
+} })
+
+# the window must fit the screen: a smaller screen gets scroll bars instead of a window that reaches below the task bar
+$wa0 = [Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+$frameH = $form.Height - $form.ClientSize.Height
+if ($form.Height -gt $wa0.Height) { $form.AutoScroll = $true; $form.ClientSize = New-Object Drawing.Size($form.ClientSize.Width, [Math]::Max(300, $wa0.Height - $frameH)) }
+if ($form.Width -gt $wa0.Width) { $form.AutoScroll = $true; $form.ClientSize = New-Object Drawing.Size([Math]::Max(300, $wa0.Width - ($form.Width - $form.ClientSize.Width)), $form.ClientSize.Height) }
 
 Refresh-Built
-Set-Status $(if ((Get-InstallState $Root).VrBuilt -or (Get-InstallState $Root).FlatBuilt) { 'Ready. Choose your settings and press Play.' } else { 'First time here: choose your disc image, then press Install.' })
+$stNow = Get-InstallState $Root
+$tabs.SelectedTab = $(if ($stNow.VrBuilt -or $stNow.FlatBuilt) { $tabPlay } else { $tabInstall })
+Set-Status $(if ($stNow.VrBuilt -or $stNow.FlatBuilt) { 'Ready. Choose your settings and press Play.' } else { 'First time here: choose your disc image, then press Install.' })
+Write-LLog ("window built; installed: VR {0}, flat {1}, far land {2}; settings file {3}" -f $stNow.VrBuilt, $stNow.FlatBuilt, $stNow.FarBuilt, $(if (Test-Path -LiteralPath $IniFile) { 'exists' } else { 'not there yet' }))
 if ($env:SKYO_BETA_GUITEST) {   # test hook: the window is built and filled, but never shown
     Write-Host ("GUITEST: form '{0}' built with {1} controls; Play enabled={2}; Install enabled={3}; iso box='{4}'; runtime choices={5}; status='{6}'" -f $form.Text, $form.Controls.Count, $btnPlay.Enabled, $btnInstall.Enabled, $txtIso.Text, $cmbRt.Items.Count, $lblStatus.Text)
-    Write-Host ("GUITEST: far land box={0} remove-tools box={1} Build-far-land button visible={2} shadows enabled={3}" -f $chkFar.Checked, $chkTools.Checked, $btnFar.Visible, $chkShadows.Enabled)
-    Write-Host ("GUITEST: settings boxes: hotas={0} shadows={1} lightning={2} runtime='{3}' resolution='{4}' play={5}" -f $chkHotas.Checked, $chkShadows.Checked, $chkLight.Checked, $cmbRt.Text, $cmbRes.Text, $(if ($rbPlayVr.Checked) { 'vr' } else { 'flat' }))
-    if ($env:SKYO_BETA_GUITEST -like '*.png') { $form.Show(); $form.Location = New-Object Drawing.Point(-3000, -3000); $bmp = New-Object Drawing.Bitmap($form.Width, $form.Height); $form.DrawToBitmap($bmp, (New-Object Drawing.Rectangle(0, 0, $form.Width, $form.Height))); $bmp.Save($env:SKYO_BETA_GUITEST); Write-Host "GUITEST: picture $env:SKYO_BETA_GUITEST" }
+    Write-Host ("GUITEST: far land box={0} remove-tools box={1} Build-far-land button visible={2} shadows enabled={3}" -f $chkFar.Checked, $chkTools.Checked, $btnFar.Visible, $script:Ctl['shadows'].Enabled)
+    Write-Host ("GUITEST: settings: play={0} fullscreen={1} runtime='{2}' resolution='{3}' hotas={4}" -f (Get-PlayMode), $rbFull.Checked, $cmbRt.Text, $cmbRes.Text, $chkHotas.Checked)
+    Write-Host ("GUITEST: graphics: " + ((@('far', 'lightning', 'smooth', 'ufo', 'shadows', 'cliff', 'texpack', 'discram', 'vrres', 'vrmsaa', 'vraniso', 'flatmsaa', 'flatscale', 'flataniso') | ForEach-Object { "$_=" + (Get-OptionControlValue $_) }) -join ' '))
+    Write-Host ("GUITEST: window {0}x{1} (working area of this screen {2}x{3})" -f $form.Width, $form.Height, $wa0.Width, $wa0.Height)
+    if ($env:SKYO_BETA_FAIL -eq 'handler') { Invoke-Handler 'Play' { Do-Play } }
+    if ($env:SKYO_BETA_GUITEST -like '*.png') {
+        $form.Show(); $form.Location = New-Object Drawing.Point(-3000, -3000)
+        foreach ($pair in @(@($tabInstall, $env:SKYO_BETA_GUITEST), @($tabPlay, ($env:SKYO_BETA_GUITEST -replace '\.png$', '_play.png')), @($tabPlay, ($env:SKYO_BETA_GUITEST -replace '\.png$', '_vr.png')))) {
+            if ($pair[1] -like '*_vr.png') { $rbPlayVr.Checked = $true }
+            $tabs.SelectedTab = $pair[0]; $form.Update()
+            $bmp = New-Object Drawing.Bitmap($form.Width, $form.Height); $form.DrawToBitmap($bmp, (New-Object Drawing.Rectangle(0, 0, $form.Width, $form.Height))); $bmp.Save($pair[1]); $bmp.Dispose()
+            Write-Host "GUITEST: picture $($pair[1])"
+        }
+    }
     $timer.Stop(); $form.Dispose(); exit 0
 }
 [void]$form.ShowDialog()
+Write-LLog 'launcher ended normally'
+Set-ConsoleWindow 9
+exit 0
