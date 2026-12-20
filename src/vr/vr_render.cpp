@@ -2626,7 +2626,7 @@ private:
             std::fprintf(stderr, "[skyo-obj] FAROBJ_ANIM %s (SKYO_VR_FAROBJ_ANIM=0 off): %u animated records (windmill 168: node 11 + children spin about its local x at rec+8 deg per game update; waterwheel 56: whole actor +0.5 deg per update), %zu dynamic models, %u dynamic vertices x %u copies | updates per vblank %s %.2f | spin direction %+.0f (SKYO_VR_FAROBJ_ANIM_DIR=-1 flips) | %zu records registered with the bridge\n",
                          fo_anim_ ? "ON" : "off", nd, fo_dyn_.size(), fo_dtotal_, fo_dcopies_, fo_upf_fixed_ ? "FIXED (SKYO_VR_FAROBJ_ANIM_UPF)" : "initial guess, replaced by the measured value once live actors are seen", static_cast<double>(fo_upf_), static_cast<double>(fo_anim_dir_), info.size());
             if (trig > 0.0f) std::fprintf(stderr, "[skyo-trigger] SKYO_ANIM_TRIGGER=%.0f (cap 2200): actor+0x1AC of live one-shot actors (types 36-44 48 51 66 169, rec+8 > 0) raised to min(value, 2200) when it still equals the record's rec+8 (written once per actor; mismatches are logged and left alone)\n", static_cast<double>(trig));
-            else std::fprintf(stderr, "[skyo-trigger] SKYO_ANIM_TRIGGER unset: stock trigger distances\n");
+            else std::fprintf(stderr, "[skyo-trigger] SKYO_ANIM_TRIGGER=%.0f (off, the default since 0.2.3): stock trigger distances\n", static_cast<double>(trig));
         }
         {
             std::map<int, std::pair<int, int>> st;   // type -> records, triangles

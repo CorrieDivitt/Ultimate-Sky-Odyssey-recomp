@@ -7,7 +7,7 @@ Start: double-click `Play Sky Odyssey VR.cmd` in the project root (any current d
 ## What is built in (src\vr\vr_bridge.cpp, `kDefaults`, priority-101 constructor)
 Every setting of run 40 is a default now: the old run-11 list (HUD sphere instead of panel, fog off, far land, far sea, seat table, scale 1.25, PS2_SCALE=2, PS2_LOOK=sharp,
 SKYO_FIELD_FIX=1, PS2_VU_LIVE=0, PS2_EE_LIVE=0, ...) plus SKYO_FAR=12000, SKYO_FAR_VU0=0, SKYO_VR_SKY_BAND=1, SKYO_VR_SKIP_GS3D=1, SKYO_UNLOCK_PLANES=all,
-SKYO_VR_FAROBJ=1, SKYO_RING_DIST=8000, SKYO_MARKER_DIST=8000, SKYO_ANIM_TRIGGER=2200. An environment variable that is set (even to 0) wins; each feature keeps its off switch
+SKYO_VR_FAROBJ=1, SKYO_RING_DIST=8000, SKYO_MARKER_DIST=8000, SKYO_ANIM_TRIGGER=0 (off since 0.2.3: 2200 made mission events fire early, FAULT 49). An environment variable that is set (even to 0) wins; each feature keeps its off switch
 (SKYO_VR_FAROBJ=0 shown to work). SKYO_VR_DEFAULTS=0 = no defaults; SKYO_VR=0 = the flat game. The first stderr line `[skyo-vr] effective settings ...` lists every setting with (default) or (env).
 SKYO_VR_FARLAND_FILE is not set: the exe searches `build\farland\farland.bin` (and `farobj.bin` beside it) from the clone and from its own folder.
 SteamVR: if XR_RUNTIME_JSON is unset and `C:\Program Files (x86)\Steam\steamapps\common\SteamVR\steamxr_win64.json` exists, the constructor sets it in this process only

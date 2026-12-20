@@ -57,7 +57,7 @@ if ($old) {
         SKYO_VR_FAROBJ         = "1"
         SKYO_RING_DIST         = "8000"
         SKYO_MARKER_DIST       = "8000"
-        SKYO_ANIM_TRIGGER      = "2200"
+        SKYO_ANIM_TRIGGER      = "0"
         PS2_FRAME_LOG          = (Join-Path $out "frames.txt")
         SKYO_VR_STEER_LOG      = (Join-Path $out "steer.log")
     }
