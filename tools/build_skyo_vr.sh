@@ -61,4 +61,7 @@ if [ "${SKYO_FAR_PNACH:-0}" = 1 ] || [ "$GAME_FLAGS" = skyo_vf ] || [ "$GAME_FLA
 # B79: the pause cave (tools/pnr_patches/pause_cave, runtime patch skyo_pause_step.patch, kernel.cpp system call 0xE4): on by default for the beta builds, SKYO_PAUSE_PNACH=0 = off
 [ "$GAME_FLAGS" = skyo_beta ] || [ "$GAME" = skyo_beta ] && SKYO_PAUSE_PNACH="${SKYO_PAUSE_PNACH:-1}"
 [ "${SKYO_PAUSE_PNACH:-0}" = 1 ] && EXTRA+=(--pnach "$ROOT/tools/pnr_patches/pause_cave/SLUS-20134_CD213E68.pnach")
+# B103: the QOL cave (tools/pnr_patches/qol_cave, runtime patch skyo_qol.patch, kernel.cpp system calls 0xE5 / 0xE6, docs/QOL.md): the EXIT item of the title menu and the skipped replay-save screen; on by default for the beta builds, SKYO_QOL_PNACH=0 = off (no EXIT item, the original replay question)
+[ "$GAME_FLAGS" = skyo_beta ] || [ "$GAME" = skyo_beta ] && SKYO_QOL_PNACH="${SKYO_QOL_PNACH:-1}"
+[ "${SKYO_QOL_PNACH:-0}" = 1 ] && EXTRA+=(--pnach "$ROOT/tools/pnr_patches/qol_cave/SLUS-20134_CD213E68.pnach")
 bash scripts/port.sh "$GAME" games/$GAME/disc.iso --native-only --no-explore --pnach "$ROOT/tools/pnr_patches/steer_cave/SLUS-20134_CD213E68.pnach" "${EXTRA[@]}"

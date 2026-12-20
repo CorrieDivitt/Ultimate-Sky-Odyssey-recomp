@@ -100,7 +100,7 @@ bool steamvr_runtime_default(std::string &path) {
 // next to farland.bin), sun shadows, full lightning, ceiling 30000 m with the air density hold, UFO look and glow, the Sports Model. Environment and the settings file (saves\skyo_settings.ini) override them.
 const DefEnv kBetaDefaults[] = {
     {"SKYO_LANDING_GUIDE", "any"}, {"SKYO_OPEN_WORLD", "1"}, {"SKYO_VR_LAND_OWN", "1"}, {"SKYO_VR_SUN_SHADOWS", "1"}, {"SKYO_LIGHTNING", "full"},
-    {"SKYO_FLIGHT_CEILING", "30000"}, {"SKYO_FLIGHT_DENSITY_HOLD", "1"}, {"SKYO_UFO_LOOK", "2"}, {"SKYO_UFO_GLOW", "1"}, {"SKYO_SPORTS_MODEL", "1"}, {"SKYO_VR_SEA_WASHCELL", "1"},
+    {"SKYO_FLIGHT_CEILING", "30000"}, {"SKYO_FLIGHT_DENSITY_HOLD", "1"}, {"SKYO_UFO_LOOK", "2"}, {"SKYO_UFO_GLOW", "1"}, {"SKYO_SPORTS_MODEL", "1"}, {"SKYO_VR_SEA_WASHCELL", "1"}, {"SKYO_SKIP_REPLAY_SAVE", "1"}, {"SKYO_QUIT_ITEM", "1"},
 };
 __attribute__((constructor(101))) void apply_default_env() {
 #if SKYO_BETA_BUILD == 2

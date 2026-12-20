@@ -454,6 +454,7 @@ Add-Opt 'vraniso' $pnVrG 346 452 4 'Texture detail:' 100 190
 Add-Opt 'flatmsaa' $pnFlatG 8 140 4 'Edge smoothing:' 130 190
 Add-Opt 'flatscale' $pnFlatG 346 452 4 'Render scale:' 100 190
 Add-Opt 'flataniso' $pnFlatG 8 140 34 'Texture detail:' 130 190
+$chkSkipRpl = New-Ctl Windows.Forms.CheckBox $gG 350 180 300 22 'Skip the "save replay?" screen after a flight'; $chkSkipRpl.Tag = 'skipreplay'   # B103
 $lblGfxHelp = New-Ctl Windows.Forms.Label $gG 12 230 636 62 ''
 $lblGfxHelp.Text = "STOCK draw distance is the game's own 2 km; the other steps need a stronger PC. SMART and the far-land steps need the far land (tab 1). Sun shadows and cliff faces need the far land too. Higher VR sharpness and edge smoothing are the biggest cost in the headset; the flat version has render scale and edge smoothing."
 $btnLow = New-Ctl Windows.Forms.Button $gG 12 296 230 28 'Reset to low-end defaults'
@@ -483,6 +484,7 @@ function Get-PlayMode { if ($rbPlayVr.Checked) { 'vr' } else { 'flat' } }
 function Set-OptionControl([string]$id, [string]$v) {
     switch ($id) {
         'hotas' { $chkHotas.Checked = ($v -ne '0'); return }
+        'skipreplay' { $chkSkipRpl.Checked = ($v -ne '0'); return }
         'steamvr' { $cmbRt.SelectedIndex = $(if ($v -ne '0') { 0 } else { 1 }); return }
         'resw' { return }
         'resh' { return }
@@ -501,6 +503,7 @@ function Set-OptionControl([string]$id, [string]$v) {
 function Get-OptionControlValue([string]$id) {
     switch ($id) {
         'hotas' { return $(if ($chkHotas.Checked) { '1' } else { '0' }) }
+        'skipreplay' { return $(if ($chkSkipRpl.Checked) { '1' } else { '0' }) }
         'steamvr' { return $(if ($cmbRt.SelectedIndex -eq 0) { '1' } else { '0' }) }
     }
     $c = $script:Ctl[$id]
@@ -546,6 +549,7 @@ function Update-DeskLabel {   # B91: Window mode with a size that does not fit t
 $cmbRes.Add_TextChanged({ Invoke-Handler 'Resolution label' { Update-DeskLabel } })
 $rbWin.Add_CheckedChanged({ Invoke-Handler 'Window label' { Update-DeskLabel } })
 $chkHotas.Add_CheckedChanged($onChange)
+$chkSkipRpl.Add_CheckedChanged($onChange)
 
 $script:FarAll = @($script:Choices['far'])
 function Update-FarList([bool]$hasFar) {   # SMART needs the far land: without it the step is not offered (unless the file already has it)

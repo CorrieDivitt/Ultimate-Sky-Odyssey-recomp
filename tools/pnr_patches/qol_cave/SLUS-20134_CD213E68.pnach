@@ -1,0 +1,55 @@
+gametitle=Sky Odyssey (USA) (SLUS-20134)
+
+// Sky Odyssey PC port, B103 (docs\QOL.md): two quality-of-life code caves. Words only, no game data; the runtime answers system calls 0xE5 and 0xE6
+// (tools\pnr_patches\skyo_qol.patch, kernel.cpp). Both caves sit in library system call stubs that nothing in the program refers to (checked over the whole program: no jal / j / data word points into 0x1F9DF0 or 0x1F9D50..0x1F9DDF; stubs such as 0x1F9E00, 0x1F9E20, 0x1F9E30 ARE called, so they are left alone).
+//
+// 1. EXIT item on the title menu (NEW GAME / LOAD GAME): SKYO_QUIT_ITEM (default 1).
+//    The menu task 0x114BA0 draws its list with `jal 0x108D10` (item count in t0 at 0x114C74) and wraps the cursor with `jal 0x108870` (count in a1 at 0x114C54); its blink phase 0x114CDC draws again (count at 0x114CF4).
+//    The list is now three items: a new 3-entry table in the empty gap between .reginfo and .data (0x236620: NEW GAME strip row 0, row 1, then the mode menu's EXIT picture, which lives in the same picture page set).
+//    The branch 0x114D1C (the cursor was on none of the two known items) now jumps to the cave at 0x1F9DF0, which makes system call 0xE5 and then goes on to 0x114D4C as before.
+patch=1,EE,00114C54,word,24050003
+patch=1,EE,00114C58,word,3C040023
+patch=1,EE,00114C60,word,24846620
+patch=1,EE,00114C74,word,24080003
+patch=1,EE,00114CDC,word,3C040023
+patch=1,EE,00114CE4,word,24846620
+patch=1,EE,00114CF4,word,24080003
+patch=1,EE,00236620,word,002396C0
+patch=1,EE,00236624,word,00000000
+patch=1,EE,00236628,word,00000000
+patch=1,EE,0023662C,word,00000000
+patch=1,EE,00236630,word,002396C0
+patch=1,EE,00236634,word,00000001
+patch=1,EE,00236638,word,00000000
+patch=1,EE,0023663C,word,00000000
+patch=1,EE,00236640,word,00239760
+patch=1,EE,00236644,word,00000000
+patch=1,EE,00236648,word,00000000
+patch=1,EE,0023664C,word,00000000
+patch=1,EE,00114D1C,word,0807E77C
+patch=1,EE,00114D20,word,240300E5
+patch=1,EE,001F9DF0,word,0000000C
+patch=1,EE,001F9DF4,word,08045353
+patch=1,EE,001F9DF8,word,3C080024
+patch=1,EE,001F9DFC,word,00000000
+//
+// 2. Skip the "save the replay?" screen after a flight: SKYO_SKIP_REPLAY_SAVE (default 1).
+//    The only entry to that scene is `jal 0x100D50` at 0x1015F4 (delay slot `sw zero,-0x5534(gp)`), reached after a flight has ended. Only static jumps are used (the ahead-of-time build has code only for
+//    what a `jal` / `j` / branch reaches: a `jr` to an address it has not seen stops the game with "missing code"; a cave whose `jr ra` borrowed the delay slot of the next stub did too).
+//    The call becomes `jal 0x1F9D50` with the delay slot `addiu v1,zero,0xE6`; the original delay slot's `sw` moves into the cave (it runs on both paths, before the scene as before). The cave sits in nine
+//    unused library stubs (0x1F9D50..0x1F9DDF; nothing refers to them):
+//      1F9D50: syscall                    (the runtime sets v1 = 1: skip the scene, 0: run it)
+//      1F9D54: beqz v1,0x1F9D68
+//      1F9D58: sw zero,-0x5534(gp)        (the original delay slot)
+//      1F9D5C: jr ra ; 1F9D60: nop        (skip: back behind the call)
+//      1F9D68: j 0x100D50 ; 1F9D6C: nop   (run: the scene as in the original, ra unchanged)
+patch=1,EE,001015F4,word,0C07E754
+patch=1,EE,001015F8,word,240300E6
+patch=1,EE,001F9D50,word,0000000C
+patch=1,EE,001F9D54,word,10600004
+patch=1,EE,001F9D58,word,AF80AACC
+patch=1,EE,001F9D5C,word,03E00008
+patch=1,EE,001F9D60,word,00000000
+patch=1,EE,001F9D64,word,00000000
+patch=1,EE,001F9D68,word,08040354
+patch=1,EE,001F9D6C,word,00000000

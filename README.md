@@ -15,6 +15,7 @@ This is work in progress. Please consider it experimental for the time being.
 - New sea, sharper textures made from your own disc, and a sun that hides behind land.
 - A seat, gauges and controls for each plane in VR, plus horizon lock and pitch lock.
 - Right-stick camera, gamepad, and HOTAS (Thrustmaster T.Flight Hotas X).
+- Small conveniences ([docs/QOL.md](docs/QOL.md)): an EXIT item on the title menu, and an option (on by default) that skips the "save the replay?" question after a flight.
 
 Known faults and what comes next: [docs/STATUS.md](docs/STATUS.md).
 
@@ -117,6 +118,13 @@ The game's own buttons are unchanged. The port adds the following.
 | Hold L2 for 2 s, then tap R2 | Sports Model warp drive: charge while L2 is held, then R2 lifts you 15,240 m (50,000 ft) in about 2 seconds. Level 2: keep holding L2 for 2 more seconds, until the ring of light is at its biggest, then tap R2 to go up to 90,000 ft in about 1 second | Free Flight, Sports Model only, on the ground or on the sea (within 3 m of it). Lifting more than 10 m, or letting go of L2 early or for more than 3 s, cancels |
 
 The Sports Model is the extra entry after the last UFO on the Select Aircraft screen. Zero throttle makes it hover.
+
+### Menus and screens
+
+| Where | What | Switch |
+| --- | --- | --- |
+| Title menu, third item EXIT | Choose it (Cross, as for the other items): the memory card is written and the game closes. Flat and VR. With the switch at 0 the item stays and does nothing | `SKYO_QUIT_ITEM` (default 1) |
+| After a flight | The "Do you want to save the replay?" screen is skipped (the game goes on as if you had answered No; the career save is not affected). Launcher: graphics tab, "Skip the save replay screen"; the settings file key is the switch | `SKYO_SKIP_REPLAY_SAVE` (default 1 in the beta; 0 = the original screen) |
 
 ### HOTAS (Thrustmaster T.Flight Hotas X)
 

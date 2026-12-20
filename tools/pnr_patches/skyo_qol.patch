@@ -1,0 +1,39 @@
+diff --git a/runtime/src/kernel.cpp b/runtime/src/kernel.cpp
+index b2b55f8..a65c627 100644
+--- a/runtime/src/kernel.cpp
++++ b/runtime/src/kernel.cpp
+@@ -1182,6 +1182,34 @@ void handle_syscall(Cpu &c, std::uint32_t pc) {
+         }
+         return;
+     }
++    // Sky Odyssey B103 (docs\QOL.md, tools\pnr_patches\qol_cave): two small caves in the unused system call stubs of the program.
++    // 0xE5: the title menu's third item, EXIT (the cave at 0x1F9DF0 is entered from the menu's "nothing chosen" branch 0x114D1C, with s0 = the menu task).
++    //   SKYO_QUIT_ITEM (default 1; 0 = choosing it does nothing: the menu task goes back to the selection phase): writes the memory card file and ends the program as the quick menu's Quit does (ps2::halt).
++    if (n == 0xE5u) {
++        static const bool on = [] { const char *e = std::getenv("SKYO_QUIT_ITEM"); return !(e && e[0] == '0' && !e[1]); }();
++        if (on) {
++            std::fprintf(stderr, "[skyo-qol] EXIT chosen on the title menu (SKYO_QUIT_ITEM=1): the memory card file is written, the game ends\n");
++            ps2::flush_memory_card();
++            ps2::halt("quit from the title menu");
++        } else {
++            static std::atomic<unsigned> hits{0};
++            if (hits.fetch_add(1) == 0) std::fprintf(stderr, "[skyo-qol] EXIT chosen on the title menu, SKYO_QUIT_ITEM=0: nothing happens (the menu goes back to the selection; the item stays in the list)\n");
++            const std::uint32_t obj = c.r[16].w[0] & 0x1FFFFFFFu;   // s0 = the menu task object; +0x50 = its phase, 2 = the selection
++            const std::uint32_t two = 2u;
++            if (obj >= 0x100000u && obj < 0x1FFFFF00u) std::memcpy(g_ram + obj + 0x50u, &two, 4);
++        }
++        return;
++    }
++    // 0xE6: the "Do you want to save the replay?" scene after a flight is entered by `jal 0x100D50` at 0x1015F4; the cave at 0x1F9E10 asks here first (static jumps only: the ahead-of-time build has no code for a `jr` to an address it has not seen).
++    //   SKYO_SKIP_REPLAY_SAVE (default 1; 0 = as the original): v1 = 1 -> the cave returns behind the call (the scene is skipped; the original delay slot's store was done in the cave), v1 = 0 -> the cave jumps to 0x100D50 as the original call did.
++    if (n == 0xE6u) {
++        static const bool on = [] { const char *e = std::getenv("SKYO_SKIP_REPLAY_SAVE"); return !(e && e[0] == '0' && !e[1]); }();
++        static std::atomic<unsigned> hits{0};
++        const unsigned h = hits.fetch_add(1);
++        if (h < 6) std::fprintf(stderr, "[skyo-qol] the replay-save screen is entered (call %u, field %llu, ra 0x%08X, SKYO_SKIP_REPLAY_SAVE=%d): %s\n", h + 1, static_cast<unsigned long long>(ps2::frame_count()), c.r[31].w[0], on ? 1 : 0, on ? "skipped, the game goes on as after answering No" : "shown as in the original");
++        c.r[3].sd[0] = on ? 1 : 0;
++        return;
++    }
+     if (n == 0xE0u || n == 0xE1u) {
+         if (skyo_vr_enabled()) {
+             const std::int64_t r = skyo_vr_eye_hook(static_cast<int>(n - 0xE0u), g_ram, c.r[4].w[0], skyo_terrain_query, &c);
