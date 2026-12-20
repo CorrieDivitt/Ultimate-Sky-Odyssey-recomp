@@ -89,6 +89,8 @@ struct Cfg {
     bool warp2, updown3x;   // B94 (B95: updown3x = the factor is above 1)
     double warp_glow;       // B94: scale of the extra glow level (1 = B67)
     double warp_size, updown_mult;   // B95: size factor of the ring of light at MAX (1 = B94 size); the R2 + L2 factor (default 10; 3 = B94)
+    bool softland;          // B96 SKYO_SPORTS_SOFTLAND: L2 driving the descent (any factor) near the ground or the sea: the descent speed is capped by the height so that the craft touches down at about 1 m/s; 0 = B95
+    double softland_h, softland_k;   // B96 SKYO_SPORTS_SOFTLAND_H (height where the cap starts, m, default 40), _K (1/s: allowed speed = 1 + K * (height - 1 m), default 1.5)
     bool landslow;          // B95 SKYO_SPORTS_LANDSLOW: a descent ordered faster than 120 m/s over land (L2 with R2 at 3 x or 10 x) slows down on the way to the 1 m floor, to about 1 m/s at the end (the game crashes the craft on a 560 m/s or a 5 m/s last step); 0 = the B67 floor only
     int camlead;            // B95 SKYO_SPORTS_CAMLEAD: 0 = off, 1 = the camera hold uses the speed word one step ahead (the game's director reads it after its update; default), 2 = also the steady offset of the R2 / L2 speed term (test)
     int warp2_steps;        // B95: steps of the level-2 rise (default 60 = 1 s; 120 = B94)
@@ -131,6 +133,9 @@ inline const Cfg &cfg() {
         if (r.warp_size > 6.0) r.warp_size = 6.0;
         r.camlead = static_cast<int>(env_num("SKYO_SPORTS_CAMLEAD", 2.0));
         r.landslow = env_flag("SKYO_SPORTS_LANDSLOW", true);
+        r.softland = env_flag("SKYO_SPORTS_SOFTLAND", true);
+        r.softland_h = std::max(5.0, std::min(500.0, env_num("SKYO_SPORTS_SOFTLAND_H", 40.0)));
+        r.softland_k = std::max(0.3, std::min(10.0, env_num("SKYO_SPORTS_SOFTLAND_K", 1.5)));
         r.warp2_steps = static_cast<int>(env_num("SKYO_SPORTS_WARP2_STEPS", 60.0));
         if (r.warp2_steps < 20) r.warp2_steps = 20;
         if (r.warp2_steps > 240) r.warp2_steps = 240;
@@ -389,6 +394,18 @@ inline void flight_step(std::uint8_t *ram, std::uint64_t frame, TerrainFn terrai
             if (!said_slow) { said_slow = true; std::fprintf(stderr, "[skyo-sports] LANDSLOW active at step %u: descending %.0f m/s over land at %.1f m above the ground: slowed to %.0f m/s (SKYO_SPORTS_LANDSLOW=0 turns it off)\n", step, vel[1], hag, allowed); }
             vel[1] = allowed, floor_on = true;
             M.vz = f[1] * M.spd - allowed;   // the model's own climb state follows the slowed descent (letting go of L2 / R2 must not bring the old 1000 m/s back: that fell into the ground in the test)
+        }
+    }
+    if (!warp_on && dn > 0.5 && c.updown && c.softland && vel[1] > 0.0) {   // B96 SKYO_SPORTS_SOFTLAND: L2 driving the descent (1 x or 10 x, hovering or moving) near the surface: the speed allowed at x metres above the 1 m floor is 1 + K * x (K 1.5: a 1 m/s touch-down; from 40 m it takes about 3 s); over land and over the sea
+        const double h = sea ? alt : hag;
+        if (h < c.softland_h) {
+            const double x = std::max(0.0, h - 1.0), allowed = std::min(1.0 + c.softland_k * x, x * 60.0 / static_cast<double>(n_steps));
+            if (allowed < vel[1]) {
+                static bool said_soft = false;
+                if (!said_soft) { said_soft = true; std::fprintf(stderr, "[skyo-sports] SOFTLAND active at step %u: descending %.1f m/s at %.1f m above the %s: slowed to %.1f m/s (SKYO_SPORTS_SOFTLAND=0 turns it off)\n", step, vel[1], h, sea ? "sea" : "ground", allowed); }
+                vel[1] = allowed, floor_on = true;
+                M.vz = f[1] * M.spd - allowed;   // the model's own climb state follows (letting go of L2 near the ground must not bring the old speed back)
+            }
         }
     }
     if (!warp_on && dn > 0.5 && !sea && c.updown && hag < 60.0) {   // B67: L2 over land stops at 1 m above the ground (a 100 m/s touch-down would crash it)
