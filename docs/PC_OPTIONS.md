@@ -9,7 +9,7 @@ Source: `src/vr/vr_options.h` (pages, values, input, settings file), `src/vr/vr_
 - Up / down move, left / right change a value, CROSS enters or changes, TRIANGLE goes back, SELECT closes (and saves). The game gets a neutral pad while the menu is open and until every button is up again.
 
 ## Pages
-FLIGHT AIDS (landing guide, open world, high flight, Sports Model), PICTURE (shadows, lightning, texture packs, smooth motion, UFO look, UFO glow),
+FLIGHT AIDS (landing guide, open world, high flight, Sports Model, B104: SAVE REPLAY QUESTION = SKIP / ASK, live, key `SKYO_SKIP_REPLAY_SAVE`, default SKIP; docs\QOL.md), PICTURE (shadows, lightning, texture packs, smooth motion, UFO look, UFO glow),
 VIEW (flat only: field of view, render scale, HUD size and width, sides, vsync), VR (VR only: HUD distance and size, world scale, hide cockpit parts, horizon lock, recentre),
 TIME OF DAY (B71; clock speed, one hour later, mission time),
 DISTANCE (B73; draw distance, fog, fog density).
@@ -30,6 +30,7 @@ The small VR files (`skyo_vr_viewlock.ini`, `skyo_vr_hud.ini`, `skyo_vr_dash.ini
 - `SKYO_PC_OPTIONS=0`: no menu, no hint, no file read, no pad hook (the game as before B69).
 - `SKYO_SETTINGS_FILE=none`: no settings file.
 - `SKYO_PC_OPTIONS_LOG=1`: logs the game state words the menu uses and every change.
+- `SKYO_OPT_PAD_TEST=<from>-<to>:<hex>[,...]` (test only, B104): ORs those pad bits into the pad at those game fields before the menu sees it (Select 1, Start 8, Up 10, Right 20, Down 40, Left 80, Cross 4000); `<from>-<to>:=<hex>` sets the pad instead (a replay holds buttons). Lets a hidden replay open the menu, change a row and close it.
 
 ## Runtime patch
 `tools\pnr_patches\skyo_pad_menu.patch` (the 13th patch, after `skyo_halt_guard`): after the pad filter in `latch_pads`, port 2 is made neutral while the menu is open and port 1 is handed over even on frames where the host changed nothing.

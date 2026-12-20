@@ -27,7 +27,7 @@ index b2b55f8..a65c627 100644
 +    // 0xE6: the "Do you want to save the replay?" scene after a flight is entered by `jal 0x100D50` at 0x1015F4; the cave at 0x1F9E10 asks here first (static jumps only: the ahead-of-time build has no code for a `jr` to an address it has not seen).
 +    //   SKYO_SKIP_REPLAY_SAVE (default 1; 0 = as the original): v1 = 1 -> the cave returns behind the call (the scene is skipped; the original delay slot's store was done in the cave), v1 = 0 -> the cave jumps to 0x100D50 as the original call did.
 +    if (n == 0xE6u) {
-+        static const bool on = [] { const char *e = std::getenv("SKYO_SKIP_REPLAY_SAVE"); return !(e && e[0] == '0' && !e[1]); }();
++        const bool on = [] { const char *e = std::getenv("SKYO_SKIP_REPLAY_SAVE"); return !(e && e[0] == '0' && !e[1]); }();   // B104: read at every call (the PC OPTIONS menu changes the variable live)
 +        static std::atomic<unsigned> hits{0};
 +        const unsigned h = hits.fetch_add(1);
 +        if (h < 6) std::fprintf(stderr, "[skyo-qol] the replay-save screen is entered (call %u, field %llu, ra 0x%08X, SKYO_SKIP_REPLAY_SAVE=%d): %s\n", h + 1, static_cast<unsigned long long>(ps2::frame_count()), c.r[31].w[0], on ? 1 : 0, on ? "skipped, the game goes on as after answering No" : "shown as in the original");

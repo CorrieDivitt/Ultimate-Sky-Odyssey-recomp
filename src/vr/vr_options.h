@@ -215,6 +215,7 @@ struct Model {
             C("SKYO_OPEN_WORLD", "common", "OPEN WORLD", offon, "0", kLive, "Free Flight: the aircraft is no longer turned back at the edge of the game's areas."),
             C("SKYO_FLIGHT_CEILING", "common", "HIGH FLIGHT", {{"0", "OFF"}, {"15000", "15 KM"}, {"30000", "30 KM"}}, "0", kLive, "Free Flight: the engine keeps its power above 3000 m (15 or 30 km ceiling)."),
             C("SKYO_SPORTS_MODEL", "common", "SPORTS MODEL", offon, "0", kAfterRestart, "The extra UFO at the end of the Select Aircraft list (Free Flight)."),
+            C("SKYO_SKIP_REPLAY_SAVE", "common", "SAVE REPLAY QUESTION", {{"1", "SKIP"}, {"0", "ASK"}}, "1", kLive, "After a flight: SKIP goes straight on, ASK shows the game's 'save the replay?' screen. The next flight end follows it."),
         };
         pic.items = {
             C("SKYO_VR_SHADOW_START", "common", "SHADOWS", offon, "1", kLive, "Sun shadows of the land and the aircraft."),
@@ -542,6 +543,30 @@ inline bool pad(std::uint16_t *buttons, std::uint8_t *axes, std::uint64_t frame)
     if (!enabled()) return false;
     State &s = st();
     PadMem &pm = padmem();
+    {   // B104 test only: SKYO_OPT_PAD_TEST=<from>-<to>:<hex buttons>[,...] ORs those pad bits into the pad at those fields, before the menu sees it (Select 1, Start 8, Up 10, Right 20, Down 40, Left 80, Cross 4000); nothing unless set
+        struct T { unsigned long long a, b; unsigned m; bool set; };
+        static std::vector<T> tests;
+        static bool init = false;
+        if (!init) {
+            init = true;
+            if (const char *t = std::getenv("SKYO_OPT_PAD_TEST"))
+                for (const char *q = t; *q;) {
+                    char *e = nullptr;
+                    const unsigned long long a = std::strtoull(q, &e, 10);
+                    if (e == q || *e != '-') break;
+                    const unsigned long long bb = std::strtoull(e + 1, &e, 10);
+                    if (*e != ':') break;
+                    const bool st_ = e[1] == '=';
+                    const unsigned long m = std::strtoul(e + 1 + (st_ ? 1 : 0), &e, 16);
+                    tests.push_back({a, bb, static_cast<unsigned>(m), st_});
+                    while (*e && *e != ',') ++e;
+                    q = *e == ',' ? e + 1 : e;
+                }
+            if (!tests.empty()) std::fprintf(stderr, "[skyo-options] SKYO_OPT_PAD_TEST: %zu scripted pad span(s) (test only)\n", tests.size());
+        }
+        for (const T &t : tests) if (t.set && frame >= t.a && frame <= t.b) *buttons = static_cast<std::uint16_t>(t.m);   // from-to:=hex sets the pad (a replay holds buttons)
+        for (const T &t : tests) if (!t.set && frame >= t.a && frame <= t.b) *buttons = static_cast<std::uint16_t>(*buttons | t.m);
+    }
     std::uint16_t b = *buttons;
     // the left stick works as the D-pad (a HOTAS stick has no hat in some set-ups): beyond 55 % of the travel
     if (g_open.load()) {

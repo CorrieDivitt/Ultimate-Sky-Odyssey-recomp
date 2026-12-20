@@ -124,7 +124,7 @@ The Sports Model is the extra entry after the last UFO on the Select Aircraft sc
 | Where | What | Switch |
 | --- | --- | --- |
 | Title menu, third item EXIT | Choose it (Cross, as for the other items): the memory card is written and the game closes. Flat and VR. With the switch at 0 the item stays and does nothing | `SKYO_QUIT_ITEM` (default 1) |
-| After a flight | The "Do you want to save the replay?" screen is skipped (the game goes on as if you had answered No; the career save is not affected). Launcher: graphics tab, "Skip the save replay screen"; the settings file key is the switch | `SKYO_SKIP_REPLAY_SAVE` (default 1 in the beta; 0 = the original screen) |
+| After a flight | The "Do you want to save the replay?" screen is skipped (the game goes on as if you had answered No; the career save is not affected). Launcher: graphics tab, "Skip the save replay screen"; in game: PC OPTIONS (Select), FLIGHT AIDS, SAVE REPLAY QUESTION: SKIP / ASK (live, saved to the same settings file; the last change wins); the settings file key is the switch | `SKYO_SKIP_REPLAY_SAVE` (default 1 in the beta; 0 = the original screen) |
 
 ### HOTAS (Thrustmaster T.Flight Hotas X)
 
