@@ -92,6 +92,7 @@ Each time you press Play the launcher makes a folder `runs\<date>_<time>_<vr|fla
 - `frames.txt` (frame times): about 8 MB per hour while the game runs; afterwards a per-minute summary, every frame over 100 ms, and the last 3000 frames in full: about 0.1 MB.
 - `steer.log` (a per-field steering trace, about 70 MB per hour): **not written** in the beta any more.
 - `pause_nofit_dump.txt`: at most 200 KB per start (once per start, only if the pause screen shows a fault).
+- `saves\logs\ps2run_<date>.log` (the game's own copy of the log, the newest 10 are kept by the game): thinned in the same way as `stderr.txt` when the game is closed or at the next start.
 - `launch.txt`, `stdout.txt`: a few KB.
 - Old runs: only the newest 10 `runs` folders stay; at the next start the launcher deletes older ones (the line "log clean-up: old runs ..." is in `launcher.log`). Only folders named like `2026-12-21_10-27-42_flat` are touched.
 - Typical total for a long evening of play: about 2 to 5 MB per run, at most about 50 MB for ten runs.

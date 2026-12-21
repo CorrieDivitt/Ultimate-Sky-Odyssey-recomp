@@ -782,3 +782,25 @@ function Invoke-RunsMaintenance([string]$root, [int]$keep = 0) {
     } catch { $notes.Add("old-run clean-up failed (nothing else is affected): $($_.Exception.Message)") }
     ,$notes.ToArray()
 }
+
+# B126: the engine keeps its own copy of the log, saves\logs\ps2run_<stamp>.log (the newest 10, each a full copy of stderr.txt: up to 14 MB each in one tester's runs). Same thinning as stderr.txt (SKYO_LOG_QUIET).
+# A file is thinned once (its first line then starts with "[skyo-log]"); never while a game of this install runs. Returns lines for the launcher log. Never throws.
+function Invoke-EngineLogThinning([string]$root) {
+    $notes = New-Object 'Collections.Generic.List[string]'
+    try {
+        if ($env:SKYO_LOG_QUIET -eq '0') { return ,@() }
+        $dir = Join-Path $root 'saves\logs'
+        if (-not (Test-Path -LiteralPath $dir)) { return ,@() }
+        foreach ($p in @(Get-Process -Name ps2run -ErrorAction SilentlyContinue)) { $pp = ''; try { $pp = [string]$p.Path } catch { }; if ($pp -and $pp.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)) { return ,@() } }
+        Initialize-LogCompact
+        foreach ($f in @(Get-ChildItem -LiteralPath $dir -Filter 'ps2run_*.log' -File -ErrorAction SilentlyContinue)) {
+            if ($f.Length -lt 200KB -or ((Get-Date) - $f.LastWriteTime).TotalMinutes -le 2) { continue }
+            $first = ''; try { $sr = New-Object IO.StreamReader($f.FullName); try { $first = [string]$sr.ReadLine() } finally { $sr.Dispose() } } catch { continue }
+            if ($first.StartsWith('[skyo-log]')) { continue }
+            $t = $f.LastWriteTime
+            $notes.Add("engine log $($f.Name): " + [SkyoLogCompact]::Stderr($f.FullName, 30, 20, 300, 400))
+            $f.LastWriteTime = $t
+        }
+    } catch { $notes.Add("thinning the engine logs failed (they stay as they are): $($_.Exception.Message)") }
+    ,$notes.ToArray()
+}

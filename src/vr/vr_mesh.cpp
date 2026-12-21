@@ -87,8 +87,12 @@ std::uint64_t rain_diag_field() { static const std::uint64_t f = [] { const char
 bool rain_on() { return pic().rain.load(std::memory_order_relaxed); }   // PF3 (SKYO_VR_RAIN, default 0): the game's rain is GS line prims (PATH1, untextured, alpha-blended, with real Z); drawn as thin camera-facing ribbons in the world
 float rain_width() { static const float w = [] { const char *e = std::getenv("SKYO_VR_RAIN_WIDTH"); return e ? std::strtof(e, nullptr) : 1.0f; }(); return w; }
 bool flat_keep_3d() { return pic().keep.load(std::memory_order_relaxed); }   // PF1 (SKYO_VR_FLAT_KEEP_3D, default 0): also keep equal-Z/Q textured triangles whose Z fits their Q (birds, glows), and do not send near-equal-Q ones to the sky
+bool flat_keep_untex() {   // B126 (SKYO_FLAT_KEEP_UNTEX, default 1; 0 = B125): an UNTEXTURED world triangle (the moon fan, Z 0x4de..0x4e5, Q = 1) whose three integer Z happen to be equal is not "flat"; the equal-Z/Q rule dropped it
+    static const bool on = [] { const char *v = std::getenv("SKYO_FLAT_KEEP_UNTEX"); return !(v && v[0] == '0' && v[1] == 0); }();
+    return on;
+}
 bool sky_equalq() {   // B125 (SKYO_SKY_EQUALQ, default 1; 0 = as before): a textured triangle with all three Z = 0x140 (the sky-layer constant) is sky even when its three Q are equal (moon fan wedges on the horizontal diameter were dropped as "flat")
-    static const bool on = [] { const char *v = std::getenv("SKYO_SKY_EQUALQ"); return !(v && v[0] == '0' && v[1] == 0); }();
+    static const bool on = [] { const char *v = std::getenv("SKYO_SKY_EQUALQ"); return v && v[0] == '1' && !v[1]; }();   // B126: default 0 (it drew glow quads and the horizon band that were dropped before and did not touch the moon)
     return on;
 }
 bool flat_keep() {   // B19 (SKYO_VR_FLAT_KEEP, default 1; 0 = the old rule): a textured triangle with equal Z and Q (a marker facing the eye) is kept when it is a real 3D depth
@@ -1636,7 +1640,7 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
             static std::atomic<std::uint64_t> ne{0}; if (++ne == 1) std::fprintf(stderr, "[skyo-sky] sky equal-Q triangle kept (moon fix) (SKYO_SKY_EQUALQ=1; first: tbp %llx q %.6g)\n", static_cast<unsigned long long>(tex0 & 0x3FFF), v[0].q);
         }
         if (zsame && qsame && !rain_line && !sky_eq) {
-            if (flatdiag() && tme) {   // one line per distinct (tbp, z, q-bucket), first 200
+            if (flatdiag()) {   // (B126: untextured too) one line per distinct (tbp, z, q-bucket), first 200
                 static std::set<std::uint64_t> seen;
                 const std::uint64_t key = (tex0 & 0x3FFF) | (static_cast<std::uint64_t>(v[0].z) << 16) | (static_cast<std::uint64_t>(tme) << 40) | (static_cast<std::uint64_t>(static_cast<std::uint32_t>(std::min(1.0e6f, std::fabs(v[0].q) * 1.0e6f))) << 41);
                 if (seen.size() < 200 && seen.insert(key).second) std::fprintf(stderr, "[skyo-flatdiag] tme %d tbp %llx z %06x q %.6g rgba %08x xy %u,%u %u,%u %u,%u\n", tme ? 1 : 0, static_cast<unsigned long long>(tex0 & 0x3FFF), v[0].z, v[0].q, v[0].rgba, v[0].x, v[0].y, v[1].x, v[1].y, v[2].x, v[2].y);
@@ -1646,7 +1650,13 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
             const float zq = q_ok ? A * v[0].q + B : 0.0f;   // PF1 (SKYO_VR_FLAT_KEEP_3D, default 0): the depth that belongs to this Q. A billboard facing the camera (birds, marker glow) has it; HUD prims with Q = 1 do not
             const bool world3d = flat_keep_3d() && q_ok && tme && area2 != 0 && 1.0f / v[0].q > 2.0f && std::fabs(static_cast<float>(v[0].z) - zq) <= std::max(4.0f, 0.02f * zq);
             if (world3d) { static std::set<unsigned> seen; const unsigned tb = static_cast<unsigned>(tex0 & 0x3FFF); if (seen.size() < 100 && seen.insert(tb).second) std::fprintf(stderr, "[skyo-flat3d] field %llu tbp %x z %06x expected %.0f w %.1f m ALPHA %llx abe %d rgba %08x\n", static_cast<unsigned long long>(out.field), tb, v[0].z, zq, 1.0f / v[0].q, static_cast<unsigned long long>(alpha), int((attr >> 6) & 1), v[0].rgba); }
-            if (!world3d && !(flat_keep() && tme && v[0].q > 0.0f && std::isfinite(v[0].q) && area2 != 0 && (tex0 & 0x3FFF) == 0x1A40 && 1.0f / v[0].q > 20.0f))   /* only the marker texture (TBP 0x1A40) with w > 20 m: HUD atlas prims have Q = 1 (w = 1); the other flat textured prims with an area (TBP 0x2D23, small puffs at w ~ 28 m) stay dropped as before */ { ++out.st.flat; ++out.st.flat_other; continue; }
+            bool untex_keep = false;   // B126 (SKYO_FLAT_KEEP_UNTEX): untextured, not a rain line, a real area, no saturated Z, in the main framebuffer, and a real world depth (w > 20 m; the HUD's untextured prims sit at Z of a few metres)
+            if (flat_keep_untex() && !tme && !rain_line && area2 != 0 && nsat == 0 && A / std::max(static_cast<float>(v[0].z) - B, 1.0f) > 20.0f) {
+                std::uint64_t fr7; std::memcpy(&fr7, rec + 8 + 8 * 7, 8);
+                if ((fr7 & 0x1ff) == main_fbp) untex_keep = true;
+            }
+            if (untex_keep) { static std::atomic<std::uint64_t> nu{0}; const std::uint64_t c = ++nu; if (c == 1 || c % 20000 == 0) std::fprintf(stderr, "[skyo-flatkeep] SKYO_FLAT_KEEP_UNTEX on: %llu equal-Z untextured world triangles kept so far (moon fan), last: z %06x w %.0f m field %llu\n", static_cast<unsigned long long>(c), v[0].z, A / std::max(static_cast<float>(v[0].z) - B, 1.0f), static_cast<unsigned long long>(out.field)); }
+            if (!world3d && !untex_keep && !(flat_keep() && tme && v[0].q > 0.0f && std::isfinite(v[0].q) && area2 != 0 && (tex0 & 0x3FFF) == 0x1A40 && 1.0f / v[0].q > 20.0f))   /* only the marker texture (TBP 0x1A40) with w > 20 m: HUD atlas prims have Q = 1 (w = 1); the other flat textured prims with an area (TBP 0x2D23, small puffs at w ~ 28 m) stay dropped as before */ { ++out.st.flat; ++out.st.flat_other; continue; }
             ++out.st.flat_kept;
             { static std::atomic<std::uint64_t> n{0}; const std::uint64_t c = ++n; if (c == 1 || c % 2000 == 0) std::fprintf(stderr, "[skyo-flatkeep] SKYO_VR_FLAT_KEEP on: %llu equal-Z/Q marker-texture triangles kept so far (stock rule dropped them), last: z %06x w %.0f m\n", static_cast<unsigned long long>(c), v[0].z, 1.0f / v[0].q); }
         }
