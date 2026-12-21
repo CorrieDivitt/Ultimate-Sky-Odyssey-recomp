@@ -195,6 +195,7 @@ struct Model {
     std::vector<Page> pages;
     std::vector<std::string> val;
     bool flat = false;
+    bool quit_row = true;           // B107: QUIT GAME sits in the top list between the last page and EXIT (SKYO_QUIT_ITEM=0 hides it)
     Model() {
         flat = flat_mode();
         auto C = [&](const char *key, const char *sect, const char *label, std::vector<Choice> ch, const char *def, When w, const char *help) {
@@ -220,8 +221,7 @@ struct Model {
         game.items = {
             C("SKYO_SKIP_REPLAY_SAVE", "common", "SAVE REPLAY QUESTION", {{"1", "SKIP"}, {"0", "ASK"}}, "1", kLive, "After a flight: SKIP goes straight on, ASK shows the game's 'save the replay?' screen. The next flight end follows it."),
         };
-        if (const char *qe = std::getenv("SKYO_QUIT_ITEM"); !(qe && qe[0] == '0' && !qe[1]))   // B106: SKYO_QUIT_ITEM=0 hides the row (the same switch as the title menu's EXIT)
-            game.items.push_back(A("QUIT_GAME", "QUIT GAME", "Ends the game now: the memory card file is written. Progress since your last save is lost."));
+        if (const char *qe = std::getenv("SKYO_QUIT_ITEM"); qe && qe[0] == '0' && !qe[1]) quit_row = false;   // B106/B107: SKYO_QUIT_ITEM=0 hides the row (the same switch as the title menu's EXIT)
         pic.items = {
             C("SKYO_VR_SHADOW_START", "common", "SHADOWS", offon, "1", kLive, "Sun shadows of the land and the aircraft."),
             C("SKYO_LIGHTNING", "common", "LIGHTNING", {{"0", "OFF"}, {"reduced", "LOW"}, {"full", "FULL"}}, "0", kOnResume, "Storm lightning lights the land and the clouds."),
@@ -505,7 +505,7 @@ inline std::vector<int> visible_pages(const Model &m) {
 // the rows of the current list: top list = the pages and EXIT (-2 = EXIT); inside a page = its items and BACK (-3)
 inline std::vector<int> rows_of(State &s) {
     std::vector<int> r;
-    if (s.page < 0) { for (int p : visible_pages(s.model)) r.push_back(1000 + p); r.push_back(-2); }
+    if (s.page < 0) { for (int p : visible_pages(s.model)) r.push_back(1000 + p); if (s.model.quit_row) r.push_back(-4); r.push_back(-2); }
     else { for (int i : s.model.pages[static_cast<size_t>(s.page)].items) if (!(s.model.items[static_cast<size_t>(i)].needs_pack && !g_have_packs.load()) && !(s.model.items[static_cast<size_t>(i)].needs_far && far_hidden())) r.push_back(i); r.push_back(-3); }
     return r;
 }
@@ -614,8 +614,8 @@ inline bool pad(std::uint16_t *buttons, std::uint8_t *axes, std::uint64_t frame)
         if (s.cur >= s.top + kRows) s.top = s.cur - kRows + 1;
         if (n <= kRows) s.top = 0;
         const int row = s.cur >= 0 && s.cur < n ? rows[static_cast<size_t>(s.cur)] : -2;
-        const bool on_quit = row >= 0 && row < 1000 && !std::strcmp(s.model.items[static_cast<size_t>(row)].key, "QUIT_GAME");
-        if (s.quit_armed && (!on_quit || (act & (kTri | kLeft | kRight | kUp | kDown | kSelect)))) {   // B106: moving away, TRIANGLE (cancel only, the page stays), SELECT: the question is withdrawn
+        const bool on_quit = row == -4;   // B107: the QUIT GAME row of the top list
+        if (s.quit_armed && (!on_quit || (act & (kTri | kLeft | kRight | kUp | kDown | kSelect)))) {   // B106/B107: moving away, TRIANGLE (cancel only: only while the question is armed, the menu stays open), SELECT: the question is withdrawn
             s.quit_armed = false; g_version.fetch_add(1);
             std::fprintf(stderr, "[skyo-options] QUIT GAME cancelled\n");
             if (act & kTri) act = static_cast<std::uint16_t>(act & ~kTri);
@@ -826,9 +826,13 @@ inline bool compose(Canvas &cv, bool full) {
         const bool sel = ri == s.cur;
         const int base = 332 + i * 68;
         const int cr = sel ? 244 : 104, cg = sel ? 244 : 104, cb = sel ? 244 : 108;
-        const char *label = row >= 1000 ? s.model.pages[static_cast<size_t>(row - 1000)].name : row == -2 ? "EXIT" : row == -3 ? "BACK" : s.model.items[static_cast<size_t>(row)].label;
+        const char *label = row >= 1000 ? s.model.pages[static_cast<size_t>(row - 1000)].name : row == -2 ? "EXIT" : row == -3 ? "BACK" : row == -4 ? "QUIT GAME" : s.model.items[static_cast<size_t>(row)].label;
         cv.text(kFontBold, label, 226, base + 2, lsx, lsy, 0, 0, 0, 0.6f);
         cv.text(kFontBold, label, 224, base, lsx, lsy, cr, cg, cb, 1.0f);
+        if (row == -4) {
+            if (s.quit_armed) cv.text(kFontBold, "(CROSS AGAIN TO QUIT)", 760, base, 0.6f, 0.66f, 255, 120, 110, 1.0f);
+            else cv.text(kFontBold, "(PRESS CROSS)", 860, base, 0.6f, 0.66f, 104, 104, 108, 1.0f);
+        }
         if (row >= 0 && row < 1000) {
             const Item &it = s.model.items[static_cast<size_t>(row)];
             const std::string &v = s.model.val[static_cast<size_t>(row)];
@@ -862,8 +866,7 @@ inline bool compose(Canvas &cv, bool full) {
                 cv.text(kFontBold, ">", ax, base, vs, vs * 1.08f, 104, 104, 108, 1.0f);
                 if (ok) { const std::string tm = clk_hhmm(); cv.text(kFontBold, tm.c_str(), ax + 56, base, 0.7f, 0.76f, 140, 170, 160, 1.0f); }
             } else {
-                if (!std::strcmp(it.key, "QUIT_GAME") && s.quit_armed) cv.text(kFontBold, "(CROSS AGAIN TO QUIT)", 760, base, 0.6f, 0.66f, 255, 120, 110, 1.0f);
-                else cv.text(kFontBold, "(PRESS CROSS)", 860, base, 0.6f, 0.66f, 104, 104, 108, 1.0f);
+                cv.text(kFontBold, "(PRESS CROSS)", 860, base, 0.6f, 0.66f, 104, 104, 108, 1.0f);
             }
         }
     }
@@ -876,9 +879,9 @@ inline bool compose(Canvas &cv, bool full) {
         std::string l1, l2;
         const int row = s.cur >= 0 && s.cur < n ? rows[static_cast<size_t>(s.cur)] : -2;
         if (row >= 0 && row < 1000) { const Item &it = s.model.items[static_cast<size_t>(row)]; l1 = it.help; l2 = it.kind == kAction ? "Press CROSS." : when_text_for(it, s.ctx_at_open);
-            if (!std::strcmp(it.key, "QUIT_GAME")) { if (s.quit_armed) { l1 = "Press CROSS again to quit. Progress since your last save is lost."; l2 = "TRIANGLE, UP or DOWN: cancel."; } else l2 = "Press CROSS (you are asked once more)."; }
             if (it.kind == kClockSpeed || !std::strncmp(it.key, "CLOCK_", 6)) l2 = s.ctx_at_open != kCtxPause ? "Open this menu from the pause screen of a flight." : it.kind == kClockSpeed ? "Applies when you resume. LEFT / RIGHT changes it." : (live_on() && g_live_ok.load()) ? "Shown at once. Press CROSS." : "Shown when you resume. Press CROSS."; }
         else if (row >= 1000) { l1 = std::string("Settings: ") + s.model.pages[static_cast<size_t>(row - 1000)].name + "."; l2 = "Press CROSS."; }
+        else if (row == -4) { if (s.quit_armed) { l1 = "Press CROSS again to quit. Progress since your last save is lost."; l2 = "TRIANGLE, UP or DOWN: cancel."; } else { l1 = "Ends the game now: the memory card file is written. Progress since your last save is lost."; l2 = "Press CROSS (you are asked once more)."; } }
         else if (row == -2) { l1 = "Save the settings and go back to the game."; l2 = "Press CROSS (or SELECT / TRIANGLE)."; }
         else { l1 = "Back to the list of pages."; l2 = ""; }
         float k = 1.0f;

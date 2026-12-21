@@ -123,7 +123,7 @@ The Sports Model is the extra entry after the last UFO on the Select Aircraft sc
 
 | Where | What | Switch |
 | --- | --- | --- |
-| PC OPTIONS, page GAME, row QUIT GAME | Cross asks once ("press Cross again to quit; progress since your last save is lost"), a second Cross writes the memory card and closes the game; Up / Down / Triangle cancel. Pause screen and Options page; flat and VR | `SKYO_QUIT_ITEM=0` hides it |
+| PC OPTIONS, top list, row QUIT GAME (between GAME and EXIT) | Cross asks once ("press Cross again to quit; progress since your last save is lost"), a second Cross writes the memory card and closes the game; Up / Down / Triangle cancel. Pause screen and Options page; flat and VR | `SKYO_QUIT_ITEM=0` hides it |
 | Title menu, third item EXIT | Choose it (Cross, as for the other items): the memory card is written and the game closes. Flat and VR. With the switch at 0 the item stays and does nothing | `SKYO_QUIT_ITEM` (default 1) |
 | After a flight | The "Do you want to save the replay?" screen is skipped (the game goes on as if you had answered No; the career save is not affected). Launcher: graphics tab, "Skip the save replay screen"; in game: PC OPTIONS (Select), GAME, SAVE REPLAY QUESTION: SKIP / ASK (live, saved to the same settings file; the last change wins); the settings file key is the switch | `SKYO_SKIP_REPLAY_SAVE` (default 1 in the beta; 0 = the original screen) |
 
