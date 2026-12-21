@@ -6,6 +6,7 @@
 #       -Ghost                B113 prototype (docs\SPEEDRUN.md "Ghost replays"): SKYO_GHOST=1: records your plane on every flight, saves the fastest clear per stage / mode / aircraft to saves\ghosts\, draws the best one as a ghost plane (flat chase views)
 #       -HudQuad              B123: SKYO_VR_HUD_TARGET=quad: the game's menu panel as an OpenXR quad layer (the way before B123; since B123 the default is "eyes": the panel is drawn inside each eye)
 #       -HudEyes              A/B test (VR menu flicker): SKYO_VR_HUD_TARGET=eyes: the game's menu panel is drawn inside each eye instead of as an OpenXR quad layer
+#       -UnlockPlanes         B125: SKYO_UNLOCK_PLANES=all (every aircraft selectable; off by default now)
 #       -SrLog                test aid (B110): logs the timer's game signals, incl. the field of every PICITEM.DAT read; -LiveSplit also sends to LiveSplit (B111)
 #       -Build skyo_vf        the old test build, exactly as before (explicit settings kept below)
 #       -Build skyo_rg        any other build folder: started like the main build (built-in defaults)
@@ -24,7 +25,7 @@
 #       -NoHotas              main build: HOTAS input off for this run (sets SKYO_HOTAS=0; HOTAS is on by default since 2026-12-15, docs\MAIN_BUILD.md)
 #       -AltCap <m>           B86 test: above 6000 m altitude the game's own far limit is capped at <m> metres (SKYO_FAR_ALT_CAP); our far land still draws
 #       -Pause                wait for Enter before closing the window on an error (used by "Play Sky Odyssey VR.cmd")
-param([string]$Run = ("run_" + (Get-Date -Format "yyyy-MM-dd_HH-mm")), [switch]$CheckOnly, [string]$Build = "skyo_vr", [string]$Save = "", [switch]$Pause, [switch]$NoHotas, [switch]$NoLanding, [switch]$NoOpenWorld, [switch]$NoShadows, [switch]$NoLightning, [switch]$NoSharpMenus, [switch]$NoHighFlight, [switch]$NoUfoLook, [switch]$NoUfoGlow, [switch]$NoDensityHold, [switch]$NoSportsModel, [int]$AltCap = 0, [switch]$SrLog, [switch]$Speedrun, [switch]$LiveSplit, [switch]$Ghost, [switch]$HudEyes, [switch]$HudQuad, [ValidateSet("manual","run","mission")][string]$SpeedrunMode = "run")
+param([string]$Run = ("run_" + (Get-Date -Format "yyyy-MM-dd_HH-mm")), [switch]$CheckOnly, [string]$Build = "skyo_vr", [string]$Save = "", [switch]$Pause, [switch]$NoHotas, [switch]$NoLanding, [switch]$NoOpenWorld, [switch]$NoShadows, [switch]$NoLightning, [switch]$NoSharpMenus, [switch]$NoHighFlight, [switch]$NoUfoLook, [switch]$NoUfoGlow, [switch]$NoDensityHold, [switch]$NoSportsModel, [int]$AltCap = 0, [switch]$SrLog, [switch]$UnlockPlanes, [switch]$Speedrun, [switch]$LiveSplit, [switch]$Ghost, [switch]$HudEyes, [switch]$HudQuad, [ValidateSet("manual","run","mission")][string]$SpeedrunMode = "run")
 
 $root = Split-Path -Parent $PSScriptRoot
 $proj = if (Test-Path -LiteralPath (Join-Path $root "external\ps2-native-recomp")) { $root } else { (Resolve-Path (Join-Path $root "..\..")).Path }   # a git worktree under <project>\build\: the runtime, data and saves live in the project
@@ -115,6 +116,7 @@ if ($Speedrun -or $LiveSplit) {   # B111 / B112 (docs\SPEEDRUN.md): the speedrun
     $settings["SKYO_SPEEDRUN_AUTOSTART"] = $(switch ($SpeedrunMode) { "manual" { "0" } "run" { "1" } "mission" { "2" } })   # B112: Begin Mission starts the timer (run: if none runs; mission: every time; manual: Numpad * only)
 }
 if ($Ghost) { $settings["SKYO_GHOST"] = "1" }   # B113: the ghost prototype (records, saves, draws in the flat chase views); off without the switch
+if ($UnlockPlanes) { $settings["SKYO_UNLOCK_PLANES"] = "all" }   # B125: every aircraft selectable (default OFF since B125; also PC OPTIONS > GAME > UNLOCK ALL PLANES); a game saved while ON keeps them
 if ($HudEyes) { $settings["SKYO_VR_HUD_TARGET"] = "eyes" }   # menu panel inside each eye instead of an OpenXR quad layer (vr_render.cpp reads SKYO_VR_HUD_TARGET); off without the switch
 if ($HudQuad) { $settings["SKYO_VR_HUD_TARGET"] = "quad" }   # B123: the way back to the XR quad layer (the default since B123 is eyes)
 if ($LiveSplit) { $settings["SKYO_LIVESPLIT"] = "1" }   # B111: also sends starttimer / split / reset to LiveSplit's pipe (LiveSplit running, its server started)

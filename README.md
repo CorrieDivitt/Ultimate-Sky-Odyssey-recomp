@@ -20,7 +20,7 @@ This is work in progress. Please consider it experimental for the time being.
 **Controls and VR cockpit**
 - A seat, gauges and controls for each plane in VR, plus horizon lock and pitch lock.
 - Right-stick camera, gamepad, keyboard, and HOTAS (Thrustmaster T.Flight Hotas X). See [Controls](#controls).
-- **The Sports Model:** a new aircraft added by this port, a third UFO for Free Flight. It is the extra entry after the last UFO on the Select Aircraft screen. It hovers at zero throttle, never stalls, flies straight up and down, has a warp drive to very high altitude, and lands softly ([controls](#controls)).
+- **The Sports Model:** a new aircraft added by this port, a third UFO for Free Flight. It is the extra entry after the last UFO on the Select Aircraft screen (offered in Free Flight only; in Adventure the list ends at the last UFO). It hovers at zero throttle, never stalls, flies straight up and down, has a warp drive to very high altitude, and lands softly ([controls](#controls)).
 
 **Menus and settings**
 - **PC OPTIONS:** the port's own settings menu, in the game's style. Press Select (Tab on the keyboard) in the pause screen, on the game's Options page or on most of the game's menu screens. Pages for flight aids, picture, draw distance, view, time of day, game, speedrun and the HUD. It fits without scrolling, shows most changes at once and saves them ([docs/PC_OPTIONS.md](docs/PC_OPTIONS.md)).
@@ -119,11 +119,11 @@ The game's own buttons are unchanged. The port adds the following.
 | Button | What it does | Where |
 | --- | --- | --- |
 | Select | Opens PC OPTIONS (up / down move, left / right change a value, Cross enters, Triangle goes back, Select closes and saves). Everywhere else Select is still the game's | Pause screen, the game's Options page and (B108) the game's other menu screens (not the title, loading screens, movies, replays); flat and VR |
-| Right stick, flat | Outside views: left / right orbits round the aircraft, up / down moves the camera up / down. First person: looks around, and goes back straight ahead when you let go | Flight; flat |
-| Right stick, VR | Chase and front views: left / right moves the camera down / up (right = up), up / down = distance (up = closer). First person: up / down moves your eye forward / back (about half a metre), left / right moves it down / up | Flight; VR |
-| L3 held + right stick up / down | Flat: camera distance. VR: world size, from half to double (up = bigger) | Flight |
-| L3 held + right stick left / right | VR: moves the fog edge in and out. Flat: orbits as normal | Flight |
-| R3 (click) | Puts the camera back to the game's own view (flat) or to the default distance, height and eye position (VR). Not while L3 is held | Flight |
+| Right stick, flat and VR | The chase views (the 1st and 3rd outside views; the same in flat and VR): left / right orbits round the aircraft, up / down moves the camera up / down round it. The 2nd outside view (locked to the aircraft): up / down = zoom, left / right = camera height, no L3 needed. First person, flat: looks around, and goes back straight ahead when you let go | Flight; flat and VR |
+| Right stick, VR first person | Up / down moves your eye forward / back (about half a metre), left / right moves it down / up | Flight; VR |
+| L3 held + right stick up / down | Zoom in / out in the 1st and 3rd outside views (up = closer; flat and VR). World size is in PC OPTIONS > VR > WORLD SCALE now | Flight |
+| L3 held + right stick left / right | Camera height in the 1st and 3rd outside views (right = up; flat and VR). The VR fog-edge shortcut is gone (the fog rows are in PC OPTIONS) | Flight |
+| R3 (click) | Puts the camera back to the game's own view: default orbit, distance, height and first-person eye position. Not while L3 is held. The camera view you leave is remembered for each aircraft (saves\skyo_camera.ini), including which of the four views you used last | Flight |
 | L3 (short press) | Hides or shows the cockpit parts | VR, first-person flight. Holding L3 for the chords or the stick does not trigger it |
 | L3 held + D-pad left | Horizon lock on / off | VR, first-person flight |
 | L3 held + D-pad right | Pitch lock on / off | VR, first-person flight |
@@ -159,7 +159,7 @@ On by default; set `SKYO_HOTAS=0` to turn it off. The default mapping is `config
 | Button 1 | Circle in flight, Cross (confirm) in menus |
 | Button 2 | Airbrake (L1 and R1 together) |
 | Button 3 | Landing gear (Triangle) |
-| Button 4 | L3: a short press hides or shows the cockpit parts (VR); held with the hat it is world size and fog edge (VR) or camera distance (flat) |
+| Button 4 | L3: a short press hides or shows the cockpit parts (VR); held with the hat it is zoom (up / down) and camera height (left / right) in the 1st and 3rd outside views |
 | Button 5 | Horizon lock (VR, first-person flight only; nothing in menus) |
 | Button 6 | Pitch lock (VR, first-person flight only; nothing in menus) |
 | Button 7 | Recentre the VR view, like F9 |

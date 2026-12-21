@@ -46,7 +46,7 @@ const DefEnv kDefaults[] = {
     {"SKYO_VR_STEER_ALLMODES", "1"}, {"SKYO_VR_STICK_CAM", "1"}, {"SKYO_VR_SCALE_LIVE", "1"}, {"SKYO_VR_SCALE", "1.25"}, {"SKYO_PAD_ANALOG", "1"},
     {"SKYO_TAP_FAST", "1"}, {"PS2_SCALE", "2"}, {"PS2_LOOK", "sharp"}, {"SKYO_FIELD_FIX", "1"}, {"PS2_VU_LIVE", "0"}, {"PS2_EE_LIVE", "0"},
     // main build (docs\MAIN_BUILD.md): the rest of what the owner-confirmed run 40 (tools\play_skyo_vr.ps1 -Build skyo_vf) set by hand
-    {"SKYO_FAR", "max"}, {"SKYO_FAR_VU0", "0"}, {"SKYO_VR_SKY_BAND", "1"}, {"SKYO_VR_SKIP_GS3D", "1"}, {"SKYO_UNLOCK_PLANES", "all"}, {"SKYO_VR_FAROBJ", "1"},
+    {"SKYO_FAR", "max"}, {"SKYO_FAR_VU0", "0"}, {"SKYO_VR_SKY_BAND", "1"}, {"SKYO_VR_SKIP_GS3D", "1"}, {"SKYO_VR_FAROBJ", "1"},
     {"SKYO_RING_DIST", "8000"}, {"SKYO_MARKER_DIST", "8000"}, {"SKYO_ANIM_TRIGGER", "0"},
     // 2026-12-15: HOTAS input (Thrustmaster T.Flight Hotas X, hotas.ini in the game dir) on by default; SKYO_HOTAS=0 = off (read by the PNR host code at window start, after this constructor)
     {"SKYO_HOTAS", "1"},
@@ -772,6 +772,32 @@ const RigCfg &rig_cfg() {
     return c;
 }
 
+// B125 (docs\\CAMERA_CONTROLS.md): the right stick in the outside views is the same in flat and VR.
+//   SKYO_CAM_UNIFIED (default 1; 0 = every view as before B125). View 1 (locked to the plane): the stick alone = zoom (up / down) and camera height (left / right), no orbit, no L3. Views 0 and 3: the stick = orbit (left / right) and up / down round the
+//   plane; L3 held: up / down = zoom, left / right = camera height. SKYO_CAM_VIEW2 / SKYO_CAM_VIEW3 (default 1 each; 0 = that view as before). First person is never touched. VR: L3 + stick no longer sets the world size / fog edge (PC OPTIONS has both).
+//   SKYO_CAM_SAVE (default 1; 0 = nothing saved or restored): per aircraft (word 0x283F24) the offsets of views 0, 1, 3 and the last camera view, in skyo_camera.ini (SKYO_CAM_FILE overrides the path), written 1.5 s after the last change and when a flight ends.
+bool cam_env(const char *n) { return env_on(n, true); }
+bool cam_unified() {
+    static const bool on = [] {
+        const bool o = cam_env("SKYO_CAM_UNIFIED");
+        std::fprintf(stderr, "[skyo-cam] SKYO_CAM_UNIFIED=%d: right stick in the outside views %s (SKYO_CAM_VIEW2=%d, SKYO_CAM_VIEW3=%d)\n", o ? 1 : 0,
+                     o ? "= orbit in views 0 / 3, L3 + stick up / down = zoom, L3 + stick left / right = camera height; view 1 (locked): stick = zoom + height; no world-size / fog-edge L3 shortcut" : "as before B125",
+                     cam_env("SKYO_CAM_VIEW2") ? 1 : 0, cam_env("SKYO_CAM_VIEW3") ? 1 : 0);
+        return o;
+    }();
+    return on;
+}
+bool cam_save_on() {
+    static const bool on = [] { const bool o = cam_env("SKYO_CAM_SAVE"); std::fprintf(stderr, "[skyo-cam] SKYO_CAM_SAVE=%d: per-aircraft camera view %s\n", o ? 1 : 0, o ? "saved to skyo_camera.ini and restored at flight start" : "not saved"); return o; }();
+    return on;
+}
+// is the unified stick in use in this camera mode?
+bool cam_uni_mode(int mode, const RigCfg &c) {
+    static const bool v2 = cam_env("SKYO_CAM_VIEW2"), v3 = cam_env("SKYO_CAM_VIEW3");
+    if (!cam_unified() || !c.stick_cam || flat::StickCfg::get().mode == 2) return false;   // SKYO_FLAT_STICK=vr asks for the old VR mapping
+    return mode == 0 || (mode == 1 && v2) || (mode == 3 && v3);
+}
+
 // ---- state (all touched on the EE thread only, except the stick atomics: the pad filter also runs on the EE thread, so these are for the logs of other threads)
 std::uint64_t g_frame = 0;                        // vblank counter at the last skyo_vr_vblank
 float g_req_a = 0, g_req_b = 0;                   // the head angles the camera built after the last vblank gets (written by skyo_vr_vblank)
@@ -790,6 +816,8 @@ bool g_pb_last = false;                           // SKYO_VR_PULLBACK: the last 
 float g_stick_x = 0, g_stick_y = 0;               // dead-zoned right stick for the camera (y: + = down), 0 while L3 holds it for the world size
 // skyo_flat4 flat mapping (flat::StickCfg): the stick after dead zone, curve and low-pass (g_fs_*: all of it, g_stick_x / _y / _d: routed by L3), the first-person look angles (game steering words a: + = look left, b: + = look down)
 float g_fs_x = 0, g_fs_y = 0, g_stick_d = 0;
+float g_u_x = 0, g_u_y = 0;   // B125: the shaped right stick (dead zone, curve, low-pass) for the unified outside views; y > 0 = down. g_u_l3: L3 held
+bool g_u_l3 = false;
 bool g_fs_l3 = false;
 float g_look_a = 0, g_look_b = 0;
 std::uint64_t g_look_frame = ~0ull, g_fs_resets = 0;
@@ -898,7 +926,7 @@ void log_o_line(std::uint64_t frame, int mode, double yaw_deg, double k, double 
 bool stick_ground_on() {
     static const bool on = [] {
         const char *v = std::getenv("SKYO_FLAT_STICK_GROUND");
-        const bool o = v && *v ? !(v[0] == '0' && !v[1]) : fmap_on();
+        const bool o = v && *v ? !(v[0] == '0' && !v[1]) : (fmap_on() || (cam_unified() && rig_cfg().stick_cam));
         std::fprintf(stderr, "[skyo-flat] SKYO_FLAT_STICK_GROUND=%d: stick camera %s\n", o ? 1 : 0, o ? "finds the ground from above, stops the elevation winding up under it and aims at the aircraft from the clamped eye" : "old ground query at the eye");
         return o;
     }();
@@ -907,7 +935,7 @@ bool stick_ground_on() {
 bool stick_sea_on() {
     static const bool on = [] {
         const char *v = std::getenv("SKYO_FLAT_STICK_SEA");
-        const bool o = v && *v ? !(v[0] == '0' && !v[1]) : fmap_on();
+        const bool o = v && *v ? !(v[0] == '0' && !v[1]) : (fmap_on() || (cam_unified() && rig_cfg().stick_cam));
         std::fprintf(stderr, "[skyo-flat] SKYO_FLAT_STICK_SEA=%d: stick camera eye %s\n", o ? 1 : 0, o ? "stays 1.5 m above the new sea's plane (not lower than the aircraft)" : "no sea clamp");
         return o;
     }();
@@ -1015,6 +1043,103 @@ bool ground_find(SkyoTerrainFn terrain, void *ctx, std::int64_t x, std::int64_t 
     return f2;
 }
 
+// ---- B125 SKYO_CAM_SAVE: per aircraft the offsets of the outside views and the last camera view (docs\\CAMERA_CONTROLS.md)
+struct CamRec { bool valid = false; int mode = -1; ModeOff off[4]; };
+CamRec g_cam_tab[16];
+int g_cam_ac = -1;
+bool g_cam_loaded = false, g_cam_dirty = false;
+std::uint64_t g_cam_dirty_frame = 0;
+std::string g_cam_path;
+const std::string &cam_path() {
+    if (g_cam_path.empty()) {
+        const char *e = std::getenv("SKYO_CAM_FILE");
+        if (e && *e) g_cam_path = e;
+        else {
+            std::string sd = skyo::opt::fd().path;
+            if (sd.empty()) sd = skyo::landing::cfg::memcard_dir();
+            const size_t sl = sd.find_last_of("\\/");
+            g_cam_path = (sl == std::string::npos ? std::string() : sd.substr(0, sl + 1)) + "skyo_camera.ini";
+        }
+    }
+    return g_cam_path;
+}
+void cam_load() {
+    if (g_cam_loaded) return;
+    g_cam_loaded = true;
+    int n = 0, ac = -1;
+    if (std::FILE *f = std::fopen(cam_path().c_str(), "r")) {
+        char line[256];
+        while (std::fgets(line, sizeof line, f)) {
+            int a = 0, m = 0;
+            double v = 0;
+            char key[32];
+            if (line[0] == '#' || line[0] == ';') continue;
+            if (std::sscanf(line, " [aircraft%d]", &a) == 1) { ac = a >= 0 && a < 16 ? a : -1; if (ac >= 0) { g_cam_tab[ac].valid = true; ++n; } continue; }
+            if (ac < 0) continue;
+            CamRec &r = g_cam_tab[ac];
+            if (std::sscanf(line, " mode = %d", &m) == 1) { r.mode = (m >= 0 && m <= 3) ? m : -1; continue; }
+            if (std::sscanf(line, " m%d_%31[a-z] = %lf", &m, key, &v) == 3 && m >= 0 && m <= 3 && m != 2 && std::isfinite(v)) {
+                ModeOff &o = r.off[m];
+                if (!std::strcmp(key, "yaw")) o.yaw = std::fmax(-3.15, std::fmin(3.15, v));
+                else if (!std::strcmp(key, "el")) o.el = std::fmax(-1.6, std::fmin(1.6, v));
+                else if (!std::strcmp(key, "logk")) o.logk = std::fmax(std::log(0.1), std::fmin(std::log(15.0), v));
+                else if (!std::strcmp(key, "h")) o.h = std::fmax(-30.0, std::fmin(30.0, v));
+            }
+        }
+        std::fclose(f);
+    }
+    std::fprintf(stderr, "[skyo-cam] %s: %d aircraft sections read\n", cam_path().c_str(), n);
+}
+void cam_flush(const char *why) {
+    if (!g_cam_dirty) return;
+    g_cam_dirty = false;
+    if (std::FILE *f = std::fopen(cam_path().c_str(), "w")) {
+        std::fprintf(f, "# Sky Odyssey camera view per aircraft (flat and VR share it), written by the game (SKYO_CAM_SAVE=0 turns it off). yaw / el in radians, logk = ln(distance factor), h = camera height in game metres.\n");
+        for (int a = 0; a < 16; ++a) {
+            const CamRec &r = g_cam_tab[a];
+            if (!r.valid) continue;
+            std::fprintf(f, "\n[aircraft%d]\nmode = %d\n", a, r.mode);
+            for (int m : {0, 1, 3}) std::fprintf(f, "m%d_yaw = %.5f\nm%d_el = %.5f\nm%d_logk = %.5f\nm%d_h = %.4f\n", m, r.off[m].yaw, m, r.off[m].el, m, r.off[m].logk, m, r.off[m].h);
+        }
+        std::fclose(f);
+        const CamRec &c = g_cam_tab[g_cam_ac >= 0 ? g_cam_ac : 0];
+        std::fprintf(stderr, "[skyo-cam] saved %s (%s): aircraft %d mode %d | view0 yaw %.1f el %.1f x%.2f h %.1f | view1 x%.2f h %.1f | view3 yaw %.1f el %.1f x%.2f h %.1f\n", cam_path().c_str(), why, g_cam_ac, c.mode,
+                     c.off[0].yaw * 57.29578, c.off[0].el * 57.29578, std::exp(c.off[0].logk), c.off[0].h, std::exp(c.off[1].logk), c.off[1].h, c.off[3].yaw * 57.29578, c.off[3].el * 57.29578, std::exp(c.off[3].logk), c.off[3].h);
+    } else std::fprintf(stderr, "[skyo-cam] could not write %s\n", cam_path().c_str());
+}
+void cam_vblank(std::uint64_t frame) {   // every vblank: the debounced write (a flight that ends, a pause: no camera build comes to do it)
+    if (g_cam_dirty && frame - g_cam_dirty_frame >= 90) cam_flush("1.5 s after the last change");
+}
+// at every flight-loop camera build of the outside modes, before the stick is applied. true = the camera mode word was just written: skip this build (the record belongs to the old view).
+bool cam_flight_tick(std::uint8_t *ram, std::int32_t mode) {
+    if (!cam_save_on()) return false;
+    cam_load();
+    const std::int32_t ac = rd<std::int32_t>(ram, kAircraftIdx);
+    if (ac < 0 || ac >= 16) return false;
+    const bool gap = g_last_build_frame == ~0ull || g_frame - g_last_build_frame > 30;   // the flight loop did not build for half a second: a new flight (retry, next mission) or a pause that ended
+    bool start = false;
+    if (ac != g_cam_ac) {
+        if (g_cam_ac >= 0) { cam_flush("aircraft changed"); }
+        g_cam_ac = ac, start = true;
+        for (int m = 0; m < 4; ++m) g_off[m] = g_cam_tab[ac].valid ? g_cam_tab[ac].off[m] : ModeOff{};
+        std::fprintf(stderr, "[skyo-cam] aircraft %d: %s\n", ac, g_cam_tab[ac].valid ? "view restored from the file (offsets of the outside views)" : "no saved view yet");
+    } else if (gap) { cam_flush("flight start"); start = true; }
+    CamRec &r = g_cam_tab[ac];
+    if (start && r.valid && r.mode >= 0 && r.mode <= 3 && r.mode != mode) {
+        wr<std::int32_t>(ram, kMode, r.mode);
+        std::fprintf(stderr, "[skyo-cam] flight start (field %llu, aircraft %d): camera view %d -> %d (the last one used with this aircraft; the game's own was %d)\n", static_cast<unsigned long long>(g_frame), ac, r.mode, r.mode, mode);
+        return true;
+    }
+    bool ch = !r.valid || r.mode != mode;
+    for (int m : {0, 1, 3}) ch = ch || r.off[m].yaw != g_off[m].yaw || r.off[m].el != g_off[m].el || r.off[m].logk != g_off[m].logk || r.off[m].h != g_off[m].h;
+    if (ch) {
+        r.valid = true, r.mode = mode;
+        for (int m : {0, 1, 3}) r.off[m] = g_off[m];
+        g_cam_dirty = true, g_cam_dirty_frame = g_frame;
+    }
+    return false;
+}
+
 // phase 0: add the stick offset of the current camera mode to the eye of the camera record (before 0x1B5718 copies it to 0x57A820, which culling and drawing read)
 void rig_offset_eye(std::uint8_t *ram, std::uint32_t record, SkyoTerrainFn terrain, void *ctx) {
     const RigCfg &c = rig_cfg();
@@ -1024,6 +1149,7 @@ void rig_offset_eye(std::uint8_t *ram, std::uint32_t record, SkyoTerrainFn terra
     const std::int32_t mode = rd<std::int32_t>(ram, kMode);
     if (mode < 0 || mode > 3) return;
     g_last_mode = static_cast<std::uint32_t>(mode);
+    if (cam_flight_tick(ram, mode)) { g_last_build_frame = g_frame; return; }   // B125 SKYO_CAM_SAVE
     {   // SKYO_FLAT_STICK_STATE=1 (test only): the aircraft's position at each camera build, to compare flight with and without the stick
         static const bool st = std::getenv("SKYO_FLAT_STICK_STATE") != nullptr;
         if (st) {
@@ -1035,9 +1161,24 @@ void rig_offset_eye(std::uint8_t *ram, std::uint32_t record, SkyoTerrainFn terra
     double dt = g_last_build_frame == ~0ull ? 0.0 : std::fmin(0.1, static_cast<double>(g_frame - g_last_build_frame) / 60.0);
     g_last_build_frame = g_frame;
     ModeOff &o = g_off[mode];
-    const bool fmap = fmap_on();
+    const bool fmap0 = fmap_on();
     const flat::StickCfg &fc = flat::StickCfg::get();
-    if (fmap) {   // skyo_flat4: left / right = orbit round the aircraft, up / down = the camera up / down round it, L3 + up / down = distance; first person has no eye offset (it looks around by steering, skyo_vr_vblank)
+    const bool uni = cam_uni_mode(mode, c);   // B125: the unified outside-view stick (flat and VR)
+    const bool fmap = fmap0 || uni;           // from here on "the flat camera maths" (elevation, ground from above, target turned with the eye)
+    if (uni) {
+        const double ix = (fmap0 ? fc.inv_x : c.inv_x) ? -1.0 : 1.0, iy = (fmap0 ? fc.inv_y : c.inv_y) ? -1.0 : 1.0, rad = 3.14159265358979 / 180.0;
+        const double ux = ix * g_u_x, uy = iy * g_u_y;   // uy > 0 = stick down
+        auto zoom = [&] { o.logk = std::fmax(std::log(fc.dist_min), std::fmin(std::log(fc.dist_max), o.logk + uy * fc.dist_rate * fc.speed * dt)); };   // one set of limits for flat and VR: the flat's 0.4 .. 4 (VR had 0.1 .. 15)
+        auto height = [&] { o.h = std::fmax(-c.height_max, std::fmin(c.height_max, o.h + ux * c.height_rate * dt)); };   // stick right = camera up
+        if (mode == 1) zoom(), height();   // the camera locked to the plane: zoom + height only, no L3 needed, no orbit
+        else if (g_u_l3) zoom(), height();
+        else {
+            o.yaw += ux * fc.orbit_deg_s * fc.speed * rad * dt;
+            if (o.yaw > 3.14159265358979) o.yaw -= 6.28318530717959;
+            if (o.yaw < -3.14159265358979) o.yaw += 6.28318530717959;
+            o.el -= uy * fc.elev_deg_s * fc.speed * rad * dt;   // stick up = the camera rises
+        }
+    } else if (fmap0) {   // skyo_flat4: left / right = orbit round the aircraft, up / down = the camera up / down round it, L3 + up / down = distance; first person has no eye offset (it looks around by steering, skyo_vr_vblank)
         if (mode != 2) {
             const double ix = fc.inv_x ? -1.0 : 1.0, iy = fc.inv_y ? -1.0 : 1.0, rad = 3.14159265358979 / 180.0;
             o.yaw += ix * g_stick_x * fc.orbit_deg_s * fc.speed * rad * dt;
@@ -1887,6 +2028,49 @@ void vl_build(const std::uint8_t *ram) {
 }  // namespace
 }  // namespace skyovr
 
+// B125 (I123): the game's shake vector 0x57A0B0 (xyz floats, written by 0x1B0348 from the counter int16 0x282EAC) is added to the look direction at the next camera build. In first person (camera mode 0x283FC0 == 2) the eye-target distance is 5 instead of 10,
+// so the same offset turns the view 2-4 times more. Scaled here, in the steer cave right before the build. Applies to EVERY first-person shake that uses the counter (quake, explosions, engine rumble), not only the Labyrinth quake.
+// SKYO_SHAKE_FP_PCT (flat, default 25) / SKYO_VR_SHAKE_FP_PCT (VR, default 25): percent of the original offset; 100 = as before. SKYO_SHAKE_TEST=N (default off): writes the counter 0x282EAC = N every 2 s in a flight (a test aid) and logs the vector before / after.
+static void shake_fp_scale(uint8_t *ram, uint32_t record) {
+    using namespace skyovr;
+    static const float pct = [] {
+        const bool flat = flat_env_on();
+        const char *e = std::getenv(flat ? "SKYO_SHAKE_FP_PCT" : "SKYO_VR_SHAKE_FP_PCT");
+        float p = (e && *e) ? static_cast<float>(std::atof(e)) : 25.0f;
+        if (p < 0.0f) p = 0.0f;
+        if (p > 100.0f) p = 100.0f;
+        std::fprintf(stderr, "[skyo-shake] %s=%.0f%% of the first-person shake (100 = as the game; the same counter also drives explosions and rumble, so those are weaker in first person too)\n", flat ? "SKYO_SHAKE_FP_PCT" : "SKYO_VR_SHAKE_FP_PCT", p);
+        return p;
+    }();
+    static const int test_n = [] { const char *e = std::getenv("SKYO_SHAKE_TEST"); return (e && *e) ? std::atoi(e) : 0; }();
+    static float last_out[3] = {0, 0, 0};
+    static bool applied_logged = false;
+    static std::uint64_t test_next = 0;
+    if (record != 0x57A680u) return;
+    const std::uint32_t cam = rd<std::uint32_t>(ram, 0x283FC0u);
+    if (test_n > 0 && g_frame >= test_next) {   // every 120 fields (~2 s at 60 Hz)
+        test_next = g_frame + 120;
+        const std::int16_t n = static_cast<std::int16_t>(test_n);
+        std::memcpy(ram + 0x282EACu, &n, 2);
+        std::fprintf(stderr, "[skyo-shake] SKYO_SHAKE_TEST=%d: counter 0x282EAC written at field %llu (camera mode %u)\n", test_n, static_cast<unsigned long long>(g_frame), cam);
+    }
+    float v[3];
+    std::memcpy(v, ram + 0x57A0B0u, 12);
+    const bool nz = v[0] != 0.0f || v[1] != 0.0f || v[2] != 0.0f;
+    const bool same_as_ours = v[0] == last_out[0] && v[1] == last_out[1] && v[2] == last_out[2];
+    if (cam == 2u && pct < 100.0f && nz && !same_as_ours) {
+        const float k = pct / 100.0f;
+        const float o[3] = {v[0] * k, v[1] * k, v[2] * k};
+        std::memcpy(ram + 0x57A0B0u, o, 12);
+        last_out[0] = o[0], last_out[1] = o[1], last_out[2] = o[2];
+        static int nlog = 0;
+        if (nlog < 12 && (!applied_logged || test_n > 0)) { ++nlog; std::fprintf(stderr, "[skyo-shake] first person: shake vector %.4f %.4f %.4f -> %.4f %.4f %.4f (x%.2f)%s\n", v[0], v[1], v[2], o[0], o[1], o[2], k, applied_logged ? "" : " [first time: the scaling applies]"); }
+        applied_logged = true;
+    } else if (test_n > 0 && nz && !same_as_ours) {
+        static int nlog2 = 0;
+        if (nlog2 < 12) { ++nlog2; std::fprintf(stderr, "[skyo-shake] camera mode %u (not first person) or 100%%: shake vector %.4f %.4f %.4f left as is\n", cam, v[0], v[1], v[2]); }
+    }
+}
 extern "C" int64_t skyo_vr_eye_hook(int phase, uint8_t *ram, uint32_t record, SkyoTerrainFn terrain, void *ctx) {
     using namespace skyovr;
     if (!skyo_vr_enabled() || !ram) return 0;
@@ -1896,6 +2080,7 @@ extern "C" int64_t skyo_vr_eye_hook(int phase, uint8_t *ram, uint32_t record, Sk
         skyo::sports::flight_step(ram, g_frame, terrain, ctx);   // B65 SKYO_SPORTS_MODEL: the Sports Model's attitude and velocity, once per game step (nothing unless the switch is on)
         g_used_a = hand ? g_req_a : 0.0f, g_used_b = hand ? g_req_b : 0.0f;
         g_used_fwd = 0.0f, g_used_seatfwd = 0.0f, g_used_up = 0.0f, g_used_seatup = 0.0f;
+        shake_fp_scale(ram, record);   // B125: first-person shake weaker (SKYO_SHAKE_FP_PCT / SKYO_VR_SHAKE_FP_PCT); SKYO_SHAKE_TEST=N test aid
         rig_offset_eye(ram, record, terrain, ctx);
         return 0;
     }
@@ -1988,7 +2173,9 @@ static int pad_filter_inner(uint16_t *buttons, uint8_t *axes, uint64_t frame) { 
     const float rxd = dead(rx, c.dz), ryd = dead(ry, c.dz);   // ry > 0 = down
     const double dt = last_frame == ~0ull ? 1.0 / 60.0 : std::fmin(0.1, static_cast<double>(frame - last_frame) / 60.0);
     last_frame = frame;
-    const bool size_mode = c.scale_live && l3;
+    const bool uni_any = cam_unified() && c.stick_cam && flat::StickCfg::get().mode != 2;   // B125: L3 + stick is zoom / height now; the VR world-size and fog-edge shortcuts are gone (PC OPTIONS > VR > WORLD SCALE and the fog rows have them)
+    const bool size_old = c.scale_live && l3;
+    const bool size_mode = size_old && !uni_any;
     if (size_mode && ryd != 0.0f) {   // world size: stick up = bigger
         const float before = world_scale();
         const float after = std::fmax(0.5f, std::fmin(2.0f, before * std::exp(-ryd * c.scale_rate * static_cast<float>(dt))));
@@ -2012,7 +2199,7 @@ static int pad_filter_inner(uint16_t *buttons, uint8_t *axes, uint64_t frame) { 
     g_stick_x = size_mode || !c.stick_cam ? 0.0f : rxd;
     g_stick_y = size_mode || !c.stick_cam ? 0.0f : ryd;
     const bool fmap = fmap_on();
-    if (fmap) {   // skyo_flat4 flat mapping: own dead zone, a gentle curve, and a low-pass so that the digital sources (keys I J K L, the HOTAS hat: full deflection) ramp up and down instead of jumping
+    if (fmap || uni_any) {   // skyo_flat4 flat mapping: own dead zone, a gentle curve, and a low-pass so that the digital sources (keys I J K L, the HOTAS hat: full deflection) ramp up and down instead of jumping
         const flat::StickCfg &fc = flat::StickCfg::get();
         auto shape = [&](float v) { const float d = dead(v, static_cast<float>(fc.dz)); return d == 0.0f ? 0.0f : std::copysign(std::pow(std::fabs(d), static_cast<float>(fc.curve)), d); };
         static float sx = 0.0f, sy = 0.0f;
@@ -2020,8 +2207,11 @@ static int pad_filter_inner(uint16_t *buttons, uint8_t *axes, uint64_t frame) { 
         sx += (shape(rx) - sx) * k, sy += (shape(ry) - sy) * k;
         if (std::fabs(sx) < 1e-3f) sx = 0.0f;
         if (std::fabs(sy) < 1e-3f) sy = 0.0f;
-        g_fs_x = sx, g_fs_y = sy, g_fs_l3 = l3;
-        g_stick_x = sx, g_stick_y = l3 ? 0.0f : sy, g_stick_d = l3 ? sy : 0.0f;   // L3 held: up / down = the distance (left / right still orbits)
+        g_u_x = sx, g_u_y = sy, g_u_l3 = l3;   // B125: the same shaped stick for the unified outside views (flat and VR)
+        if (fmap) {
+            g_fs_x = sx, g_fs_y = sy, g_fs_l3 = l3;
+            g_stick_x = sx, g_stick_y = l3 ? 0.0f : sy, g_stick_d = l3 ? sy : 0.0f;   // L3 held: up / down = the distance (left / right still orbits)
+        }
     }
     {   // R3 click (bit 0x4, as L3 is 0x2) = view reset to the defaults (distance, height, orbit, first-person offset), on the press only, never while L3 holds the world size
         static bool r3_last = false;
@@ -2041,7 +2231,7 @@ static int pad_filter_inner(uint16_t *buttons, uint8_t *axes, uint64_t frame) { 
     std::uint16_t nb = *buttons;
     std::uint8_t n0 = axes[0], n1 = axes[1];
     if (c.stick_cam) n0 = n1 = 0x80, nb = static_cast<std::uint16_t>(nb & ~4u);   // R3 and the right stick are ours
-    if (size_mode && (c.l3_always || ryd != 0.0f)) nb = static_cast<std::uint16_t>(nb & ~2u);   // L3 does not reach the game while it holds the world size
+    if (size_old && (c.l3_always || ryd != 0.0f)) nb = static_cast<std::uint16_t>(nb & ~2u);   // L3 does not reach the game while it holds the world size
     if (fmap) nb = static_cast<std::uint16_t>(nb & ~2u);   // skyo_flat4: L3 (the distance modifier) never reaches the game; the game has no use for it in flight
     *buttons = nb, axes[0] = n0, axes[1] = n1;
     const bool changed = !have_last || nb != last_b || n0 != last_x || n1 != last_y;
@@ -2740,36 +2930,47 @@ void far_vblank(std::uint64_t frame, std::uint8_t *ram) {
 // bytes: 3 SHINDEN 0x384163, 4 SHINDEN-KAI 0x384164, 5 Stealth 0x3840F8, 6 Me-262 0x3840F9, 7 F4U 0x3840FA, 8 AUTOGYRO 0x3840FB, 9 UFO SILVER 0x3840FC, 10 UFO GOLD 0x3840FD.
 // 0-2 are always available (ignored). 0x383C78 is no longer written. Works flat too. Starts once 0x3825F0 holds "Bf-109" (save loaded); re-checked every 60 fields.
 void unlock_planes_vblank(std::uint64_t frame, std::uint8_t *ram) {
+    // B125: the default is OFF (the built-in table no longer sets it); PC OPTIONS > GAME > UNLOCK ALL PLANES sets the variable live (read again every 30 fields). Turning it OFF puts back the bytes that were not set before we wrote them (a game saved while ON keeps them).
     static const std::uint32_t addr[11] = {0, 0, 0, 0x384163u, 0x384164u, 0x3840F8u, 0x3840F9u, 0x3840FAu, 0x3840FBu, 0x3840FCu, 0x3840FDu};
     static unsigned mask = 0;
     static int state = -1;
-    if (state < 0) {
+    static std::uint8_t orig[11] = {};
+    static bool have_orig[11] = {};
+    static bool logged[11] = {};
+    if (state < 0 || frame % 30 == 0) {
         const char *v = std::getenv("SKYO_UNLOCK_PLANES");
-        state = 0;
+        unsigned m = 0;
         if (v && *v) {
             std::string t(v);
-            if (t == "all") mask = 0x7F8u;
+            if (t == "all" || t == "1") m = 0x7F8u;
             else for (std::size_t p = 0; p < t.size();) {
                 std::size_t q = t.find(',', p); if (q == std::string::npos) q = t.size();
                 const int i = std::atoi(t.substr(p, q - p).c_str());
-                if (i >= 3 && i <= 10) mask |= 1u << i;
+                if (i >= 3 && i <= 10) m |= 1u << i;
                 p = q + 1;
             }
-            state = mask ? 1 : 0;
         }
-        std::fprintf(stderr, "[skyo-unlock] SKYO_UNLOCK_PLANES=%s -> aircraft mask 0x%03X (%s); writes BYTE 0x81 (bit 0x80) to per-aircraft bytes 0x384163,0x384164,0x3840F8..0x3840FD for aircraft 3..10\n", v && *v ? v : "(unset)", mask, state ? "ON" : "OFF");
+        const int ns = m ? 1 : 0;
+        if (state < 0 || ns != state || m != mask) {
+            if (state == 1 && ns == 0) {   // switched OFF: the bytes we set go back to what they were
+                for (int i = 3; i < 11; ++i) if (have_orig[i] && !(orig[i] & 0x80) && (rd<std::uint8_t>(ram, addr[i]) & 0x80)) wr<std::uint8_t>(ram, addr[i], orig[i]);
+                for (int i = 3; i < 11; ++i) have_orig[i] = false, logged[i] = false;
+            }
+            state = ns, mask = m;
+            std::fprintf(stderr, "[skyo-unlock] SKYO_UNLOCK_PLANES=%s -> aircraft mask 0x%03X (%s); writes BYTE 0x81 (bit 0x80) to per-aircraft bytes 0x384163,0x384164,0x3840F8..0x3840FD for aircraft 3..10 (field %llu)\n", v && *v ? v : "(unset)", mask, state ? "ON" : "OFF", static_cast<unsigned long long>(frame));
+        }
     }
     if (!state) return;
     const bool loaded = std::memcmp(ram + 0x3825F0, "Bf-109", 6) == 0;
     static bool said = false;
     if (loaded && !said) { said = true; std::fprintf(stderr, "[skyo-unlock] save loaded at field %llu (0x3825F0 = \"Bf-109\")\n", static_cast<unsigned long long>(frame)); }
     if (loaded && frame % 60 == 0) {
-        static bool logged[11] = {};
         for (int i = 3; i < 11; ++i) {
             if (!(mask & (1u << i))) continue;
             const std::uint32_t a = addr[i];
             const std::uint8_t b = rd<std::uint8_t>(ram, a);
             if (b & 0x80) continue;
+            if (!have_orig[i]) have_orig[i] = true, orig[i] = b;
             wr<std::uint8_t>(ram, a, 0x81);
             if (!logged[i]) {
                 logged[i] = true;
@@ -3165,6 +3366,7 @@ extern "C" void skyo_vr_vblank(uint64_t frame, uint8_t *ram) {
     clock_vblank(frame, ram);   // SKYO_CLOCK_CTL
     rig_second_log(frame, ram);
     rig_flat_second_log(frame);
+    if (cam_save_on()) cam_vblank(frame);   // B125
     if (!steer_enabled()) {   // SKYO_VR_STEER=0: nothing is written; the log (if asked for) still records the aircraft, for the A/B comparison
         open_steer_log();
         std::int32_t m0 = 0;

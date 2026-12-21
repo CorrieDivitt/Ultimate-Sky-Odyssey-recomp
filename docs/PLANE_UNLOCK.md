@@ -1,5 +1,7 @@
 # Plane unlock: where the game keeps it (2026-12-13), INCONCLUSIVE
 
+**B125 (2026-12-21): the unlock is OFF by default.** `SKYO_UNLOCK_PLANES=all` had been in the beta's built-in defaults, so every new game got all planes (and the game saved them to the card). Now: unset = off; PC OPTIONS > GAME > UNLOCK ALL PLANES (asks for CROSS to confirm); dev launchers `-UnlockPlanes`; the variable still works. Cards that were already unlocked stay unlocked. See docs\CAMERA_CONTROLS.md item 5.
+
 Question: which RAM/save field says an aircraft is unlocked, its values, how many aircraft, safest unlock switch.
 Verdict: **inconclusive** (budget used). The save layout and the aircraft table are found; the unlock field is NOT proven.
 Scratch: `build\inv_unlock\` (card copies, extracted saves `x_*\BASLUS-20134SYS\user1..3`). Tools: scratchpad `mc.py` (card FS reader), `xref.py`, `dis.py`.

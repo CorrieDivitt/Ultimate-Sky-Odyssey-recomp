@@ -4,6 +4,7 @@
 #       -Speedrun             B111 / B112 (docs\SPEEDRUN.md): the speedrun timer ON (SKYO_SPEEDRUN=1) with the on-screen timer (SKYO_SPEEDRUN_HUD=1) and the start at Begin Mission (SKYO_SPEEDRUN_AUTOSTART); Numpad * = reset and start, Numpad / = reset
 #       -SpeedrunMode run|mission|manual   with -Speedrun: run (default) = Begin Mission starts a run if none is running (full-run practice, later missions split into it); mission = every Begin Mission restarts the timer (single-mission practice); manual = keys only
 #       -Ghost                B113 prototype (docs\SPEEDRUN.md "Ghost replays"): SKYO_GHOST=1: records your plane on every flight, saves the fastest clear per stage / mode / aircraft to saves\ghosts\, draws the best one as a ghost plane (flat chase views)
+#       -UnlockPlanes         B125: SKYO_UNLOCK_PLANES=all (every aircraft selectable; off by default now)
 #       -SrLog                test aid (B110): logs the timer's game signals, incl. the field of every PICITEM.DAT read; -LiveSplit also sends to LiveSplit (B111)
 #       -Width 2560 -Height 1080   the window's size at start (default 1600 x 900; any size after that: drag the edge, F11 = borderless full screen)
 #       -Windowed             start in a window (this is the default; the switch is only here to say it)
@@ -27,7 +28,7 @@
 #       skyo_flat8 = skyo_flat7 plus: calm shore foam (SKYO_VR_SEA_FOAM_STYLE), the minimap owner rule (SKYO_VR_MINIMAP_OWNER), F11 that always switches window / full screen (docs\FLAT_MODE.md fault 26)
 # Other settings are SKYO_FLAT_* variables (FOV, resolution scale, MSAA, vsync, limiter, HUD safe width): see docs\FLAT_MODE.md. This script clears every SKYO_*/PS2_* variable first.
 param([string]$Run = ("flat_" + (Get-Date -Format "yyyy-MM-dd_HH-mm")), [switch]$CheckOnly, [int]$Width = 0, [int]$Height = 0, [switch]$Windowed, [switch]$Fullscreen,
-      [string]$Save = "", [string]$Pnr = "", [string]$Data = "", [switch]$Pause, [string]$Build = "skyo_flat_beta", [string]$Landing = "", [switch]$NoLanding, [switch]$NoOpenWorld, [switch]$NoShadows, [switch]$NoLightning, [switch]$NoSharpMenus, [switch]$NoHighFlight, [switch]$NoUfoLook, [switch]$NoUfoGlow, [switch]$NoDensityHold, [switch]$NoSportsModel, [switch]$SrLog, [switch]$Speedrun, [switch]$LiveSplit, [switch]$Ghost, [ValidateSet("manual","run","mission")][string]$SpeedrunMode = "run")
+      [string]$Save = "", [string]$Pnr = "", [string]$Data = "", [switch]$Pause, [string]$Build = "skyo_flat_beta", [string]$Landing = "", [switch]$NoLanding, [switch]$NoOpenWorld, [switch]$NoShadows, [switch]$NoLightning, [switch]$NoSharpMenus, [switch]$NoHighFlight, [switch]$NoUfoLook, [switch]$NoUfoGlow, [switch]$NoDensityHold, [switch]$NoSportsModel, [switch]$SrLog, [switch]$UnlockPlanes, [switch]$Speedrun, [switch]$LiveSplit, [switch]$Ghost, [ValidateSet("manual","run","mission")][string]$SpeedrunMode = "run")
 
 $root = Split-Path -Parent $PSScriptRoot
 if ($Data) { $data = $Data }
@@ -111,6 +112,7 @@ if (($Build -like "*ufo*" -or $Build -like "*sports*")) {   # B63 (docs\UFO_LOOK
 if ($Build -like "*sports*") {   # B65 (docs\SPORTS_MODEL.md): the Sports Model, a third UFO in Free Flight (after the gold UFO in the Select Aircraft list); -NoSportsModel = exactly the ufo build
     $settings["SKYO_SPORTS_MODEL"] = $(if ($NoSportsModel) { "0" } else { "1" })
 }
+if ($UnlockPlanes) { $settings["SKYO_UNLOCK_PLANES"] = "all" }   # B125: every aircraft selectable (default OFF since B125; also PC OPTIONS > GAME > UNLOCK ALL PLANES); a game saved while ON keeps them
 if ($SrLog) { $settings["SKYO_SR_LOG"] = "1" }   # B110 (docs\SPEEDRUN.md): test aid, logs the speedrun timer signals on change; no behaviour change
 if ($Speedrun -or $LiveSplit) {   # B111 / B112 (docs\SPEEDRUN.md): the speedrun timer; Numpad * = reset and start, Numpad / = reset; split file saves\skyo_speedrun.ini
     $settings["SKYO_SPEEDRUN"] = "1"

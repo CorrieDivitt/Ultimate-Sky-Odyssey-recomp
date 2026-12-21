@@ -81,7 +81,8 @@ The launcher keeps a log in the **`logs` folder next to `Start Sky Odyssey Beta.
 1. Press **Make bug report**. It makes a zip in the `reports` folder of the install and opens that folder. **Nothing is sent anywhere.**
 2. Send the zip to whoever gave you the beta, together with a few words: what you did, what you saw on the screen, what you expected.
    The zip holds: the launcher log (`logs` folder), the text logs of your last game start, the last install log, `saves\skyo_settings.ini`, the version stamp (which version and which patches), and a list of your Windows version, graphics card, driver and OpenXR runtimes.
-   It does **not** hold your save card, the disc, pictures or any game data. Your user name and folder names are replaced by `~` or `<user>` in the text. Open the zip and read it before you send it if you like.
+   B125: it also holds `launcher_stderr.txt` and `launcher_probe.txt` from the `logs` folder, and the newest in-game report (F9 in flat, Shift+F9 in VR; `saves\reports`, pictures included, at most 6 MB). Every file is read in a way that works while another program has it open (the launcher keeps `launcher_stderr.txt` open for writing as long as it runs: before B125 that made Make bug report stop with "The process cannot access the file ... launcher_stderr.txt"). A file that still cannot be read is listed in `info.txt` ("could not read ...") and the report is made anyway. There is no switch (launcher scripts have none).
+   It does **not** hold your save card, the disc, game data or pictures other than the in-game report's own. Your user name and folder names are replaced by `~` or `<user>` in the text. Open the zip and read it before you send it if you like.
 3. If the install itself fails, send the report too: it includes the install log. Run Install again first; it often just needs a second try after a network hiccup.
 
 ## Drives: NTFS, exFAT, FAT32 (B98)

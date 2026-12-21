@@ -458,6 +458,26 @@ function Hide-Private([string]$text) {
     $text
 }
 
+# B125: read a file that another process may hold open for writing (the launcher's own stderr redirection, a running game): FileShare.ReadWrite + Delete. ReadAllText / ReadAllLines ask for FileShare.Read and fail then.
+function Read-SharedText([string]$path, [long]$maxBytes = 0) {
+    $fs = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]'ReadWrite, Delete')
+    try {
+        $cut = $false
+        if ($maxBytes -gt 0 -and $fs.Length -gt $maxBytes) { [void]$fs.Seek(-$maxBytes, [IO.SeekOrigin]::End); $cut = $true }
+        $sr = New-Object IO.StreamReader($fs, [Text.Encoding]::UTF8, $true)
+        try { $t = $sr.ReadToEnd() } finally { $sr.Dispose() }
+        if ($cut) { $i = $t.IndexOf("`n"); if ($i -ge 0) { $t = $t.Substring($i + 1) } }   # the first line is cut: drop it
+        $t
+    } finally { $fs.Dispose() }
+}
+function Read-SharedTail([string]$path, [int]$lines) {   # the last $lines lines (reads at most the last 32 MB)
+    $t = Read-SharedText $path 33554432
+    $a = $t -split "`r?`n"
+    if ($a.Count -gt 0 -and $a[$a.Count - 1] -eq '') { $a = $a[0..($a.Count - 2)] }
+    if ($a.Count -gt $lines) { $a = $a[($a.Count - $lines)..($a.Count - 1)] }
+    ,@($a)
+}
+
 # ---------------------------------------------------------------- the bug report: a local zip only, nothing is sent anywhere
 function New-BugReport([string]$root, [string]$outDir) {
     Add-Type -AssemblyName System.IO.Compression
@@ -483,26 +503,60 @@ function New-BugReport([string]$root, [string]$outDir) {
         $st = Get-InstallState $root
         $info.Add("VR build present: $($st.VrBuilt); flat build present: $($st.FlatBuilt); far land present: $($st.FarBuilt); terrain heights present: $($st.HeightsBuilt)")
         $info.Add("game reads saves\skyo_settings.ini: $(Test-GameReadsSettingsFile $root)")
-        [IO.File]::WriteAllText((Join-Path $tmp 'info.txt'), (Hide-Private ($info -join "`r`n")))
-        if (Test-Path -LiteralPath $st.Ini) { [IO.File]::WriteAllText((Join-Path $tmp 'skyo_settings.ini'), (Hide-Private ([IO.File]::ReadAllText($st.Ini)))) }
+        # B125: every file is read through a FileStream that allows others to read, write and delete (Read-SharedText), one try/catch per file: a file held open by the launcher's own
+        # redirection (launcher_stderr.txt is open for writing in cmd.exe's redirect for as long as the launcher lives) or by a running game can still be read, and a file that cannot be read
+        # only costs a line in info.txt, never the report.
+        $unread = New-Object 'Collections.Generic.List[string]'
+        $addText = { param([string]$name, [scriptblock]$get)
+            try { [IO.File]::WriteAllText((Join-Path $tmp $name), (Hide-Private ([string](& $get)))) }
+            catch { $unread.Add("could not read ${name}: $($_.Exception.Message)") }
+        }
+        if (Test-Path -LiteralPath $st.Ini) { & $addText 'skyo_settings.ini' { Read-SharedText $st.Ini } }
         $vt = Join-Path $root 'build\beta\version.txt'
-        if (Test-Path -LiteralPath $vt) { [IO.File]::WriteAllText((Join-Path $tmp 'build_version.txt'), (Hide-Private ([IO.File]::ReadAllText($vt)))) }
-        # the newest build log and the newest run folder (its text logs; frames.txt cut to its last 3000 lines)
-        foreach ($bl in @(Get-ChildItem -LiteralPath (Join-Path $root 'build\beta\logs') -Filter '*.log' -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike 'launcher*' } | Sort-Object LastWriteTime | Select-Object -Last 2)) { $lines = @(Get-Content -LiteralPath $bl.FullName -Tail 4000); [IO.File]::WriteAllText((Join-Path $tmp ('build_' + $bl.Name)), (Hide-Private ($lines -join "`r`n"))) }
+        if (Test-Path -LiteralPath $vt) { & $addText 'build_version.txt' { Read-SharedText $vt } }
+        # the newest build logs and the newest run folder (its text logs; frames.txt cut to its last 3000 lines)
+        foreach ($bl in @(Get-ChildItem -LiteralPath (Join-Path $root 'build\beta\logs') -Filter '*.log' -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike 'launcher*' } | Sort-Object LastWriteTime | Select-Object -Last 2)) { $f = $bl.FullName; & $addText ('build_' + $bl.Name) { (Read-SharedTail $f 4000) -join "`r`n" } }
         # B91: the launcher's own logs (and the older ones, the transcript is left out) and the .cmd's stderr file: <install>\logs, or the fallback folder
         $ll = Get-LauncherLogDir $root
-        foreach ($lf in @(Get-ChildItem -LiteralPath $ll -Filter 'launcher*.log' -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike '*transcript*' } | Sort-Object LastWriteTime | Select-Object -Last 3)) { $lines = @(Get-Content -LiteralPath $lf.FullName -Tail 3000); [IO.File]::WriteAllText((Join-Path $tmp ('launcher_log_' + $lf.Name)), (Hide-Private ($lines -join "`r`n"))) }
-        $se = Join-Path $ll 'launcher_stderr.txt'
-        if (Test-Path -LiteralPath $se) { [IO.File]::WriteAllText((Join-Path $tmp 'launcher_stderr.txt'), (Hide-Private ([IO.File]::ReadAllText($se)))) }
+        foreach ($lf in @(Get-ChildItem -LiteralPath $ll -Filter 'launcher*.log' -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike '*transcript*' } | Sort-Object LastWriteTime | Select-Object -Last 3)) { $f = $lf.FullName; & $addText ('launcher_log_' + $lf.Name) { (Read-SharedTail $f 3000) -join "`r`n" } }
+        foreach ($n in 'launcher_stderr.txt', 'launcher_probe.txt') {   # B125: launcher_probe.txt was asked for by BETA_TESTERS.md but left out of the zip
+            $f = Join-Path $ll $n
+            if (Test-Path -LiteralPath $f) { & $addText $n { Read-SharedText $f } }
+        }
         $run = Get-ChildItem -LiteralPath (Join-Path $root 'runs') -Directory -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1
         if ($run) {
             $rd = Join-Path $tmp ('run_' + $run.Name); New-Item -ItemType Directory -Force -Path $rd | Out-Null
-            foreach ($f in @(Get-ChildItem -LiteralPath $run.FullName -File)) {
-                if ($f.Extension -notin @('.txt', '.log', '.ini')) { continue }   # no pictures, no cards
-                $lines = @(Get-Content -LiteralPath $f.FullName -Tail $(if ($f.Name -eq 'frames.txt') { 3000 } else { 20000 }))
-                [IO.File]::WriteAllText((Join-Path $rd $f.Name), (Hide-Private ($lines -join "`r`n")))
+            foreach ($f0 in @(Get-ChildItem -LiteralPath $run.FullName -File)) {
+                if ($f0.Extension -notin @('.txt', '.log', '.ini')) { continue }   # no pictures, no cards
+                $f = $f0.FullName; $nm = $f0.Name; $cut = if ($nm -eq 'frames.txt') { 3000 } else { 20000 }
+                try { [IO.File]::WriteAllText((Join-Path $rd $nm), (Hide-Private ((Read-SharedTail $f $cut) -join "`r`n"))) }
+                catch { $unread.Add("could not read run_$($run.Name)\${nm}: $($_.Exception.Message)") }
             }
         }
+        # B125: the newest in-game report (F9 in flat, Shift+F9 in VR: saves\reports): the newest folder, or the newest group of files, pictures included; at most 6 MB in all, text through the same filter
+        try {
+            $rep = Join-Path $root 'saves\reports'
+            if (Test-Path -LiteralPath $rep) {
+                $items = @(Get-ChildItem -LiteralPath $rep -ErrorAction SilentlyContinue | Sort-Object LastWriteTime)
+                $newest = $items | Select-Object -Last 1
+                if ($newest) {
+                    $files = if ($newest.PSIsContainer) { @(Get-ChildItem -LiteralPath $newest.FullName -File -Recurse -ErrorAction SilentlyContinue) } else { @($items | Where-Object { -not $_.PSIsContainer -and ($newest.LastWriteTime - $_.LastWriteTime).TotalSeconds -le 10 }) }
+                    $gd = Join-Path $tmp 'ingame_report'; New-Item -ItemType Directory -Force -Path $gd | Out-Null
+                    $room = 6MB
+                    foreach ($g in $files) {
+                        if ($g.Length -gt $room) { $unread.Add("left out of ingame_report: $($g.Name) ($($g.Length) bytes, over the size cap)"); continue }
+                        try {
+                            if ($g.Extension -in @('.txt', '.log', '.ini')) { [IO.File]::WriteAllText((Join-Path $gd $g.Name), (Hide-Private (Read-SharedText $g.FullName))) }
+                            else { $fs = [IO.File]::Open($g.FullName, 'Open', 'Read', 'ReadWrite, Delete'); try { $os = [IO.File]::Create((Join-Path $gd $g.Name)); try { $fs.CopyTo($os) } finally { $os.Dispose() } } finally { $fs.Dispose() } }
+                            $room -= $g.Length
+                        } catch { $unread.Add("could not read ingame_report\$($g.Name): $($_.Exception.Message)") }
+                    }
+                    $info.Add("in-game report included: $($newest.Name) ($($files.Count) files)")
+                }
+            } else { $info.Add('in-game report: none (saves\reports does not exist)') }
+        } catch { $unread.Add("could not read saves\reports: $($_.Exception.Message)") }
+        foreach ($u in $unread) { $info.Add($u) }
+        [IO.File]::WriteAllText((Join-Path $tmp 'info.txt'), (Hide-Private ($info -join "`r`n")))
         if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
         [IO.Compression.ZipFile]::CreateFromDirectory($tmp, $zipPath)
     }

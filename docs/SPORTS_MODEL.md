@@ -4,6 +4,8 @@ Marks: **O** = observed (code read in SLUS_201.34, or a logged value in a hidden
 Runs: 6 hidden runs (skyo_flat_menu exe, own game dir, card copy), logs in `build\inv64\out\r1..r6\log.txt` (one line per game step).
 Scripts: `build\inv64\` (`run.sh`, `ctl.py` = outside controller that writes the state once per step, `plan1-4.py`, `s1-s6.txt`, `ufo.inputs`).
 
+**B125 (2026-12-21):** the extra entry is offered on Select Aircraft only in Free Flight (game mode word 0x283F7C == 4; the word is already 4 when the select screen is up, seen in `build\flat_owner\b83b_flat`). In Adventure and every other mode the list ends at the last UFO, and a flag found on outside Free Flight is cleared (log `the Sports flag was on in game mode N (not Free Flight): cleared`). Owner bug: the entry was choosable in Adventure and loaded the silver UFO. Switch `SKYO_SPORTS_FREEFLIGHT_ONLY` (default 1; 0 = as before B125).
+
 ## Answer
 
 Yes, with one change to the hypothesis: no "twelfth entry" ever reaches the game. Our host keeps a **flag** ("Sports Model on") while the game's

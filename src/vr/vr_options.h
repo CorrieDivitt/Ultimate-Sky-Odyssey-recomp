@@ -75,7 +75,19 @@ inline bool fd_from_file_cliff();
 // The two parts have their own switches: SKYO_FAR_SKIRT_SEA (cliff faces down to the sea on the cut walls) and SKYO_FOG_SMART (the generated mist map). Each: 1 = always on, 0 = always off, unset = on exactly while SMART is chosen
 // AND the part is one of SMART's defaults (kSmartSkirtDefault / kSmartFogDefault, chosen from the pictures, docs\FOG.md B80).
 inline bool smart_step_on() { static const bool v = !env_is0("SKYO_OPT_SMART") && enabled() && view_on(); return v; }
-inline bool smart_selected() { const int l = live(L_SMART); if (l >= 0) return l != 0; static const bool e = [] { const char *v = envs("SKYO_FAR"); return v && !std::strcmp(v, "smart"); }(); return e && smart_step_on(); }
+inline std::atomic<std::uint32_t> g_gmode{0xFFFFFFFFu};   // B125: the game mode word 0x283F7C as read at the vblank (0 = missions = Adventure, 4 = Free Flight; docs\\LANDING_GUIDE.md, SPEEDRUN.md)
+inline bool smart_adventure_allowed() { static const bool on = [] { const char *v = envs("SKYO_SMART_ADVENTURE"); return v && v[0] == '1' && !v[1]; }(); return on; }   // B125 (SKYO_SMART_ADVENTURE, default 0): 1 = SMART also in Adventure as before
+inline bool smart_selected_raw_fwd();
+inline bool smart_adventure_block() {   // B125: owner decision 2026-12-21 (crashes in Adventure with SMART fog on): in Adventure (mode word 0) SMART falls back to the non-SMART behaviour (MAX's distance, the game's fog)
+    const bool blk = !smart_adventure_allowed() && g_gmode.load(std::memory_order_relaxed) == 0u;
+    static std::atomic<int> last{0};
+    const int now = (blk && smart_selected_raw_fwd()) ? 1 : 0;
+    if (last.exchange(now) != now) std::fprintf(stderr, "[skyo-smart] SKYO_SMART_ADVENTURE=%d: game mode %u: SMART %s\n", smart_adventure_allowed() ? 1 : 0, g_gmode.load(), now ? "is OFF in Adventure (fallback to the non-SMART behaviour)" : "is allowed again (not Adventure)");
+    return blk;
+}
+inline bool smart_selected_raw() { const int l = live(L_SMART); if (l >= 0) return l != 0; static const bool e = [] { const char *v = envs("SKYO_FAR"); return v && !std::strcmp(v, "smart"); }(); return e && smart_step_on(); }
+inline bool smart_selected_raw_fwd() { return smart_selected_raw(); }
+inline bool smart_selected() { return smart_selected_raw() && !smart_adventure_block(); }
 constexpr bool kSmartSkirtDefault = false, kSmartFogDefault = true;   // B82 (owner: "smart was just a fog cover"): fog ON under SMART, skirts off (B80 had skirts on, fog off; SKYO_FAR_SKIRT_SEA=1 / SKYO_FOG_SMART=0 bring it back)
 inline int part_switch(const char *n) { const char *e = envs(n); if (!e) return -1; return (e[0] == '0' && !e[1]) ? 0 : 1; }
 // B83 (owner decision 2026-12-19b): the cliff faces are their own PC OPTIONS row (CLIFF FACES, default OFF), no longer a part of SMART. The row sets SKYO_FAR_SKIRT_SEA (menu / settings file); SKYO_OPT_CLIFF=0 hides the row.
@@ -95,7 +107,7 @@ inline int smart_map_version() { const char *e = envs("SKYO_FOG_SMART_MAP"); ret
 inline int smart_ray_steps() { const char *e = envs("SKYO_FOG_SMART_STEPS"); const int v = e ? std::atoi(e) : 20; return v < 4 ? 4 : (v > 48 ? 48 : v); }
 inline float smart_ray_k() { const char *e = envs("SKYO_FOG_SMART_K"); const double v = e ? std::atof(e) : 0.004; return static_cast<float>(v > 0.0 ? v : 0.004); }
 inline bool smart_bgcol_on() { return part_switch("SKYO_FOG_SMART_BGCOL") != 0; }
-inline bool smart_fog_on() { const int s = part_switch("SKYO_FOG_SMART"); return s >= 0 ? s != 0 : (smart_selected() && kSmartFogDefault); }
+inline bool smart_fog_on() { if (smart_adventure_block()) return false; const int s = part_switch("SKYO_FOG_SMART"); return s >= 0 ? s != 0 : (smart_selected() && kSmartFogDefault); }
 
 // ---- the settings file ---------------------------------------------------------------------------------------------------------------------------------------------------------
 struct FileData {
@@ -221,6 +233,7 @@ struct Model {
             C("SKYO_SPORTS_MODEL", "common", "SPORTS MODEL", offon, "0", kAfterRestart, "The extra UFO at the end of the Select Aircraft list (Free Flight)."),
         };
         game.items = {
+            C("SKYO_UNLOCK_PLANES", "common", "UNLOCK ALL PLANES", {{"0", "OFF"}, {"all", "ON"}}, "0", kLive, "Makes every aircraft selectable. Saved games keep them unlocked."),   // B125: default OFF; the vblank writer in vr_bridge.cpp reads the variable every 30 fields
             C("SKYO_SKIP_REPLAY_SAVE", "common", "SAVE REPLAY QUESTION", {{"1", "SKIP"}, {"0", "ASK"}}, "1", kLive, "After a flight: SKIP goes straight on, ASK shows the game's 'save the replay?' screen. The next flight end follows it."),
         };
         speed.items = {   // B114: both default OFF (not everyone speedruns); the keys are the launcher's switches (-Speedrun, -Ghost): the real environment gives the start value, the menu changes them live (vr_bridge.cpp opt_bridge_apply)
@@ -254,7 +267,7 @@ struct Model {
             dd_choices.push_back({"max", "MAX"});
             const int dd = C("SKYO_FAR", "common", "DRAW DISTANCE", dd_choices, "max", fm ? kLive : kOnResume,
                              fm ? (fog_row_shown() ? "How far the land, sea and objects are drawn, and where the fog ends (the game's own fog, stretched to this distance). MAX: the whole far land (fog ends at 30 km). Needs the beta's far-distance build."
-                                    : "How far the world is drawn. STOCK: the game's own. MAX: the whole far land. SMART: MAX plus fog over map edges.")
+                                    : "How far the world is drawn. STOCK: the game's own. MAX: the whole far land. SMART: MAX plus fog over map edges (off in Adventure missions).")
                                 : "How far the land, sea and objects are drawn. MAX: as far as the game goes (the beta's 12 km for the game, the whole far land for us). Needs the beta's far-distance build.");
             const int ff = C("SKYO_VR_NO_FOG", "common", "FOG", {{"1", "OFF"}, {"0", "ON"}}, "1", fm ? kLive : kOnResume,
                              fm ? "ON: fog as in the original game, in proportion to the draw distance (weather makes it thicker). OFF: none." : "The haze in the distance. ON: the fog as the game draws it. OFF: none.");
@@ -349,6 +362,7 @@ struct State {
     std::vector<std::string> changed_keys;   // changed since the renderer / bridge last looked (consumed by take_changes)
     std::string toast;              // the last action line (test logs)
     int recentre_req = 0;
+    bool unlock_armed = false;      // B125: UNLOCK ALL PLANES was asked once (OFF -> ON needs CROSS again)
     bool quit_armed = false;        // B106: QUIT GAME was asked once; the next CROSS on the row quits
     std::uint64_t opened_frame = 0;
     // B115 SPEEDRUN > GHOSTS: gv 0 = the page's own rows, 1 = LEVELS / NG+ / ANY%, 2 = the missions that have ghosts, 3 = one mission's ghosts, 4 = NG+ / ANY% (coming later)
@@ -840,6 +854,25 @@ inline bool pad(std::uint16_t *buttons, std::uint8_t *axes, std::uint64_t frame)
             std::fprintf(stderr, "[skyo-options] QUIT GAME cancelled\n");
             if (act & kTri) act = static_cast<std::uint16_t>(act & ~kTri);
         }
+        {   // B125: UNLOCK ALL PLANES, OFF -> ON asks first (as QUIT GAME): CROSS arms the warning, CROSS again turns it ON; every other input withdraws it and the option stays OFF. ON -> OFF needs no question.
+            const bool on_unlock = s.gv == 0 && row >= 0 && row < 1000 && !std::strcmp(s.model.items[static_cast<size_t>(row)].key, "SKYO_UNLOCK_PLANES");
+            if (s.unlock_armed && (!on_unlock || (act & (kTri | kLeft | kRight | kUp | kDown | kSelect)))) {
+                s.unlock_armed = false; g_version.fetch_add(1);
+                std::fprintf(stderr, "[skyo-options] UNLOCK ALL PLANES cancelled: stays OFF\n");
+                if (act & kTri) act = static_cast<std::uint16_t>(act & ~kTri);
+            }
+            if (on_unlock) {
+                const std::string &uv = s.model.val[static_cast<size_t>(row)];
+                const bool is_on = uv != "0" && !uv.empty();
+                if (!is_on) {
+                    if (act & kCross) {
+                        if (!s.unlock_armed) { s.unlock_armed = true; g_version.fetch_add(1); std::fprintf(stderr, "[skyo-options] UNLOCK ALL PLANES asked: press CROSS again to confirm\n"); }
+                        else { s.unlock_armed = false; change_value(s, row, +1); std::fprintf(stderr, "[skyo-options] UNLOCK ALL PLANES confirmed: ON\n"); }
+                    }
+                    act = static_cast<std::uint16_t>(act & ~(kLeft | kRight | kCross));   // the row is handled here
+                }
+            }
+        }
         const bool hudrow = s.gv == 0 && hud_page(s) && (row >= 5000 || row == -6 || (row == -3 && s.hv == 1));
         if (s.gv > 0) gv_act(s, row, act);
         else if (hudrow) hud_act(s, row, act, s.ctx_at_open == kCtxPause ? 1 : 0);
@@ -899,6 +932,7 @@ inline unsigned pad2(std::uint16_t *buttons2, std::uint8_t *axes2) {
 // the modal pause loops (0x12FE20, 0x12FB38, 0x12F8A0) set 0x282E8C and 0x283F48; the stage word 0x282EA4 is 10 on the game's Options page (the help text picker 0x1136C8)
 inline void note_game(const std::uint8_t *ram, std::uint64_t frame) {
     g_field.store(frame);
+    { std::uint32_t gm; std::memcpy(&gm, ram + 0x283F7C, 4); g_gmode.store(gm, std::memory_order_relaxed); }   // B125 (SKYO_SMART_ADVENTURE)
     if (!enabled()) return;
     auto rd = [&](std::uint32_t a) { std::uint32_t v; std::memcpy(&v, ram + a, 4); return v; };
     const std::uint32_t w8c = rd(0x282E8C), w48 = rd(0x283F48), scr = rd(0x282EA4), mode = rd(0x283F7C);
@@ -1240,6 +1274,7 @@ inline bool compose(Canvas &cv, bool full) {
         const char *label = row >= 1000 ? s.model.pages[static_cast<size_t>(row - 1000)].name : row == -2 ? "EXIT" : row == -3 ? "BACK" : row == -4 ? "QUIT GAME" : s.model.items[static_cast<size_t>(row)].label;
         cv.text(kFontBold, label, 226, base + 2, lsx, lsy, 0, 0, 0, 0.6f);
         cv.text(kFontBold, label, 224, base, lsx, lsy, cr, cg, cb, 1.0f);
+        if (row >= 0 && row < 1000 && s.unlock_armed && !std::strcmp(s.model.items[static_cast<size_t>(row)].key, "SKYO_UNLOCK_PLANES")) cv.text(kFontBold, "CROSS TO CONFIRM", 860, base, 0.7f, 0.76f, 255, 120, 110, 1.0f);
         if (row == -4) {
             if (s.quit_armed) cv.text(kFontBold, "(CROSS AGAIN TO QUIT)", 760, base, 0.6f, 0.66f, 255, 120, 110, 1.0f);
             else cv.text(kFontBold, "(PRESS CROSS)", 860, base, 0.6f, 0.66f, 104, 104, 108, 1.0f);
@@ -1248,7 +1283,9 @@ inline bool compose(Canvas &cv, bool full) {
             const Item &it = s.model.items[static_cast<size_t>(row)];
             const std::string &v = s.model.val[static_cast<size_t>(row)];
             const float vs = 0.9f;
-            if (it.kind == kChoice) {
+            const bool unlock_asking = s.unlock_armed && !std::strcmp(it.key, "SKYO_UNLOCK_PLANES");   // B125: the warning replaces OFF / ON while it is asked
+            if (unlock_asking) {}
+            else if (it.kind == kChoice) {
                 int total = 0;
                 for (const Choice &c : it.ch) total += cv.width(kFontBold, c.label, vs * 1.02f) + 30;
                 if (total <= 360) {
@@ -1320,7 +1357,8 @@ inline bool compose(Canvas &cv, bool full) {
             else l1 = s.hv == 1 ? "Back to the list of parts." : "Back to the list of pages.";
             if (!s.hmsg.empty()) l2 = s.hmsg;
         } else
-        if (row >= 0 && row < 1000) { const Item &it = s.model.items[static_cast<size_t>(row)]; l1 = it.help; l2 = it.kind == kAction ? "Press CROSS." : when_text_for(it, s.ctx_at_open);
+        if (row >= 0 && row < 1000 && s.unlock_armed && !std::strcmp(s.model.items[static_cast<size_t>(row)].key, "SKYO_UNLOCK_PLANES")) { l1 = "Unlocks every aircraft. Once the game saves, they stay unlocked on this save."; l2 = "Press CROSS to confirm. Anything else cancels."; }
+        else if (row >= 0 && row < 1000) { const Item &it = s.model.items[static_cast<size_t>(row)]; l1 = it.help; l2 = it.kind == kAction ? "Press CROSS." : when_text_for(it, s.ctx_at_open);
             if (it.kind == kClockSpeed || !std::strncmp(it.key, "CLOCK_", 6)) l2 = s.ctx_at_open != kCtxPause ? "Open this menu from the pause screen of a flight." : it.kind == kClockSpeed ? "Applies when you resume. LEFT / RIGHT changes it." : (live_on() && g_live_ok.load()) ? "Shown at once. Press CROSS." : "Shown when you resume. Press CROSS."; }
         else if (row >= 1000) { l1 = std::string("Settings: ") + s.model.pages[static_cast<size_t>(row - 1000)].name + "."; l2 = "Press CROSS."; }
         else if (row == -4) { if (s.quit_armed) { l1 = "Press CROSS again to quit. Progress since your last save is lost."; l2 = "TRIANGLE, UP or DOWN: cancel."; } else { l1 = "Ends the game now: the memory card file is written. Progress since your last save is lost."; l2 = "Press CROSS (you are asked once more)."; } }

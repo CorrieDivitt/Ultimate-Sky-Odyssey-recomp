@@ -35,3 +35,6 @@
 ## Possible fix (not done)
 - Game side, behind a switch: raise the far value 0x2834A0 (and the terrain chunk limit). This costs more prims, and fog may hide the gain.
 - Our side, behind a switch: depth-test the k5 cloud layer at its game depth (w ~1927) instead of drawing it at infinity, so the far edge fades as it does in the flat game.
+
+## B125: SMART is off in Adventure
+Game mode word 0x283F7C = 0 (missions): SMART falls back to MAX + the game fog (`SKYO_SMART_ADVENTURE=1` = as before). The DRAW DISTANCE row says "off in Adventure missions". docs\CAMERA_CONTROLS.md item 2.

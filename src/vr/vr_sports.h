@@ -572,6 +572,11 @@ inline void flight_step(std::uint8_t *ram, std::uint64_t frame, TerrainFn terrai
 // ---- the select screen's name box (docs\SPORTS_MODEL.md "Name"): filled in by name_vblank once the place is known
 inline void name_vblank(std::uint8_t *ram, std::uint64_t frame);
 
+// B125 SKYO_SPORTS_FREEFLIGHT_ONLY (default 1; 0 = as before): the extra entry on Select Aircraft is offered only in Free Flight (game mode word 4, already set when the select screen is up: seen in the logs); in every other mode the list ends at the last UFO as in the original game, and a flag found on outside Free Flight is cleared
+inline bool freeflight_only() {
+    static const bool on = [] { const char *v = std::getenv("SKYO_SPORTS_FREEFLIGHT_ONLY"); const bool o = !(v && v[0] == '0' && !v[1]); std::fprintf(stderr, "[skyo-sports] SKYO_SPORTS_FREEFLIGHT_ONLY=%d: the Sports Model entry is %s\n", o ? 1 : 0, o ? "offered in Free Flight only (game mode 4)" : "offered in every mode (as before B125)"); return o; }();
+    return on;
+}
 // every vblank
 inline void vblank(std::uint8_t *ram, std::uint64_t frame) {
     if (!enabled() || !ram) return;
@@ -590,6 +595,7 @@ inline void vblank(std::uint8_t *ram, std::uint64_t frame) {
     }
     if (c.force_flag) g_flag = (plane == 9);
     else if (plane != 9 && g_flag.load() && frame >= g_pend_until.load()) { g_flag = false; std::fprintf(stderr, "[skyo-sports] vblank %llu: the choice is %u: Sports flag off\n", static_cast<unsigned long long>(frame), plane); }
+    if (freeflight_only() && mode != 4 && g_flag.load()) { g_flag = false; std::fprintf(stderr, "[skyo-sports] vblank %llu: the Sports flag was on in game mode %u (not Free Flight): cleared\n", static_cast<unsigned long long>(frame), mode); }   // B125
     const bool look = g_flag.load() && mode == 4 && plane == 9;
     g_look = look;
     // restore as early as possible when the flight is left (the earliest vblank that sees it): mass and weight must never stay at 1e30 outside Free Flight (I64 r1)
@@ -644,7 +650,11 @@ inline int pad(std::uint16_t *buttons, std::uint8_t *axes, std::uint64_t frame) 
         if (nb != *buttons) *buttons = nb, changed = 1;
     }
     if (c.updown && g_fly.load() && (b & 0x300)) { *buttons = static_cast<std::uint16_t>(*buttons & ~0x300u), changed = 1; }   // the game never sees L2 / R2 while the Sports Model flies (they are its HUD buttons)
-    if (c.list && g_sel_up.load() && g_ram && !c.force_flag) {
+    if (c.list && g_sel_up.load() && g_ram && !c.force_flag && freeflight_only() && ld32(g_ram, kMode) != 4) {   // B125: not Free Flight: no extra entry, the game gets the pad as it is
+        static std::uint64_t last_note = 0;
+        if (frame - last_note > 600) { last_note = frame; std::fprintf(stderr, "[skyo-sports] frame %llu: Select Aircraft in game mode %u (not Free Flight): no Sports Model entry, the list ends at the last UFO\n", static_cast<unsigned long long>(frame), ld32(g_ram, kMode)); }
+        if (g_flag.load()) g_flag = false;
+    } else if (c.list && g_sel_up.load() && g_ram && !c.force_flag) {
         std::uint8_t *ram = g_ram;
         const bool silver = (ram[kOwnSilver] & 0x80) != 0, gold = (ram[kOwnGold] & 0x80) != 0;
         const std::uint32_t ch = ld32(ram, kPlane);

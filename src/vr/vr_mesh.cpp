@@ -87,6 +87,10 @@ std::uint64_t rain_diag_field() { static const std::uint64_t f = [] { const char
 bool rain_on() { return pic().rain.load(std::memory_order_relaxed); }   // PF3 (SKYO_VR_RAIN, default 0): the game's rain is GS line prims (PATH1, untextured, alpha-blended, with real Z); drawn as thin camera-facing ribbons in the world
 float rain_width() { static const float w = [] { const char *e = std::getenv("SKYO_VR_RAIN_WIDTH"); return e ? std::strtof(e, nullptr) : 1.0f; }(); return w; }
 bool flat_keep_3d() { return pic().keep.load(std::memory_order_relaxed); }   // PF1 (SKYO_VR_FLAT_KEEP_3D, default 0): also keep equal-Z/Q textured triangles whose Z fits their Q (birds, glows), and do not send near-equal-Q ones to the sky
+bool sky_equalq() {   // B125 (SKYO_SKY_EQUALQ, default 1; 0 = as before): a textured triangle with all three Z = 0x140 (the sky-layer constant) is sky even when its three Q are equal (moon fan wedges on the horizontal diameter were dropped as "flat")
+    static const bool on = [] { const char *v = std::getenv("SKYO_SKY_EQUALQ"); return !(v && v[0] == '0' && v[1] == 0); }();
+    return on;
+}
 bool flat_keep() {   // B19 (SKYO_VR_FLAT_KEEP, default 1; 0 = the old rule): a textured triangle with equal Z and Q (a marker facing the eye) is kept when it is a real 3D depth
     static const bool on = [] { const char *v = std::getenv("SKYO_VR_FLAT_KEEP"); return !(v && v[0] == '0' && v[1] == 0); }();
     return on;
@@ -1619,7 +1623,13 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
         if (near_keep() ? (!tme && nsat == 3) : nsat > 0) { ++out.st.flat; ++out.st.flat_sat; continue; }
         if (tme && (tex0 & 0x3FFF) == (farsea_fix() ? 0x3480 : 3480) && tex) g_sea_hash.store(tex), g_sea_vc.store(v[2].rgba & 0xFFFFFFu), g_sea_tex0.store(tex0);   // B13: TBP is hex (0x3480; the old test compared with decimal 3480 and never matched)   // the game's sea surface (docs\FAR_LAND.md)
         const bool zsame = v[0].z == v[1].z && v[1].z == v[2].z, qsame = v[0].q == v[1].q && v[1].q == v[2].q;
-        if (zsame && qsame && !rain_line) {
+        const bool sky_eq = sky_equalq() && tme && !rain_line && zsame && qsame && v[0].z == 0x140u && v[0].q > 0.0f && std::isfinite(v[0].q)
+                            && ((static_cast<long long>(v[1].x) - v[0].x) * (static_cast<long long>(v[2].y) - v[0].y) - (static_cast<long long>(v[2].x) - v[0].x) * (static_cast<long long>(v[1].y) - v[0].y)) != 0;   // B125: sky-layer constant Z, a real triangle
+        if (sky_eq) {
+            if (flatdiag()) { static int n = 0; if (n < 40) { ++n; std::fprintf(stderr, "[skyo-flatdiag] sky equal-Q tri: tbp %llx z %06x q %.6g rgba %08x xy %u,%u %u,%u %u,%u\n", static_cast<unsigned long long>(tex0 & 0x3FFF), v[0].z, v[0].q, v[0].rgba, v[0].x, v[0].y, v[1].x, v[1].y, v[2].x, v[2].y); } }
+            static std::atomic<std::uint64_t> ne{0}; if (++ne == 1) std::fprintf(stderr, "[skyo-sky] sky equal-Q triangle kept (moon fix) (SKYO_SKY_EQUALQ=1; first: tbp %llx q %.6g)\n", static_cast<unsigned long long>(tex0 & 0x3FFF), v[0].q);
+        }
+        if (zsame && qsame && !rain_line && !sky_eq) {
             if (flatdiag() && tme) {   // one line per distinct (tbp, z, q-bucket), first 200
                 static std::set<std::uint64_t> seen;
                 const std::uint64_t key = (tex0 & 0x3FFF) | (static_cast<std::uint64_t>(v[0].z) << 16) | (static_cast<std::uint64_t>(tme) << 40) | (static_cast<std::uint64_t>(static_cast<std::uint32_t>(std::min(1.0e6f, std::fabs(v[0].q) * 1.0e6f))) << 41);
@@ -1635,8 +1645,8 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
             { static std::atomic<std::uint64_t> n{0}; const std::uint64_t c = ++n; if (c == 1 || c % 2000 == 0) std::fprintf(stderr, "[skyo-flatkeep] SKYO_VR_FLAT_KEEP on: %llu equal-Z/Q marker-texture triangles kept so far (stock rule dropped them), last: z %06x w %.0f m\n", static_cast<unsigned long long>(c), v[0].z, 1.0f / v[0].q); }
         }
         // sky / cloud layer (docs\UNPROJECT_TEST.md k5): textured, one constant Z, Q varies. Position by Q, drawn at infinity.
-        bool sky = tme && zsame && !qsame;
-        if (sky && flat_keep_3d() && v[0].q > 0.0f && std::isfinite(v[0].q)) {   // PF1: a billboard whose three Q differ only by rounding is not the sky layer (its Z belongs to its Q)
+        bool sky = tme && zsame && (!qsame || sky_eq);
+        if (sky && !sky_eq && flat_keep_3d() && v[0].q > 0.0f && std::isfinite(v[0].q)) {   // PF1: a billboard whose three Q differ only by rounding is not the sky layer (its Z belongs to its Q)
             const float qmx = std::max({v[0].q, v[1].q, v[2].q}), qmn = std::min({v[0].q, v[1].q, v[2].q}), zq = A * qmx + B;
             if (qmx - qmn <= 1.0e-4f * qmx && 1.0f / qmx > 2.0f && std::fabs(static_cast<float>(v[0].z) - zq) <= std::max(4.0f, 0.02f * zq)) sky = false;
         }
