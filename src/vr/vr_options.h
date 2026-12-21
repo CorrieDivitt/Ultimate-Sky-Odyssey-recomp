@@ -809,12 +809,15 @@ inline bool compose(Canvas &cv, bool full) {
             return true;
         }
         // the hint chip: top, centred a little left (the pause picture's time and gauges sit at the corners)
+        // B109: the chip is 0.75 of its B108 size (SKYO_OPT_HINT_SCALE, percent, 50..100, default 75), same anchor (cx, top), so it clears the game's own menu text
+        static const float hs = [] { int v = 75; if (const char *e = envs("SKYO_OPT_HINT_SCALE")) v = std::atoi(e); v = v < 50 ? 50 : v > 100 ? 100 : v; return v / 100.0f; }();
         const char *t = "SELECT: PC OPTIONS";
-        const int tw = cv.width(kFontBold, t, 0.62f * 1.05f);
-        const int cx = 560, y0 = 8;
-        cv.rrect(cx - tw / 2 - 22, y0, cx + tw / 2 + 22, y0 + 50, 10, 0, 0, 0, 0.62f);
-        cv.text(kFontBold, t, cx - tw / 2 + 2, y0 + 37, 0.62f * 1.05f, 0.62f * 1.1f, 0, 0, 0, 0.8f);
-        cv.text(kFontBold, t, cx - tw / 2, y0 + 35, 0.62f * 1.05f, 0.62f * 1.1f, 235, 235, 235, 1.0f);
+        const float fx = 0.62f * 1.05f * hs, fy = 0.62f * 1.1f * hs;
+        const int tw = cv.width(kFontBold, t, fx);
+        const int cx = 560, y0 = 8, ph = static_cast<int>(50 * hs + 0.5f), pw = static_cast<int>(22 * hs + 0.5f), base = static_cast<int>(35 * hs + 0.5f);
+        cv.rrect(cx - tw / 2 - pw, y0, cx + tw / 2 + pw, y0 + ph, static_cast<int>(10 * hs + 0.5f), 0, 0, 0, 0.62f);
+        cv.text(kFontBold, t, cx - tw / 2 + 1, y0 + base + 2, fx, fy, 0, 0, 0, 0.8f);
+        cv.text(kFontBold, t, cx - tw / 2, y0 + base, fx, fy, 235, 235, 235, 1.0f);
         (void)ctx;
         return true;
     }
