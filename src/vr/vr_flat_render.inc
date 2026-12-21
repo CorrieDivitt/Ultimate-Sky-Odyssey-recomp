@@ -716,7 +716,7 @@
             const bool pz_force = pz_step(go.show == flat::Gate::kOurs);   // B78 (SKYO_PAUSE_OURS): the game's pause in our look: the held flight frame, the pause UI on top
             if (pz_force) ours = true;
             bool menu_show = pz_force ? false : flat_menu_step(go.show == flat::Gate::kOurs);   // B60: ours = our own menu picture (SKYO_FLAT_MENU3D)
-            if (skyo::opt::enabled()) { if (skyo::opt::g_open.load()) ovl_flat_force(ours, menu_show); else ovl_preview_picked_ = false; }   // B69: the PC OPTIONS menu is open: the frozen flight picture behind it, or our menu picture on black
+            if (skyo::opt::enabled()) { if (skyo::opt::g_open.load()) ovl_flat_force(ours, menu_show); else ovl_preview_picked_ = false; skyo::opt::g_flat_menu_pic.store(menu_show && !pz_force); }   // B69: the PC OPTIONS menu is open: the frozen flight picture behind it, or our menu picture on black
 
             // ---- the picture
             const flat::Rect full{0, 0, static_cast<int>(sc_ext_.width), static_cast<int>(sc_ext_.height)};

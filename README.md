@@ -68,7 +68,7 @@ Keys the port adds:
 
 | Key | What it does | Where |
 | --- | --- | --- |
-| Tab | Opens PC OPTIONS (the same as Select) | Pause screen, and the game's Options page; flat and VR |
+| Tab | Opens PC OPTIONS (the same as Select) | Pause screen, the game's Options page and (B108) the game's other menu screens (not the title, loading screens, movies, replays); flat and VR |
 | F9 | Recentres the view on where you sit now (Shift + F9 is the runtime's problem report, not a recentre) | VR |
 | F3 | Horizon lock on / off | VR, first-person flight only |
 | F4 | Pitch lock on / off | VR, first-person flight only |
@@ -100,7 +100,7 @@ The game's own buttons are unchanged. The port adds the following.
 
 | Button | What it does | Where |
 | --- | --- | --- |
-| Select | Opens PC OPTIONS (up / down move, left / right change a value, Cross enters, Triangle goes back, Select closes and saves). Everywhere else Select is still the game's | Pause screen, and the game's Options page; flat and VR |
+| Select | Opens PC OPTIONS (up / down move, left / right change a value, Cross enters, Triangle goes back, Select closes and saves). Everywhere else Select is still the game's | Pause screen, the game's Options page and (B108) the game's other menu screens (not the title, loading screens, movies, replays); flat and VR |
 | Right stick, flat | Outside views: left / right orbits round the aircraft, up / down moves the camera up / down. First person: looks around, and goes back straight ahead when you let go | Flight; flat |
 | Right stick, VR | Chase and front views: left / right moves the camera down / up (right = up), up / down = distance (up = closer). First person: up / down moves your eye forward / back (about half a metre), left / right moves it down / up | Flight; VR |
 | L3 held + right stick up / down | Flat: camera distance. VR: world size, from half to double (up = bigger) | Flight |
@@ -123,7 +123,7 @@ The Sports Model is the extra entry after the last UFO on the Select Aircraft sc
 
 | Where | What | Switch |
 | --- | --- | --- |
-| PC OPTIONS, top list, row QUIT GAME (between GAME and EXIT) | Cross asks once ("press Cross again to quit; progress since your last save is lost"), a second Cross writes the memory card and closes the game; Up / Down / Triangle cancel. Pause screen and Options page; flat and VR | `SKYO_QUIT_ITEM=0` hides it |
+| PC OPTIONS, top list, row QUIT GAME (between GAME and EXIT) | Cross asks once ("press Cross again to quit; progress since your last save is lost"), a second Cross writes the memory card and closes the game; Up / Down / Triangle cancel. Pause screen, Options page and menu screens; flat and VR | `SKYO_QUIT_ITEM=0` hides it |
 | Title menu, third item EXIT | Choose it (Cross, as for the other items): the memory card is written and the game closes. Flat and VR. With the switch at 0 the item stays and does nothing | `SKYO_QUIT_ITEM` (default 1) |
 | After a flight | The "Do you want to save the replay?" screen is skipped (the game goes on as if you had answered No; the career save is not affected). Launcher: graphics tab, "Skip the save replay screen"; in game: PC OPTIONS (Select), GAME, SAVE REPLAY QUESTION: SKIP / ASK (live, saved to the same settings file; the last change wins); the settings file key is the switch | `SKYO_SKIP_REPLAY_SAVE` (default 1 in the beta; 0 = the original screen) |
 
@@ -145,7 +145,7 @@ On by default; set `SKYO_HOTAS=0` to turn it off. The default mapping is `config
 | Button 5 | Horizon lock (VR, first-person flight only; nothing in menus) |
 | Button 6 | Pitch lock (VR, first-person flight only; nothing in menus) |
 | Button 7 | Recentre the VR view, like F9 |
-| Button 8 | Select: opens PC OPTIONS in the pause screen and on the Options page |
+| Button 8 | Select: opens PC OPTIONS in the pause screen, on the Options page and on the game's other menu screens |
 | Button 9 | L2 |
 | Button 10 | R2 |
 | Button 11 | Quick save / quick load: a tap saves, holding it for half a second loads (the screen says HOLD TO LOAD...; Select is on button 8). With `SKYO_QUICKSAVE_FIX=0` it is Select again |

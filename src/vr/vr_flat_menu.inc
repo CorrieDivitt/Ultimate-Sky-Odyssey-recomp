@@ -54,6 +54,7 @@
         const char *e = std::getenv("SKYO_FLAT_MENU3D");
         const bool want = !e || !(e[0] == '0' && !e[1]);
         if (flat_ && skyo::opt::pause_ours_on() && tile_extra_ && !pz_vb_) make_buffer(sizeof(Vertex) * 6, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, pz_vb_, pz_vb_mem_, reinterpret_cast<void **>(&pz_vb_ptr_));   // B78 (SKYO_PAUSE_OURS): the dim sprite's quad
+        skyo::opt::g_menu_pic_required.store(flat_);   // B108: in flat the pad is taken on a menu screen only while our own menu picture (which carries the board) is shown
         menu3d_ = want && flat_ && hud_.on && !tile_img_.empty() && tile_fb_.size() == tile_img_.size() && tile_set_.size() == tile_img_.size();
         menu_good_n_ = std::max(1, static_cast<int>(env_num("SKYO_FLAT_MENU_GOOD", 3)));
         menu_otherfb_max_ = std::max(0, static_cast<int>(env_num("SKYO_FLAT_MENU_OTHERFB_MAX", 64)));

@@ -327,7 +327,7 @@ struct Model {
 };
 
 // ---- the live state ----------------------------------------------------------------------------------------------------------------------------------------------------------------
-enum Ctx { kCtxNone = 0, kCtxPause = 1, kCtxOptions = 2 };
+enum Ctx { kCtxNone = 0, kCtxPause = 1, kCtxOptions = 2, kCtxMenu = 3 };
 struct State {
     std::mutex m;
     Model model;
@@ -354,6 +354,15 @@ inline std::atomic<int> g_ctx{kCtxNone};                 // the game's state, fr
 inline std::atomic<int> g_preview{0};                    // 1: open from the pause: the renderers draw the frozen flight picture behind the menu
 inline std::atomic<bool> g_options_page{false};          // the newest non-flight mesh draws the game's OPTIONS banner (set by the renderer)
 constexpr std::uint64_t kOptionsBannerTex = 0x32a4943ab1d78b7eull;   // texture hash of the OPTIONS banner of the Options page (observed in the panel draws of the page; a fingerprint, no game data)
+// B108 (SKYO_OPT_ANYMENU, default 1; 0 = as B107): SELECT opens PC OPTIONS on the game's other menu screens too (mode select, hangar, aircraft, customise, stage menus, map, results, Game Over, briefing, card screens).
+// The renderer sets g_menu_screen when the newest mesh is a non-flight menu picture with textured panel prims that is not the title (its logo texture), not a loading screen, not a movie; the flat renderer also sets g_flat_menu_pic
+// while its own menu picture (the one that carries the board) is the picture shown; g_menu_pic_required = flat (no board on a GS fallback picture: the pad is not taken there). Fingerprints only (texture hashes observed in the panel draws), no game data.
+inline bool anymenu_on() { static const bool v = !env_is0("SKYO_OPT_ANYMENU"); return v; }
+inline std::atomic<bool> g_menu_screen{false}, g_flat_menu_pic{false}, g_menu_pic_required{false};
+constexpr std::uint64_t kTitleTex[] = {0x58337e7229708f48ull /*the legal screen*/, 0x028342c4b37efee3ull, 0x3d816c5055e61e45ull, 0x788280b703ed179eull, 0xcd08cb472af4b3cfull /*Press START*/,
+                                         0x195194b7029c6770ull, 0x62dd3f49f87deaabull, 0xd5e9fd3129555e4dull, 0xe1e353ec522b5327ull /*the sky title with Press START that comes back after a wait or a new game*/};
+constexpr std::uint64_t kTitleLogoTex = 0xaee8a0d8e79a7e90ull, kLoadingTexA = 0x4c4e972d1589478eull, kLoadingTexB = 0x8c2bf07c12517081ull;
+constexpr int kMenuDebounce = 12;   // game fields the menu screen must hold before SELECT is taken (the first fields after an unpause or a screen change are not a menu yet)
 inline std::atomic<bool> g_hint{false};                  // the hint "SELECT: PC OPTIONS" is wanted (closed menu, pause or Options page)
 inline std::atomic<std::uint64_t> g_close_count{0};
 inline std::atomic<std::uint64_t> g_field{0};                // B77: the newest game vblank seen by note_game (for log lines)
@@ -366,7 +375,7 @@ inline std::atomic<bool> g_live_pause{false};   // the pause is on screen and th
 inline std::string where_text() {
     char b[120];
     const int c = g_ctx.load();
-    std::snprintf(b, sizeof b, "field %llu, PC OPTIONS %s, context %s", static_cast<unsigned long long>(g_field.load()), g_open.load() ? "OPEN" : "closed", c == kCtxPause ? "pause" : c == kCtxOptions ? "options page" : "flight / none");
+    std::snprintf(b, sizeof b, "field %llu, PC OPTIONS %s, context %s", static_cast<unsigned long long>(g_field.load()), g_open.load() ? "OPEN" : "closed", c == kCtxPause ? "pause" : c == kCtxOptions ? "options page" : c == kCtxMenu ? "menu screen" : "flight / none");
     return b;
 }
 
@@ -522,7 +531,7 @@ inline void do_open(int ctx, std::uint64_t frame) {
     g_preview.store(ctx == kCtxPause ? 1 : 0);
     g_open.store(true);
     g_version.fetch_add(1);
-    std::fprintf(stderr, "[skyo-options] PC OPTIONS opened at game frame %llu from the %s (flight preview %s)\n", static_cast<unsigned long long>(frame), ctx == kCtxPause ? "pause screen" : "Options page", ctx == kCtxPause ? "on" : "off");
+    std::fprintf(stderr, "[skyo-options] PC OPTIONS opened at game frame %llu from the %s (flight preview %s)\n", static_cast<unsigned long long>(frame), ctx == kCtxPause ? "pause screen" : ctx == kCtxOptions ? "Options page" : "menu screen", ctx == kCtxPause ? "on" : "off");
 }
 inline void do_close(std::uint64_t frame) {
     State &s = st();
@@ -679,14 +688,29 @@ inline void note_game(const std::uint8_t *ram, std::uint64_t frame) {
     if (!enabled()) return;
     auto rd = [&](std::uint32_t a) { std::uint32_t v; std::memcpy(&v, ram + a, 4); return v; };
     const std::uint32_t w8c = rd(0x282E8C), w48 = rd(0x283F48), scr = rd(0x282EA4), mode = rd(0x283F7C);
+    {   // B108 test only: SKYO_B108_SNAP=<vblank>[,<vblank>...]: a checksum of the game's globals (0x280000..0x2A0000) and the state words at those vblanks (the game's own state, to compare runs)
+        static std::vector<std::uint64_t> at;
+        static bool init = false;
+        if (!init) { init = true; if (const char *e = std::getenv("SKYO_B108_SNAP")) for (const char *q = e; *q;) { char *en = nullptr; const unsigned long long v = std::strtoull(q, &en, 10); if (en == q) break; at.push_back(v); q = en; while (*q == ',') ++q; } }
+        for (std::uint64_t v : at) if (v == frame) {
+            std::uint64_t h = 1469598103934665603ull;
+            for (std::uint32_t a = 0x280000; a < 0x2A0000; a += 4) { std::uint32_t x; std::memcpy(&x, ram + a, 4); h = (h ^ x) * 1099511628211ull; }
+            std::fprintf(stderr, "[b108snap] vblank %llu: globals fnv %016llx, 0x282E8C=%u 0x283F48=%u stage %u mode %u\n", static_cast<unsigned long long>(frame), static_cast<unsigned long long>(h), w8c, w48, scr, mode);
+        }
+    }
     int c = kCtxNone;
     if (w8c == 1 && w48 != 0) c = kCtxPause;
     else if (g_options_page.load() && w48 == 0 && w8c == 0) c = kCtxOptions;
+    static int menu_run = 0;
+    static bool any_logged = false;
+    if (!any_logged) { any_logged = true; std::fprintf(stderr, "[skyo-options] SKYO_OPT_ANYMENU %s (SELECT opens PC OPTIONS on the game's menu screens too; 0 = pause and Options page only, as B107)\n", anymenu_on() ? "ON" : "off"); }
+    if (c == kCtxNone && anymenu_on() && g_menu_screen.load() && (!g_menu_pic_required.load() || g_flat_menu_pic.load())) { if (++menu_run >= kMenuDebounce) c = kCtxMenu; }
+    else menu_run = 0;
     if (g_open.load()) c = std::max(c, st().ctx_at_open);   // while the menu is open the context stays what it was
     static int last = -1;
     static std::uint32_t l8c = ~0u, l48 = ~0u, lsc = ~0u, lmo = ~0u;
     if (log_on() && (c != last || w8c != l8c || w48 != l48 || scr != lsc || mode != lmo)) {
-        std::fprintf(stderr, "[skyo-options] game state at vblank %llu: 0x282E8C=%u 0x283F48=%u stage 0x282EA4=%u mode 0x283F7C=%u -> context %s\n", static_cast<unsigned long long>(frame), w8c, w48, scr, mode, c == kCtxPause ? "PAUSE" : c == kCtxOptions ? "OPTIONS PAGE" : "none");
+        std::fprintf(stderr, "[skyo-options] game state at vblank %llu: 0x282E8C=%u 0x283F48=%u stage 0x282EA4=%u mode 0x283F7C=%u -> context %s\n", static_cast<unsigned long long>(frame), w8c, w48, scr, mode, c == kCtxPause ? "PAUSE" : c == kCtxOptions ? "OPTIONS PAGE" : c == kCtxMenu ? "MENU" : "none");
         last = c, l8c = w8c, l48 = w48, lsc = scr, lmo = mode;
     }
     if (c != g_ctx.load()) g_version.fetch_add(1);
