@@ -250,7 +250,7 @@
         u[80] = static_cast<float>(ud.nballs), u[81] = 3.2f, u[82] = 0.0f, u[83] = ud.kind == 3 ? 3.0f : ud.kind == 2 ? 2.0f : 1.0f;   // B65: 3 = the Sports Model
         std::uint64_t ctex = ud.cloud_tex;
         VkDescriptorSet tset = white_.set;
-        auto it = ctex ? tex_.find(ctex) : tex_.end();
+        auto it = ctex ? tex_find(ctex) : tex_.end();
         if (it != tex_.end()) tset = it->second.set, u[82] = 1.0f;
         std::memcpy(ufo_ubo_ptr_ + static_cast<std::size_t>(e) * kUfoStride, u, sizeof u);
         if (ufo_qp_) vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, ufo_qp_, 2 * e);

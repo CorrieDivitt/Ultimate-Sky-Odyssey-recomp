@@ -156,6 +156,10 @@ struct GpuTex {
     VkDescriptorSet pset = VK_NULL_HANDLE;
     float pus = 1.0f, pvs = 1.0f;
     std::uint64_t key = 0;
+    // B127 (SKYO_VR_TEX_EVICT): where the image lives in the sub-allocated blocks, and the use stamp of the least-recently-used eviction (game textures only)
+    std::uint32_t blk = 0xFFFFFFFFu;
+    std::uint64_t boff = 0, bsize = 0, last_used = 0;
+    bool evictable = false;
 };
 
 struct Eye {
@@ -562,7 +566,7 @@ private:
     VkDeviceMemory readback_mem_ = VK_NULL_HANDLE;
     std::uint8_t *readback_ptr_ = nullptr;
 
-    struct Block { VkDeviceMemory mem; VkDeviceSize size, used; std::uint32_t type; };
+    struct Block { VkDeviceMemory mem; VkDeviceSize size, used; std::uint32_t type; std::map<VkDeviceSize, VkDeviceSize> freel; /* B127: free ranges (offset -> length) */ };
     std::vector<Block> blocks_;
     std::unordered_map<std::uint64_t, GpuTex> tex_;
     GpuTex white_;
@@ -646,12 +650,22 @@ private:
     }
 
     // device-local sub-allocation for the textures (optimal tiling images only)
-    std::pair<VkDeviceMemory, VkDeviceSize> alloc_block(const VkMemoryRequirements &rq) {
+    // B127: first fit in each block's free list (the freed ranges of evicted textures are reused, neighbours merged); block ids stay valid (a released block keeps its slot, mem = null)
+    std::pair<VkDeviceMemory, VkDeviceSize> alloc_block(const VkMemoryRequirements &rq, std::uint32_t &blk_out) {
         const std::uint32_t type = mem_type(rq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-        for (Block &b : blocks_) {
-            if (b.type != type) continue;
-            const VkDeviceSize off = (b.used + rq.alignment - 1) / rq.alignment * rq.alignment;
-            if (off + rq.size <= b.size) { b.used = off + rq.size; return {b.mem, off}; }
+        for (std::uint32_t bi = 0; bi < blocks_.size(); ++bi) {
+            Block &b = blocks_[bi];
+            if (!b.mem || b.type != type) continue;
+            for (auto it = b.freel.begin(); it != b.freel.end(); ++it) {
+                const VkDeviceSize start = it->first, len = it->second;
+                const VkDeviceSize off = (start + rq.alignment - 1) / rq.alignment * rq.alignment;
+                if (off + rq.size > start + len) continue;
+                b.freel.erase(it);
+                if (off > start) b.freel[start] = off - start;
+                if (off + rq.size < start + len) b.freel[off + rq.size] = start + len - (off + rq.size);
+                blk_out = bi;
+                return {b.mem, off};
+            }
         }
         VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
         ai.allocationSize = std::max<VkDeviceSize>(128ull << 20, rq.size);
@@ -659,8 +673,20 @@ private:
         Block b{};
         vk_check(vkAllocateMemory(dev_, &ai, nullptr, &b.mem), "vkAllocateMemory(texture block)");
         b.size = ai.allocationSize, b.used = rq.size, b.type = type;
-        blocks_.push_back(b);
+        if (b.size > rq.size) b.freel[rq.size] = b.size - rq.size;
+        std::uint32_t slot = static_cast<std::uint32_t>(blocks_.size());
+        for (std::uint32_t i = 0; i < blocks_.size(); ++i) if (!blocks_[i].mem) { slot = i; break; }
+        if (slot == blocks_.size()) blocks_.push_back(b); else blocks_[slot] = b;
+        blk_out = slot;
         return {b.mem, 0};
+    }
+    void free_block_range(std::uint32_t bi, VkDeviceSize off, VkDeviceSize len) {   // B127
+        if (bi >= blocks_.size() || !blocks_[bi].mem || !len) return;
+        auto &fl = blocks_[bi].freel;
+        auto nx = fl.lower_bound(off);
+        if (nx != fl.begin()) { auto pv = std::prev(nx); if (pv->first + pv->second == off) { off = pv->first, len += pv->second; fl.erase(pv); } }
+        if (nx != fl.end() && off + len == nx->first) { len += nx->second; fl.erase(nx); }
+        fl[off] = len;
     }
 
     void make_buffer(VkDeviceSize size, VkBufferUsageFlags usage, VkBuffer &buf, VkDeviceMemory &mem, void **map) {
@@ -1089,7 +1115,9 @@ private:
     }
 
     // ------------------------------------------------------------------------------------------------ textures
+    std::vector<VkDescriptorSet> free_sets_;   // B127: sets of evicted textures, reused (rewritten with vkUpdateDescriptorSets; the GPU is idle when they are freed)
     VkDescriptorSet alloc_tex_set() {
+        if (!free_sets_.empty()) { const VkDescriptorSet s = free_sets_.back(); free_sets_.pop_back(); return s; }
         for (int attempt = 0; attempt < 2; ++attempt) {
             if (!tex_pools_.empty()) {
                 VkDescriptorSetAllocateInfo a{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
@@ -1123,8 +1151,10 @@ private:
         vk_check(vkCreateImage(dev_, &ii, nullptr, &out.image), "vkCreateImage(texture)");
         VkMemoryRequirements rq;
         vkGetImageMemoryRequirements(dev_, out.image, &rq);
-        const auto [mem, off] = alloc_block(rq);
+        std::uint32_t blk = 0xFFFFFFFFu;
+        const auto [mem, off] = alloc_block(rq, blk);
         vkBindImageMemory(dev_, out.image, mem, off);
+        out.blk = blk, out.boff = off, out.bsize = rq.size;
         VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
         vi.image = out.image, vi.viewType = VK_IMAGE_VIEW_TYPE_2D, vi.format = ii.format, vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, levels, 0, 1};
         vk_check(vkCreateImageView(dev_, &vi, nullptr, &out.view), "vkCreateImageView(texture)");
@@ -1505,6 +1535,143 @@ private:
                      acq_ms_.mean(), acq_ms_.max(), rel_ms_.mean(), rel_ms_.max(), end_ms_.mean(), end_ms_.max(), wait_ms_.mean(), wait_ms_.max());
     }
 
+    // ---- B127 (SKYO_VR_TEX_EVICT, SKYO_VR_TEX_CAP_MB, SKYO_VR_TEX_HOST_MB, SKYO_VR_TEX_IDLE_S, SKYO_VR_TEX_LOG_S): reclaimable game-texture memory.
+    // Up to B126 a game texture stayed on the GPU for good and past the 3 GB cap new textures were dropped (draws showed white: tester log 2026-12-21, about 33 min in).
+    // Now: (1) every game texture that is uploaded also keeps its pixels on the host (host_tex_, least-recently-used trimmed at SKYO_VR_TEX_HOST_MB; the game sends each texture once, by content hash, so
+    // a texture thrown away from both places can not be made again); (2) when the game textures on the GPU pass their budget (the cap minus the permanent ones: far land, far objects, white, movie) the least
+    // recently drawn ones that were not drawn for SKYO_VR_TEX_IDLE_S s are freed down to 80% (the image, its view, its range of the block, its descriptor set goes to a free list; the GPU is idle: begin_cmd has
+    // waited the frame fence, nothing was recorded yet); (3) a draw (or the scan of a new mesh) that finds a freed texture in host_tex_ queues it and feed() uploads it again before the draws are recorded.
+    // SKYO_VR_TEX_EVICT=0 = as B126 (no host copies, drop at the cap). With texture packs active a freed entry is first taken out of the pack manager (tp_.forget) and registered again when it is made again.
+    struct TexMemCfg { bool init = false, evict = true, logged = false; double cap_mb = 3072, host_mb = 1536, idle_s = 3, log_s = 0, min_mb = 128; } tm_;
+    struct HostTex { PendingTexture t; std::uint64_t last = 0; };
+    std::unordered_map<std::uint64_t, HostTex> host_tex_;
+    std::uint64_t host_bytes_ = 0, tex_now_ms_ = 0, tex_log_next_ms_ = 60000;
+    std::vector<std::uint64_t> reup_;
+    std::unordered_map<std::uint64_t, bool> reup_set_;
+    VkDeviceSize evictable_bytes_ = 0;
+    std::uint64_t ev_n_ = 0, ev_bytes_ = 0, reup_n_ = 0, lost_n_ = 0, defer_n_ = 0, drop_n_ = 0, miss_all_ = 0, ev_miss_ = 0, host_trim_n_ = 0;
+    std::uint64_t w_up_n_ = 0, w_up_b_ = 0, w_ev_n_ = 0, w_ev_b_ = 0, w_reup_ = 0, w_lost_ = 0, w_defer_ = 0, w_drop_ = 0, w_miss_ = 0;
+    unsigned tex_log_lines_ = 0;
+    bool ev_first_logged_ = false, lost_logged_ = false;
+    void tex_cfg_init() {
+        tm_.init = true;
+        tm_.cap_mb = std::max(64.0, env_num("SKYO_VR_TEX_CAP_MB", 3072));
+        tm_.evict = env_num("SKYO_VR_TEX_EVICT", 1) != 0;
+        tm_.host_mb = std::max(0.0, env_num("SKYO_VR_TEX_HOST_MB", 1536));
+        tm_.idle_s = std::max(0.0, env_num("SKYO_VR_TEX_IDLE_S", 3));
+        tm_.log_s = std::max(0.0, env_num("SKYO_VR_TEX_LOG_S", 0));
+        tm_.min_mb = std::max(8.0, env_num("SKYO_VR_TEX_MIN_MB", 128));   // test switch: the smallest budget of the evictable game textures
+        if (tm_.log_s > 0) tex_log_next_ms_ = static_cast<std::uint64_t>(tm_.log_s * 1000.0);
+    }
+    bool tex_evict_on() const { return tm_.init && tm_.evict && tp_inited_; }
+    VkDeviceSize tex_budget() const {   // what the evictable game textures may take: the cap minus the permanent ones (at least 128 MB)
+        const VkDeviceSize cap = static_cast<VkDeviceSize>(tm_.cap_mb * 1048576.0), perm = tex_bytes_ > evictable_bytes_ ? tex_bytes_ - evictable_bytes_ : 0;
+        const VkDeviceSize mn = static_cast<VkDeviceSize>(tm_.min_mb * 1048576.0);
+        return cap > perm + mn ? cap - perm : mn;
+    }
+    std::unordered_map<std::uint64_t, GpuTex>::iterator tex_find(std::uint64_t h) {   // a draw's lookup: stamps the use; a freed texture with a host copy is queued for upload
+        auto it = tex_.find(h);
+        if (it != tex_.end()) it->second.last_used = tex_now_ms_;
+        else tex_need(h);
+        return it;
+    }
+    bool tex_have(std::uint64_t h) { return tex_find(h) != tex_.end(); }
+    void tex_need(std::uint64_t h) {
+        if (host_tex_.empty() || !host_tex_.count(h)) return;
+        if (reup_set_.emplace(h, true).second) reup_.push_back(h);
+    }
+    void tex_miss_draw(std::uint64_t h) { ++missing_tex_draws_, ++miss_all_; if (host_tex_.count(h)) ++ev_miss_; }
+    void host_put(PendingTexture &&t) {
+        if (tm_.host_mb <= 0 || t.px.empty()) return;
+        const std::uint64_t h = t.hash, bytes = static_cast<std::uint64_t>(t.px.size()) * 4;
+        auto it = host_tex_.find(h);
+        if (it != host_tex_.end()) { host_bytes_ -= static_cast<std::uint64_t>(it->second.t.px.size()) * 4; host_tex_.erase(it); }
+        host_bytes_ += bytes;
+        HostTex &e = host_tex_[h];
+        e.last = tex_now_ms_, e.t = std::move(t);
+        if (host_bytes_ > static_cast<std::uint64_t>(tm_.host_mb * 1048576.0)) host_trim();
+    }
+    void host_trim() {   // the oldest uses first (a texture on the GPU counts by its last draw), down to 85% of the budget
+        const std::uint64_t budget = static_cast<std::uint64_t>(tm_.host_mb * 1048576.0), target = budget / 100 * 85;
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> c;
+        c.reserve(host_tex_.size());
+        for (const auto &kv : host_tex_) {
+            const auto g = tex_.find(kv.first);
+            c.emplace_back(g != tex_.end() ? g->second.last_used : kv.second.last, kv.first);
+        }
+        std::sort(c.begin(), c.end());
+        for (const auto &x : c) {
+            if (host_bytes_ <= target) break;
+            if (reup_set_.count(x.second)) continue;
+            auto it = host_tex_.find(x.second);
+            host_bytes_ -= static_cast<std::uint64_t>(it->second.t.px.size()) * 4;
+            host_tex_.erase(it);
+            ++host_trim_n_;
+        }
+    }
+    void tex_evict_one(std::unordered_map<std::uint64_t, GpuTex>::iterator it) {
+        GpuTex &g = it->second;
+        tp_.forget(&g, it->first);
+        if (g.view) vkDestroyImageView(dev_, g.view, nullptr);
+        if (g.image) vkDestroyImage(dev_, g.image, nullptr);
+        free_block_range(g.blk, g.boff, g.bsize);
+        if (g.set) free_sets_.push_back(g.set);
+        tex_bytes_ -= g.bsize, evictable_bytes_ -= g.bsize, ev_bytes_ += g.bsize, ++ev_n_;
+        if (!host_tex_.count(it->first)) { ++lost_n_; if (!lost_logged_) lost_logged_ = true, std::fprintf(stderr, "[skyo-vr] texture memory: a texture was freed that has no host copy any more (the host copies passed SKYO_VR_TEX_HOST_MB = %.0f MB): if the game draws it again it shows white (raise SKYO_VR_TEX_HOST_MB)\n", tm_.host_mb); }
+        else host_tex_[it->first].last = g.last_used;
+        tex_.erase(it);
+    }
+    void tex_evict_pass() {   // called from feed() with the GPU idle
+        const VkDeviceSize budget = tex_budget();
+        if (evictable_bytes_ <= budget) return;
+        const std::uint64_t idle_ms = static_cast<std::uint64_t>(tm_.idle_s * 1000.0);
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> c;
+        for (const auto &kv : tex_) if (kv.second.evictable && tex_now_ms_ >= kv.second.last_used + idle_ms) c.emplace_back(kv.second.last_used, kv.first);
+        std::sort(c.begin(), c.end());
+        const VkDeviceSize target = budget / 10 * 8;
+        if (!ev_first_logged_) {
+            ev_first_logged_ = true;
+            std::fprintf(stderr, "[skyo-vr] texture memory: the game textures on the GPU (%.0f MB) passed their budget (%.0f MB = cap %.0f MB minus %.0f MB permanent): freeing the least recently drawn ones down to %.0f MB; they are made again from their host copies when a draw needs them (SKYO_VR_TEX_EVICT=0 = off)\n",
+                         static_cast<double>(evictable_bytes_) / 1048576.0, static_cast<double>(budget) / 1048576.0, tm_.cap_mb, static_cast<double>(tex_bytes_ - evictable_bytes_) / 1048576.0, static_cast<double>(target) / 1048576.0);
+        }
+        for (const auto &x : c) {
+            if (evictable_bytes_ <= target) break;
+            const auto it = tex_.find(x.second);
+            if (it != tex_.end()) tex_evict_one(it);
+        }
+        for (std::uint32_t i = 0, kept = 0; i < blocks_.size(); ++i) {   // whole blocks that are free again go back to the driver (one empty block stays for the next textures)
+            Block &b = blocks_[i];
+            if (!b.mem || b.freel.size() != 1 || b.freel.begin()->first != 0 || b.freel.begin()->second != b.size) continue;
+            if (kept++ == 0) continue;
+            vkFreeMemory(dev_, b.mem, nullptr);
+            b.mem = VK_NULL_HANDLE, b.freel.clear();
+        }
+    }
+    void tex_prescan(const Mesh &m) {   // a new mesh: stamp the textures it draws, queue the freed ones that have a host copy
+        const std::vector<Draw> *ls[] = {&m.sky, &m.world, &m.flare, &m.stars, &m.panel, &m.land_game, &m.wash_game, &m.banner, &m.popup, &m.pause_ui, &m.pause_dim};
+        for (const std::vector<Draw> *l : ls) {
+            std::uint64_t last = 0;
+            for (const Draw &d : *l) {
+                if (!d.key.tme || !d.key.tex || d.key.tex == last) continue;
+                last = d.key.tex;
+                tex_find(last);
+            }
+        }
+    }
+    void tex_log_tick() {
+        if (!tm_.init || tex_now_ms_ < tex_log_next_ms_) return;
+        const double secs = tm_.log_s > 0 ? tm_.log_s : (tex_log_lines_ < 10 ? 60.0 : 600.0);   // by default: every 60 s for ten lines, then every 10 minutes (the player log thinner keeps lines that repeat 30 times or less)
+        tex_log_next_ms_ = tex_now_ms_ + static_cast<std::uint64_t>(secs * 1000.0);
+        ++tex_log_lines_;
+        const double mb = 1048576.0, perm = static_cast<double>(tex_bytes_ - evictable_bytes_) / mb;
+        std::fprintf(stderr, "[skyo-vr] texture memory at %.0f s: GPU %.0f MB in use (game textures %.0f MB in %zu entries incl. permanent, permanent %.0f MB) of cap %.0f MB | host copies %.0f MB (%zu) of %.0f MB | %s | last %.0f s: received %llu (%.0f MB), freed %llu (%.0f MB), made again %llu, lost %llu, held back %llu, dropped at the cap %llu, missing-texture draws %llu | since start: freed %llu (%.0f MB), made again %llu, lost %llu, trimmed host copies %llu, missing-texture draws of freed textures %llu\n",
+                     static_cast<double>(tex_now_ms_) / 1000.0, static_cast<double>(tex_bytes_) / mb, static_cast<double>(evictable_bytes_) / mb, tex_.size(), perm, tm_.cap_mb, static_cast<double>(host_bytes_) / mb, host_tex_.size(), tm_.host_mb,
+                     tex_evict_on() ? "eviction ON" : "eviction off", secs, static_cast<unsigned long long>(uploads_total_ - w_up_n_), static_cast<double>(upload_bytes_total_ - w_up_b_) / mb, static_cast<unsigned long long>(ev_n_ - w_ev_n_), static_cast<double>(ev_bytes_ - w_ev_b_) / mb,
+                     static_cast<unsigned long long>(reup_n_ - w_reup_), static_cast<unsigned long long>(lost_n_ - w_lost_), static_cast<unsigned long long>(defer_n_ - w_defer_), static_cast<unsigned long long>(drop_n_ - w_drop_), static_cast<unsigned long long>(miss_all_ - w_miss_),
+                     static_cast<unsigned long long>(ev_n_), static_cast<double>(ev_bytes_) / mb, static_cast<unsigned long long>(reup_n_), static_cast<unsigned long long>(lost_n_), static_cast<unsigned long long>(host_trim_n_), static_cast<unsigned long long>(ev_miss_));
+        w_up_n_ = uploads_total_, w_up_b_ = upload_bytes_total_, w_ev_n_ = ev_n_, w_ev_b_ = ev_bytes_, w_reup_ = reup_n_, w_lost_ = lost_n_, w_defer_ = defer_n_, w_drop_ = drop_n_, w_miss_ = miss_all_;
+    }
+
     void tp_init() {   // texture packs (vr_texpack.h): once, on the first frame (the device, the descriptor pools and the staging buffer exist)
         tp_inited_ = true;
         texpack::Env e;
@@ -1527,6 +1694,9 @@ private:
 
     // Takes new textures and the newest mesh; uploads what fits (recorded into cmd_, which is already begun).
     void feed(bool &changed) {
+        if (!tm_.init) tex_cfg_init();
+        tex_now_ms_ = static_cast<std::uint64_t>(ms_between(start_time_, Clock::now()));
+        bool mesh_adopted = false;
         ovl_apply_changes();   // B69: the PC OPTIONS menu's live settings
         const bool pzv_hold = !flat_ && pzv_step(changed);   // B79 (SKYO_PAUSE_OURS): the game's pause in our look (VR): the held flight picture stays while the pause is up
         const bool ovl_hold = (!flat_ && ovl_vr_hold(changed)) || pzv_hold;   // B69: the menu is open over a flight picture (VR): the picture is held
@@ -1544,6 +1714,7 @@ private:
                 } else popup_hide_ = false;
                 mesh_ = g.latest;
                 mesh_time_ = g.latest_time;
+                mesh_adopted = true;
                 if (!flat_) ovl_vr_note(mesh_);   // B69
                 if (flat_) { flat_ring_m_.push_back(mesh_); if (flat_ring_m_.size() > 16) flat_ring_m_.pop_front(); }   // the last flight meshes, for the clean picture held when flight ends
                 changed = true;
@@ -1552,6 +1723,16 @@ private:
         }
         VkDeviceSize used = 0;
         if (!tp_inited_) skyo::movie::log_settings(), tp_init();   // B117: the movie switches are logged once at the start
+        const bool ev = tex_evict_on();
+        if (!tm_.logged) {
+            tm_.logged = true;
+            std::fprintf(stderr, "[skyo-vr] texture memory: cap %.0f MB (SKYO_VR_TEX_CAP_MB), eviction %s (SKYO_VR_TEX_EVICT=%d%s), host copies up to %.0f MB (SKYO_VR_TEX_HOST_MB), a texture must be unused for %.1f s before it is freed (SKYO_VR_TEX_IDLE_S), usage line every %s (SKYO_VR_TEX_LOG_S)\n",
+                         tm_.cap_mb, ev ? "ON" : "off", tm_.evict ? 1 : 0, tp_.active() ? ", texture packs active: freed entries are taken out of the pack manager" : "", tm_.host_mb, tm_.idle_s, tm_.log_s > 0 ? "the set interval" : "60 s for ten lines, then 10 minutes");
+        }
+        if (ev) {
+            if (mesh_adopted && mesh_) tex_prescan(*mesh_);
+            tex_evict_pass();
+        }
         tp_.begin_frame(mesh_ ? mesh_->field : 0, tp_.key_vk() != 0 && (GetAsyncKeyState(tp_.key_vk()) & 0x8000) != 0 && !(sh_.key == tp_.key_vk() && sh_ready_ && (GetAsyncKeyState(VK_SHIFT) & 0x8000)));   // Shift + the same key belongs to the shadow toggle (vr_shadow.inc)
         if (!have_white_) {
             upload_texture(white_pending_, used, white_);
@@ -1559,16 +1740,42 @@ private:
         }
         smart_upload(used);   // B80
         movie_step(used);   // B117
+        if (ev && !reup_.empty()) {   // B127: freed textures that a draw asked for, made again from their host copies
+            std::size_t i = 0;
+            for (; i < reup_.size(); ++i) {
+                const std::uint64_t h = reup_[i];
+                const auto hi = host_tex_.find(h);
+                if (tex_.count(h) || hi == host_tex_.end()) { reup_set_.erase(h); continue; }
+                GpuTex gt;
+                if (!upload_texture(hi->second.t, used, gt)) break;   // staging full: the rest next frame
+                gt.evictable = true, gt.last_used = tex_now_ms_;
+                tex_[h] = gt;
+                tp_.register_near(&tex_[h], h, hi->second.t.w, hi->second.t.h, hi->second.t.px);
+                evictable_bytes_ += gt.bsize, ++reup_n_;
+                reup_set_.erase(h);
+            }
+            reup_.erase(reup_.begin(), reup_.begin() + static_cast<std::ptrdiff_t>(i));
+        }
         while (!todo_.empty()) {
             PendingTexture &t = todo_.front();
             if (tex_.count(t.hash)) { todo_.pop_front(); continue; }
-            if (tex_bytes_ > (3ull << 30)) {
-                if (!tex_cap_logged_) std::fprintf(stderr, "[skyo-vr] texture memory cap (3 GB) reached: new textures are dropped, draws using them show white\n"), tex_cap_logged_ = true;
+            if (ev) {
+                const VkDeviceSize bg = tex_budget();
+                if (evictable_bytes_ > bg + bg / 4) {   // nothing old enough could be freed: the texture waits on the host and is uploaded when a draw asks for it
+                    ++defer_n_;
+                    host_put(std::move(t));
+                    todo_.pop_front();
+                    continue;
+                }
+            } else if (tex_bytes_ > static_cast<VkDeviceSize>(tm_.cap_mb * 1048576.0)) {
+                ++drop_n_;
+                if (!tex_cap_logged_) std::fprintf(stderr, "[skyo-vr] texture memory cap (%.0f MB) reached: new textures are dropped, draws using them show white (SKYO_VR_TEX_EVICT=1 frees old textures instead)\n", tm_.cap_mb), tex_cap_logged_ = true;
                 todo_.pop_front();
                 continue;
             }
             GpuTex gt;
             if (!upload_texture(t, used, gt)) break;   // staging full: the rest next frame
+            gt.evictable = true, gt.last_used = tex_now_ms_, evictable_bytes_ += gt.bsize;   // (without eviction only the bookkeeping for the usage line)
             tex_[t.hash] = gt;
             tp_.register_near(&tex_[t.hash], t.hash, t.w, t.h, t.px);   // texture pack: exact key, then the crop lookup (worker thread)
             if (const char *td = env("SKYO_VR_TEX_DUMP")) {   // B14 debug: every texture up to 512x512 as hash.ppm (rgb) and hash_a.pgm (alpha)
@@ -1588,12 +1795,14 @@ private:
             }
             ++uploads_total_, ++uploads_this_second_;
             upload_bytes_total_ += static_cast<std::uint64_t>(t.w) * t.h * 4;
+            if (ev) host_put(std::move(t));
             todo_.pop_front();
         }
         far_upload_step(used);   // docs\FAR_TEX.md: far textures / albedo maps, within the frame's staging space
         tp_.upload(cmd_, staging_, staging_ptr_, kStagingBytes, used);   // texture packs: BC7 images of the entries the loader thread has read, within SKYO_VR_TEXPACK_FRAME_MB
         tp_.log_stats();
         if (changed && mesh_) upload_mesh_vb();
+        tex_log_tick();
     }
     void upload_mesh_vb() {
         const VkDeviceSize need = mesh_->verts.size() * sizeof(Vertex);
@@ -1644,9 +1853,9 @@ private:
             float tus = 1.0f, tvs = 1.0f;
             bool tpk = false;   // the texture pack's BC7 image is used for this draw (alpha scale in the shader, UV scale for a cropped replacement)
             if (k.tme) {
-                auto it = tex_.find(k.tex);
+                auto it = tex_find(k.tex);
                 if (it != tex_.end()) { set = it->second.set; tpk = tp_.pick(it->second, set, tus, tvs, k.filter == 0); }
-                else ++missing_tex_draws_;
+                else tex_miss_draw(k.tex);
             }
             if (set != cur_set) {
                 vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, bl, 0, 1, &set, 0, nullptr);
@@ -3281,7 +3490,7 @@ private:
         std::uint32_t rgb = 0;
         for (int k = 0; k < 3; ++k) rgb |= static_cast<std::uint32_t>(std::min(255.0f, std::max(0.0f, c[k]))) << (8 * k);
         const std::uint64_t sh = g_sea_hash.load();
-        auto tit = tex_.find(sh);
+        auto tit = tex_find(sh);
         const bool textured = sea_tex_on_ && sh && tit != tex_.end() && (sea_l_[0].ok || sea_l_[1].ok) && !env("SKYO_VR_FARSEA_RGB");
         if (textured && sea_l_[2].ok && !sea_l_[2].cap_logged) { sea_l_[2].cap_logged = true; const auto st = tex_.find(sea_l_[2].tex); std::fprintf(stderr, "[skyo-far] FARSEA TEX streak layer: TBP 0x%x texture hash %016llx %s (%s)\n", sea_l_[2].tbp, static_cast<unsigned long long>(sea_l_[2].tex), st != tex_.end() ? "resident" : "not resident yet", "additive over the sea plane"); }
         if (textured && !sea_cap_logged_) {
@@ -3314,7 +3523,7 @@ private:
             for (int i = 0; i < kSeaG; ++i) gx[i] = G[i] == -2400.f ? -half : G[i] == 2400.f ? half : G[i];
             for (int L = 0; L < 2; ++L) {
                 const SeaL &s = sea_l_[L];
-                if (!s.ok || tex_.find(s.tex) == tex_.end()) continue;
+                if (!s.ok || tex_find(s.tex) == tex_.end()) continue;
                 const double fld = static_cast<double>(ms.field > s.fit_field ? ms.field - s.fit_field : 0);
                 double cu = s.g[0] * ms.far_eye[0] + s.g[1] * ms.far_eye[2] + s.ph[0] + s.rate[0] * fld;   // u at the eye
                 double cv = s.g[2] * ms.far_eye[0] + s.g[3] * ms.far_eye[2] + s.ph[1] + s.rate[1] * fld;
@@ -3337,7 +3546,7 @@ private:
         // B14: the glitter wash's extension: the cells around the game's lattice (the lattice itself is the game's), UV = the game's map with the vertices' UV clamped to the lattice's edge (so every cell outside has the edge texels)
         std::uint32_t nwash = 0;
         const std::uint32_t wash_first = 6 + 2 * 6 * kSeaCells;
-        const bool wash_fresh = textured && wash_on_ && wash_.ok && ms.field >= wash_.field && ms.field - wash_.field <= 3 && tex_.find(wash_.m.tex) != tex_.end();
+        const bool wash_fresh = textured && wash_on_ && wash_.ok && ms.field >= wash_.field && ms.field - wash_.field <= 3 && tex_find(wash_.m.tex) != tex_.end();
         const bool wash_all = wash_fresh && wash_full();   // B16: our copy covers the game's own lattice rectangle too (the game's prims are held back: Mesh::wash_game) and is drawn after the world
         wash_replaced_ = wash_all;
         wash_late_n_ = 0;
@@ -3350,7 +3559,7 @@ private:
             // then be about half as bright as the band just inside the edge (a step where the game's wash used to end). So the extension's clamp is moved half a texel inside such an edge (SKYO_VR_WASH_INSET=0: off).
             double Ule = Ul, Uhe = Uh, Vle = Vl, Vhe = Vh;
             if (env_num("SKYO_VR_WASH_INSET", 1.0) != 0.0) {
-                const auto tw = tex_.find(w.tex);
+                const auto tw = tex_find(w.tex);
                 const double hu = 0.5 / std::max(1.0, tw != tex_.end() ? double(tw->second.w) : 128.0), hv = 0.5 / std::max(1.0, tw != tex_.end() ? double(tw->second.h) : 128.0);
                 auto fr = [](double x) { return x - std::floor(x); };
                 if (fr(Ul) < hu * 0.5) Ule = Ul + hu;
@@ -3404,7 +3613,7 @@ private:
                 if (!nl[L]) continue;
                 const SeaL &sl = sea_l_[L];
                 vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_for((sl.blend ? sl.blend : 1u) | 8u | 32u));   // the game's blend (alpha 1 / additive 2), depth test, no depth write
-                const auto lt = tex_.find(sl.tex);
+                const auto lt = tex_find(sl.tex);
                 vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, 1, &lt->second.set, 0, nullptr);
                 pc.p[0] = 1u | sl.tfx << 1 | sl.tcc << 3;   // TME, the game's TFX / TCC, no fog, no alpha test
                 vkCmdPushConstants(cmd_, layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
@@ -3414,7 +3623,7 @@ private:
             else if (nwash) {   // B14: after our two sea layers: the game's blend (additive), depth test, no depth write, the game's sampler wrap flags
                 const Mesh::SeaLayer &w = wash_.m;
                 vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_for((w.blend ? w.blend : 2u) | 8u | 32u));
-                const auto lt = tex_.find(w.tex);
+                const auto lt = tex_find(w.tex);
                 vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, 1, &lt->second.set, 0, nullptr);
                 const std::uint32_t si = std::uint32_t(w.filter) * 4 + std::uint32_t(w.wrap_u) * 2 + w.wrap_v;
                 vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 1, 1, &smp_sets_[si], 0, nullptr);
@@ -3433,7 +3642,7 @@ private:
     void record_wash_late() {
         if (!wash_late_n_ || !wash_.ok) return;
         const Mesh::SeaLayer &w = wash_.m;
-        const auto lt = tex_.find(w.tex);
+        const auto lt = tex_find(w.tex);
         if (lt == tex_.end()) return;
         const VkDeviceSize zero = 0;
         vkCmdBindVertexBuffers(cmd_, 0, 1, &sea_vb_, &zero);
@@ -4740,7 +4949,7 @@ private:
         float tus = 1.0f, tvs = 1.0f;
         bool tpk = false;
         if (k.tme) {
-            auto it = tex_.find(k.tex);
+            auto it = tex_find(k.tex);
             if (it != tex_.end()) {
                 set = it->second.set;
                 tpk = tp_.pick(it->second, set, tus, tvs, k.filter == 0);
@@ -4752,7 +4961,7 @@ private:
                     }
                 }
             } else {
-                ++missing_tex_draws_;
+                tex_miss_draw(k.tex);
             }
         }
         if (set != cur_set) {

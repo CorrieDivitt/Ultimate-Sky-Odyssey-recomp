@@ -256,7 +256,7 @@
     bool pz_hold_feed() const { return flat_ && pz_active_; }   // feed() keeps the held mesh while the pause is ours
     bool pz_render_ui() {   // the pause UI of menu_cand_ into the last tile picture (the one extra picture); false = not possible now (a texture is not uploaded yet)
         const Mesh &m = *menu_cand_;
-        for (const Draw &d : m.pause_ui) if (d.key.tme && !tex_.count(d.key.tex)) return false;
+        for (const Draw &d : m.pause_ui) if (d.key.tme && !tex_have(d.key.tex)) return false;
         const auto t0 = Clock::now();
         const VkDeviceSize need = std::max<VkDeviceSize>(m.verts.size() * sizeof(Vertex), 4096);
         if (need > menu_vb_cap_) {
@@ -450,7 +450,7 @@
         if (flat_ || !pzv_ready_ || !pzv_active_ || !pzv_cand_ || skyo::opt::g_open.load()) return;
         if (skyo::opt::g_ctx.load() != skyo::opt::kCtxPause || pzv_cand_->field == pzv_ui_field_) return;
         const Mesh &m = *pzv_cand_;
-        for (const Draw &d : m.pause_ui) if (d.key.tme && !tex_.count(d.key.tex)) return;   // a texture is not uploaded yet: next frame
+        for (const Draw &d : m.pause_ui) if (d.key.tme && !tex_have(d.key.tex)) return;   // a texture is not uploaded yet: next frame
         const auto t0 = Clock::now();
         const VkDeviceSize need = std::max<VkDeviceSize>(m.verts.size() * sizeof(Vertex), 4096);
         if (need > menu_vb_cap_) {

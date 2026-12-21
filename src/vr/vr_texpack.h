@@ -353,6 +353,13 @@ public:
         { std::lock_guard<std::mutex> l(qm_); hashq_.push_back(std::move(j)); }
         cv_.notify_one();
     }
+    // B127 (SKYO_VR_TEX_EVICT): the renderer frees the entry g (the original texture with this key): it leaves its slot's owner list and its memo, so that nothing keeps a pointer to it (the pack image itself stays as it is)
+    void forget(Tex *g, std::uint64_t key) {
+        if (packs_.empty()) return;
+        if (g->pent != kNone && g->pent < slots_.size()) { auto &o = slots_[g->pent].owners; o.erase(std::remove(o.begin(), o.end(), g), o.end()); }
+        const auto it = memo_.find(key);
+        if (it != memo_.end() && it->second.owner == g) memo_.erase(it);
+    }
     // A far texture: which = 0 land (index in farland.bin, key checked), 1 object (index in farobj.bin, size and the IMAGE.AIM cross-check). Only the land+objects pack.
     void register_index(int which, Tex *g, std::uint32_t idx, std::uint32_t w, std::uint32_t h, const std::vector<std::uint32_t> &px, std::uint32_t aim = kNone) {
         if (packs_.empty() || packs_[0]->hud) return;

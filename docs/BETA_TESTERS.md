@@ -106,6 +106,11 @@ Switches, set as environment variables in the window that starts the launcher (t
 | `SKYO_VR_STEER_LOG` | not set | any value but 0 = write `steer.log` again (developer trace) |
 | `SKYO_PAUSE_NOFIT_DUMP_KB` | 200 | size cap of `pause_nofit_dump.txt` in KB, 0 = no cap |
 | `SKYO_BETA_KEEP_RUNS` | 10 | how many `runs` folders stay |
+| `SKYO_VR_TEX_EVICT` | 1 | B127: 0 = game textures stay on the graphics card for good (B126: after about 33 minutes the 3 GB cap was hit and later textures drew white) |
+| `SKYO_VR_TEX_CAP_MB` | 3072 | video memory the textures may use (test: 900 makes the old problem show within minutes with EVICT=0) |
+| `SKYO_VR_TEX_HOST_MB` | 1536 | memory (RAM) for the copies the game's textures are made again from |
+| `SKYO_VR_TEX_IDLE_S` | 3 | a texture must be unused this long before it is freed |
+| `SKYO_VR_TEX_LOG_S` | 0 | seconds between the `texture memory at ...` lines in `stderr.txt` (0 = every 60 s for ten lines, then every 10 minutes) |
 
 If the game is killed or the PC loses power, the thinning happens at the next start instead. Make bug report takes the newest run folder (thinned or not).
 

@@ -112,7 +112,7 @@
         else {
             for (const auto *list : {&m.panel, &m.popup})
                 for (const Draw &d : *list)
-                    if (d.key.tme && !tex_.count(d.key.tex)) { v = 1, std::snprintf(r, sizeof menu_reason_, "a texture of the picture is not uploaded"); break; }
+                    if (d.key.tme && !tex_have(d.key.tex)) { v = 1, std::snprintf(r, sizeof menu_reason_, "a texture of the picture is not uploaded"); break; }
         }
         if (v == 0 && (m.verts.empty() || (m.panel.empty() && m.popup.empty()))) v = 2, std::snprintf(r, sizeof menu_reason_, "empty field (no prims)");
         menu_verdict_ = v;
