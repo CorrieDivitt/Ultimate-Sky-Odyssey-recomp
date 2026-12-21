@@ -13,7 +13,7 @@ FLIGHT AIDS (landing guide, open world, high flight, Sports Model), PICTURE (sha
 VIEW (flat only: field of view, render scale, HUD size and width, sides, vsync), VR (VR only: HUD distance and size, world scale, hide cockpit parts, horizon lock, recentre),
 TIME OF DAY (B71; clock speed, one hour later, mission time),
 DISTANCE (B73; draw distance, fog, fog density),
-GAME (B105, flat and VR, last in the list; SAVE REPLAY QUESTION = SKIP / ASK, live, key `SKYO_SKIP_REPLAY_SAVE`, default SKIP; docs\QOL.md; B104 had it on FLIGHT AIDS).
+GAME (B105, flat and VR, last in the list; SAVE REPLAY QUESTION = SKIP / ASK, live, key `SKYO_SKIP_REPLAY_SAVE`, default SKIP; docs\QOL.md; B104 had it on FLIGHT AIDS; B106 adds the row QUIT GAME after it: CROSS asks once ("Press CROSS again to quit. Progress since your last save is lost."), a second CROSS writes the memory card file and ends the program (flat and VR, from the pause screen and from the game's Options page); UP / DOWN / LEFT / RIGHT / TRIANGLE / SELECT withdraw the question; log `[skyo-options] QUIT GAME chosen: the memory card file is written, the game ends`; `SKYO_QUIT_ITEM=0` hides the row; the page's EXIT row only closes the menu).
 The help bar says when a change shows: "Shown at once", "Applies on resume", "Applies at the next aircraft select", "Applies after a restart".
 
 ## Flight preview

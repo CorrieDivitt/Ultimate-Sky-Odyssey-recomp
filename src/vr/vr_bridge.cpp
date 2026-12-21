@@ -1,6 +1,7 @@
 // Sky Odyssey VR: the runtime-facing side of the VR renderer (see vr_bridge.h). Cheap copies on the calling thread; a builder thread turns
 // a field's records into a mesh; the renderer thread (vr_render.cpp) draws the newest mesh at the headset's rate.
 #include "vr_bridge.h"
+#include "ps2/system.hpp"
 #include "ps2/blocklog.hpp"   // SKYO_BLOCK_LOG / SKYO_ASYNC_LOG: the runtime's block timer and log writer (docs/HITCH.md)
 
 #include "vr_internal.h"
@@ -2412,6 +2413,11 @@ extern "C" int skyo_vr_pause_step(uint8_t *ram) {
 namespace skyovr {
 namespace {
 void clock_menu_cmd(int e) { if (ck_cfg()) g_ck.ev.push_back(e + 10); }
+void quit_menu_cmd() {   // B106: PC OPTIONS > GAME > QUIT GAME: as the title menu's EXIT (tools\pnr_patches\skyo_qol.patch, system call 0xE5): the memory card file is written, the program ends (the halt also stops the VR threads: skyo_vr_halt)
+    ps2::flush_memory_card();
+    ps2::halt("quit from PC OPTIONS");
+}
+struct QuitMenuHook { QuitMenuHook() { skyo::opt::g_quit_cmd = &quit_menu_cmd; } } g_quit_menu_hook;
 struct ClockMenuHook { ClockMenuHook() { skyo::opt::g_clock_cmd = &clock_menu_cmd; } } g_clock_menu_hook;
 }  // namespace
 }  // namespace skyovr

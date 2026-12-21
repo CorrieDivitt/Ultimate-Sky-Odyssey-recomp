@@ -171,6 +171,7 @@ inline std::atomic<bool> g_clk_on{false};     // SKYO_CLOCK_CTL is on (the page 
 inline std::atomic<int> g_clk_active{0};      // 1 = our clock runs (a key or a row was used); 0 = the mission's own clock
 inline std::atomic<int> g_clk_idx{1};         // speed step 0..4 = stop, 1x, 60x, 600x, 3600x
 inline std::atomic<int> g_clk_sec{0};         // the time of day now (seconds)
+inline void (*g_quit_cmd)() = nullptr;      // B106: QUIT GAME, second CROSS: writes the memory card file and ends the program (vr_bridge.cpp: ps2::flush_memory_card + ps2::halt, as the title menu's EXIT)
 inline void (*g_clock_cmd)(int ev) = nullptr; // 1 faster (Page Up), 2 slower (Page Down), 3 one hour later (Insert), 4 the mission's own time (Delete)
 enum When { kLive = 0, kOnResume = 1, kAfterRestart = 2, kAtSelect = 3 };
 struct Choice { const char *val, *label; };
@@ -219,6 +220,8 @@ struct Model {
         game.items = {
             C("SKYO_SKIP_REPLAY_SAVE", "common", "SAVE REPLAY QUESTION", {{"1", "SKIP"}, {"0", "ASK"}}, "1", kLive, "After a flight: SKIP goes straight on, ASK shows the game's 'save the replay?' screen. The next flight end follows it."),
         };
+        if (const char *qe = std::getenv("SKYO_QUIT_ITEM"); !(qe && qe[0] == '0' && !qe[1]))   // B106: SKYO_QUIT_ITEM=0 hides the row (the same switch as the title menu's EXIT)
+            game.items.push_back(A("QUIT_GAME", "QUIT GAME", "Ends the game now: the memory card file is written. Progress since your last save is lost."));
         pic.items = {
             C("SKYO_VR_SHADOW_START", "common", "SHADOWS", offon, "1", kLive, "Sun shadows of the land and the aircraft."),
             C("SKYO_LIGHTNING", "common", "LIGHTNING", {{"0", "OFF"}, {"reduced", "LOW"}, {"full", "FULL"}}, "0", kOnResume, "Storm lightning lights the land and the clouds."),
@@ -338,6 +341,7 @@ struct State {
     std::vector<std::string> changed_keys;   // changed since the renderer / bridge last looked (consumed by take_changes)
     std::string toast;              // the last action line (test logs)
     int recentre_req = 0;
+    bool quit_armed = false;        // B106: QUIT GAME was asked once; the next CROSS on the row quits
     std::uint64_t opened_frame = 0;
 };
 inline State &st() { static State s; return s; }
@@ -610,7 +614,22 @@ inline bool pad(std::uint16_t *buttons, std::uint8_t *axes, std::uint64_t frame)
         if (s.cur >= s.top + kRows) s.top = s.cur - kRows + 1;
         if (n <= kRows) s.top = 0;
         const int row = s.cur >= 0 && s.cur < n ? rows[static_cast<size_t>(s.cur)] : -2;
-        if (row >= 0 && row < 1000) {   // an item
+        const bool on_quit = row >= 0 && row < 1000 && !std::strcmp(s.model.items[static_cast<size_t>(row)].key, "QUIT_GAME");
+        if (s.quit_armed && (!on_quit || (act & (kTri | kLeft | kRight | kUp | kDown | kSelect)))) {   // B106: moving away, TRIANGLE (cancel only, the page stays), SELECT: the question is withdrawn
+            s.quit_armed = false; g_version.fetch_add(1);
+            std::fprintf(stderr, "[skyo-options] QUIT GAME cancelled\n");
+            if (act & kTri) act = static_cast<std::uint16_t>(act & ~kTri);
+        }
+        if (on_quit) {
+            if (act & kCross) {
+                if (!s.quit_armed) { s.quit_armed = true; g_version.fetch_add(1); std::fprintf(stderr, "[skyo-options] QUIT GAME asked: press CROSS again to quit\n"); }
+                else {
+                    std::fprintf(stderr, "[skyo-options] QUIT GAME chosen: the memory card file is written, the game ends\n");
+                    if (s.dirty_file) { s.dirty_file = false; save_file(); }   // changed rows are kept
+                    if (g_quit_cmd) g_quit_cmd();
+                }
+            }
+        } else if (row >= 0 && row < 1000) {   // an item
             Item &it = s.model.items[static_cast<size_t>(row)];
             auto clk = [&](int e, const char *what) {
                 if (s.ctx_at_open == kCtxPause && g_clock_cmd) { g_clock_cmd(e); std::fprintf(stderr, "[skyo-options] TIME OF DAY: %s (sent to the clock control; shown at once behind the menu, kept when the flight resumes)\n", what); }
@@ -843,7 +862,8 @@ inline bool compose(Canvas &cv, bool full) {
                 cv.text(kFontBold, ">", ax, base, vs, vs * 1.08f, 104, 104, 108, 1.0f);
                 if (ok) { const std::string tm = clk_hhmm(); cv.text(kFontBold, tm.c_str(), ax + 56, base, 0.7f, 0.76f, 140, 170, 160, 1.0f); }
             } else {
-                cv.text(kFontBold, "(PRESS CROSS)", 860, base, 0.6f, 0.66f, 104, 104, 108, 1.0f);
+                if (!std::strcmp(it.key, "QUIT_GAME") && s.quit_armed) cv.text(kFontBold, "(CROSS AGAIN TO QUIT)", 760, base, 0.6f, 0.66f, 255, 120, 110, 1.0f);
+                else cv.text(kFontBold, "(PRESS CROSS)", 860, base, 0.6f, 0.66f, 104, 104, 108, 1.0f);
             }
         }
     }
@@ -856,6 +876,7 @@ inline bool compose(Canvas &cv, bool full) {
         std::string l1, l2;
         const int row = s.cur >= 0 && s.cur < n ? rows[static_cast<size_t>(s.cur)] : -2;
         if (row >= 0 && row < 1000) { const Item &it = s.model.items[static_cast<size_t>(row)]; l1 = it.help; l2 = it.kind == kAction ? "Press CROSS." : when_text_for(it, s.ctx_at_open);
+            if (!std::strcmp(it.key, "QUIT_GAME")) { if (s.quit_armed) { l1 = "Press CROSS again to quit. Progress since your last save is lost."; l2 = "TRIANGLE, UP or DOWN: cancel."; } else l2 = "Press CROSS (you are asked once more)."; }
             if (it.kind == kClockSpeed || !std::strncmp(it.key, "CLOCK_", 6)) l2 = s.ctx_at_open != kCtxPause ? "Open this menu from the pause screen of a flight." : it.kind == kClockSpeed ? "Applies when you resume. LEFT / RIGHT changes it." : (live_on() && g_live_ok.load()) ? "Shown at once. Press CROSS." : "Shown when you resume. Press CROSS."; }
         else if (row >= 1000) { l1 = std::string("Settings: ") + s.model.pages[static_cast<size_t>(row - 1000)].name + "."; l2 = "Press CROSS."; }
         else if (row == -2) { l1 = "Save the settings and go back to the game."; l2 = "Press CROSS (or SELECT / TRIANGLE)."; }
