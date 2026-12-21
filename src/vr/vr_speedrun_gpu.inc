@@ -57,7 +57,7 @@
         if (spd_failed_ || !skyo::spd::hud_on()) return;
         if (skyo::opt::enabled() && skyo::opt::g_open.load()) return;   // the PC OPTIONS menu is up: not over the menu
         const skyo::spd::State s = skyo::spd::state();
-        if (!s.running && !s.ended) return;   // no run: nothing on the title screen, in movies, in the menus (B114: a run that stopped at its mission's end stays until the next start)
+        if (!s.running && (!s.ended || s.hidden)) return;   // no run: nothing on the title screen, in movies, in the menus (B114: a run that stopped at its mission's end stays until the next start)
         const long long now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
         long long shown_ms;
         if (s.ended) shown_ms = s.final_ms;

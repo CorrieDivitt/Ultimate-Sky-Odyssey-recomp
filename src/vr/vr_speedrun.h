@@ -228,6 +228,7 @@ inline void db_save(const Db &d) {
 
 // ---- the engine ---------------------------------------------------------------------------------------------------------------------------------------------------------
 namespace detail {
+inline constexpr int kPendFields = 1800;   // B123: a PICITEM.DAT read waits this long (30 s) for its flight start
 struct Split { int stage; long long rta_ms, seg_ms; std::uint32_t il; bool paused, ql; };
 struct Eng {
     bool inited = false;
@@ -259,6 +260,18 @@ struct Eng {
     int vk_start = 0x6A, vk_reset = 0x6F;
     bool autostarted = false;
     std::uint32_t pic_seen = 0;           // B112: PICITEM.DAT reads handled (g_pic)
+    // B123 SKYO_SPEEDRUN_LEVEL_START / _BM_CONFIRM: a PICITEM.DAT read that may be Begin Mission, waiting for the flight start (the mission timer 0x283F00 going 0 -> nonzero)
+    bool pic_pend = false;
+    Clock::time_point pic_t;
+    std::uint64_t pic_frame = 0;
+    bool pl_active = false;               // loading screens seen between the read and the flight start (NG+ counts each as SKYO_SPEEDRUN_LOAD_MS, as in a running full run)
+    int pl_on_run = 0, pl_off_run = 0, pl_loads = 0;
+    Clock::time_point pl_start, pl_off_at;
+    long long pl_adj = 0, pl_real = 0;
+    // B123 SKYO_SPEEDRUN_HIDE_IDLE: a stopped run is hidden when the game leaves its results (the pause / results menu, p282E8C == 1, ends; a loading screen; a new flight)
+    bool hidden = false;                  // B123: the stopped run's panel is hidden (see end_p8c_seen)
+    bool end_p8c_seen = false;
+    int end_ld_run = 0;
 };
 inline Eng &eng() { static Eng e; return e; }
 inline std::atomic<std::uint32_t> g_ql{0};   // quick loads (skyo_vr_qs_loaded)
@@ -279,6 +292,7 @@ inline void publish(Eng &e, bool have_delta = false, long long delta = 0, int st
     std::lock_guard<std::mutex> l(st_m());
     State &s = st_ref();
     s.running = e.running, s.practice = e.practice;
+    s.hidden = e.hidden;
     s.ended = e.ended, s.end_kind = e.end_kind, s.final_ms = e.final_ms, s.final_il = e.final_il, s.new_record = e.new_record, s.beat_chosen = e.beat_chosen, s.rec_vs_ghost = e.rec_ghost, s.rec_prev_frames = e.rec_prev, s.full_kind = e.full;
     s.category = e.cat;
     s.load_adj_ms = e.load_adj, s.load_active = e.full && e.ld_active && load_ms() > 0, s.load_allow_ms = e.full ? load_ms() : 0;   // B114 design: loads are normalised for full runs only
@@ -297,6 +311,7 @@ inline void do_reset(Eng &e, std::uint64_t frame, const char *why) {
     ls_send("reset");
     e.running = false, e.practice = false, e.splits.clear(), e.done.clear(), e.last_split_rta = 0;
     e.ended = false, e.new_record = false, e.beat_chosen = false, e.rec_ghost = false, e.end_kind = 0, e.final_ms = 0, e.final_il = 0, e.rec_prev = 0, e.full = false;
+    e.end_p8c_seen = false, e.end_ld_run = 0, e.hidden = false;
     e.load_adj = 0, e.load_real_sum = 0, e.loads = 0, e.ld_active = false, e.ld_on_run = e.ld_off_run = 0;
     db_save(e.db);
     publish(e);
@@ -307,6 +322,7 @@ inline void do_start(Eng &e, std::uint64_t frame, const char *why) {
     if (e.running || !e.splits.empty()) do_reset(e, frame, "restart");
     e.running = true, e.practice = false, e.t0 = Clock::now(), e.cmp = e.db.pb, e.flight_paused = false;
     e.ended = false, e.new_record = false, e.beat_chosen = false, e.rec_ghost = false, e.end_kind = 0, e.final_ms = 0, e.final_il = 0, e.rec_prev = 0;
+    e.end_p8c_seen = false, e.end_ld_run = 0, e.hidden = false;
     e.cat = category();
     e.full = !end_on_mission() || e.cat != kLevels;   // B114: kind = mission (ends with the mission) | full (the run goes on: B113 behaviour; a future New Game run would be this kind)
     e.load_adj = 0, e.load_real_sum = 0, e.loads = 0, e.ld_active = false, e.ld_on_run = e.ld_off_run = 0;
@@ -397,6 +413,7 @@ inline void do_stop(Eng &e, std::uint64_t frame, int kind, std::uint32_t tmr, co
         e.ld_active = false;
     }
     const long long raw = raw_ms(e, now), norm = raw - e.load_adj;
+    e.end_p8c_seen = false, e.end_ld_run = 0, e.hidden = false;   // B123: the results context starts here
     e.running = false, e.ended = true, e.end_kind = kind, e.final_ms = (e.full && load_ms() > 0) ? norm : raw, e.final_il = tmr;   // mission run: final_ms = the real time from Begin Mission (secondary line); its main time is the mission timer
     if (kind != 1) e.new_record = false;
     if (e.gt_paused) { ls_send("unpausegametime"); e.gt_paused = false; }
@@ -441,15 +458,49 @@ template <class Rd> inline void engine(const std::uint8_t *ram, std::uint64_t fr
             std::string path;
             { std::lock_guard<std::mutex> l(pic_m()); path = pic_path(); }
             const int mode = autostart_mode();
+            // B123: the read is not Begin Mission alone (sr07: a briefing option reads it too, with no flight after it). With the switch on, LEVELS (SKYO_SPEEDRUN_LEVEL_START) and NG+ (SKYO_SPEEDRUN_BM_CONFIRM) only note it and start at the flight start
+            const bool defer = category() == kLevels ? level_start_on() : (category() == kNgPlus && bm_confirm_on());
             if (mode == 0) { /* keys only */ }
             else if (demo != 0) std::fprintf(stderr, "[skyo-speedrun] AUTOSTART ignored at field %llu: demo flag 0x283F80 = %u (attract demo / replay), file %s\n", static_cast<unsigned long long>(frame), demo, path.c_str());
             else if (mode == 1 && e.running && !(end_on_mission() && !e.full)) std::fprintf(stderr, "[skyo-speedrun] AUTOSTART mode run at field %llu: file %s read (hook at field %llu), the timer is already running: nothing to do (stage word 0x%X)\n", static_cast<unsigned long long>(frame), path.c_str(), static_cast<unsigned long long>(g_pic_field.load()), stage);
-            else {
+            else if (defer) {
+                if (e.pic_pend) std::fprintf(stderr, "[skyo-speedrun] AUTOSTART: the read at field %llu is replaced by this one (it had no flight after it: a briefing option, not Begin Mission)\n", static_cast<unsigned long long>(e.pic_frame));
+                e.pic_pend = true, e.pic_t = Clock::now() - std::chrono::milliseconds(17), e.pic_frame = frame;
+                e.pl_active = false, e.pl_on_run = e.pl_off_run = e.pl_loads = 0, e.pl_adj = e.pl_real = 0;
+                std::fprintf(stderr, "[skyo-speedrun] AUTOSTART deferred at field %llu: file %s read (hook at field %llu, stage word 0x%X, timer word %u): %s starts when the level loads (the mission timer 0x283F00 counts from 0 in a flight), not at this read (SKYO_SPEEDRUN_%s=0 = start here as B122); a read with no flight within %d fields was a briefing option\n",
+                             static_cast<unsigned long long>(frame), path.c_str(), static_cast<unsigned long long>(g_pic_field.load()), stage, tmr, category_name(category()), category() == kLevels ? "LEVEL_START" : "BM_CONFIRM", kPendFields);
+            } else {
                 if (category() != kLevels && stage != 0) std::fprintf(stderr, "[skyo-speedrun] %s start: Begin Mission at stage word 0x%X (not checked against The Adventure Begins: stage numbers are not verified)\n", category_name(category()), stage);
                 std::fprintf(stderr, "[skyo-speedrun] AUTOSTART mode %s at field %llu: file %s read (hook at field %llu, stage word 0x%X, timer word %u, demo %u)%s\n", mode == 1 ? "run" : "mission", static_cast<unsigned long long>(frame), path.c_str(), static_cast<unsigned long long>(g_pic_field.load()), stage, tmr, demo,
                              e.running ? ": resetting the running run first" : "");
                 do_start(e, frame, mode == 1 ? "AUTOSTART run: Begin Mission" : "AUTOSTART mission: Begin Mission");
             }
+        }
+        if (e.pic_pend && frame > e.pic_frame + kPendFields) {
+            e.pic_pend = false;
+            std::fprintf(stderr, "[skyo-speedrun] AUTOSTART: the PICITEM.DAT read at field %llu had no flight start within %d fields: a briefing option, not Begin Mission (no run started)\n", static_cast<unsigned long long>(e.pic_frame), kPendFields);
+        }
+        if (e.pic_pend && !e.running && load_ms() > 0 && category() == kNgPlus) {   // loading screens between the read and the flight: they count SKYO_SPEEDRUN_LOAD_MS each (same debounce as a running full run)
+            const bool ld = g_loading.load();
+            const Clock::time_point now = Clock::now();
+            if (ld) { e.pl_off_run = 0; if (++e.pl_on_run == 3 && !e.pl_active) { e.pl_active = true; e.pl_start = now - std::chrono::milliseconds(33); } }
+            else {
+                if (e.pl_off_run == 0) e.pl_off_at = now;
+                e.pl_on_run = 0;
+                if (++e.pl_off_run >= 20 && e.pl_active) { e.pl_active = false; const long long real = std::chrono::duration_cast<std::chrono::milliseconds>(e.pl_off_at - e.pl_start).count(); e.pl_real += real, ++e.pl_loads, e.pl_adj += real - load_ms(); }
+            }
+        }
+    }
+    // B123 SKYO_SPEEDRUN_HIDE_IDLE: a stopped run (CLEARED / FAILED / QUIT) stays on screen through the game's results: the in-flight clear picture and the pause / results menu (0x282E8C == 1). It goes when that menu is left (0x282E8C back to 0 after it was 1: NEXT / RETRY / EXIT chosen),
+    // at a loading screen (3 fields), at a new flight (timer back to 0) or in a replay. A new start shows it again at once.
+    if (hide_idle_on() && e.ended && !e.running && !e.hidden) {
+        if (p8c == 1) e.end_p8c_seen = true;
+        e.end_ld_run = g_loading.load() ? e.end_ld_run + 1 : 0;
+        const char *why = (e.end_p8c_seen && p8c == 0) ? "the results menu was left" : e.end_ld_run >= 3 ? "a loading screen" : (e.have && tmr == 0 && e.last_tmr != 0) ? "a new flight (timer back to 0)" : demo != 0 ? "a replay / demo" : nullptr;
+        if (why) {
+            e.hidden = true;
+            std::fprintf(stderr, "[skyo-speedrun] PANEL hidden at field %llu: the stopped run's results are over (%s); no run is running (SKYO_SPEEDRUN_HIDE_IDLE=0 = keep it as B122)\n", static_cast<unsigned long long>(frame), why);
+            publish(e);
         }
     }
     if (e.running && e.full && load_ms() > 0) {   // B114 SKYO_SPEEDRUN_LOAD_MS (full runs only): loading screens inside the run (the renderer's picture class, debounced: 3 fields on, 20 fields off so a fade between two loading pictures stays one load)
@@ -480,6 +531,30 @@ template <class Rd> inline void engine(const std::uint8_t *ram, std::uint64_t fr
         } else if (e.gt_paused) { ls_send("unpausegametime"); e.gt_paused = false; }
     }
     if (e.have && tmr == 0 && e.last_tmr != 0) e.flight_paused = false;   // a new flight (retry / next mission): the timer was zeroed
+    // B123: the flight start = the mission timer 0x283F00 counting from 0. LEVELS (SKYO_SPEEDRUN_LEVEL_START) starts here whether or not a PICITEM.DAT read came first; NG+ (SKYO_SPEEDRUN_BM_CONFIRM) only after one
+    if (e.have && !e.resync && e.last_tmr == 0 && tmr != 0 && autostart_mode() != 0 && (category() == kLevels ? level_start_on() : (category() == kNgPlus && bm_confirm_on()))) {
+        const bool lv = category() == kLevels;
+        const std::uint32_t gmode = rd(0x283F7C);
+        const bool pend = e.pic_pend;
+        e.pic_pend = false;
+        const int mode = autostart_mode();
+        if (!pend && !lv) std::fprintf(stderr, "[skyo-speedrun] flight start at field %llu (timer 0 -> %u, stage 0x%X): no Begin Mission read before it, NG+ does not start (SKYO_SPEEDRUN_BM_CONFIRM)\n", static_cast<unsigned long long>(frame), tmr, stage);
+        else if (lv && gmode != 0) std::fprintf(stderr, "[skyo-speedrun] flight start at field %llu (timer 0 -> %u, stage 0x%X): game mode word 0x283F7C = %u is not a mission (0): LEVELS does not start\n", static_cast<unsigned long long>(frame), tmr, stage, gmode);
+        else if (e.running && !pend) { /* a run that is already running (retry start): nothing */ }
+        else if (mode == 1 && e.running && !(end_on_mission() && !e.full)) std::fprintf(stderr, "[skyo-speedrun] flight start at field %llu: the timer is already running (full run): nothing to do (stage word 0x%X)\n", static_cast<unsigned long long>(frame), stage);
+        else {
+            std::fprintf(stderr, "[skyo-speedrun] flight start at field %llu (mission timer 0 -> %u, stage word 0x%X, mode word %u, %s): starting the %s run%s\n", static_cast<unsigned long long>(frame), tmr, stage, gmode,
+                         pend ? "Begin Mission read at the briefing before it" : "no Begin Mission read seen", category_name(category()), e.running ? " (resetting the running run first)" : "");
+            do_start(e, frame, lv ? "AUTOSTART: the level loaded (mission timer started)" : "AUTOSTART run: Begin Mission (flight start confirmed)");
+            e.il_armed = true;   // the timer was seen at 0 just before this field
+            if (pend) {   // the real time counts from the Begin Mission read (the briefing before it does not, loading screens in between count as in a full run)
+                e.t0 = e.pic_t;
+                if (e.full && load_ms() > 0) e.load_adj = e.pl_adj, e.load_real_sum = e.pl_real, e.loads = e.pl_loads;
+                std::fprintf(stderr, "[skyo-speedrun] START: real time counts from the Begin Mission read at field %llu (%llu fields = %.1f s before the flight start; %d loading screen(s) in between)\n", static_cast<unsigned long long>(e.pic_frame), static_cast<unsigned long long>(frame - e.pic_frame), (frame - e.pic_frame) / 60.0, e.pl_loads);
+            }
+            publish(e);
+        }
+    }
     if (autostart_test() && !e.autostarted && !e.running && tmr != 0) { e.autostarted = true; do_start(e, frame, "test aid SKYO_SPEEDRUN_AUTOSTART_TEST at the first flight"); }
     if (e.have && !e.resync && e.last_clr == 0 && (clr & 1u)) {
         e.retry_ok = false;
@@ -573,11 +648,18 @@ inline void poll(const std::uint8_t *ram, std::uint64_t frame) {
                      env_int("SKYO_SPEEDRUN_AUTOSTART", 0) != 0 && !on() ? "; SKYO_SPEEDRUN is off, so ignored" : "");
         std::fprintf(stderr, "[skyo-speedrun] SKYO_SPEEDRUN_HUD %s (on-screen timer, flat and VR; position SKYO_SPEEDRUN_HUD_POS = %s, size SKYO_SPEEDRUN_HUD_SCALE = %d %%; needs SKYO_SPEEDRUN=1%s)\n", hud_on() ? "ON" : "off", hud_pos_text(), hud_scale_pct(),
                      env_on("SKYO_SPEEDRUN_HUD") && !on() ? "; SKYO_SPEEDRUN is off, so ignored" : "");
+        std::fprintf(stderr, "[skyo-speedrun] B123 switches: SKYO_SPEEDRUN_LEVEL_START %s (LEVELS: the run starts when the level loads (the mission timer's first count), not at the PICITEM.DAT read of the briefing; 0 = B122), SKYO_SPEEDRUN_BM_CONFIRM %s (NG+: starts only when a PICITEM.DAT read is followed by a flight start; 0 = B122), SKYO_SPEEDRUN_HIDE_IDLE %s (the panel is hidden when no run is running; a stopped run's panel stays through its results menu; 0 = B122)\n",
+                     level_start_on() ? "ON" : "off", bm_confirm_on() ? "ON" : "off", hide_idle_on() ? "ON" : "off");
         std::fprintf(stderr, "[skyo-speedrun] SKYO_SPEEDRUN_AUTOSTART_TEST %s (test aid: starts the timer at the first flight)\n", autostart_test() ? "ON" : "off");
         if (on() && ls_on()) { detail::Ls &L = detail::ls(); std::lock_guard<std::mutex> lk(L.m); if (!L.started) { L.started = true; std::thread(detail::ls_main).detach(); } }   // connect early so the first command goes at once
     }
     detail::g_field.store(frame);
     if (!ram) return;
+    {   // B123 test aid SKYO_SPEEDRUN_TEST_PIC_AT=<field>: acts as if the game had read PICITEM.DAT at that field (a briefing option that is not Begin Mission); nothing without the variable
+        static const long tp = env_int("SKYO_SPEEDRUN_TEST_PIC_AT", -1);
+        static bool done = false;
+        if (tp >= 0 && !done && frame >= static_cast<std::uint64_t>(tp)) { done = true; std::fprintf(stderr, "[skyo-speedrun] TEST AID: PICITEM.DAT read injected at field %llu (SKYO_SPEEDRUN_TEST_PIC_AT)\n", static_cast<unsigned long long>(frame)); on_file_open("\\EDAT\\PICITEM.DAT;1"); }
+    }
     if (opt::sr_on()) {
         sr_extras(ram, frame);
         static std::uint32_t pic_logged = 0;   // B112: the field of every PICITEM.DAT read, to check that it lines up with the Begin Mission press

@@ -3945,7 +3945,7 @@ private:
     // The flight HUD (or, outside flight, the game's whole flat picture) is drawn from the tap records into a 1280 x 896 premultiplied-alpha target (gamma-space blending as the GS does,
     // coverage in alpha), then shown as an XR quad layer (SKYO_VR_HUD_TARGET=quad) or as a textured quad in each eye (=eyes). SKYO_VR_HUD=0: none of this exists.
     struct HudCfg {
-        bool on = false, quad = true, seat = true, premul = true;
+        bool on = false, quad = false, seat = true, premul = true;   // B123: quad = false: the panel is drawn into each eye by default (SKYO_VR_HUD_TARGET=quad = the XR quad layer, the way back)
         float dist = 1.8f, size = 1.8f, y = 0.0f;   // metres: distance in front of the seat, width of the panel (height = width x 448 / 640), height above the head position of the recentre
     };
     HudCfg hud_;
@@ -4686,7 +4686,7 @@ private:
                 for (std::uint32_t dw = 0; dw < 2; ++dw) pipeline_for(blend | dt << 3 | dw << 4 | 1u << 5 | 1u << 8);
         pipeline_for(2 | 1u << 5 | 1u << 9), pipeline_for(3 | 1u << 5 | 1u << 9), pipeline_for(0 | 1u << 8), pipeline_for(1u << 5 | 1u << 10);
         if (!offscreen_ && hud_.quad) pipeline_for(1u << 5 | 1u << 11);
-        std::fprintf(stderr, "[skyo-vr] HUD panel: ON (SKYO_VR_HUD=0 turns it off) | target %s (SKYO_VR_HUD_TARGET=quad|eyes)%s | %.2f m wide (SKYO_VR_HUD_SIZE), %.2f m away (SKYO_VR_HUD_DIST), %.2f m above the head (SKYO_VR_HUD_Y), locked to the %s (SKYO_VR_HUD_LOCK=seat|head), alpha %s (SKYO_VR_HUD_ALPHA=premul|straight) | panel image %ux%u\n",
+        std::fprintf(stderr, "[skyo-vr] HUD panel: ON (SKYO_VR_HUD=0 turns it off) | target %s (SKYO_VR_HUD_TARGET=eyes (default since B123) | quad (the XR quad layer, as B122))%s | %.2f m wide (SKYO_VR_HUD_SIZE), %.2f m away (SKYO_VR_HUD_DIST), %.2f m above the head (SKYO_VR_HUD_Y), locked to the %s (SKYO_VR_HUD_LOCK=seat|head), alpha %s (SKYO_VR_HUD_ALPHA=premul|straight) | panel image %ux%u\n",
                      hud_.quad ? "XR quad layer" : "drawn into each eye", offscreen_ && hud_.quad ? " (offscreen: the quad layer is not drawn, only dumped as panel_<field>.ppm)" : "", hud_.size, hud_.dist, hud_.y,
                      hud_.seat ? "seat (the recentre pose)" : "head", hud_.premul ? "premultiplied" : "straight", kPanelW, kPanelH);
     }

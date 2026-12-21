@@ -44,6 +44,12 @@ inline void set_category(const char *v) { category(); cat_atom().store(parse_cat
 inline const char *category_name(int c) { return c == kNgPlus ? "NG+" : c == kAny ? "ANY%" : "LEVELS"; }
 // SKYO_SPEEDRUN_FINAL_STAGE (default none): the stage number (decimal or 0x..) whose clear stops a full run (the last mission; its number is not verified, so nothing is hard-coded)
 inline int final_stage() { static const int v = [] { const char *e = std::getenv("SKYO_SPEEDRUN_FINAL_STAGE"); return e && *e ? static_cast<int>(std::strtol(e, nullptr, 0)) : -1; }(); return v; }
+// B123 SKYO_SPEEDRUN_LEVEL_START (default 1; 0 = B122): category LEVELS ignores the PICITEM.DAT read (it is also read when a briefing option such as CHECKPOINT RINGS opens, so it is not Begin Mission alone) and starts the run when the level loads: the mission timer 0x283F00 counts from 0 in a mission flight.
+// SKYO_SPEEDRUN_BM_CONFIRM (default 1; 0 = B122): NG+ (the other category with an autostart) starts only when a PICITEM.DAT read is followed by a flight start (timer 0 -> nonzero within 1800 fields), and counts its real time from that read.
+// SKYO_SPEEDRUN_HIDE_IDLE (default 1; 0 = B122): the panel is hidden when no run is running; a run that ended stays on screen through its results (the pause / results menu of the game) and goes when the game leaves them.
+inline bool level_start_on() { static const bool v = env_int("SKYO_SPEEDRUN_LEVEL_START", 1) != 0; return v; }
+inline bool bm_confirm_on() { static const bool v = env_int("SKYO_SPEEDRUN_BM_CONFIRM", 1) != 0; return v; }
+inline bool hide_idle_on() { static const bool v = env_int("SKYO_SPEEDRUN_HIDE_IDLE", 1) != 0; return v; }
 inline std::atomic<bool> g_loading{false};   // B114: the renderer's newest picture is a loading screen (vr_options_gpu.inc ovl_note_mesh; the picture fingerprint, may lag a field or two)
 // ---- time text ---------------------------------------------------------------------------------------------------------------------------------------------------------
 inline std::string fmt_ms(long long ms, bool sign = false) {   // [+-]h:mm:ss.mmm or m:ss.mmm
@@ -81,6 +87,7 @@ struct State {
     bool in_flight = false;             // timer word != 0 and no demo / replay
     bool last_gold = false, last_pb = false;   // the last split was a gold segment / a new PB
     // B114
+    bool hidden = false;                // B123 SKYO_SPEEDRUN_HIDE_IDLE: the stopped run has been left (results / pause menu over, a load or a new flight): the panel is not drawn
     bool ended = false;                 // a run that stopped at its mission's end: the panel shows its final time until the next start (running is false then)
     int end_kind = 0;                   // 1 clear, 2 fail, 3 pause EXIT, 4 reset by key
     long long final_ms = 0;             // the stopped run's time (loads normalised)
