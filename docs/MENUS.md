@@ -130,3 +130,7 @@ O = observed, I = inferred, G = guess. Pictures in `build\menus\b62\` (local onl
 - Cost: nothing is drawn on a hold but one blit of the window-sized image that is already there.
 
 **3. Fault 37 (lightning glow vs the visible bolt): see `docs\LIGHTNING.md`, section B62.**
+
+## Movies (B117)
+
+Movie fields (172,800+ GS points per field) are woven into one 720 x 480 texture and drawn as one quad: flat shows our own menu picture, VR the panel. Details, switches (SKYO_MOVIE_WEAVE / _CROP) and log lines: docs\MOVIES.md.

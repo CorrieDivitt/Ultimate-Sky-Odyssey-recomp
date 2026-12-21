@@ -15,6 +15,8 @@ This is work in progress. Please consider it experimental for the time being.
 - New sea, sharper textures made from your own disc, and a sun that hides behind land.
 - A seat, gauges and controls for each plane in VR, plus horizon lock and pitch lock.
 - Right-stick camera, gamepad, and HOTAS (Thrustmaster T.Flight Hotas X).
+- Speedrun timer and ghosts ([docs/SPEEDRUN.md](docs/SPEEDRUN.md)): a timer panel (LEVELS, NG+ and ANY% categories, splits, NEW RECORD), and ghost racing against your saved flights with a ghost library, in flat and VR (off by default; PC OPTIONS > SPEEDRUN).
+- A HUD menu to show, hide, move and resize each part of the HUD ([docs/HUD_LAYOUT.md](docs/HUD_LAYOUT.md)), sharper full-frame intro movies ([docs/MOVIES.md](docs/MOVIES.md)), and a PC OPTIONS menu that fits without scrolling.
 - Small conveniences ([docs/QOL.md](docs/QOL.md)): an EXIT item on the title menu, and an option (on by default) that skips the "save the replay?" question after a flight.
 
 Known faults and what comes next: [docs/STATUS.md](docs/STATUS.md).
