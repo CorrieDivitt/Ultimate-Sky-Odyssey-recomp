@@ -49,6 +49,7 @@ inline bool fog_row_shown() { return !fog_model_on() || fog_row_on(); }   // wit
 // B78: SKYO_PAUSE_OURS (default 1; 0 = the pause screen exactly as before): the game's pause is shown in our look (the held flight frame, full width) with only the pause's own 2D on top
 inline bool pause_ours_on() { static const bool v = !env_is0("SKYO_PAUSE_OURS") && enabled(); return v; }
 inline bool pause_nofit_log() { static const bool v = !env_is0("SKYO_PAUSE_NOFIT_LOG"); return v; }   // B83: always-on, once per pause entry: the pause field the HUD-signature rule found no fit for (FAULT 40); 0 = silent
+inline long pause_nofit_dump_kb() { static const long v = [] { const char *e = envs("SKYO_PAUSE_NOFIT_DUMP_KB"); return e ? std::strtol(e, nullptr, 10) : 200L; }(); return v; }   // B126: cap of pause_nofit_dump.txt in KB (default 200; 0 = no cap)
 inline bool pause_nofit_diff() { static const bool v = !env_is0("SKYO_PAUSE_NOFIT_DIFF"); return v; }   // B84: on the first no-fit field of a pause entry, the decoded difference to the stored flight HUD sequences (+ pause_nofit_dump.txt); 0 = off
 inline bool pause_fit_len() { static const bool v = !env_is0("SKYO_PAUSE_FIT_LEN"); return v; }   // B84: no prefix fits: take the newest stored HUD length when the rest of the tail matches stored entry N-1 or the remembered pause-UI signatures; 0 = as B83
 inline bool pause_log() { static const bool v = envs("SKYO_PAUSE_LOG") != nullptr; return v; }   // test: the pause rule's result per mesh
@@ -507,13 +508,20 @@ inline void note_change(State &s, int idx) {
     g_version.fetch_add(1);
     std::fprintf(stderr, "[skyo-options] %s = %s (%s) | %s\n", it.key, s.model.val[static_cast<size_t>(idx)].c_str(), it.when == kLive ? "shown at once" : it.when == kOnResume ? "applies on resume" : it.when == kAtSelect ? "applies at aircraft select" : "applies after restart", where_text().c_str());
 }
+// B126 (SKYO_SMART_ADVENTURE=0, default): while the menu was opened at the pause screen of an Adventure mission (game mode word 0x283F7C == 0 and a flight is running: the pause context proves it, the title
+// and menu screens also read 0), the DRAW DISTANCE row does not offer SMART: LEFT / RIGHT skip it, a saved SMART shows as MAX (and the game uses MAX, smart_adventure_block). The saved value is NOT overwritten.
+inline std::atomic<bool> g_smart_row_hidden{false};
+inline bool smart_hidden_for(const Item &it) { return g_smart_row_hidden.load(std::memory_order_relaxed) && !std::strcmp(it.key, "SKYO_FAR"); }
 inline void change_value(State &s, int idx, int dir) {   // dir -1 / +1
     Item &it = s.model.items[static_cast<size_t>(idx)];
     std::string &v = s.model.val[static_cast<size_t>(idx)];
     if (it.kind == kChoice) {
+        const bool nosmart = smart_hidden_for(it);
+        const int n = static_cast<int>(it.ch.size());
         int k = 0;
-        for (size_t i = 0; i < it.ch.size(); ++i) if (v == it.ch[i].val) k = static_cast<int>(i);
-        k = (k + dir + static_cast<int>(it.ch.size())) % static_cast<int>(it.ch.size());
+        for (size_t i = 0; i < it.ch.size(); ++i) if (v == it.ch[i].val || (nosmart && v == "smart" && !std::strcmp(it.ch[i].val, "max"))) k = static_cast<int>(i);
+        k = (k + dir + n) % n;
+        if (nosmart && !std::strcmp(it.ch[static_cast<size_t>(k)].val, "smart")) k = (k + dir + n) % n;
         v = it.ch[static_cast<size_t>(k)].val;
     } else if (it.kind == kNumber) {
         double x = std::atof(v.c_str());
@@ -593,6 +601,12 @@ inline void do_open(int ctx, std::uint64_t frame) {
         s.model.apply_far_missing(far_hidden());
         s.model.normalise();
     }
+    {   // B126: SMART is not offered in an Adventure mission (see g_smart_row_hidden)
+        const bool hide = smart_step_on() && !smart_adventure_allowed() && ctx == kCtxPause && g_gmode.load(std::memory_order_relaxed) == 0u;
+        g_smart_row_hidden.store(hide);
+        std::fprintf(stderr, "[skyo-smart] SKYO_SMART_ADVENTURE=%d: PC OPTIONS opened at %s, game mode %u: DRAW DISTANCE row %s%s\n", smart_adventure_allowed() ? 1 : 0, ctx == kCtxPause ? "the pause screen" : ctx == kCtxOptions ? "the Options page" : "the menu screen", g_gmode.load(),
+                     hide ? "does not offer SMART (LEFT/RIGHT skip it; a saved SMART shows and uses MAX; the saved value is kept)" : "offers SMART", hide && smart_selected_raw() ? " | saved SMART is selected: showing MAX" : "");
+    }
     if (ghost::library_on()) glib::rescan_async("menu open");   // B115: header reads on a worker thread
     g_preview.store(ctx == kCtxPause ? 1 : 0);
     g_open.store(true);
@@ -608,6 +622,7 @@ inline void do_close(std::uint64_t frame) {
         s.dirty_file = false;
     }
     g_open.store(false);
+    g_smart_row_hidden.store(false);   // B126
     g_preview.store(0);
     hudcfg::tb().edit.store(false);
     if (dirty) save_file();
@@ -1062,7 +1077,7 @@ inline const char *when_text_for(const Item &it, int ctx_at_open) {
 inline const char *clk_speed_name(int i) { static const char *n[5] = {"STOP", "1X", "60X", "600X", "3600X"}; return n[i < 0 ? 0 : i > 4 ? 4 : i]; }
 inline std::string clk_hhmm() { const int t = g_clk_sec.load(); char b[16]; std::snprintf(b, sizeof b, "%02d:%02d", (t / 3600) % 24, (t / 60) % 60); return b; }
 inline std::string shown_value(const Item &it, const std::string &v) {
-    if (it.kind == kChoice) { for (const Choice &c : it.ch) if (v == c.val) return c.label; return v; }
+    if (it.kind == kChoice) { const bool ns = smart_hidden_for(it) && v == "smart"; for (const Choice &c : it.ch) if (ns ? !std::strcmp(c.val, "max") : v == c.val) return c.label; return v; }   // B126: a saved SMART shows as MAX while SMART is hidden
     return v;
 }
 // B115 SPEEDRUN > GHOSTS: the lists (gv 1..4) and the lines above them
@@ -1287,11 +1302,13 @@ inline bool compose(Canvas &cv, bool full) {
             if (unlock_asking) {}
             else if (it.kind == kChoice) {
                 int total = 0;
-                for (const Choice &c : it.ch) total += cv.width(kFontBold, c.label, vs * 1.02f) + 30;
+                const bool nosmart = smart_hidden_for(it);   // B126
+                for (const Choice &c : it.ch) { if (nosmart && !std::strcmp(c.val, "smart")) continue; total += cv.width(kFontBold, c.label, vs * 1.02f) + 30; }
                 if (total <= 360) {
                     int x = 860;
                     for (const Choice &c : it.ch) {
-                        const bool on = v == c.val;
+                        if (nosmart && !std::strcmp(c.val, "smart")) continue;
+                        const bool on = (nosmart && v == "smart") ? !std::strcmp(c.val, "max") : v == c.val;
                         cv.text(kFontBold, c.label, x, base, vs * 1.02f, vs * 1.08f, on ? 244 : 78, on ? 244 : 78, on ? 244 : 82, 1.0f);
                         x += cv.width(kFontBold, c.label, vs * 1.02f) + 30;
                     }

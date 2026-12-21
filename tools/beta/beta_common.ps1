@@ -357,7 +357,10 @@ function New-GameLaunch([string]$root, [string]$mode, $cfg) {
     $env_['SKYO_SETTINGS_FILE'] = if ($cfg.Ini) { $cfg.Ini } else { $st.Ini }
     $env_['SKYO_VR_FARLAND_FILE'] = $st.Farland
     $env_['PS2_FRAME_LOG'] = Join-Path $out 'frames.txt'
-    $env_['SKYO_VR_STEER_LOG'] = Join-Path $out 'steer.log'
+    $env_['SKYO_RUN_DIR'] = $out   # B126: the game writes pause_nofit_dump.txt here (it used to find the folder through the steer.log path)
+    # B126: steer.log (the per-field steering trace, 414 MB of one tester's 500 MB) is OFF in the beta. Opt-in: SKYO_VR_STEER_LOG set (any value but 0) in the environment of the launcher.
+    if ($env:SKYO_VR_STEER_LOG -and $env:SKYO_VR_STEER_LOG -ne '0') { $env_['SKYO_VR_STEER_LOG'] = Join-Path $out 'steer.log'; $notes.Add('steer.log is ON (SKYO_VR_STEER_LOG is set): expect about 70 MB per hour') }
+    else { $notes.Add('steer.log is off (the beta default); SKYO_VR_STEER_LOG=1 in the launcher environment turns it on') }
     if ($mode -eq 'flat') { $env_['SKYO_FLAT'] = '1' }
     else {
         $rt = Get-OpenXrRuntimes
@@ -587,4 +590,195 @@ function Test-RunLog([string]$out, [string]$mode, $launch, [int]$exitCode, $info
     else { $info.Add($v.Value); if ([int]$v.Groups[1].Value -lt 100) { $fail.Add('fewer than 100 VU1 programs compiled in (the vector program set is incomplete)') } }
     if ($text -match '(?m)^\[crash\]|unhandled exception') { $fail.Add('the log reports a crash') }
     ,$fail
+}
+
+# ---------------------------------------------------------------- B126: small logs on the player's drive
+# What the beta keeps per run folder (runs\<stamp>_<vr|flat>):
+#   steer.log   not written at all (the per-field steering trace, 414 MB of 500 MB in one tester's 6 hours). Opt-in: set SKYO_VR_STEER_LOG (any value but 0) in the launcher's environment.
+#   frames.txt  SKYO_FRAMES_LOG=compact (default; full = untouched): after the run it is cut to per-minute summary + every frame over 100 ms + the last 3000 frames in full.
+#   stderr.txt  SKYO_LOG_QUIET=1 (default; 0 = untouched): lines that repeat (same text, digits ignored, more than 30 times) are thinned to the first 3 and every 20th; one-off lines,
+#               warnings / errors / crash lines and the first 300 and last 400 lines stay in full. A table of what was thinned is written at the top of the file.
+#   pause_nofit_dump.txt  capped by the game at 200 KB (SKYO_PAUSE_NOFIT_DUMP_KB, 0 = no cap).
+#   runs\       the newest SKYO_BETA_KEEP_RUNS (default 10) run folders stay; older ones that match the stamp pattern are deleted at the next launch.
+# The thinning runs on a FINISHED run (when the launcher sees the game close, and at the next launch for runs it missed), never on a run that is still being written.
+# The dev launchers (tools\play_skyo_*.ps1) do not call any of this: their logs stay full.
+function Initialize-LogCompact {
+    if ('SkyoLogCompact' -as [type]) { return }
+    Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Text;
+using System.Collections.Generic;
+using System.Globalization;
+public static class SkyoLogCompact {
+    static readonly Encoding L1 = Encoding.GetEncoding(28591);
+    static void Swap(string tmp, string path) { if (File.Exists(path)) File.Delete(path); File.Move(tmp, path); }
+    // frames.txt: header, per-minute summary, every frame over hitchMs (up to maxHitch), the last tailN frames in full
+    public static string Frames(string path, double hitchMs, int tailN, int maxHitch) {
+        long before = new FileInfo(path).Length;
+        string header = null; long frames = 0; int hitchTotal = 0;
+        List<string> hitches = new List<string>();
+        Queue<string> tail = new Queue<string>();
+        List<string> tailHit = new List<string>();
+        double minuteAcc = 0, minuteSum = 0, minuteMax = 0; int minuteN = 0, minuteH33 = 0, minuteH100 = 0, minuteIdx = 0;
+        List<string> mins = new List<string>();
+        using (StreamReader sr = new StreamReader(path, L1)) {
+            string line;
+            while ((line = sr.ReadLine()) != null) {
+                if (header == null) { header = line; continue; }
+                if (line.Length == 0) continue;
+                frames++;
+                string[] f = line.Split(' ');
+                double wall;
+                if (f.Length < 2 || !double.TryParse(f[1], NumberStyles.Float, CultureInfo.InvariantCulture, out wall)) wall = 0;
+                minuteAcc += wall; minuteSum += wall; minuteN++;
+                if (wall > minuteMax) minuteMax = wall;
+                if (wall > 33.4) minuteH33++;
+                bool hit = wall > hitchMs;
+                if (hit) { minuteH100++; hitchTotal++; if (hitches.Count < maxHitch) hitches.Add(line); }
+                tail.Enqueue(line);
+                if (tail.Count > tailN) tail.Dequeue();
+                if (minuteAcc >= 60000.0) {
+                    mins.Add(string.Format(CultureInfo.InvariantCulture, "{0} {1} {2:F2} {3:F1} {4} {5}", minuteIdx, minuteN, minuteSum / minuteN, minuteMax, minuteH33, minuteH100));
+                    minuteIdx++; minuteAcc = 0; minuteSum = 0; minuteMax = 0; minuteN = 0; minuteH33 = 0; minuteH100 = 0;
+                }
+            }
+        }
+        if (minuteN > 0) mins.Add(string.Format(CultureInfo.InvariantCulture, "{0} {1} {2:F2} {3:F1} {4} {5} (partial)", minuteIdx, minuteN, minuteSum / minuteN, minuteMax, minuteH33, minuteH100));
+        // hitches that are also in the tail block are not written twice
+        long firstTail = long.MaxValue;
+        if (tail.Count > 0) { string t0 = tail.Peek(); int sp = t0.IndexOf(' '); long.TryParse(sp > 0 ? t0.Substring(0, sp) : t0, out firstTail); }
+        string tmp = path + ".tmp";
+        using (StreamWriter w = new StreamWriter(tmp, false, L1)) {
+            w.Write("# frames.txt, compact (SKYO_FRAMES_LOG=compact; full = every frame): thinned by the launcher after the run. Original: " + frames + " frames, " + (before / 1024) + " KB.\n");
+            w.Write((header ?? "") + "\n");
+            w.Write("# per-minute summary of the game's frame time (wall time, minute index counted from the first frame): minute frames mean_ms max_ms frames_over_33ms frames_over_" + hitchMs.ToString("F0", CultureInfo.InvariantCulture) + "ms\n");
+            foreach (string m in mins) w.Write("m " + m + "\n");
+            w.Write("# every frame over " + hitchMs.ToString("F0", CultureInfo.InvariantCulture) + " ms, in full, before the last block (" + hitchTotal + " in the run" + (hitchTotal > maxHitch ? ", only the first " + maxHitch + " written" : "") + ")\n");
+            foreach (string h in hitches) {
+                int sp = h.IndexOf(' '); long fr; if (sp > 0 && long.TryParse(h.Substring(0, sp), out fr) && fr >= firstTail) continue;
+                w.Write(h + "\n");
+            }
+            w.Write("# the last " + tail.Count + " frames, in full\n");
+            foreach (string t in tail) w.Write(t + "\n");
+        }
+        Swap(tmp, path);
+        return "frames.txt " + (before / 1024) + " KB -> " + (new FileInfo(path).Length / 1024) + " KB (" + frames + " frames, " + hitchTotal + " over " + hitchMs.ToString("F0", CultureInfo.InvariantCulture) + " ms)";
+    }
+    static string KeyOf(string line) {
+        StringBuilder sb = new StringBuilder(64);
+        bool inDigits = false;
+        int n = Math.Min(line.Length, 72);
+        for (int i = 0; i < n; i++) {
+            char c = line[i];
+            if (c >= '0' && c <= '9') { if (!inDigits) sb.Append('#'); inDigits = true; }
+            else { inDigits = false; sb.Append(c); }
+        }
+        return sb.ToString();
+    }
+    static readonly string[] Important = { "error", "warn", "fail", "cannot", "crash", "fatal", "exception", "abort", "memory cap", "unhandled", "effective settings", "not found", "overflow", "out of" };
+    static bool IsImportant(string line) {
+        string l = line.ToLowerInvariant();
+        for (int i = 0; i < Important.Length; i++) if (l.IndexOf(Important[i], StringComparison.Ordinal) >= 0) return true;
+        return false;
+    }
+    // stderr.txt: lines that repeat are thinned; everything else stays
+    public static string Stderr(string path, int noisyOver, int every, int headN, int tailN) {
+        long before = new FileInfo(path).Length;
+        List<string> lines = new List<string>();
+        using (StreamReader sr = new StreamReader(path, L1)) { string line; while ((line = sr.ReadLine()) != null) lines.Add(line); }
+        Dictionary<string, int> count = new Dictionary<string, int>();
+        string[] keys = new string[lines.Count];
+        for (int i = 0; i < lines.Count; i++) {
+            string k = KeyOf(lines[i]); keys[i] = k;
+            int c; count.TryGetValue(k, out c); count[k] = c + 1;
+        }
+        Dictionary<string, int> seen = new Dictionary<string, int>();
+        Dictionary<string, int> kept = new Dictionary<string, int>();
+        List<string> outLines = new List<string>();
+        for (int i = 0; i < lines.Count; i++) {
+            string k = keys[i]; int total = count[k];
+            int s; seen.TryGetValue(k, out s); s++; seen[k] = s;
+            bool keep = true;
+            if (total > noisyOver && i >= headN && i < lines.Count - tailN) {
+                int ev = IsImportant(lines[i]) ? Math.Max(1, every / 4) : every;
+                keep = s <= 3 || s % ev == 0;
+            }
+            if (keep) { outLines.Add(lines[i]); int kc; kept.TryGetValue(k, out kc); kept[k] = kc + 1; }
+        }
+        List<string> tab = new List<string>();
+        foreach (KeyValuePair<string, int> kv in count) {
+            int kc; kept.TryGetValue(kv.Key, out kc);
+            if (kv.Value > kc) tab.Add(string.Format(CultureInfo.InvariantCulture, "{0,7} -> {1,5}  {2}", kv.Value, kc, kv.Key));
+        }
+        tab.Sort(delegate(string a, string b) { return string.CompareOrdinal(b, a); });
+        string tmp = path + ".tmp";
+        using (StreamWriter w = new StreamWriter(tmp, false, L1)) {
+            w.Write("[skyo-log] stderr.txt, quiet (SKYO_LOG_QUIET=1; 0 = every line): thinned by the launcher after the run. Original " + lines.Count + " lines, " + (before / 1024) + " KB; lines that repeat more than " + noisyOver + " times (digits ignored) keep their first 3 and every " + every + "th (every " + Math.Max(1, every / 4) + "th when they look like a warning); the first " + headN + " and the last " + tailN + " lines and every other line are kept.\n");
+            w.Write("[skyo-log] thinned lines: original count -> kept, text (digits as #):\n");
+            int shown = 0; foreach (string t in tab) { if (shown++ >= 60) break; w.Write("[skyo-log]   " + t + "\n"); }
+            foreach (string o in outLines) w.Write(o + "\n");
+        }
+        Swap(tmp, path);
+        return "stderr.txt " + (before / 1024) + " KB -> " + (new FileInfo(path).Length / 1024) + " KB (" + lines.Count + " -> " + outLines.Count + " lines)";
+    }
+}
+'@
+}
+
+function Get-BetaKeepRuns { $n = 0; if ([int]::TryParse([string]$env:SKYO_BETA_KEEP_RUNS, [ref]$n) -and $n -ge 1) { $n } else { 10 } }
+
+# Thins the logs of one FINISHED run folder. Returns the lines to put in the launcher log. Never throws.
+function Invoke-RunLogCompaction([string]$runDir) {
+    $notes = New-Object 'Collections.Generic.List[string]'
+    try {
+        $marker = Join-Path $runDir 'logs_thinned.txt'
+        if (Test-Path -LiteralPath $marker) { return ,@() }
+        $quiet = ($env:SKYO_LOG_QUIET -ne '0'); $frames = ($env:SKYO_FRAMES_LOG -ne 'full')
+        if (-not $quiet -and -not $frames) { return ,@() }
+        Initialize-LogCompact
+        $dirTime = (Get-Item -LiteralPath $runDir).LastWriteTime   # restored below: the bug report takes the newest run folder by this time
+        $f = Join-Path $runDir 'frames.txt'; $e = Join-Path $runDir 'stderr.txt'
+        $sizeBefore = 0; foreach ($x in @($f, $e)) { if (Test-Path -LiteralPath $x) { $sizeBefore += (Get-Item -LiteralPath $x).Length } }
+        if ($frames -and (Test-Path -LiteralPath $f)) { $notes.Add('log thinning: ' + [SkyoLogCompact]::Frames($f, 100.0, 3000, 3000)) }
+        if ($quiet -and (Test-Path -LiteralPath $e)) { $notes.Add('log thinning: ' + [SkyoLogCompact]::Stderr($e, 30, 20, 300, 400)) }
+        [IO.File]::WriteAllText($marker, ("logs thinned by the launcher at {0} (SKYO_FRAMES_LOG={1}, SKYO_LOG_QUIET={2}); frames.txt + stderr.txt were {3} KB`r`n" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $(if ($frames) { 'compact' } else { 'full' }), $(if ($quiet) { '1' } else { '0' }), [int]($sizeBefore / 1024)) + ($notes -join "`r`n") + "`r`n")
+        (Get-Item -LiteralPath $runDir).LastWriteTime = $dirTime
+    } catch { $notes.Add("log thinning of $runDir failed (the logs stay as they are): $($_.Exception.Message)") }
+    ,$notes.ToArray()
+}
+
+# At a launch: delete the old run folders beyond the newest ($keep - 1: the new run makes the $keep-th) and thin the finished ones that were not thinned yet.
+# Only folders of the install's own runs\ whose name is <yyyy-MM-dd_HH-mm-ss>_<vr|flat> are touched. Returns the lines for the launcher log. Never throws.
+function Invoke-RunsMaintenance([string]$root, [int]$keep = 0) {
+    $notes = New-Object 'Collections.Generic.List[string]'
+    try {
+        if ($keep -lt 1) { $keep = Get-BetaKeepRuns }
+        $runsDir = Join-Path $root 'runs'
+        if (-not (Test-Path -LiteralPath $runsDir)) { return ,@() }
+        $runsFull = [IO.Path]::GetFullPath($runsDir).TrimEnd('\') + '\'
+        $dirs = @(Get-ChildItem -LiteralPath $runsDir -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}_(vr|flat)$' -and -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } | Sort-Object { $_.Name.Substring(0, 19) } -Descending)
+        # a game of this install that is running: nothing is thinned (its folder is being written)
+        $running = $false
+        try { foreach ($p in @(Get-Process -Name ps2run -ErrorAction SilentlyContinue)) { $pp = ''; try { $pp = [string]$p.Path } catch { }; if ($pp -and $pp.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)) { $running = $true } } } catch { }
+        $kept = [Math]::Max(0, $keep - 1)
+        $i = 0; $deleted = 0; $freed = 0L
+        foreach ($d in $dirs) {
+            $i++
+            if ($i -le $kept) {
+                if (-not $running -and ((Get-Date) - $d.LastWriteTime).TotalMinutes -gt 2) { foreach ($n in (Invoke-RunLogCompaction $d.FullName)) { $notes.Add("$($d.Name): $n") } }
+                continue
+            }
+            if ($running -or ((Get-Date) - $d.LastWriteTime).TotalMinutes -le 2) { continue }
+            $full = [IO.Path]::GetFullPath($d.FullName)
+            if (-not $full.StartsWith($runsFull, [StringComparison]::OrdinalIgnoreCase)) { continue }
+            try {
+                $sz = 0L; foreach ($x in @(Get-ChildItem -LiteralPath $full -Recurse -File -ErrorAction SilentlyContinue)) { $sz += $x.Length }
+                Remove-Item -LiteralPath $full -Recurse -Force -ErrorAction Stop
+                $deleted++; $freed += $sz
+            } catch { $notes.Add("old run folder not deleted: $($d.Name): $($_.Exception.Message)") }
+        }
+        $notes.Insert(0, ("old runs: keeping the newest {0} run folders (setting SKYO_BETA_KEEP_RUNS, default 10, the new run counts); {1} found, {2} deleted ({3:N1} MB freed)" -f $keep, $dirs.Count, $deleted, ($freed / 1MB)))
+    } catch { $notes.Add("old-run clean-up failed (nothing else is affected): $($_.Exception.Message)") }
+    ,$notes.ToArray()
 }

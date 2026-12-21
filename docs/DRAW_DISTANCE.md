@@ -38,3 +38,8 @@
 
 ## B125: SMART is off in Adventure
 Game mode word 0x283F7C = 0 (missions): SMART falls back to MAX + the game fog (`SKYO_SMART_ADVENTURE=1` = as before). The DRAW DISTANCE row says "off in Adventure missions". docs\CAMERA_CONTROLS.md item 2.
+
+
+## B126: the row does not offer SMART in an Adventure mission
+`SKYO_SMART_ADVENTURE=0` (default; 1 = as before). When PC OPTIONS is opened from the pause screen of a running mission with the game mode word 0x283F7C == 0 (Adventure), the DRAW DISTANCE row skips SMART (LEFT/RIGHT go from 30 KM straight to MAX) and a saved SMART shows as MAX; the game already uses MAX there (B125). The saved value in `skyo_settings.ini` is NOT overwritten: it stays SMART, so Free Flight (mode 4) gets it back and offers it again. Only if the player changes the row while it is hidden is the new value saved.
+Why the pause screen only: mode word 0 is also what the title and menu screens read (B125), so there the mode does not prove Adventure and the row still offers SMART; the pause context proves a mission is running. The B125 fallback in the game's drawing (SMART off whenever the word is 0) is unchanged. Log: `[skyo-smart] SKYO_SMART_ADVENTURE=0: PC OPTIONS opened at the pause screen, game mode 0: DRAW DISTANCE row does not offer SMART ...`.

@@ -843,8 +843,14 @@ static void nofit_diff(std::uint64_t field, PauseSigs &ps, const std::vector<std
         df = std::fopen(path.c_str(), "w");
         std::fprintf(stderr, "[skyo-pause] NOFIT_DIFF dump -> %s (%s)\n", path.c_str(), df ? "writing" : "CANNOT OPEN");
     }
+    const long cap_bytes = skyo::opt::pause_nofit_dump_kb() * 1024L;   // B126: SKYO_PAUSE_NOFIT_DUMP_KB (default 200, 0 = no cap)
+    bool cut_noted = false;
     auto seq = [&](const char *name, const std::vector<PDesc> &v) {
         if (!df) return;
+        if (cap_bytes > 0 && std::ftell(df) > cap_bytes) {
+            if (!cut_noted) { cut_noted = true; std::fprintf(df, "== (dump cut: over %ld KB, SKYO_PAUSE_NOFIT_DUMP_KB; sections from \"%s\" on are not written)\n", cap_bytes / 1024L, name); }
+            return;
+        }
         std::fprintf(df, "== %s: %zu prims\n", name, v.size());
         for (std::size_t i = 0; i < v.size(); ++i) std::fprintf(df, "%3zu %s\n", i, pdesc_str(v[i]).c_str());
     };

@@ -85,6 +85,29 @@ The launcher keeps a log in the **`logs` folder next to `Start Sky Odyssey Beta.
    It does **not** hold your save card, the disc, game data or pictures other than the in-game report's own. Your user name and folder names are replaced by `~` or `<user>` in the text. Open the zip and read it before you send it if you like.
 3. If the install itself fails, send the report too: it includes the install log. Run Install again first; it often just needs a second try after a network hiccup.
 
+## What the game logs and how big it gets (B126)
+
+Each time you press Play the launcher makes a folder `runs\<date>_<time>_<vr|flat>` with that start's logs. They are kept small:
+- `stderr.txt` (the game's own log; the main file for diagnosis): about 3 to 15 MB while the game runs; when the game closes the launcher thins it to about 1 MB per 2 hours. Lines that repeat every second (picture statistics) keep their first 3 and every 20th; one-off lines, warnings, errors, crash lines, the first 300 and the last 400 lines stay in full. A table of what was thinned is at the top of the file.
+- `frames.txt` (frame times): about 8 MB per hour while the game runs; afterwards a per-minute summary, every frame over 100 ms, and the last 3000 frames in full: about 0.1 MB.
+- `steer.log` (a per-field steering trace, about 70 MB per hour): **not written** in the beta any more.
+- `pause_nofit_dump.txt`: at most 200 KB per start (once per start, only if the pause screen shows a fault).
+- `launch.txt`, `stdout.txt`: a few KB.
+- Old runs: only the newest 10 `runs` folders stay; at the next start the launcher deletes older ones (the line "log clean-up: old runs ..." is in `launcher.log`). Only folders named like `2026-12-21_10-27-42_flat` are touched.
+- Typical total for a long evening of play: about 2 to 5 MB per run, at most about 50 MB for ten runs.
+
+Switches, set as environment variables in the window that starts the launcher (the dev launchers `tools\play_skyo_*.ps1` keep every log in full):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `SKYO_LOG_QUIET` | 1 | 0 = keep `stderr.txt` in full |
+| `SKYO_FRAMES_LOG` | compact | `full` = keep every frame in `frames.txt` |
+| `SKYO_VR_STEER_LOG` | not set | any value but 0 = write `steer.log` again (developer trace) |
+| `SKYO_PAUSE_NOFIT_DUMP_KB` | 200 | size cap of `pause_nofit_dump.txt` in KB, 0 = no cap |
+| `SKYO_BETA_KEEP_RUNS` | 10 | how many `runs` folders stay |
+
+If the game is killed or the PC loses power, the thinning happens at the next start instead. Make bug report takes the newest run folder (thinned or not).
+
 ## Drives: NTFS, exFAT, FAT32 (B98)
 
 The install folder can be on an NTFS drive (best) or an exFAT drive (external disks are often exFAT). A FAT32 drive is refused with a message: files stop at 4 GB, there are no hard links, and the build writes many small files.

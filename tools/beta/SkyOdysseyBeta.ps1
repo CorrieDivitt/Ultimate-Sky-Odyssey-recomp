@@ -218,6 +218,7 @@ function Start-Play($changed, [string]$mode, [bool]$fullscreen, [bool]$hidden, [
     $now = Get-AllChoices $IniFile $mode
     Write-LLog ("Play {0}: settings file {1} ({2}); written now: {3}; in effect: {4}" -f $mode, $IniFile, $(if ($isNew) { 'NEW: low-end defaults written' } else { 'existing, other lines kept' }),
         (($changed.Keys | Sort-Object | ForEach-Object { "$_=$($changed[$_])" }) -join ' '), (($now.Keys | Sort-Object | ForEach-Object { "$_=$($now[$_])" }) -join ' '))
+    foreach ($n in (Invoke-RunsMaintenance $Root)) { Write-LLog "log clean-up: $n" }   # B126: old runs deleted, finished runs thinned
     $created = Ensure-Card $CardFile
     $out = Join-Path $Root ('runs\' + (Get-Date -Format 'yyyy-MM-dd_HH-mm-ss') + '_' + $mode)
     $cfg = @{ OutDir = $out; Fullscreen = $fullscreen; SteamVr = ($now.steamvr -ne '0'); Ini = $IniFile; Card = $CardFile; SelfTest = $hidden; Frames = $(if ($hidden) { $frames } else { 0 }) }
@@ -720,6 +721,7 @@ $timer.Add_Tick({
         if ($null -ne $script:Game -and $script:Game.Process.HasExited) {
             $code = $script:Game.Process.ExitCode
             Write-LLog "game ended: exit code $code"
+            foreach ($n in (Invoke-RunLogCompaction $script:Game.Out)) { Write-LLog "log clean-up: $n" }   # B126: SKYO_FRAMES_LOG / SKYO_LOG_QUIET
             Set-Status "The game closed (exit code $code). Logs: $($script:Game.Out)"
             $script:Game = $null
             Refresh-Built
