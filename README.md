@@ -8,16 +8,32 @@ This is work in progress. Please consider it experimental for the time being.
 
 ## What works
 
-- **VR:** every camera view in stereo, through SteamVR. It is tested on one headset, the Steam Frame.
+**Picture and view**
+- **VR:** every camera view in stereo, through SteamVR. It is tested on one headset, the Steam Frame. The game's menus are drawn inside each eye.
 - **Flat screen:** any window shape up to ultrawide, with the gauges at the edges of the screen.
 - **Smooth motion** above the original 60 pictures a second, in both versions.
-- Land and scenery drawn to the edge of the world, with no fog.
-- New sea, sharper textures made from your own disc, and a sun that hides behind land.
+- Land and scenery drawn to the edge of the world, with a draw distance and fog you choose ([docs/DRAW_DISTANCE.md](docs/DRAW_DISTANCE.md)); one open world in Free Flight.
+- New sea, birds and rain, sharper textures made from your own disc, a sun that hides behind land, sun shadows from mountains and canyons, lightning that lights the land, and the game's night stars drawn in the sky for every aircraft.
+- A day-night clock you can speed up, stop or set (PC OPTIONS > TIME OF DAY), and a landing guide for any runway.
+- Sharper full-frame intro movies ([docs/MOVIES.md](docs/MOVIES.md)); so far only the boot movie is confirmed sharp.
+
+**Controls and VR cockpit**
 - A seat, gauges and controls for each plane in VR, plus horizon lock and pitch lock.
-- Right-stick camera, gamepad, and HOTAS (Thrustmaster T.Flight Hotas X).
-- Speedrun timer and ghosts ([docs/SPEEDRUN.md](docs/SPEEDRUN.md)): a timer panel (LEVELS, NG+ and ANY% categories, splits, NEW RECORD), and ghost racing against your saved flights with a ghost library, in flat and VR (off by default; PC OPTIONS > SPEEDRUN).
-- A HUD menu to show, hide, move and resize each part of the HUD ([docs/HUD_LAYOUT.md](docs/HUD_LAYOUT.md)), sharper full-frame intro movies ([docs/MOVIES.md](docs/MOVIES.md)), and a PC OPTIONS menu that fits without scrolling.
-- Small conveniences ([docs/QOL.md](docs/QOL.md)): an EXIT item on the title menu, and an option (on by default) that skips the "save the replay?" question after a flight.
+- Right-stick camera, gamepad, keyboard, and HOTAS (Thrustmaster T.Flight Hotas X). See [Controls](#controls).
+- **The Sports Model:** a new aircraft added by this port, a third UFO for Free Flight. It is the extra entry after the last UFO on the Select Aircraft screen. It hovers at zero throttle, never stalls, flies straight up and down, has a warp drive to very high altitude, and lands softly ([controls](#controls)).
+
+**Menus and settings**
+- **PC OPTIONS:** the port's own settings menu, in the game's style. Press Select (Tab on the keyboard) in the pause screen, on the game's Options page or on most of the game's menu screens. Pages for flight aids, picture, draw distance, view, time of day, game, speedrun and the HUD. It fits without scrolling, shows most changes at once and saves them ([docs/PC_OPTIONS.md](docs/PC_OPTIONS.md)).
+- **HUD menu:** show, hide, move and resize each part of the HUD ([docs/HUD_LAYOUT.md](docs/HUD_LAYOUT.md)).
+- **Quick save and quick load** from anywhere in a level, flat and VR ([docs/QOL.md](docs/QOL.md); keys in [Controls](#controls)).
+- **Small conveniences** ([docs/QOL.md](docs/QOL.md)): an EXIT item on the title menu, QUIT GAME in PC OPTIONS, and an option (on by default) that skips the "save the replay?" question after a flight.
+
+**Speedrun timer and ghosts** ([docs/SPEEDRUN.md](docs/SPEEDRUN.md)) *(new in 0.3.0, still in testing, off by default; turn them on in PC OPTIONS > SPEEDRUN)*
+- A timer panel with three categories (LEVELS, NG+ and ANY%), splits for each mission and NEW RECORD. LEVELS times a mission from when the level loads.
+- Ghost racing against your saved flights, with a ghost library and a GHOSTS menu, in flat and VR. The ANY% New Game auto-start is not built yet, and LiveSplit output is untested.
+
+**Install**
+- A launcher that builds the game from your own disc, with low-end defaults for new installs and a bug-report button ([docs/BETA_TESTERS.md](docs/BETA_TESTERS.md)).
 
 Known faults and what comes next: [docs/STATUS.md](docs/STATUS.md).
 
