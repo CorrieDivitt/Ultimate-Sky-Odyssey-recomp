@@ -85,8 +85,13 @@
     // TEST ONLY (SKYO_PC_OPTIONS_LOG): the texture hashes of the panel prims of each new non-flight mesh, to find the ones that mark the game's Options page
     std::string ovl_tex_last_;
     void ovl_note_mesh(const Mesh &m) {
+        if (skyo::spd::on() && m.flight_known) {   // B114 SKYO_SPEEDRUN_LOAD_MS: is the newest picture a loading screen (the engine counts the run's loads by it); independent of PC OPTIONS
+            bool ld = false;
+            if (!m.flight) for (const Draw &d : m.panel) if (d.key.tme && (d.key.tex == skyo::opt::kLoadingTexA || d.key.tex == skyo::opt::kLoadingTexB)) { ld = true; break; }
+            skyo::spd::g_loading.store(ld);
+        }
         if (!skyo::opt::enabled()) return;
-        if (m.flight_known && m.flight) { skyo::opt::g_options_page = false; skyo::opt::g_menu_screen = false; return; }
+        if (m.flight_known && m.flight) { skyo::opt::g_options_page = false; skyo::opt::g_menu_screen = false; skyo::opt::g_sr_screen = 1; return; }
         std::set<std::uint64_t> h;
         for (const Draw &d : m.panel) if (d.key.tme && d.key.tex) h.insert(d.key.tex);
         skyo::opt::g_options_page = h.count(skyo::opt::kOptionsBannerTex) != 0;   // the game's Options page draws its OPTIONS banner texture (a fingerprint, found by the log below)
@@ -97,6 +102,7 @@
         if (!title && h.count(skyo::opt::kTitleLogoTex))
             for (const Draw &d : m.panel) if (d.key.tex == skyo::opt::kTitleLogoTex && d.count && d.first < m.verts.size() && (m.verts[d.first].rgba & 0xffu) > 0x18u) title = true;
         skyo::opt::g_menu_screen = skyo::opt::anymenu_on() && m.flight_known && !m.flight && m.hud && !h.empty() && !title && !h.count(skyo::opt::kLoadingTexA) && !h.count(skyo::opt::kLoadingTexB) && m.st.hud_points <= 4000;
+        if (skyo::opt::sr_on()) skyo::opt::g_sr_screen = !m.flight_known ? 0 : skyo::opt::g_menu_screen.load() ? 5 : title ? 3 : (h.count(skyo::opt::kLoadingTexA) || h.count(skyo::opt::kLoadingTexB)) ? 2 : m.st.hud_points > 4000 ? 4 : 6;   // B110 SKYO_SR_LOG
         if (!skyo::opt::log_on()) return;
         std::string s;
         char b[40];

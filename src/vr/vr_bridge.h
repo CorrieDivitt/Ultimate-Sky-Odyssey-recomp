@@ -175,6 +175,9 @@ void skyo_vr_qs_after_save(uint8_t *ram);
 void skyo_vr_qs_loaded(uint8_t *ram, uint64_t frame);
 // the runtime's quick notice (kind 1 = saved, 2 = loaded, 4 = failed; 0 and 3 are ignored): shown for about 2 s, in flat over the picture, in VR on the HUD board (vr_options.h toast)
 void skyo_vr_qs_notice(int kind, const char *text);
+// B112 (SKYO_SPEEDRUN_AUTOSTART, docs\SPEEDRUN.md): the runtime calls this for every file the game searches on the disc (sceCdSearchFile, cdvdfsv.cpp, tools\pnr_patches\skyo_speedrun_search.patch; the game loads BRIEFING.DAT, PICITEM.DAT ... this way, not through the fileio open), on the IOP thread; the path as the game gave it.
+// Cheap tail compare; it only notes PICITEM.DAT (read when Begin Mission is pressed) and does nothing unless the autostart or SKYO_SR_LOG is on.
+void skyo_vr_file_open(const char *path);
 // B102 (SKYO_QUICKLOAD_HINT, default 1): the HOTAS quick button of host\window.cpp: state 1 = held long enough to be more than a tap (shows HOLD TO LOAD...), state 2 = let go before the load (ms held; logs, clears the hint)
 void skyo_vr_quick_hint(int button, int state, unsigned ms);
 // the runtime's own request (system.cpp): 0 = quick save, 1 = quick load; used by the pad chord and the key poll of the bridge

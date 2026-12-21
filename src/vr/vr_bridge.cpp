@@ -13,6 +13,8 @@
 #include "vr_landing.h"   // SKYO_LANDING_GUIDE (docs\LANDING_GUIDE.md)
 #include "vr_sports.h"    // B65 SKYO_SPORTS_MODEL (docs\SPORTS_MODEL.md)
 #include "vr_options.h"   // B69 the PC OPTIONS menu and the settings file (docs\PC_OPTIONS.md)
+#include "vr_ghost.h"   // B113 SKYO_GHOST (docs\SPEEDRUN.md "Ghost replays")
+#include "vr_speedrun.h"   // B111 SKYO_SPEEDRUN / SKYO_LIVESPLIT (docs\SPEEDRUN.md)
 
 #include <algorithm>
 #include <cmath>
@@ -1391,12 +1393,14 @@ bool show_plane_on() {
 }
 std::uint64_t g_sp_cleared = 0;
 void show_plane_after_build(std::uint8_t *ram, std::uint32_t record) {
-    if (!show_plane_on()) return;
+    const bool ghost_plane = !show_plane_on() && skyo::ghost::plane_wanted();   // B122 SKYO_GHOST_ALL_VIEWS: first person with a ghost loaded: the game draws the aircraft (the renderer hides the player's own copy; the ghost pass uses it)
+    if (!show_plane_on() && !ghost_plane) return;
     constexpr std::uint32_t kHidePlane = 0x284000;   // gp - 0x5570
     (void)record;   // in phase 1 a0 no longer holds the record (0x1B5718 has returned): the word is global, so no record test
     if (rd<std::int32_t>(ram, kMode) != 2) return;
     if (rd<std::int32_t>(ram, kHidePlane) == 0) return;
     wr<std::int32_t>(ram, kHidePlane, 0);
+    if (ghost_plane) { static bool gl = false; if (!gl) { gl = true; std::fprintf(stderr, "[skyo-ghost] field %llu: first person with a ghost loaded: the game draws the aircraft (word 0x284000 cleared); the player's own copy is not shown, the ghost is made from it (SKYO_GHOST_ALL_VIEWS=0 turns this off)\n", static_cast<unsigned long long>(g_frame)); } }
     if (g_sp_cleared++ == 0 || g_sp_cleared % 3600 == 0)
         std::fprintf(stderr, "[skyo-vr] show plane: 0x284000 cleared in mode 2 (field %llu, %llu times so far)\n", static_cast<unsigned long long>(g_frame), static_cast<unsigned long long>(g_sp_cleared));
 }
@@ -3034,6 +3038,9 @@ void opt_bridge_apply(const char *k, const char *v) {
     else if (is("SKYO_UFO_LOOK")) skyo::opt::set_live(skyo::opt::L_UFOLOOK, iv);
     else if (is("SKYO_UFO_GLOW")) skyo::opt::set_live(skyo::opt::L_UFOGLOW, iv != 0 ? 1 : 0);
     else if (is("SKYO_LANDING_GUIDE")) skyo::landing::cfg::menu_set(v);
+    else if (is("SKYO_SPEEDRUN")) skyo::spd::set_on(iv != 0);   // B114: PC OPTIONS page SPEEDRUN, row TIMER (the engine acts at the next vblank)
+    else if (is("SKYO_SPEEDRUN_CATEGORY")) skyo::spd::set_category(v);   // B114 item 6
+    else if (is("SKYO_GHOST")) skyo::ghost::set_on(iv != 0);    // B114: row GHOST
     else if (is("SKYO_LIGHTNING")) {
         const int m = !std::strcmp(v, "reduced") ? 1 : (!std::strcmp(v, "full") || !std::strcmp(v, "1")) ? 2 : 0;
         if (g_lt.init) {
@@ -3114,6 +3121,9 @@ extern "C" void skyo_vr_get_dash(SkyoVrDash *out) {
 
 extern "C" void skyo_vr_vblank(uint64_t frame, uint8_t *ram) {
     using namespace skyovr;
+    skyo::ghost::poll(ram, frame);   // B113 SKYO_GHOST (default off): record / save / play back the player's plane pose per mission frame
+    skyo::spd::poll(ram, frame);   // B111 SKYO_SPEEDRUN (default off): the timer engine; under SKYO_SR_LOG the career hash / stage-time entry / timer edge lines
+    skyo::opt::sr_poll(ram, frame);   // B110 SKYO_SR_LOG (test aid, default off): log the game's state words when they change; flat and VR
     if (ram) unlock_planes_vblank(frame, ram);   // SKYO_UNLOCK_PLANES: independent of SKYO_VR
     if (!skyo_vr_enabled() || !ram) return;
     g_frame = frame;
@@ -3516,13 +3526,20 @@ extern "C" void skyo_vr_qs_before_save(uint8_t *ram) {
 extern "C" void skyo_vr_qs_after_save(uint8_t *ram) {
     using namespace skyovr;
     skyo::sports::qs_after_save(ram);
+    skyo::opt::sr_event("QUICK SAVE");   // B110 SKYO_SR_LOG
     if (!ram) { g_qs_zeroed.clear(); return; }
     for (const QsZero &z : g_qs_zeroed) if (rd<std::uint16_t>(ram, z.list + 2) == z.count) wr<std::uint16_t>(ram, z.list + 2, 0);
     g_qs_zeroed.clear();
 }
+extern "C" void skyo_vr_file_open(const char *path) {   // B112 SKYO_SPEEDRUN_AUTOSTART (the runtime's disc file search, any thread)
+    skyo::spd::on_file_open(path);
+}
 extern "C" void skyo_vr_qs_loaded(uint8_t *ram, uint64_t frame) {
     using namespace skyovr;
     skyo::sports::qs_loaded(ram, frame);
+    skyo::opt::sr_event("QUICK LOAD");   // B110 SKYO_SR_LOG
+    skyo::ghost::on_quick_load();   // B113 SKYO_GHOST: a flight with a quick load is not saved as a ghost
+    skyo::spd::on_quick_load();   // B111 SKYO_SPEEDRUN: the run becomes practice
     // hidden lists: the loaded memory holds the real counts (a state of this build); nothing is written, the lists are found and hidden again at the next first-person camera build
     const int had = g_pilot_n + g_hp_n;
     g_pilot_n = 0, g_hp_n = 0, g_hp_want = 0, g_hp_air = -1, g_hp_next_search = 0;

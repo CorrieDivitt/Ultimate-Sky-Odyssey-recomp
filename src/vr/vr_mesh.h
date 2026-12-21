@@ -147,6 +147,7 @@ struct MeshStats {
 struct Mesh {
     bool nobuild = false;   // B85 (SKYO_PAUSE_EARLY_POPUP): no flight-loop camera build in this field's interval (a pause already started, or a split frame)
     std::uint64_t field = 0;
+    bool movie = false;            // B117 (docs\MOVIES.md): a movie field: the panel is one quad with the woven movie texture (skyo::movie), not the game's 172,800 points
     std::uint64_t built_ns = 0;
     bool has_bg = false;           // the game's clear colour of this field (first full-screen opaque sprite)
     float own_fog_a = 1.0f, own_fog_b = 0.0f;   // B75 (PC OPTIONS, DISTANCE): the game's fog curve for our own passes: clear share = clamp(a + b / distance in game metres); a = 1, b = 0: no fog (FOG = OFF, or SKYO_OPT_VIEW_OWN=0)

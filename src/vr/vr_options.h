@@ -21,6 +21,8 @@
 #include <vector>
 
 #include "vr_optfont.h"
+#include "vr_ghost_lib.h"   // B115 the ghost library (SPEEDRUN > GHOSTS)
+#include "vr_hudcfg.h"      // B116 the HUD page (SKYO_HUD_MENU)
 
 #ifdef _WIN32
 extern "C" __declspec(dllimport) short __stdcall GetAsyncKeyState(int vKey);
@@ -188,7 +190,7 @@ struct Item {
     bool needs_far = false;       // B88: the row is hidden while the far land file is missing (g_far_missing; the launcher's far-land tick was off)
     bool needs_step = false;      // B79: the row is decided by the game or the mesh build: shown at once only through the live pause mesh (g_live_ok), else on resume
 };
-struct Page { const char *name; std::vector<int> items; bool flat = true, vr = true, clk = false, view = false; };
+struct Page { const char *name; std::vector<int> items; bool flat = true, vr = true, clk = false, view = false, sr = false, hud = false; };   // B114: sr = the SPEEDRUN page (hidden with SKYO_SPEEDRUN_MENU=0); B116: hud = the HUD page (hidden with SKYO_HUD_MENU=0)
 
 struct Model {
     std::vector<Item> items;
@@ -211,7 +213,7 @@ struct Model {
             items.push_back(std::move(it)); return static_cast<int>(items.size()) - 1;
         };
         const std::vector<Choice> offon = {{"0", "OFF"}, {"1", "ON"}};
-        Page aids{"FLIGHT AIDS", {}}, pic{"PICTURE", {}}, view{"VIEW", {}, true, false}, vrp{"VR", {}, false, true}, tod{"TIME OF DAY", {}, true, true, true}, dist{"DISTANCE", {}, true, true, false, true}, game{"GAME", {}};
+        Page aids{"FLIGHT AIDS", {}}, pic{"PICTURE", {}}, view{"VIEW", {}, true, false}, vrp{"VR", {}, false, true}, tod{"TIME OF DAY", {}, true, true, true}, dist{"DISTANCE", {}, true, true, false, true}, game{"GAME", {}}, speed{"SPEEDRUN", {}, true, true, false, false, true}, hudp{"HUD", {}, true, true, false, false, false, true};
         aids.items = {
             C("SKYO_LANDING_GUIDE", "common", "LANDING GUIDE", {{"off", "OFF"}, {"trial", "TRIAL"}, {"any", "ANY"}}, "off", kOnResume, "Glowing plates in the air that lead down to the runway. ANY: every runway. TRIAL: the trial's rules."),
             C("SKYO_OPEN_WORLD", "common", "OPEN WORLD", offon, "0", kLive, "Free Flight: the aircraft is no longer turned back at the edge of the game's areas."),
@@ -221,6 +223,12 @@ struct Model {
         game.items = {
             C("SKYO_SKIP_REPLAY_SAVE", "common", "SAVE REPLAY QUESTION", {{"1", "SKIP"}, {"0", "ASK"}}, "1", kLive, "After a flight: SKIP goes straight on, ASK shows the game's 'save the replay?' screen. The next flight end follows it."),
         };
+        speed.items = {   // B114: both default OFF (not everyone speedruns); the keys are the launcher's switches (-Speedrun, -Ghost): the real environment gives the start value, the menu changes them live (vr_bridge.cpp opt_bridge_apply)
+            C("SKYO_SPEEDRUN", "common", "TIMER", offon, "0", kLive, "Speedrun timer on screen. Starts at Begin Mission, stops when the mission ends."),
+            C("SKYO_SPEEDRUN_CATEGORY", "common", "CATEGORY", {{"levels", "LEVELS"}, {"ngplus", "NG+"}, {"any", "ANY%"}}, "levels", kLive, "LEVELS: one mission, game clock. NG+: whole run from Begin Mission. ANY%: whole run, starts with Numpad * for now."),
+            C("SKYO_GHOST", "common", "GHOST", offon, "0", kOnResume, "Races your best clear of each mission as a ghost plane (chase views). Applies at the next flight start."),
+        };
+        if (ghost::library_on()) speed.items.push_back(A("SR_GHOSTS", "GHOSTS", "Your saved ghosts: best times, past times, and which ghost to race. LEVELS now; NG+ and ANY% later."));   // B115 SKYO_GHOST_LIBRARY
         if (const char *qe = std::getenv("SKYO_QUIT_ITEM"); qe && qe[0] == '0' && !qe[1]) quit_row = false;   // B106/B107: SKYO_QUIT_ITEM=0 hides the row (the same switch as the title menu's EXIT)
         pic.items = {
             C("SKYO_VR_SHADOW_START", "common", "SHADOWS", offon, "1", kLive, "Sun shadows of the land and the aircraft."),
@@ -279,7 +287,7 @@ struct Model {
             tod.items.push_back(A("CLOCK_HOUR", "ONE HOUR LATER", "Moves the time of day on by one hour. Also Insert while flying."));
             tod.items.push_back(A("CLOCK_MISSION", "MISSION TIME", "Back to the mission's own time of day. Also Delete while flying."));
         }
-        pages = {aids, pic, dist, view, vrp, tod, game};   // B105: GAME last
+        pages = {aids, pic, hudp, dist, view, vrp, tod, game, speed};   // B105: GAME; B114: SPEEDRUN after it (before QUIT GAME); B116: HUD after PICTURE
         val.assign(items.size(), std::string());
         for (size_t i = 0; i < items.size(); ++i) {
             const char *e = items[i].kind >= kAction ? nullptr : envs(items[i].key);
@@ -323,7 +331,7 @@ struct Model {
             }
         }
     }
-    bool page_visible(const Page &p) const { return (flat ? p.flat : p.vr) && (!p.clk || g_clk_on.load()) && (!p.view || view_on()); }
+    bool page_visible(const Page &p) const { return (flat ? p.flat : p.vr) && (!p.clk || g_clk_on.load()) && (!p.view || view_on()) && (!p.sr || !env_is0("SKYO_SPEEDRUN_MENU")) && (!p.hud || hudcfg::menu_on()); }
 };
 
 // ---- the live state ----------------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -343,8 +351,21 @@ struct State {
     int recentre_req = 0;
     bool quit_armed = false;        // B106: QUIT GAME was asked once; the next CROSS on the row quits
     std::uint64_t opened_frame = 0;
+    // B115 SPEEDRUN > GHOSTS: gv 0 = the page's own rows, 1 = LEVELS / NG+ / ANY%, 2 = the missions that have ghosts, 3 = one mission's ghosts, 4 = NG+ / ANY% (coming later)
+    int gv = 0, gv_cat = 0;
+    std::uint32_t gm_stage = 0, gm_mode = 0;
+    std::int32_t gm_plane = 0;
+    std::string gv_msg;
+    // B116 the HUD page: hv 0 = the list of parts, 1 = one part (SHOWN / EDIT / RESET), 2 = EDIT mode (the board is hidden, the HUD shows, the pad moves the part)
+    int hv = 0, hpart = 0, hheld = 0;
+    std::uint64_t hframe = 0;
+    hudcfg::V hsaved;
+    std::string hmsg;
+    glib::Snap gsnap;
+    std::uint64_t gsnap_gen = 0;
 };
 inline State &st() { static State s; return s; }
+inline bool hud_page(const State &s) { return s.page >= 0 && s.model.pages[static_cast<size_t>(s.page)].hud; }
 // the bridge (vr_bridge.cpp) applies the items that live there (open world, ceiling, lightning, landing guide, view lock ...) at once, from the pad filter's thread
 inline void (*g_bridge_apply)(const char *key, const char *val) = nullptr;
 inline std::atomic<bool> g_have_packs{false};            // the texture packs exist (set by the renderer): the menu shows the item only then
@@ -505,15 +526,45 @@ inline std::string value_of(const char *key) {
 inline int take_recentre() { State &s = st(); std::lock_guard<std::mutex> l(s.m); const int r = s.recentre_req; s.recentre_req = 0; return r; }
 
 // ---- list geometry (shared by the input and the picture) -----------------------------------------------------------------------------------------------------------
-constexpr int kRows = 8;   // rows that fit between the banner and the help bar
+constexpr int kRows = 8;   // rows that fit between the banner and the help bar (as B117)
+// B118 SKYO_OPT_COMPACT (default 1; 0 = exactly as B117): the lists start right under the banner (first baseline 218, pitch 58) and show 11 rows, so the whole top list fits.
+// The GHOSTS pages with lines above the rows (gv 2, 3, 4) keep the B117 layout (332, 68, 8 rows); they scroll when longer.
+inline bool compact_on() { static const bool v = !env_is0("SKYO_OPT_COMPACT"); return v; }
+inline bool compact_gv(int gv) { return compact_on() && (gv == 0 || gv == 1); }
+inline int nrows(int gv) { return compact_gv(gv) ? 11 : kRows; }
+inline int row_base(int gv, int i) { return compact_gv(gv) ? 218 + i * 58 : 332 + i * 68; }
 inline std::vector<int> visible_pages(const Model &m) {
     std::vector<int> r;
     for (size_t i = 0; i < m.pages.size(); ++i) if (m.page_visible(m.pages[i])) r.push_back(static_cast<int>(i));
     return r;
 }
 // the rows of the current list: top list = the pages and EXIT (-2 = EXIT); inside a page = its items and BACK (-3)
+inline void gv_refresh(State &s) { const std::uint64_t g = glib::g_gen.load(); if (g != s.gsnap_gen) { s.gsnap = glib::snap_copy(); s.gsnap_gen = g; } }
+inline const glib::Mission *gv_mission(State &s) {
+    for (const glib::Mission &m : s.gsnap.m) if (m.stage == s.gm_stage && m.mode == s.gm_mode && m.plane == s.gm_plane) return &m;
+    return nullptr;
+}
+// B115 rows: 2000 + i = LEVELS / NG+ / ANY%, 3000 + i = mission i of the snapshot, 4000 + i = ghost i of the mission (fastest first), -5 = USE FASTEST, -3 = BACK
 inline std::vector<int> rows_of(State &s) {
     std::vector<int> r;
+    if (s.gv > 0) {
+        gv_refresh(s);
+        if (s.gv == 1) { r = {2000, 2001, 2002}; }
+        else if (s.gv == 2) { for (size_t i = 0; i < s.gsnap.m.size(); ++i) r.push_back(3000 + static_cast<int>(i)); }
+        else if (s.gv == 3) { r.push_back(-5); if (const glib::Mission *m = gv_mission(s)) for (size_t i = 0; i < m->ents.size(); ++i) r.push_back(4000 + static_cast<int>(i)); }
+        r.push_back(-3);
+        return r;
+    }
+    if (hud_page(s)) {   // B116: 5000 + i = part i of the table, 5100 SHOWN, 5101 EDIT, 5102 RESET, -6 RESET ALL
+        if (s.hv == 1) return {5100, 5101, 5102, -3};
+        if (s.hv == 2) return {-3};
+        hudcfg::Table &t = hudcfg::tb();
+        int n;
+        { std::lock_guard<std::mutex> l(t.m); n = t.n; }
+        for (int i = 0; i < n; ++i) r.push_back(5000 + i);
+        r.push_back(-6), r.push_back(-3);
+        return r;
+    }
     if (s.page < 0) { for (int p : visible_pages(s.model)) r.push_back(1000 + p); if (s.model.quit_row) r.push_back(-4); r.push_back(-2); }
     else { for (int i : s.model.pages[static_cast<size_t>(s.page)].items) if (!(s.model.items[static_cast<size_t>(i)].needs_pack && !g_have_packs.load()) && !(s.model.items[static_cast<size_t>(i)].needs_far && far_hidden())) r.push_back(i); r.push_back(-3); }
     return r;
@@ -524,10 +575,11 @@ inline void do_open(int ctx, std::uint64_t frame) {
     State &s = st();
     {
         std::lock_guard<std::mutex> l(s.m);
-        s.open = true, s.page = -1, s.cur = 0, s.top = 0, s.ctx_at_open = ctx, s.opened_frame = frame;
+        s.open = true, s.page = -1, s.cur = 0, s.top = 0, s.ctx_at_open = ctx, s.opened_frame = frame, s.gv = 0, s.gv_msg.clear(), s.hv = 0, s.hmsg.clear();
         s.model.apply_far_missing(far_hidden());
         s.model.normalise();
     }
+    if (ghost::library_on()) glib::rescan_async("menu open");   // B115: header reads on a worker thread
     g_preview.store(ctx == kCtxPause ? 1 : 0);
     g_open.store(true);
     g_version.fetch_add(1);
@@ -538,11 +590,12 @@ inline void do_close(std::uint64_t frame) {
     bool dirty;
     {
         std::lock_guard<std::mutex> l(s.m);
-        s.open = false, dirty = s.dirty_file;
+        s.open = false, dirty = s.dirty_file, s.gv = 0, s.hv = 0;
         s.dirty_file = false;
     }
     g_open.store(false);
     g_preview.store(0);
+    hudcfg::tb().edit.store(false);
     if (dirty) save_file();
     g_close_count.fetch_add(1);
     g_version.fetch_add(1);
@@ -553,6 +606,160 @@ inline void do_close(std::uint64_t frame) {
 constexpr std::uint16_t kSelect = 0x1, kStart = 0x8, kUp = 0x10, kRight = 0x20, kDown = 0x40, kLeft = 0x80, kTri = 0x1000, kCircle = 0x2000, kCross = 0x4000;
 struct PadMem { std::uint16_t prev = 0; bool block = false; int rep_t = 0; std::uint16_t rep_b = 0; };
 inline PadMem &padmem() { static PadMem p; return p; }
+// ---- B115 SPEEDRUN > GHOSTS (SKYO_GHOST_LIBRARY): the menu's moves (the picture is in compose) ---------------------------------------------------------------------------
+inline void gv_set(State &s, int gv, int cur) { s.gv = gv, s.cur = cur, s.top = cur >= nrows(gv) ? cur - nrows(gv) + 1 : 0, s.gv_msg.clear(); g_version.fetch_add(1); }
+inline void gv_enter(State &s) { gv_set(s, 1, 0); std::fprintf(stderr, "[skyo-options] SPEEDRUN > GHOSTS opened\n"); }
+inline void gv_back(State &s) {
+    if (s.gv == 4) gv_set(s, 1, s.gv_cat);
+    else if (s.gv == 3) {
+        int c = 0;
+        for (size_t i = 0; i < s.gsnap.m.size(); ++i) if (s.gsnap.m[i].stage == s.gm_stage && s.gsnap.m[i].mode == s.gm_mode && s.gsnap.m[i].plane == s.gm_plane) c = static_cast<int>(i);
+        gv_set(s, 2, c);
+    } else if (s.gv == 2) gv_set(s, 1, 0);
+    else if (s.gv == 1) {   // back to the SPEEDRUN page, the cursor on the GHOSTS row
+        gv_set(s, 0, 0);
+        const std::vector<int> r = rows_of(s);
+        for (size_t i = 0; i < r.size(); ++i) if (r[i] >= 0 && r[i] < 1000 && !std::strcmp(s.model.items[static_cast<size_t>(r[i])].key, "SR_GHOSTS")) { s.cur = static_cast<int>(i); s.top = s.cur >= nrows(s.gv) ? s.cur - nrows(s.gv) + 1 : 0; }
+    }
+}
+inline void gv_choose(State &s, const glib::Mission &m, int idx) {   // idx < 0 = USE FASTEST
+    const std::string file = idx < 0 ? std::string() : m.ents[static_cast<size_t>(idx)].file;
+    const bool ok = glib::set_selected(m.stage, m.mode, m.plane, file);
+    const std::uint32_t st = m.stage, mo = m.mode;
+    const std::int32_t pl = m.plane;
+    std::string txt;
+    if (idx < 0) txt = "The fastest ghost will be raced from the next flight start.";
+    else txt = "Chosen: " + spd::fmt_il(m.ents[static_cast<size_t>(idx)].clear) + ". It is raced from the next flight start.";
+    if (!ok) txt = "Could not write selected.ini in the ghost folder.";
+    if (ok) glib::snap_set_selected(st, mo, pl, file);
+    s.gv_msg = txt;
+    s.gsnap_gen = 0;   // the snapshot is read again at the next draw
+    std::fprintf(stderr, "[skyo-ghost] menu: %s for %s (%s)%s\n", idx < 0 ? "USE FASTEST" : "SELECTED", glib::key_of(st, mo, pl).c_str(), file.empty() ? "default: the fastest" : file.c_str(), ok ? "" : ": WRITE FAILED");
+    g_version.fetch_add(1);
+}
+inline void gv_act(State &s, int row, std::uint16_t act) {
+    if (row == -3) { if (act & kCross) gv_back(s); return; }
+    if (s.gv == 1 && row >= 2000 && row < 2003) {
+        if (act & (kCross | kRight)) { if (row == 2000) gv_set(s, 2, 0); else { s.gv_cat = row - 2000; gv_set(s, 4, 0); } }
+    } else if (s.gv == 2 && row >= 3000) {
+        if (act & (kCross | kRight)) {
+            const size_t i = static_cast<size_t>(row - 3000);
+            if (i < s.gsnap.m.size()) { s.gm_stage = s.gsnap.m[i].stage, s.gm_mode = s.gsnap.m[i].mode, s.gm_plane = s.gsnap.m[i].plane; gv_set(s, 3, 0); }
+        }
+    } else if (s.gv == 3 && (act & kCross)) {
+        if (const glib::Mission *m = gv_mission(s)) {
+            glib::Mission mc = *m;   // (gv_choose changes the snapshot)
+            if (row == -5) gv_choose(s, mc, -1);
+            else if (row >= 4000 && static_cast<size_t>(row - 4000) < mc.ents.size()) gv_choose(s, mc, row - 4000);
+        }
+    }
+}
+
+// ---- B116 the HUD page (SKYO_HUD_MENU): the moves. The picture is in compose (hud_draw) ------------------------------------------------------------------------------------------
+constexpr std::uint16_t kL1 = 0x400, kR1 = 0x800;
+inline void hud_bump(State &s) { hudcfg::tb().ver.fetch_add(1); g_version.fetch_add(1); (void)s; }
+inline void hud_set_cur(State &s, int cur) { s.cur = cur, s.top = cur >= nrows(s.gv) ? cur - nrows(s.gv) + 1 : 0; }
+inline void hud_back(State &s) {   // part menu -> list, the cursor on the part
+    if (s.hv == 1) { s.hv = 0; s.hmsg.clear(); hud_set_cur(s, s.hpart); g_version.fetch_add(1); }
+}
+inline void hud_log_part(const char *what, int i) {
+    hudcfg::Table &t = hudcfg::tb();
+    std::lock_guard<std::mutex> l(t.m);
+    if (i < 0 || i >= t.n) return;
+    const hudcfg::V &c = t.cur[i];
+    std::fprintf(stderr, "[skyo-hud] %s: %s | on %d | flat fx %+.1f fy %+.1f fscale %.3f | VR yaw %+.2f pitch %+.2f scale %.3f | %s\n", what, t.name[i], c.on ? 1 : 0, c.fx, c.fy, c.fs, c.yaw, c.pitch, c.scale, where_text().c_str());
+}
+inline void hud_reset_part(int i, bool flat) {   // back to the built-in look (both builds' values; the file lines of this build are removed)
+    hudcfg::Table &t = hudcfg::tb();
+    { std::lock_guard<std::mutex> l(t.m); if (i < 0 || i >= t.n) return; t.cur[i] = t.def[i]; }
+    hudcfg::save_part(i, flat);
+}
+inline void hud_edit_pad(State &s, std::uint16_t b, std::uint16_t edge) {
+    hudcfg::Table &t = hudcfg::tb();
+    const bool flat = s.model.flat;
+    if ((edge & kTri)) {   // cancel: the values from before
+        { std::lock_guard<std::mutex> l(t.m); if (s.hpart >= 0 && s.hpart < t.n) t.cur[s.hpart] = s.hsaved; }
+        t.edit.store(false);
+        s.hv = 1, hud_set_cur(s, 1), s.hmsg = "Cancelled: the part is as it was.";
+        hud_bump(s);
+        hud_log_part("EDIT cancelled", s.hpart);
+        return;
+    }
+    if (edge & (kCross | kSelect)) {   // save
+        t.edit.store(false);
+        const bool ok = hudcfg::save_part(s.hpart, flat);
+        s.hv = 1, hud_set_cur(s, 1), s.hmsg = ok ? "Saved." : "Could not write the layout file.";
+        hud_bump(s);
+        hud_log_part("EDIT saved", s.hpart);
+        return;
+    }
+    const int dx = ((b & kRight) ? 1 : 0) - ((b & kLeft) ? 1 : 0), dy = ((b & kDown) ? 1 : 0) - ((b & kUp) ? 1 : 0), ds = ((b & kR1) ? 1 : 0) - ((b & kL1) ? 1 : 0);
+    if (!dx && !dy && !ds) { if (s.hheld > 0) { s.hheld = 0; g_version.fetch_add(1); } return; }
+    ++s.hheld;
+    const float ramp = std::min(1.0f, s.hheld / 40.0f);
+    {
+        std::lock_guard<std::mutex> l(t.m);
+        if (s.hpart < 0 || s.hpart >= t.n) return;
+        hudcfg::V &c = t.cur[s.hpart];
+        if (flat) {
+            const float sp = 1.2f + 5.0f * ramp;   // picture px per game frame (960 x 672 picture)
+            c.fx = std::min(1200.0f, std::max(-1200.0f, c.fx + dx * sp)), c.fy = std::min(900.0f, std::max(-900.0f, c.fy + dy * sp));
+            if (ds) c.fs = std::min(5.0f, std::max(0.2f, c.fs * (ds > 0 ? 1.012f : 1.0f / 1.012f)));
+        } else {
+            const float sp = 0.08f + 0.5f * ramp;   // degrees per game frame
+            c.yaw = std::min(120.0f, std::max(-120.0f, c.yaw + dx * sp)), c.pitch = std::min(80.0f, std::max(-80.0f, c.pitch - dy * sp));
+            if (ds) c.scale = std::min(5.0f, std::max(0.2f, c.scale * (ds > 0 ? 1.012f : 1.0f / 1.012f)));
+        }
+    }
+    t.ver.fetch_add(1);
+    if (++s.hframe % 6 == 0) g_version.fetch_add(1);
+}
+inline void hud_act(State &s, int row, std::uint16_t act, int frame_ctx_pause) {
+    hudcfg::Table &t = hudcfg::tb();
+    const bool flat = s.model.flat;
+    if (row == -3) { if (act & kCross) hud_back(s); return; }
+    if (row == -6) {
+        if (act & kCross) {
+            int n; { std::lock_guard<std::mutex> l(t.m); n = t.n; }
+            for (int i = 0; i < n; ++i) hud_reset_part(i, flat);
+            s.hmsg = "Every HUD part is back as the game has it.";
+            hud_bump(s);
+            std::fprintf(stderr, "[skyo-hud] RESET ALL (%d parts) | %s\n", n, where_text().c_str());
+        }
+        return;
+    }
+    if (row >= 5000 && row < 5100) {
+        if (act & (kCross | kRight)) { s.hpart = row - 5000, s.hv = 1, s.hmsg.clear(); hud_set_cur(s, 0); g_version.fetch_add(1); }
+        return;
+    }
+    if (row == 5100) {
+        if (hudcfg::cross_back() && (act & kCross)) { hud_back(s); return; }   // B121: CROSS = the same as BACK, only LEFT / RIGHT change ON / OFF
+        if (act & (kCross | kLeft | kRight)) {
+            { std::lock_guard<std::mutex> l(t.m); if (s.hpart >= 0 && s.hpart < t.n) t.cur[s.hpart].on = !t.cur[s.hpart].on; }
+            hudcfg::save_part(s.hpart, flat);
+            s.hmsg.clear();
+            hud_bump(s);
+            hud_log_part("SHOWN changed", s.hpart);
+        }
+    } else if (row == 5101) {
+        if (act & kCross) {
+            if (!frame_ctx_pause) { s.hmsg = "Open PC OPTIONS from the pause screen of a flight to edit with a preview."; g_version.fetch_add(1); return; }
+            { std::lock_guard<std::mutex> l(t.m); if (s.hpart >= 0 && s.hpart < t.n) s.hsaved = t.cur[s.hpart]; }
+            s.hv = 2, s.hheld = 0, s.hmsg.clear();
+            t.edit.store(true);
+            hud_bump(s);
+            hud_log_part("EDIT started", s.hpart);
+        }
+    } else if (row == 5102) {
+        if (act & kCross) {
+            hud_reset_part(s.hpart, flat);
+            s.hmsg = "Reset: this part is as the game has it.";
+            hud_bump(s);
+            hud_log_part("RESET", s.hpart);
+        }
+    }
+}
+
 // Returns true when the menu took the pad: the buttons are zero and the sticks centred for the game. Called first in skyo_vr_pad_filter, on the EE thread, once per game frame.
 inline bool pad(std::uint16_t *buttons, std::uint8_t *axes, std::uint64_t frame) {
     if (!enabled()) return false;
@@ -579,7 +786,7 @@ inline bool pad(std::uint16_t *buttons, std::uint8_t *axes, std::uint64_t frame)
                 }
             if (!tests.empty()) std::fprintf(stderr, "[skyo-options] SKYO_OPT_PAD_TEST: %zu scripted pad span(s) (test only)\n", tests.size());
         }
-        for (const T &t : tests) if (t.set && frame >= t.a && frame <= t.b) *buttons = static_cast<std::uint16_t>(t.m);   // from-to:=hex sets the pad (a replay holds buttons)
+        for (const T &t : tests) if (t.set && frame >= t.a && frame <= t.b) { *buttons = static_cast<std::uint16_t>(t.m); axes[0] = axes[1] = axes[2] = axes[3] = 0x80; }   // B115: a set span also centres the sticks (the replay's sticks would move the menu cursor)   // from-to:=hex sets the pad (a replay holds buttons)
         for (const T &t : tests) if (!t.set && frame >= t.a && frame <= t.b) *buttons = static_cast<std::uint16_t>(*buttons | t.m);
     }
     std::uint16_t b = *buttons;
@@ -613,23 +820,30 @@ inline bool pad(std::uint16_t *buttons, std::uint8_t *axes, std::uint64_t frame)
         else pm.rep_b = rb, pm.rep_t = 0;
         const bool opened_now = frame == s.opened_frame;
         if (opened_now) act = 0;
+        const bool was_edit = s.hv == 2 && hud_page(s);   // B116: EDIT mode takes the pad (hud_edit_pad), the list does not move
+        if (was_edit) { hud_edit_pad(s, b, edge); act = 0; }
         std::vector<int> rows = rows_of(s);
         const int n = static_cast<int>(rows.size());
         bool closing = false;
         auto leave_page = [&]() { const int from = s.page; s.page = -1; s.cur = 0; s.top = 0; const std::vector<int> vp = visible_pages(s.model); for (size_t i = 0; i < vp.size(); ++i) if (vp[i] == from) s.cur = static_cast<int>(i); g_version.fetch_add(1); };   // back to the list with the cursor on the page just left
         if (act & kUp) { s.cur = (s.cur + n - 1) % n; g_version.fetch_add(1); }
         if (act & kDown) { s.cur = (s.cur + 1) % n; g_version.fetch_add(1); }
+        if ((act & (kUp | kDown)) && !s.hmsg.empty()) s.hmsg.clear();   // B116
         if (s.cur < s.top) s.top = s.cur;
-        if (s.cur >= s.top + kRows) s.top = s.cur - kRows + 1;
-        if (n <= kRows) s.top = 0;
+        if (s.cur >= s.top + nrows(s.gv)) s.top = s.cur - nrows(s.gv) + 1;
+        if (n <= nrows(s.gv)) s.top = 0;
+        if (s.gv > 0 && s.cur >= n) { s.cur = n - 1; s.top = std::max(0, std::min(s.top, s.cur)); }   // B115: the list got shorter (a new scan)
         const int row = s.cur >= 0 && s.cur < n ? rows[static_cast<size_t>(s.cur)] : -2;
-        const bool on_quit = row == -4;   // B107: the QUIT GAME row of the top list
+        const bool on_quit = row == -4 && s.gv == 0;   // B107: the QUIT GAME row of the top list
         if (s.quit_armed && (!on_quit || (act & (kTri | kLeft | kRight | kUp | kDown | kSelect)))) {   // B106/B107: moving away, TRIANGLE (cancel only: only while the question is armed, the menu stays open), SELECT: the question is withdrawn
             s.quit_armed = false; g_version.fetch_add(1);
             std::fprintf(stderr, "[skyo-options] QUIT GAME cancelled\n");
             if (act & kTri) act = static_cast<std::uint16_t>(act & ~kTri);
         }
-        if (on_quit) {
+        const bool hudrow = s.gv == 0 && hud_page(s) && (row >= 5000 || row == -6 || (row == -3 && s.hv == 1));
+        if (s.gv > 0) gv_act(s, row, act);
+        else if (hudrow) hud_act(s, row, act, s.ctx_at_open == kCtxPause ? 1 : 0);
+        else if (on_quit) {
             if (act & kCross) {
                 if (!s.quit_armed) { s.quit_armed = true; g_version.fetch_add(1); std::fprintf(stderr, "[skyo-options] QUIT GAME asked: press CROSS again to quit\n"); }
                 else {
@@ -647,20 +861,20 @@ inline bool pad(std::uint16_t *buttons, std::uint8_t *axes, std::uint64_t frame)
             if (it.kind == kClockSpeed) { if (act & kLeft) clk(2, "slower"); if (act & (kRight | kCross)) clk(1, "faster"); }
             else if (!std::strcmp(it.key, "CLOCK_HOUR")) { if (act & kCross) clk(3, "one hour later"); }
             else if (!std::strcmp(it.key, "CLOCK_MISSION")) { if (act & kCross) clk(4, "back to the mission's own time"); }
-            else if (it.kind == kAction) { if (act & (kCross | kRight | kLeft)) { if (!std::strcmp(it.key, "RECENTRE")) { s.recentre_req = 1; std::fprintf(stderr, "[skyo-options] RECENTRE chosen\n"); g_version.fetch_add(1); } } }
+            else if (it.kind == kAction) { if (act & (kCross | kRight | kLeft)) { if (!std::strcmp(it.key, "RECENTRE")) { s.recentre_req = 1; std::fprintf(stderr, "[skyo-options] RECENTRE chosen\n"); g_version.fetch_add(1); } else if (!std::strcmp(it.key, "SR_GHOSTS") && (act & (kCross | kRight))) gv_enter(s); } }
             else {
                 if (act & kLeft) change_value(s, row, -1);
                 if (act & (kRight | kCross)) change_value(s, row, +1);
             }
         } else if (row >= 1000) {       // a page of the top list
-            if (act & (kCross | kRight)) { s.page = row - 1000; s.cur = 0; s.top = 0; g_version.fetch_add(1); }
+            if (act & (kCross | kRight)) { s.page = row - 1000; s.cur = 0; s.top = 0; g_version.fetch_add(1); std::fprintf(stderr, "[skyo-options] page %s entered (field %llu)\n", s.model.pages[static_cast<size_t>(s.page)].name, static_cast<unsigned long long>(frame)); }
         } else if (row == -2) {         // EXIT
             if (act & kCross) closing = true;
         } else if (row == -3) {         // BACK
             if (act & kCross) leave_page();
         }
-        if (act & kTri) { if (s.page >= 0) leave_page(); else closing = true; }
-        if (edge & kSelect && !opened_now) closing = true;
+        if (act & kTri) { if (s.gv > 0) gv_back(s); else if (s.hv == 1 && hud_page(s)) hud_back(s); else if (s.page >= 0) leave_page(); else closing = true; }
+        if (edge & kSelect && !opened_now && !was_edit) closing = true;
         if (closing) { s.m.unlock(); do_close(frame); s.m.lock(); pm.block = true; }
     }
     pm.prev = b;
@@ -703,7 +917,7 @@ inline void note_game(const std::uint8_t *ram, std::uint64_t frame) {
     else if (g_options_page.load() && w48 == 0 && w8c == 0) c = kCtxOptions;
     static int menu_run = 0;
     static bool any_logged = false;
-    if (!any_logged) { any_logged = true; std::fprintf(stderr, "[skyo-options] SKYO_OPT_ANYMENU %s (SELECT opens PC OPTIONS on the game's menu screens too; 0 = pause and Options page only, as B107)\n", anymenu_on() ? "ON" : "off"); }
+    if (!any_logged) { any_logged = true; std::fprintf(stderr, "[skyo-options] SKYO_OPT_COMPACT %s (PC OPTIONS lists start under the banner and show %d rows; 0 = as B117, %d rows)\n", compact_on() ? "ON" : "off", nrows(0), kRows); std::fprintf(stderr, "[skyo-options] SKYO_OPT_ANYMENU %s (SELECT opens PC OPTIONS on the game's menu screens too; 0 = pause and Options page only, as B107)\n", anymenu_on() ? "ON" : "off"); }
     if (c == kCtxNone && anymenu_on() && g_menu_screen.load() && (!g_menu_pic_required.load() || g_flat_menu_pic.load())) { if (++menu_run >= kMenuDebounce) c = kCtxMenu; }
     else menu_run = 0;
     if (g_open.load()) c = std::max(c, st().ctx_at_open);   // while the menu is open the context stays what it was
@@ -717,12 +931,42 @@ inline void note_game(const std::uint8_t *ram, std::uint64_t frame) {
     g_ctx.store(c);
 }
 
+// ---- B110 SKYO_SR_LOG (test aid, default 0 = nothing): one log line whenever one of the game's state words changes, for speedrun timing research (docs\SPEEDRUN.md).
+// Independent of SKYO_PC_OPTIONS. g_sr_screen is set by the renderer thread (vr_options_gpu.inc ovl_note_mesh): 0 unknown, 1 flight, 2 loading, 3 title, 4 movie, 5 menu, 6 other non-flight picture.
+inline bool sr_on() { static const bool v = [] { const char *e = std::getenv("SKYO_SR_LOG"); return e && e[0] == '1'; }(); return v; }
+inline std::atomic<int> g_sr_screen{0};
+inline const std::chrono::steady_clock::time_point g_sr_t0 = std::chrono::steady_clock::now();
+inline long long sr_ms() { return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - g_sr_t0).count(); }
+inline const char *sr_scr_name(int s) { static const char *n[7] = {"unknown", "flight", "loading", "title", "movie", "menu", "other"}; return n[s < 0 || s > 6 ? 0 : s]; }
+inline void sr_poll(const std::uint8_t *ram, std::uint64_t frame) {
+    static bool logged = false;
+    if (!logged) { logged = true; std::fprintf(stderr, "[skyo-sr] SKYO_SR_LOG %s (one line per change of the game's state words: stage, mode, clear/end word, timer, replay flag, results, pause, screen context, quick save/load)\n", sr_on() ? "ON" : "off"); }
+    if (!sr_on() || !ram) return;
+    auto rd = [&](std::uint32_t a) { std::uint32_t v; std::memcpy(&v, ram + a, 4); return v; };
+    struct S { std::uint32_t stage, mode, clr, tmr, w4008, demo, res, p8c, p48; int ctx, scr; };
+    static S last{}; static bool have = false;
+    const S s{rd(0x282EA4), rd(0x283F7C), rd(0x283FBC), rd(0x283F00), rd(0x284008), rd(0x283F80), rd(0x283A2C), rd(0x282E8C), rd(0x283F48), g_ctx.load(), g_sr_screen.load()};
+    const bool other = !have || s.stage != last.stage || s.mode != last.mode || s.clr != last.clr || s.w4008 != last.w4008 || s.demo != last.demo || s.res != last.res
+                       || s.p8c != last.p8c || s.p48 != last.p48 || s.ctx != last.ctx || s.scr != last.scr;
+    const bool reset = have && s.tmr == 0 && last.tmr != 0;
+    if (other || reset) {
+        std::fprintf(stderr, "[skyo-sr] field %llu t=%lldms stage=%08x mode=%08x clear=%08x timer=%08x w284008=%08x demo=%08x results=%08x p282E8C=%08x p283F48=%08x ctx=%s screen=%s%s\n",
+                     static_cast<unsigned long long>(frame), sr_ms(), s.stage, s.mode, s.clr, s.tmr, s.w4008, s.demo, s.res, s.p8c, s.p48,
+                     s.ctx == kCtxPause ? "pause" : s.ctx == kCtxOptions ? "options" : s.ctx == kCtxMenu ? "menu" : "none", sr_scr_name(s.scr), reset && !other ? " (timer reset)" : "");
+        last = s; have = true;
+    }
+}
+inline void sr_event(const char *what) {
+    if (!sr_on()) return;
+    std::fprintf(stderr, "[skyo-sr] field %llu t=%lldms EVENT %s\n", static_cast<unsigned long long>(g_field.load()), sr_ms(), what);
+}
+
 // ---- the picture: one RGBA bitmap (straight alpha) of the 4:3 box, composed on the CPU ----------------------------------------------------------------------------------
 constexpr int kW = 1280, kH = 960;
 struct Canvas {
     int w = kW, h = kH;
     std::vector<std::uint8_t> px;
-    Canvas() : px(static_cast<size_t>(kW) * kH * 4, 0) {}
+    Canvas(int w_ = kW, int h_ = kH) : w(w_), h(h_), px(static_cast<size_t>(w_) * h_ * 4, 0) {}   // B112: a smaller canvas for the speedrun timer
     void clear() { std::fill(px.begin(), px.end(), static_cast<std::uint8_t>(0)); }
     inline void blend(int x, int y, int r, int g, int b, float a) {   // source over, straight alpha
         if (x < 0 || y < 0 || x >= w || y >= h || a <= 0.0f) return;
@@ -787,6 +1031,132 @@ inline std::string shown_value(const Item &it, const std::string &v) {
     if (it.kind == kChoice) { for (const Choice &c : it.ch) if (v == c.val) return c.label; return v; }
     return v;
 }
+// B115 SPEEDRUN > GHOSTS: the lists (gv 1..4) and the lines above them
+inline void gv_draw(Canvas &cv, State &s, const std::vector<int> &rows) {
+    const int n = static_cast<int>(rows.size());
+    auto fit = [&](const std::string &t, float k, int maxw) { while (cv.width(kFontBold, t.c_str(), k) > maxw && k > 0.4f) k -= 0.04f; return k; };
+    const glib::Mission *gm = s.gv == 3 ? gv_mission(s) : nullptr;
+    if (s.gv == 2 && !s.gsnap.m.empty()) {
+        const int c = 140;
+        cv.text(kFontLight, "MISSION", 226, 252, 0.7f, 0.7f, c, c + 10, c + 10, 1.0f, 1.0f);
+        cv.text(kFontLight, "AIRCRAFT", 700, 252, 0.7f, 0.7f, c, c + 10, c + 10, 1.0f, 1.0f);
+        cv.text(kFontLight, "BEST", 935, 252, 0.7f, 0.7f, c, c + 10, c + 10, 1.0f, 1.0f);
+        cv.text(kFontLight, "GHOSTS", 1085, 252, 0.7f, 0.7f, c, c + 10, c + 10, 1.0f, 1.0f);
+    } else if (s.gv == 2) {
+        cv.text(kFontBold, s.gsnap.gen == 0 && !s.gsnap.done ? "READING THE GHOST FOLDER..." : "NO GHOSTS YET", 226, 262, 0.8f, 0.86f, 200, 200, 204, 1.0f);
+        cv.text(kFontLight, "Switch GHOST on (SPEEDRUN page) and clear a mission: every clear is saved.", 226, 300, 0.72f, 0.72f, 150, 200, 190, 1.0f, 1.0f);
+    } else if (s.gv == 4) {
+        cv.text(kFontBold, "COMING LATER: FULL-RUN GHOSTS", 226, 262, 0.8f, 0.86f, 255, 200, 110, 1.0f);
+        cv.text(kFontLight, s.gv_cat == 1 ? "NG+ runs will keep a ghost of the whole run, as LEVELS does for one mission." : "ANY% runs will keep a ghost of the whole run, as LEVELS does for one mission.", 226, 300, 0.72f, 0.72f, 150, 200, 190, 1.0f, 1.0f);
+    } else if (s.gv == 3 && gm) {
+        std::string l1 = glib::plane_text(gm->plane) + "     BEST IL TIME ";
+        const auto b = s.gsnap.best_il.find(static_cast<int>(gm->stage));
+        l1 += (gm->mode == 0 && b != s.gsnap.best_il.end()) ? spd::fmt_il(b->second) : std::string("--");
+        l1 += "     " + std::to_string(gm->ents.size()) + " GHOST" + (gm->ents.size() == 1 ? "" : "S");
+        cv.text(kFontLight, l1.c_str(), 226, 214, 0.78f, 0.78f, 196, 214, 214, 1.0f, 1.0f);
+        std::string l2 = "LAST CLEARS ";
+        std::vector<const glib::Entry *> byd;
+        for (const glib::Entry &e : gm->ents) byd.push_back(&e);
+        std::sort(byd.begin(), byd.end(), [](const glib::Entry *a, const glib::Entry *c) { return a->stamp > c->stamp; });
+        for (size_t i = 0; i < byd.size() && i < 5; ++i) l2 += (i ? "   " : "") + spd::fmt_il(byd[i]->clear);
+        float k = 0.78f;
+        while (cv.width(kFontLight, l2.c_str(), k, 1.0f) > 960 && k > 0.5f) k -= 0.04f;
+        cv.text(kFontLight, l2.c_str(), 226, 252, k, k, 150, 200, 190, 1.0f, 1.0f);
+    }
+    for (int i = 0; i < std::min(n - s.top, nrows(s.gv)); ++i) {
+        const int ri = s.top + i, row = rows[static_cast<size_t>(ri)];
+        const bool sel = ri == s.cur;
+        const int base = row_base(s.gv, i);
+        const int cr = sel ? 244 : 104, cg = sel ? 244 : 104, cb = sel ? 244 : 108;
+        auto dim = [&](int v) { return sel ? v + 40 > 255 ? 255 : v + 40 : v; };
+        std::string label;
+        if (row == -3) label = "BACK";
+        else if (row == -5) label = "USE FASTEST";
+        else if (row >= 4000) { label = spd::fmt_il(gm && static_cast<size_t>(row - 4000) < gm->ents.size() ? gm->ents[static_cast<size_t>(row - 4000)].clear : 0u); }
+        else if (row >= 3000) { const glib::Mission &m = s.gsnap.m[static_cast<size_t>(row - 3000)]; label = glib::title_text(m.stage, m.mode); }
+        else if (row == 2000) label = "LEVELS";
+        else if (row == 2001) label = "NG+";
+        else if (row == 2002) label = "ANY%";
+        const float k = row >= 3000 && row < 4000 ? fit(label, 1.02f, 440) : 1.02f;
+        cv.text(kFontBold, label.c_str(), 226, base + 2, k, 1.08f, 0, 0, 0, 0.6f);
+        cv.text(kFontBold, label.c_str(), 224, base, k, 1.08f, cr, cg, cb, 1.0f);
+        if (row == 2000) { size_t nf = 0; for (const glib::Mission &m : s.gsnap.m) nf += m.ents.size(); const std::string t = std::to_string(nf) + " GHOST" + (nf == 1 ? "" : "S"); cv.text(kFontBold, t.c_str(), 860, base, 0.7f, 0.76f, dim(104), dim(104), dim(108), 1.0f); }
+        else if (row == 2001 || row == 2002) cv.text(kFontBold, "(COMING LATER)", 860, base, 0.7f, 0.76f, dim(104), dim(104), dim(108), 1.0f);
+        else if (row >= 3000 && row < 4000) {
+            const glib::Mission &m = s.gsnap.m[static_cast<size_t>(row - 3000)];
+            const std::string pl = glib::plane_text(m.plane), bt = m.ents.empty() ? std::string("--") : spd::fmt_il(m.ents[0].clear), cn = "x" + std::to_string(m.ents.size());
+            cv.text(kFontBold, pl.c_str(), 700, base, 0.66f, 0.74f, dim(120), dim(120), dim(124), 1.0f);
+            cv.text(kFontBold, bt.c_str(), 935, base, 0.84f, 0.9f, sel ? 255 : 190, sel ? 214 : 160, sel ? 90 : 70, 1.0f);
+            cv.text(kFontBold, cn.c_str(), 1085, base, 0.76f, 0.82f, dim(120), dim(120), dim(124), 1.0f);
+        } else if (row == -5) {
+            const bool inuse = gm && gm->sel_idx < 0;
+            cv.text(kFontBold, inuse ? "(IN USE)" : "(DEFAULT)", 860, base, 0.7f, 0.76f, inuse ? 120 : dim(104), inuse ? 235 : dim(104), inuse ? 140 : dim(108), 1.0f);
+        } else if (row >= 4000 && gm && static_cast<size_t>(row - 4000) < gm->ents.size()) {
+            const int gi = row - 4000;
+            const glib::Entry &e = gm->ents[static_cast<size_t>(gi)];
+            const std::string dt = glib::disp_date(e.stamp);
+            cv.text(kFontBold, dt.c_str(), 480, base, 0.76f, 0.82f, dim(120), dim(120), dim(124), 1.0f);
+            int x = 860;
+            if (gi == 0) { x = cv.text(kFontBold, "BEST", x, base, 0.76f, 0.82f, 255, 214, 90, 1.0f) + 24; }
+            if (gi == gm->chosen_idx() && gm->sel_idx >= 0) cv.text(kFontBold, "SELECTED", x, base, 0.76f, 0.82f, 120, 235, 140, 1.0f);
+        }
+    }
+}
+// B116 the HUD page: the rows (hv 0 = the parts with ON / OFF, hv 1 = one part)
+inline void hud_draw(Canvas &cv, State &s, const std::vector<int> &rows) {
+    hudcfg::Table &t = hudcfg::tb();
+    const int n = static_cast<int>(rows.size());
+    const bool flat = s.model.flat;
+    for (int i = 0; i < std::min(n - s.top, nrows(s.gv)); ++i) {
+        const int ri = s.top + i, row = rows[static_cast<size_t>(ri)];
+        const bool sel = ri == s.cur;
+        const int base = row_base(s.gv, i);
+        const int cr = sel ? 244 : 104, cg = sel ? 244 : 104, cb = sel ? 244 : 108;
+        auto dim = [&](int v) { return sel ? v + 40 > 255 ? 255 : v + 40 : v; };
+        std::string label;
+        bool on = true, moved = false;
+        if (row == -3) label = "BACK";
+        else if (row == -6) label = "RESET ALL";
+        else if (row == 5100) { label = "SHOWN"; if (hudcfg::menu_fix()) { std::lock_guard<std::mutex> l(t.m); if (s.hpart >= 0 && s.hpart < t.n) on = t.cur[s.hpart].on; } }   // B120: the lit word is the part's real value
+        else if (row == 5101) label = "EDIT";
+        else if (row == 5102) label = "RESET";
+        else {
+            const int pi = row >= 5000 && row < 5100 ? row - 5000 : s.hpart;
+            std::lock_guard<std::mutex> l(t.m);
+            if (pi >= 0 && pi < t.n) { label = hudcfg::info(t.name[pi])->label; on = t.cur[pi].on; moved = flat ? !hudcfg::flat_same(t.cur[pi], t.def[pi]) : !hudcfg::vr_same(t.cur[pi], t.def[pi]); }
+        }
+        cv.text(kFontBold, label.c_str(), 226, base + 2, 1.02f, 1.08f, 0, 0, 0, 0.6f);
+        cv.text(kFontBold, label.c_str(), 224, base, 1.02f, 1.08f, cr, cg, cb, 1.0f);
+        if (row >= 5000 && row < 5100) {
+            cv.text(kFontBold, on ? "ON" : "OFF", 860, base, 0.9f, 0.97f, on ? (sel ? 190 : 150) : dim(104), on ? (sel ? 255 : 235) : dim(104), on ? (sel ? 190 : 150) : dim(108), 1.0f);
+            if (moved) cv.text(kFontBold, "MOVED", 980, base, 0.6f, 0.66f, 255, 200, 110, 1.0f);
+        } else if (row == 5100) {
+            int x = 860;
+            for (int k = 0; k < 2; ++k) { const char *c = k ? "ON" : "OFF"; const bool cur = (k == 1) == on; cv.text(kFontBold, c, x, base, 0.92f, 0.97f, cur ? 244 : 78, cur ? 244 : 78, cur ? 244 : 82, 1.0f); x += cv.width(kFontBold, c, 0.92f) + 30; }
+        } else if (row == 5101 || row == 5102 || row == -6) {
+            cv.text(kFontBold, "(PRESS CROSS)", 860, base, 0.6f, 0.66f, 104, 104, 108, 1.0f);
+        }
+    }
+}
+// B116 EDIT mode: only a small chip at the bottom (the board is hidden, the HUD shows)
+inline void hud_edit_chip(Canvas &cv, State &s) {
+    hudcfg::Table &t = hudcfg::tb();
+    char l1[160] = "";
+    {
+        std::lock_guard<std::mutex> l(t.m);
+        if (s.hpart >= 0 && s.hpart < t.n) {
+            const hudcfg::V &c = t.cur[s.hpart];
+            if (s.model.flat) std::snprintf(l1, sizeof l1, "%s     X %+.0f   Y %+.0f   SIZE %.0f%%", hudcfg::info(t.name[s.hpart])->label, c.fx, c.fy, c.fs * 100.0f);
+            else std::snprintf(l1, sizeof l1, "%s     YAW %+.1f   PITCH %+.1f   SIZE %.0f%%", hudcfg::info(t.name[s.hpart])->label, c.yaw, c.pitch, c.scale * 100.0f);
+        }
+    }
+    const char *l2 = "D-PAD / LEFT STICK: MOVE    L1 / R1: SIZE    CROSS: SAVE    TRIANGLE: CANCEL";
+    cv.rrect(110, 872, 1170, 952, 14, 0, 0, 0, 0.72f);
+    float k = 0.9f;
+    while (cv.width(kFontBold, l1, k) > 1000 && k > 0.5f) k -= 0.05f;
+    cv.text(kFontBold, l1, 640 - cv.width(kFontBold, l1, k) / 2, 910, k, k * 1.05f, 244, 224, 150, 1.0f);
+    cv.text(kFontLight, l2, 640 - cv.width(kFontLight, l2, 0.7f, 0.6f) / 2, 939, 0.7f, 0.7f, 190, 205, 205, 1.0f, 0.6f);
+}
 // Draws the menu (open) or the hint (closed). full = no flight picture behind: the whole box is black (the game's own Options page look). Returns the "have something" flag.
 inline bool compose(Canvas &cv, bool full) {
     State &s = st();
@@ -822,6 +1192,7 @@ inline bool compose(Canvas &cv, bool full) {
         return true;
     }
     std::lock_guard<std::mutex> l(s.m);
+    if (s.hv == 2 && hud_page(s)) { hud_edit_chip(cv, s); return true; }   // B116: EDIT mode: no board, the HUD shows behind this chip
     const bool preview = !full;
     // the veil: black behind the list (a flight picture shows through on the right), whole box black without a preview
     if (full) cv.rect(0, 0, kW, kH, 0, 0, 0, 1.0f);
@@ -835,7 +1206,17 @@ inline bool compose(Canvas &cv, bool full) {
     }
     cv.rect(0, by, kW, by + 4, 40, 48, 60, 1.0f);
     cv.rect(0, by + 52, kW, by + 56, 190, 205, 220, 0.8f);
-    const char *title = s.page < 0 ? "PC OPTIONS" : s.model.pages[static_cast<size_t>(s.page)].name;
+    if (s.gv > 0) gv_refresh(s);
+    std::string gtitle;
+    if (s.gv > 0) {
+        if (s.gv == 1) gtitle = "GHOSTS";
+        else if (s.gv == 2) gtitle = "GHOSTS: LEVELS";
+        else if (s.gv == 3) gtitle = glib::title_text(s.gm_stage, s.gm_mode);
+        else gtitle = s.gv_cat == 1 ? "GHOSTS: NG+" : "GHOSTS: ANY%";
+    }
+    std::string htitle;
+    if (s.gv == 0 && hud_page(s) && s.hv == 1) { hudcfg::Table &t = hudcfg::tb(); std::lock_guard<std::mutex> lt(t.m); htitle = s.hpart >= 0 && s.hpart < t.n ? hudcfg::info(t.name[s.hpart])->label : "HUD"; }
+    const char *title = s.gv > 0 ? gtitle.c_str() : !htitle.empty() ? htitle.c_str() : s.page < 0 ? "PC OPTIONS" : s.model.pages[static_cast<size_t>(s.page)].name;
     {
         const float sx = 0.98f, sy = 1.05f;
         const int tw = cv.width(kFontBold, title, sx);
@@ -847,11 +1228,14 @@ inline bool compose(Canvas &cv, bool full) {
     std::vector<int> rows = rows_of(s);
     const int n = static_cast<int>(rows.size());
     const float lsx = 1.02f, lsy = 1.08f;
-    for (int i = 0; i < std::min(n - s.top, kRows); ++i) {
+    const bool hudp = s.gv == 0 && hud_page(s);
+    if (s.gv > 0) gv_draw(cv, s, rows);
+    else if (hudp) hud_draw(cv, s, rows);
+    for (int i = 0; i < (s.gv > 0 || hudp ? 0 : std::min(n - s.top, nrows(s.gv))); ++i) {
         const int ri = s.top + i;
         const int row = rows[static_cast<size_t>(ri)];
         const bool sel = ri == s.cur;
-        const int base = 332 + i * 68;
+        const int base = row_base(s.gv, i);
         const int cr = sel ? 244 : 104, cg = sel ? 244 : 104, cb = sel ? 244 : 108;
         const char *label = row >= 1000 ? s.model.pages[static_cast<size_t>(row - 1000)].name : row == -2 ? "EXIT" : row == -3 ? "BACK" : row == -4 ? "QUIT GAME" : s.model.items[static_cast<size_t>(row)].label;
         cv.text(kFontBold, label, 226, base + 2, lsx, lsy, 0, 0, 0, 0.6f);
@@ -897,14 +1281,45 @@ inline bool compose(Canvas &cv, bool full) {
             }
         }
     }
-    if (s.top > 0) cv.text(kFontBold, "^", 150, 332, 1.0f, 1.0f, 120, 120, 124, 1.0f);
-    if (s.top + kRows < n) cv.text(kFontBold, "v", 150, 332 + (kRows - 1) * 68, 1.0f, 1.0f, 120, 120, 124, 1.0f);
+    if (s.top > 0) cv.text(kFontBold, "^", 150, row_base(s.gv, 0), 1.0f, 1.0f, 120, 120, 124, 1.0f);
+    if (s.top + nrows(s.gv) < n) cv.text(kFontBold, "v", 150, row_base(s.gv, nrows(s.gv) - 1), 1.0f, 1.0f, 120, 120, 124, 1.0f);
     // the help bar: dark teal, rounded, centred light text; a second line says when the change takes effect
     cv.rrect(69, 845, 1211, 925, 12, 16, 48, 48, 0.94f);
     cv.rrect(71, 847, 1209, 923, 10, 22, 60, 60, 0.35f);
     {
         std::string l1, l2;
         const int row = s.cur >= 0 && s.cur < n ? rows[static_cast<size_t>(s.cur)] : -2;
+        if (s.gv > 0) {
+            const glib::Mission *gm = s.gv == 3 ? gv_mission(s) : nullptr;
+            if (row == -3) l1 = "Back.";
+            else if (row == 2000) l1 = "Ghosts of single missions (the LEVELS category).", l2 = "Press CROSS.";
+            else if (row == 2001 || row == 2002) l1 = "Coming later: full-run ghosts.", l2 = "Not built yet.";
+            else if (row >= 3000 && row < 4000 && static_cast<size_t>(row - 3000) < s.gsnap.m.size()) {
+                const glib::Mission &m = s.gsnap.m[static_cast<size_t>(row - 3000)];
+                l1 = glib::title_text(m.stage, m.mode) + ", " + glib::plane_text(m.plane) + ": best " + spd::fmt_il(m.ents[0].clear) + ", " + std::to_string(m.ents.size()) + " saved.", l2 = "Press CROSS to see the ghosts and choose one.";
+            } else if (row == -5) l1 = "Race the fastest ghost of this mission (the default).", l2 = "Takes effect at the next flight start.";
+            else if (row >= 4000 && gm && static_cast<size_t>(row - 4000) < gm->ents.size()) {
+                const glib::Entry &e = gm->ents[static_cast<size_t>(row - 4000)];
+                l1 = "Race this ghost: " + spd::fmt_il(e.clear) + ", " + glib::disp_date(e.stamp) + ".", l2 = "Press CROSS. Takes effect at the next flight start (a RETRY counts).";
+            }
+            if (!s.gv_msg.empty()) l2 = s.gv_msg;
+        } else if (hudp) {   // B116
+            hudcfg::Table &t = hudcfg::tb();
+            const char *phelp = "";
+            char pnm[16] = "";
+            {
+                std::lock_guard<std::mutex> lt(t.m);
+                const int pi = row >= 5000 && row < 5100 ? row - 5000 : s.hpart;
+                if (pi >= 0 && pi < t.n) phelp = hudcfg::info(t.name[pi])->help, std::snprintf(pnm, sizeof pnm, "%s", t.name[pi]);
+            }
+            if (row >= 5000 && row < 5100) l1 = phelp, l2 = "Press CROSS: show or hide, edit, reset.";
+            else if (row == -6) l1 = "Put every HUD part back as the game has it: all shown, none moved or resized.", l2 = "Press CROSS.";
+            else if (row == 5100) l1 = phelp, l2 = hudcfg::cross_back() ? "LEFT / RIGHT: ON or OFF. CROSS: done." : "LEFT / RIGHT or CROSS. Saved at once.";
+            else if (row == 5101) { l1 = "Move and resize this part with the flight shown behind. D-pad or left stick moves, L1 / R1 sizes."; l2 = s.ctx_at_open != kCtxPause ? "Open PC OPTIONS from the pause screen of a flight to edit with a preview." : (!std::strcmp(pnm, "speedrun") && !spd::on()) ? "Press CROSS. TIMER is OFF: switch it on (SPEEDRUN page) to see the panel while you edit." : "Press CROSS."; }
+            else if (row == 5102) l1 = "Put this part back as the game has it.", l2 = "Press CROSS.";
+            else l1 = s.hv == 1 ? "Back to the list of parts." : "Back to the list of pages.";
+            if (!s.hmsg.empty()) l2 = s.hmsg;
+        } else
         if (row >= 0 && row < 1000) { const Item &it = s.model.items[static_cast<size_t>(row)]; l1 = it.help; l2 = it.kind == kAction ? "Press CROSS." : when_text_for(it, s.ctx_at_open);
             if (it.kind == kClockSpeed || !std::strncmp(it.key, "CLOCK_", 6)) l2 = s.ctx_at_open != kCtxPause ? "Open this menu from the pause screen of a flight." : it.kind == kClockSpeed ? "Applies when you resume. LEFT / RIGHT changes it." : (live_on() && g_live_ok.load()) ? "Shown at once. Press CROSS." : "Shown when you resume. Press CROSS."; }
         else if (row >= 1000) { l1 = std::string("Settings: ") + s.model.pages[static_cast<size_t>(row - 1000)].name + "."; l2 = "Press CROSS."; }
@@ -917,7 +1332,7 @@ inline bool compose(Canvas &cv, bool full) {
         if (!l2.empty()) cv.text(kFontLight, l2.c_str(), 640 - cv.width(kFontLight, l2.c_str(), 0.8f, 1.0f) / 2, 912, 0.8f, 0.8f, 150, 200, 190, 1.0f, 1.0f);
     }
     {
-        const char *g = "UP / DOWN: choose    LEFT / RIGHT: change    CROSS: enter    TRIANGLE: back    SELECT: save and close";
+        const char *g = s.gv > 0 ? "UP / DOWN: choose    CROSS: select    TRIANGLE: back    SELECT: save and close" : "UP / DOWN: choose    LEFT / RIGHT: change    CROSS: enter    TRIANGLE: back    SELECT: save and close";
         cv.text(kFontLight, g, 640 - cv.width(kFontLight, g, 0.62f, 0.6f) / 2, 952, 0.62f, 0.62f, 128, 132, 136, 1.0f, 0.6f);
     }
     (void)preview;

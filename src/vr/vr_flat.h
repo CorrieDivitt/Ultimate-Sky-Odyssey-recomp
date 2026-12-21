@@ -166,7 +166,7 @@ inline int tile_group_named(const char *name, double x0, double x1) {
 struct TilePlace { double cx = 0, cy = 0, w = 0, h = 0; };   // centre and size in window pixels, y down
 // Hw x Hh = the 4:3 box the HUD picture fills (height = window height x hud_scale, shrunk to fit a narrow window). The left group slides to the left edge of the
 // safe width, the right group to the right edge; the centre group stays. extra = margins (picture px) around the rectangle: the tile grows, its original rectangle stays put.
-inline TilePlace place_tile(double x0, double y0, double x1, double y1, double ml, double mt, double mr, double mb, int W, int H, double hud_scale, double safe_aspect, bool pin = true, int group = -9) {
+inline TilePlace place_tile(double x0, double y0, double x1, double y1, double ml, double mt, double mr, double mb, int W, int H, double hud_scale, double safe_aspect, bool pin = true, int group = -9, double fx = 0.0, double fy = 0.0, double fs = 1.0) {   // B116: fx / fy = offset in picture px, fs = size factor about the tile's own centre (0 / 0 / 1 = as before)
     double Hh = H * hud_scale, Hw = Hh * 4.0 / 3.0;
     if (Hw > W) Hw = W, Hh = Hw * 3.0 / 4.0;
     const double left = 0.5 * (W - Hw), top = 0.5 * (H - Hh);
@@ -180,6 +180,7 @@ inline TilePlace place_tile(double x0, double y0, double x1, double y1, double m
     t.w = (x1 - x0 + ml + mr) * sx, t.h = (y1 - y0 + mt + mb) * sy;
     t.cx = left + ((x0 + x1) * 0.5 + (mr - ml) * 0.5) * sx + dx;
     t.cy = top + ((y0 + y1) * 0.5 + (mb - mt) * 0.5) * sy;
+    t.cx += fx * sx, t.cy += fy * sy, t.w *= fs, t.h *= fs;
     return t;
 }
 

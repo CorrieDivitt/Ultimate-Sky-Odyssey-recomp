@@ -398,6 +398,7 @@
             vkCmdDraw(cmd_, 6, 1, 3, 0);
             return;
         }
+        static const bool hm = skyo::hudcfg::menu_on();   // B116 SKYO_HUD_MENU
         for (std::size_t i = 0; i < gauges_.size() && i < static_cast<std::size_t>(kMaxGauges); ++i) {
             if (!gauges_[i].on) continue;
             if (new_tile(gauges_[i].name) && !((mesh_->owner_mask >> i) & 1u)) continue;   // HUD2: the mission / checkpoint / catch-all tile has no pass (and no picture) in a field where the game draws nothing for it
@@ -432,7 +433,7 @@
                     grp = flat_pop_grp_;
                 }
             }
-            const flat::TilePlace t = flat::place_tile(gm.x0, gm.y0, gm.x1, gm.y1, gm.ml, gm.mt, gm.mr, gm.mb, static_cast<int>(W), static_cast<int>(H), fset_.hud_scale, fset_.hud_safe, pin, grp);
+            const flat::TilePlace t = flat::place_tile(gm.x0, gm.y0, gm.x1, gm.y1, gm.ml, gm.mt, gm.mr, gm.mb, static_cast<int>(W), static_cast<int>(H), fset_.hud_scale, fset_.hud_safe, pin, grp, hm ? gm.fx : 0.0, hm ? gm.fy : 0.0, hm ? gm.fs : 1.0);   // B116: the HUD page's offset and size (SKYO_HUD_MENU=0: none)
             flat_quad_vp(static_cast<float>(t.cx), static_cast<float>(t.cy), static_cast<float>(t.w), static_cast<float>(t.h), pc.vp);
             vkCmdPushConstants(cmd_, layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
             vkCmdDraw(cmd_, 6, 1, 9 + 6 * static_cast<std::uint32_t>(i), 0);
@@ -799,6 +800,7 @@
                     std::lock_guard<std::mutex> tl(smooth::trace_mutex());
                     std::fprintf(tf, "F %llu %.3f %llu %.5f %d %d %u %.0f\n", static_cast<unsigned long long>(flat_presents_), static_cast<double>(now_ns()) / 1e6, static_cast<unsigned long long>(mesh_->field), sm_phi_, sm_active_ ? 1 : 0, sm_own_pose_ ? 1 : 0, mesh_->mode, sm_newest_);
                 }
+                ghost_prepare(a4, {identity(), identity()});   // B113 SKYO_GHOST: nothing unless the switch is on and a ghost pose exists for this field
                 const auto t_rec0 = Clock::now();
                 record_eyes({0, 0}, proj, view, sky, false, sm_active_ ? &view_own : nullptr, sm_active_ ? &view_sh : nullptr, sm_active_ ? &view_tr : nullptr);
                 flat_rec_ms_.add(ms_between(t_rec0, Clock::now()));

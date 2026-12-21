@@ -29,6 +29,10 @@
 #include "vr_ufo.h"      // B63: the own UFO (docs\UFO_LOOK.md)
 #include "vr_ufo_spv.h"
 #include "vr_texpack.h"
+#include "vr_ghost_state.h"   // B113 SKYO_GHOST: the ghost pose per field (docs\SPEEDRUN.md)
+#include "vr_movie.h"   // B117 SKYO_MOVIE_WEAVE: the woven movie frame (docs\MOVIES.md)
+#include "vr_hudcfg.h"   // B116 SKYO_HUD_MENU: the HUD parts the PC OPTIONS page HUD edits
+#include "vr_speedrun_state.h"   // B112 SKYO_SPEEDRUN_HUD: the timer state the engine publishes (docs\SPEEDRUN.md)
 
 #include <algorithm>
 #include <array>
@@ -1178,6 +1182,55 @@ private:
     }
 
     std::deque<PendingTexture> todo_;
+
+    // B117 (docs\MOVIES.md): the woven movie frame (skyo::movie, made by the mesh builder) is the one texture tex_[skyo::movie::kTexHash]: made at the first frame, then the same image is overwritten in place
+    // (copy from the staging buffer between two barriers) whenever the builder has published a newer frame. The mesh's movie quad draws it like any menu texture.
+    std::uint64_t movie_seq_ = 0, movie_updates_ = 0;
+    std::vector<std::uint32_t> movie_buf_;
+    void movie_step(VkDeviceSize &used) {
+        if (!skyo::movie::on()) return;
+        skyo::movie::State &S = skyo::movie::st();
+        if (S.seq.load() == movie_seq_) return;
+        std::uint64_t seq = 0;
+        std::uint32_t w = 0, h = 0;
+        {
+            std::lock_guard<std::mutex> l(S.m);
+            if (S.pw <= 0 || S.ph <= 0) return;
+            w = static_cast<std::uint32_t>(S.pw), h = static_cast<std::uint32_t>(S.ph), seq = S.seq.load();
+            const VkDeviceSize need = static_cast<VkDeviceSize>(w) * h * 4;
+            if (used + need > kStagingBytes) return;   // next frame
+            movie_buf_ = S.pub;
+        }
+        const VkDeviceSize bytes = static_cast<VkDeviceSize>(w) * h * 4;
+        const auto it = tex_.find(skyo::movie::kTexHash);
+        if (it == tex_.end() || it->second.w != w || it->second.h != h) {   // the first frame (or a movie of another size: the old image stays unused)
+            PendingTexture pt;
+            pt.hash = skyo::movie::kTexHash, pt.w = w, pt.h = h;
+            pt.px.swap(movie_buf_);
+            GpuTex gt;
+            if (!upload_texture(pt, used, gt, nullptr, true)) { movie_buf_.swap(pt.px); return; }
+            tex_[skyo::movie::kTexHash] = gt;
+            std::fprintf(stderr, "[skyo-movie] movie texture %ux%u created (renderer, frame %llu)\n", w, h, static_cast<unsigned long long>(seq));
+        } else {
+            const VkImage img = it->second.image;
+            std::memcpy(staging_ptr_ + used, movie_buf_.data(), bytes);
+            auto barrier = [&](VkImageLayout from, VkImageLayout to, VkAccessFlags sa, VkAccessFlags da, VkPipelineStageFlags ss, VkPipelineStageFlags ds) {
+                VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+                b.oldLayout = from, b.newLayout = to, b.srcAccessMask = sa, b.dstAccessMask = da;
+                b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                b.image = img, b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                vkCmdPipelineBarrier(cmd_, ss, ds, 0, 0, nullptr, 0, nullptr, 1, &b);
+            };
+            barrier(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+            VkBufferImageCopy rg{};
+            rg.bufferOffset = used, rg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, rg.imageExtent = {w, h, 1};
+            vkCmdCopyBufferToImage(cmd_, staging_, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &rg);
+            barrier(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+            used += (bytes + 255) & ~VkDeviceSize(255);
+        }
+        movie_seq_ = seq;
+        ++movie_updates_;
+    }
     std::uint64_t uploads_total_ = 0, upload_bytes_total_ = 0;
     std::uint32_t uploads_this_second_ = 0;
 
@@ -1498,13 +1551,14 @@ private:
             }
         }
         VkDeviceSize used = 0;
-        if (!tp_inited_) tp_init();
+        if (!tp_inited_) skyo::movie::log_settings(), tp_init();   // B117: the movie switches are logged once at the start
         tp_.begin_frame(mesh_ ? mesh_->field : 0, tp_.key_vk() != 0 && (GetAsyncKeyState(tp_.key_vk()) & 0x8000) != 0 && !(sh_.key == tp_.key_vk() && sh_ready_ && (GetAsyncKeyState(VK_SHIFT) & 0x8000)));   // Shift + the same key belongs to the shadow toggle (vr_shadow.inc)
         if (!have_white_) {
             upload_texture(white_pending_, used, white_);
             have_white_ = true;
         }
         smart_upload(used);   // B80
+        movie_step(used);   // B117
         while (!todo_.empty()) {
             PendingTexture &t = todo_.front();
             if (tex_.count(t.hash)) { todo_.pop_front(); continue; }
@@ -1571,11 +1625,15 @@ private:
             const Draw &d = list[di];
             const DrawKey &k = d.key;
             if (sm_only_own_ && !d.own) continue;   // SKYO_VR_SMOOTH_TEST: pictures of the own aircraft alone
+            if (ghost_pass_ && d.own != 1) continue;   // B113: the ghost pass draws the own aircraft's prims only (not its shadow / trails)
+            if (!ghost_pass_ && d.own && ghost_hide_own_) continue;   // B122: first person without SKYO_VR_SHOW_PLANE: the aircraft was only let through for the ghost; the player's own copy is not shown
             if (vp_own) std::memcpy(pc.vp, (d.own == 3 && vp_sh ? *vp_sh : d.own == 4 && vp_tr ? *vp_tr : d.own ? *vp_own : vp).m, sizeof pc.vp);
             const bool shd_sun = shadow_ok && sh_use_ && sh_world_on_ && !sky && k.blend == 0 && k.color_write && !k.alpha_mode && !k.sky && d.own != 3 && d.own != 4 && (sh_.own || !d.own);   // opaque prims of the game's own: the sun's share is taken out by the ratio
             const bool shd_lt = !shd_sun && shadow_ok && sh_use_ && sh_lt_frame_ && sh_world_on_ && !sky && k.blend == 1 && k.color_write && !k.alpha_mode && !k.sky && d.own != 3 && d.own != 4;   // B58: translucent prims (clouds, rain, haze) get the lightning but no sun ratio
             const bool shd = shd_sun || shd_lt;
-            const std::uint32_t pk = k.blend | ((sky && !flare_depth_ ? 0u : k.depth_test) << 3) | ((sky ? 0u : k.depth_write) << 4) | (std::uint32_t(k.color_write) << 5) | (a2c_draw(k, sky) ? 1u << 13 : 0u) | (shd ? 1u << 14 : 0u);
+            const bool gfade = ghost_pass_ && ghost_alpha_ < 0.999f;   // B122: the faded ghost: normal alpha blend (blend 1), fixed alpha = the fade, no alpha-to-coverage
+            const std::uint32_t pk = gfade ? (1u | ((sky && !flare_depth_ ? 0u : k.depth_test) << 3) | ((sky ? 0u : k.depth_write) << 4) | (std::uint32_t(k.color_write) << 5) | (shd ? 1u << 14 : 0u))
+                                           : (k.blend | ((sky && !flare_depth_ ? 0u : k.depth_test) << 3) | ((sky ? 0u : k.depth_write) << 4) | (std::uint32_t(k.color_write) << 5) | (a2c_draw(k, sky) ? 1u << 13 : 0u) | (shd ? 1u << 14 : 0u));
             if (pk != cur_pipe) {
                 vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_for(pk));
                 cur_pipe = pk;
@@ -1605,20 +1663,100 @@ private:
             pc.p[1] = k.fogcol;
             pc.p[2] = tus != 1.0f ? texpack::float_bits(tus) : 0u, pc.p[3] = tvs != 1.0f ? texpack::float_bits(tvs) : 0u;
             pc.q[1] = static_cast<float>(k.alpha_fix) / 128.0f;
+            if (gfade) pc.p[0] = (pc.p[0] | (1u << 17)) & ~(1u << 19), pc.q[1] = ghost_alpha_;
             vkCmdPushConstants(cmd_, shd ? world_sh_layout_ : layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
             vkCmdDraw(cmd_, d.count, 1, d.first, 0);
         }
     }
 
+    // B113 SKYO_GHOST (docs\SPEEDRUN.md): the own aircraft's prims (tagged own = 1) drawn a second time, moved from the pose the mesh was built at (history pose B) to the ghost's pose with the same re-pose math as
+    // smooth::solve_at (Rown / town): p' = Rg p + tg in the anchor frame, then the world's own correction D (sm_D_) like the world.
+    // B122: called from the flat frame code AND the VR frame code (both eyes: the same model matrix, so one world place; per eye only the prefix `pre[e]` = eye-from-mesh-space differs); every camera view; the distance
+    // from the viewer (the head / eye, in VR the mean of both eyes; in flat the camera) fades the ghost (SKYO_GHOST_FADE*, alpha through the fixed-alpha path of world.frag, blend = normal).
+    bool ghost_ok_ = false, ghost_pass_ = false, ghost_hide_own_ = false;
+    Mat4 ghost_model_ = identity();           // mesh space -> (the space `pre` takes to the eye): D * G * a4
+    std::array<Mat4, 2> ghost_pre_{identity(), identity()};
+    float ghost_alpha_ = 1.0f;                // 1 = opaque (the plain path); < 1: translucent ghost pass
+    unsigned ghost_log_ = 0;
+    struct GhostStat { unsigned n = 0, views[4] = {}; bool seen[4] = {}; double dmin = 1e30, dmax = 0; float amin = 2.0f, amax = -1.0f; std::uint64_t last_field = 0, drawn_total = 0, next_sum = 300; bool any = false; } ghost_st_;
+    void ghost_summary(const char *why) {
+        const GhostStat &g = ghost_st_;
+        if (!g.n) return;
+        std::fprintf(stderr, "[skyo-ghost] ghost draw summary (%s): %u frames drawn | distance from the viewer %.1f .. %.1f m | fade alpha %.2f .. %.2f (SKYO_GHOST_FADE_NEAR_M %.1f, _FAR_M %.1f, fade %s) | views: mode 0 %u, mode 1 %u, mode 2 (first person) %u, other %u | %s\n", why, g.n, g.dmin, g.dmax, static_cast<double>(g.amin), static_cast<double>(g.amax),
+                     skyo::ghost::fade_near_m(), skyo::ghost::fade_far_m(), skyo::ghost::fade_on() ? "ON" : "off", g.views[0], g.views[1], g.views[2], g.views[3], flat_ ? "flat" : "VR, both eyes");
+    }
+    void ghost_prepare(const Mat4 &a4, const std::array<Mat4, 2> &pre) {
+        ghost_ok_ = false;
+        if (!skyo::ghost::on() || !mesh_ || stale_) return;
+        auto note = [&](const char *why) { if (ghost_log_++ < 6 || (ghost_log_ % 600) == 0) std::fprintf(stderr, "[skyo-ghost] field %llu: ghost not drawn: %s\n", static_cast<unsigned long long>(mesh_->field), why); };
+        if (!flat_ && !skyo::ghost::vr_on()) { static bool fp = false; if (!fp) { fp = true, std::fprintf(stderr, "[skyo-ghost] VR: the ghost is not drawn (SKYO_GHOST_VR=0, as B121)\n"); } return; }
+        skyo::ghost::Pose gp;
+        if (!(sm_active_ ? skyo::ghost::get_at(sm_phi_, gp) : skyo::ghost::get(mesh_->field + 1, gp))) return;   // no ghost at this timer value: silent; with the correction on: at the same field coordinate the player's plane is sampled at (sm_phi_), else at the mesh's own field
+        if (!mesh_->flight) return;
+        if (mesh_->mode == 2 && !skyo::ghost::all_views()) { static bool fp = false; if (!fp) { fp = true, note("first-person view (SKYO_GHOST_ALL_VIEWS=0: the ghost is only drawn in the chase / outside views)"); } return; }
+        if (!smooth::available()) { note("smoothing history not available (SKYO_VR_SMOOTH off): no own-aircraft re-pose data"); return; }
+        if (mesh_->st.own_prims == 0) { note("the mesh has no own-aircraft prims (own-prim tag off or the plane is not drawn)"); return; }
+        smooth::Pose B;
+        if (!smooth::history().get(mesh_->field, B) || !B.ok || !B.own_ok) { note("no pose of the mesh's field in the history"); return; }
+        const double d[3] = {gp.pos[0] - B.eye[0], gp.pos[1] - B.eye[1], gp.pos[2] - B.eye[2]};
+        smooth::M3 A;
+        for (int i = 0; i < 9; ++i) A.m[i] = gp.att[i];
+        const smooth::M3 Rg = smooth::m3_t(A);                              // ghost body -> world (columns side, down, nose), as Pose::Ra
+        const smooth::M3 Rrel = smooth::m3_mul(Rg, smooth::m3_t(B.Ra));      // R_g R_B^T
+        const smooth::M3 Ost = smooth::m3_t(B.O);
+        const smooth::M3 Rown = smooth::m3_mul(Ost, smooth::m3_mul(Rrel, B.O));
+        const double xb[3] = {(B.eye[0] - B.apos[0]) * B.scale, (B.eye[1] - B.apos[1]) * B.scale, (B.eye[2] - B.apos[2]) * B.scale};
+        double w2[3], sum[3], tg[3], ds[3] = {d[0] * B.scale, d[1] * B.scale, d[2] * B.scale}, qo[3];
+        smooth::m3_vec(Rrel, xb, w2);
+        for (int i = 0; i < 3; ++i) sum[i] = d[i] * B.scale + w2[i];
+        smooth::m3_vec(Ost, sum, tg);
+        smooth::m3_vec(Ost, ds, qo);   // the ghost's origin in the anchor frame, relative to the game camera (p0 = Ost (apos - eye) scale goes to Rown p0 + tg = Ost d scale)
+        const Mat4 G = sm_mat(Rown, tg);
+        const Mat4 D = sm_active_ ? sm_D_ : identity();
+        // distance from the viewer: the ghost's origin in each eye's space (flat: the camera), the mean of the eyes, in game metres (mesh units / world scale)
+        double dsum = 0;
+        for (int e = 0; e < eye_n_; ++e) {
+            const Mat4 T = mul(pre[e], D);
+            const double x = T.m[0] * qo[0] + T.m[4] * qo[1] + T.m[8] * qo[2] + T.m[12], y = T.m[1] * qo[0] + T.m[5] * qo[1] + T.m[9] * qo[2] + T.m[13], z = T.m[2] * qo[0] + T.m[6] * qo[1] + T.m[10] * qo[2] + T.m[14];
+            dsum += std::sqrt(x * x + y * y + z * z);
+        }
+        const double dist = dsum / std::max(1, eye_n_) / (B.scale > 1e-9 ? B.scale : 1.0);
+        const float alpha = skyo::ghost::fade_alpha(dist);
+        if (alpha <= 0.004f) { note(skyo::ghost::near_set() && dist < skyo::ghost::near_m() ? "closer than SKYO_GHOST_NEAR_M to the viewer" : "inside the fade distance (SKYO_GHOST_FADE_NEAR_M): invisible"); return; }
+        ghost_model_ = mul(D, mul(G, a4));
+        ghost_pre_ = pre;
+        ghost_alpha_ = alpha;
+        ghost_ok_ = true;
+        GhostStat &g = ghost_st_;
+        if (g.any && mesh_->field > g.last_field + 600) { ghost_summary("flight ended"); const std::uint64_t t = g.drawn_total; g = GhostStat(); g.drawn_total = t, g.any = false; }
+        if (!g.any) { g.any = true; g.seen[mesh_->mode == 2 ? 2 : mesh_->mode == 1 ? 1 : mesh_->mode == 0 ? 0 : 3] = true; std::fprintf(stderr, "[skyo-ghost] ghost drawn: view %u, dist %.1f m, alpha %.2f (field %llu, %s, own prims in the mesh %u, correction %s)\n", mesh_->mode, dist, static_cast<double>(alpha), static_cast<unsigned long long>(mesh_->field), flat_ ? "flat" : "VR, both eyes", mesh_->st.own_prims, sm_active_ ? "on" : "off"); }
+        g.last_field = mesh_->field;
+        const int vi = mesh_->mode == 2 ? 2 : mesh_->mode == 1 ? 1 : mesh_->mode == 0 ? 0 : 3;
+        if (!g.seen[vi]) { g.seen[vi] = true; if (g.n) std::fprintf(stderr, "[skyo-ghost] ghost drawn: view %u (first time in this view), dist %.1f m, alpha %.2f (field %llu, %s)\n", mesh_->mode, dist, static_cast<double>(alpha), static_cast<unsigned long long>(mesh_->field), flat_ ? "flat" : "VR, both eyes"); }
+        ++g.n, ++g.drawn_total, ++g.views[vi];
+        g.dmin = std::min(g.dmin, dist), g.dmax = std::max(g.dmax, dist), g.amin = std::min(g.amin, alpha), g.amax = std::max(g.amax, alpha);
+        if (g.drawn_total >= g.next_sum) { g.next_sum = g.drawn_total + 1800; ghost_summary("running"); }
+    }
+    void record_ghost(int e, const Mat4 &proj) {
+        const VkDeviceSize zero = 0;
+        vkCmdBindVertexBuffers(cmd_, 0, 1, &vb_, &zero);
+        ghost_pass_ = true;
+        record_list(mesh_->world, false, mul(proj, mul(ghost_pre_[e], ghost_model_)));
+        ghost_pass_ = false;
+    }
+
     // Draws both eyes into image indices img[0], img[1]. eye_view: eye-from-mesh (full), sky_view: rotation only.
     void record_eyes(const std::array<std::uint32_t, 2> &img, const std::array<Mat4, 2> &proj, const std::array<Mat4, 2> &view, const std::array<Mat4, 2> &sky_view, bool dump, const std::array<Mat4, 2> *view_own = nullptr, const std::array<Mat4, 2> *view_sh = nullptr, const std::array<Mat4, 2> *view_tr = nullptr) {
         poll_layout();
+        ghost_hide_own_ = mesh_ && mesh_->mode == 2 && !smooth::show_plane_on() && skyo::ghost::plane_wanted() && (flat_ || skyo::ghost::vr_on());   // B122
+        hud_shared_apply();   // B116
         sphere_state_log();
         dash_frame();
         sea2_frame_begin();
         smart_frame_begin();   // B80
         ufo_frame_begin();
         ovl_prepare();   // B69: the PC OPTIONS bitmap (outside any pass)
+        spd_prepare();   // B112 SKYO_SPEEDRUN_HUD: the timer picture (outside any pass; nothing unless SKYO_SPEEDRUN_HUD=1)
         ufo_frame_update();   // B63: the eased glow and the pool, before the shadow frame (it carries the pool's light)
         if (far_qp_) { vkCmdResetQueryPool(cmd_, far_qp_, 0, 6); vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, far_qp_, 4); far_ts_pending_ = true; ts_flash_ = mesh_ && mesh_->far_valid && mesh_->far_lt[0] > 0.0f; }
         sun_prepare();   // SKYO_VR_SUN_OCCLUDE / SKYO_VR_FLARE_SIZE / SKYO_VR_FLARE_STRENGTH (nothing when all are at their off values)
@@ -1678,6 +1816,7 @@ private:
                 }
                 if (wash_replaced_) record_wash_late();   // B16: the whole glitter wash in place of the game's own prims
                 else if (!mesh_->wash_game.empty() && !sm_only_own_) record_list(mesh_->wash_game, false, mul(proj[e], view[e]));   // the game's own wash prims (held back by the mesh), as the game drew them
+                if (ghost_ok_) record_ghost(e, proj[e]);   // B113 SKYO_GHOST: the player's plane again at the ghost's pose (B122: both eyes, every view; ghost_ok_ is cleared after the last eye)
                 if (far_ready_ && far_ring_ && !land_use_own_) {   // SKYO_VR_FARLAND_RING=1 (test): our L0 over the game's own chunks, for the comparison pictures
                     record_farland(proj[e], view[e], true);
                     vkCmdBindVertexBuffers(cmd_, 0, 1, &vb_, &zero);
@@ -1716,8 +1855,10 @@ private:
             if (!flat_) record_dash_eye(e);   // B10: the dash tiles and the virtual stick (nothing unless SKYO_VR_DASH / SKYO_VR_VSTICK and first person)
             if (!flat_) pzv_record_eye(e);   // B79: the game's pause UI on its board (VR)
             ovl_record_eye(e);   // B69: the PC OPTIONS menu board
+            spd_record_eye(e);   // B112 SKYO_SPEEDRUN_HUD: the timer
             vkCmdEndRenderPass(cmd_);
         }
+        ghost_ok_ = false;
         if (gamma_path_ == 2) {   // PF2 copy path: our UNORM image into the swapchain image, byte for byte (same-size formats; no conversion in a copy)
             for (int e = 0; e < 2; ++e) {
                 VkImageMemoryBarrier b[2] = {{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER}, {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER}};
@@ -3840,9 +3981,11 @@ private:
 
     // ---- gauges on a sphere (docs\SPHERE_HUD_BUILD.md): the panel image cut into tiles (fixed rectangles of the 960 x 672 picture of docs\hud_panel_images), each drawn as a quad on a sphere around the seat
     // eye point, facing the centre. SKYO_VR_HUD_LAYOUT=panel: none of this is used (the single panel, as before).
-    struct Gauge { const char *name; float x0, y0, x1, y1; float yaw, pitch, scale; bool on; float ml = 0, mt = 0, mr = 0, mb = 0; };   // B22: ml..mb = margins (picture px) added around the rectangle when drawn: the compass's direction pointer swings out past its disc; the tile stays placed by the un-extended rectangle   // rectangle in the 960 x 672 picture of the panel; yaw (+ right) / pitch (+ up) in degrees on the sphere
+    struct Gauge { const char *name; float x0, y0, x1, y1; float yaw, pitch, scale; bool on; float ml = 0, mt = 0, mr = 0, mb = 0; float fx = 0, fy = 0, fs = 1; };   // B116: fx / fy / fs = the flat build's offset (picture px) and size factor of the tile (keys fx fy fscale)   // B22: ml..mb = margins (picture px) added around the rectangle when drawn: the compass's direction pointer swings out past its disc; the tile stays placed by the un-extended rectangle   // rectangle in the 960 x 672 picture of the panel; yaw (+ right) / pitch (+ up) in degrees on the sphere
     static constexpr int kMaxGauges = 16;
     std::vector<Gauge> gauges_;
+    skyo::hudcfg::V spd_part_, spd_part_def_;   // B116: the speedrun panel as a HUD part (section [speedrun] of the layout file)
+    std::uint64_t hud_applied_ver_ = 0;
     bool sphere_layout_ = true, sphere_depth_ = false, sphere_logged_state_ = false, fs_logged_state_ = false;
     float sphere_radius_ = 1.2f;
     std::string layout_path_;
@@ -3904,6 +4047,7 @@ private:
     }
     void load_layout(bool first) {
         gauges_ = default_gauges();
+        spd_part_ = skyo::hudcfg::V();   // B116
         sphere_radius_ = 1.2f;
         std::ifstream f(layout_path_);
         if (!f) {
@@ -3926,10 +4070,16 @@ private:
                     continue;
                 }
                 bool found = false;
+                if (sect == "speedrun") {   // B116: the speedrun panel (flat: on fx fy fscale; VR: on yaw pitch scale = offset and size factor on its board)
+                    found = true;
+                    if (key == "on") spd_part_.on = v != 0.0f; else if (key == "fx") spd_part_.fx = v; else if (key == "fy") spd_part_.fy = v; else if (key == "fscale") spd_part_.fs = v > 0.05f ? v : spd_part_.fs;
+                    else if (key == "yaw") spd_part_.yaw = v; else if (key == "pitch") spd_part_.pitch = v; else if (key == "scale") spd_part_.scale = v > 0.05f ? v : spd_part_.scale; else ++bad;
+                }
                 for (Gauge &g : gauges_)
                     if (sect == g.name) {
                         found = true;
-                        if (key == "on") g.on = v != 0.0f; else if (key == "yaw") g.yaw = v; else if (key == "pitch") g.pitch = v; else if (key == "scale") g.scale = v > 0.05f ? v : g.scale; else ++bad;
+                        if (key == "on") g.on = v != 0.0f; else if (key == "yaw") g.yaw = v; else if (key == "pitch") g.pitch = v; else if (key == "scale") g.scale = v > 0.05f ? v : g.scale;
+                        else if (key == "fx") g.fx = v; else if (key == "fy") g.fy = v; else if (key == "fscale") g.fs = v > 0.05f ? v : g.fs; else ++bad;   // B116
                     }
                 if (!found) ++bad;
             }
@@ -3937,7 +4087,8 @@ private:
         }
         layout_mtime_ = file_mtime(layout_path_);
         std::fprintf(stderr, "[skyo-vr] HUD layout %s from %s: sphere radius %.2f m (centre = the seat eye point, %.2f m above it)\n", first ? "loaded" : "RELOADED", layout_path_.c_str(), sphere_radius_, hud_.y);
-        for (const Gauge &g : gauges_) std::fprintf(stderr, "[skyo-vr]   gauge %-9s %s yaw %+6.1f pitch %+6.1f scale %.2f\n", g.name, g.on ? "on " : "OFF", g.yaw, g.pitch, g.scale);
+        for (const Gauge &g : gauges_) std::fprintf(stderr, "[skyo-vr]   gauge %-9s %s yaw %+6.1f pitch %+6.1f scale %.2f | flat fx %+6.1f fy %+6.1f fscale %.2f\n", g.name, g.on ? "on " : "OFF", g.yaw, g.pitch, g.scale, g.fx, g.fy, g.fs);
+        hud_publish(first);   // B116
     }
     void poll_layout() {
         if (!hud_.on || !sphere_layout_) return;
@@ -3945,8 +4096,40 @@ private:
         if (ms_between(layout_poll_, now) < 1000.0) return;
         layout_poll_ = now;
         const long long m = file_mtime(layout_path_);
-        if (m != layout_mtime_ && m >= 0) load_layout(false);
+        if (m != layout_mtime_ && m >= 0) {
+            if (skyo::hudcfg::menu_on() && m == skyo::hudcfg::tb().skip_mtime.load()) layout_mtime_ = m;   // B116: the file the HUD page just wrote: its values are already in use
+            else load_layout(false);
+        }
     }
+    // B116 SKYO_HUD_MENU: the HUD page's table (vr_hudcfg.h): the parts as the file / the built-in look say; the menu changes the table, hud_shared_apply copies it back
+    void hud_publish(bool first) {
+        using skyo::hudcfg::V;
+        if (!skyo::hudcfg::menu_on()) return;
+        skyo::hudcfg::set_path(layout_path_);
+        const std::vector<Gauge> dg = default_gauges();
+        for (const Gauge &g : gauges_) {
+            V d, c;
+            for (const Gauge &x : dg) if (!std::strcmp(x.name, g.name)) d.on = x.on, d.yaw = x.yaw, d.pitch = x.pitch, d.scale = x.scale;
+            c.on = g.on, c.yaw = g.yaw, c.pitch = g.pitch, c.scale = g.scale, c.fx = g.fx, c.fy = g.fy, c.fs = g.fs;
+            skyo::hudcfg::publish(g.name, c, d, first);
+        }
+        if (skyo::spd::menu_on()) skyo::hudcfg::publish("speedrun", spd_part_, spd_part_def_, first);
+    }
+    // once per drawn frame: the menu changed the table (a part moved, resized, hidden) -> the renderer's own layout follows at once
+    void hud_shared_apply() {
+        skyo::hudcfg::Table &t = skyo::hudcfg::tb();
+        const std::uint64_t v = t.ver.load();
+        if (v == hud_applied_ver_) return;
+        hud_applied_ver_ = v;
+        std::lock_guard<std::mutex> l(t.m);
+        for (int i = 0; i < t.n; ++i) {
+            const skyo::hudcfg::V &c = t.cur[i];
+            if (!std::strcmp(t.name[i], "speedrun")) { spd_part_ = c; continue; }
+            for (Gauge &g : gauges_)
+                if (!std::strcmp(g.name, t.name[i])) { g.on = c.on, g.yaw = c.yaw, g.pitch = c.pitch, g.scale = c.scale, g.fx = c.fx, g.fy = c.fy, g.fs = c.fs; }
+        }
+    }
+    bool hud_edit_now() const { return skyo::hudcfg::menu_on() && skyo::hudcfg::tb().edit.load(); }
     void create_sphere() {
         sphere_layout_ = true;
         if (const char *v = env("SKYO_VR_HUD_LAYOUT")) sphere_layout_ = std::strcmp(v, "panel") != 0;
@@ -3955,6 +4138,9 @@ private:
         const char *pth = env("SKYO_VR_HUD_LAYOUT_FILE");
         layout_path_ = pth ? pth : "skyo_vr_hud.ini";
         load_layout(true);
+        std::fprintf(stderr, "[skyo-hud] SKYO_HUD_MENU %s (PC OPTIONS page HUD: each HUD part on / off, move, resize, saved in %s; keys on fx fy fscale for the flat build, on yaw pitch scale for VR; 0 = no page and no flat part transforms, the B115 look)\n", skyo::hudcfg::menu_on() ? "ON" : "off", layout_path_.c_str());
+        std::fprintf(stderr, "[skyo-hud] SKYO_HUD_CROSS_BACK %s (B121: CROSS on the SHOWN row goes back to the HUD list, LEFT / RIGHT change ON / OFF; 0 = as B120, CROSS toggles)\n", skyo::hudcfg::cross_back() ? "ON" : "off");
+        std::fprintf(stderr, "[skyo-hud] SKYO_HUD_MENU_FIX %s (B120: the HUD part page lights the real ON / OFF of the SHOWN row; 0 = as B119, always ON lit)\n", skyo::hudcfg::menu_fix() ? "ON" : "off");
         // tile vertices after the 9 overlay vertices: 6 per gauge (positions of the unit square, uv = the rectangle in panel coordinates)
         Vertex *ov = reinterpret_cast<Vertex *>(ov_ptr_);
         for (std::size_t i = 0; i < gauges_.size() && i < static_cast<std::size_t>(kMaxGauges); ++i) {
@@ -4542,7 +4728,7 @@ private:
         std::fprintf(stderr, "[skyo-vr] HUD quad layer swapchain: %ux%u, format %d, %zu images\n", kPanelW, kPanelH, int(format_), quad_images_.size());
     }
 
-    bool panel_active() const { return hud_.on && mesh_ && mesh_->hud && panel_ready_ && !stale_ && !ovl_menu_open() && !pzv_board_up(); }   // (B69: the PC OPTIONS menu replaces the HUD while it is open)
+    bool panel_active() const { return hud_.on && mesh_ && mesh_->hud && panel_ready_ && !stale_ && (!ovl_menu_open() || hud_edit_now()) && !pzv_board_up(); }   // B116: HUD page EDIT mode: the menu board is hidden and the HUD shows   // (B69: the PC OPTIONS menu replaces the HUD while it is open)
 
     void push_draw(const DrawKey &k, std::uint32_t kind_bits, PushConstants &pc, std::uint32_t &cur_pipe, std::uint32_t &cur_smp, VkDescriptorSet &cur_set, bool panel_draw) {
         const std::uint32_t pk = k.blend | (std::uint32_t(k.depth_test) << 3) | (std::uint32_t(k.depth_write) << 4) | (std::uint32_t(k.color_write) << 5) | kind_bits;
@@ -5053,13 +5239,14 @@ private:
                 const Mat4 a4 = anchor4();   // the mesh's vertices are in the STEERED game camera's frame; a4 takes them to the un-steered (anchor) frame
                 smooth_frame(static_cast<double>(now_ns()) + sm_dpred_ms_ * 1e6);   // SKYO_VR_SMOOTH: sm_active_ + the correction D for this display frame
                 if (ovl_preview_now() || pzv_active_) sm_active_ = false;   // B69: the frozen preview picture is not predicted (B79: nor the held pause picture)
-                std::array<Mat4, 2> view_own, view_sh, view_tr;
+                std::array<Mat4, 2> view_own, view_sh, view_tr, gpre;
                 double hole = 0;
                 for (int e = 0; e < 2; ++e) {
                     proj[e] = projection(views[e].fov, 0.05f, far_z);
                     const Mat4 world_from_eye = from_pose(views[e].pose.orientation, views[e].pose.position);
                     const Mat4 eye_from_world = inverse_rigid(world_from_eye);
                     view[e] = mul(eye_from_world, mul(local_from_mesh_, a4));
+                    gpre[e] = mul(eye_from_world, local_from_mesh_);   // B122: the ghost's eye-from-mesh-space prefix (the same chain as the world's)
                     view_own[e] = view_sh[e] = view_tr[e] = view[e];
                     if (sm_active_) view[e] = mul(eye_from_world, mul(local_from_mesh_, mul(sm_D_, a4)));
                     if (sm_active_ && sm_own_pose_) view_own[e] = mul(eye_from_world, mul(local_from_mesh_, mul(sm_Down_, a4))), view_sh[e] = mul(eye_from_world, mul(local_from_mesh_, mul(sm_Dsh_, a4))), view_tr[e] = mul(eye_from_world, mul(local_from_mesh_, mul(sm_Dtr_, a4)));
@@ -5075,6 +5262,7 @@ private:
                 note_hole(hole);
                 note_head_for_log(views[0].pose.orientation);
                 if (mesh_) age_fields_.add(static_cast<double>(g.newest_field.load() - mesh_->field));
+                ghost_prepare(a4, gpre);   // B122 SKYO_GHOST (VR): both eyes draw the ghost from this one pose
                 record_eyes(img, proj, view, sky, false, sm_active_ ? &view_own : nullptr, sm_active_ ? &view_sh : nullptr, sm_active_ ? &view_tr : nullptr);
                 std::uint32_t quad_img = 0;
                 const bool quad_now = hud_.on && hud_.quad && quad_sc_ && panel_active() && pose_ok && !sphere_now();
@@ -5348,7 +5536,7 @@ private:
             if (ovl_preview_now() || pzv_active_) sm_active_ = false;   // B69 (B79: the held pause picture)
             cockpit_frame_begin();
             const Mat4 cock_model = cockpit_now_ ? cockpit_model(lock4()) : identity();
-            std::array<Mat4, 2> proj, view, sky, view_own, view_sh, view_tr;
+            std::array<Mat4, 2> proj, view, sky, view_own, view_sh, view_tr, gpre;
             double hole = 0;
             if (hud_.on) set_panel_world(hud_.seat ? identity() : head);
             for (int e = 0; e < 2; ++e) {
@@ -5357,6 +5545,7 @@ private:
                 XrFovf fov{-hfov * 0.5f * d2r, hfov * 0.5f * d2r, vfov * 0.5f * d2r, -vfov * 0.5f * d2r};
                 proj[e] = projection(fov, 0.05f, host_far_plane());
                 view[e] = mul(inverse_rigid(world_from_eye), a4);
+                gpre[e] = inverse_rigid(world_from_eye);   // B122
                 view_own[e] = view_sh[e] = view_tr[e] = view[e];
                 if (sm_active_) view[e] = mul(inverse_rigid(world_from_eye), mul(sm_D_, a4));
                 if (sm_active_ && sm_own_pose_) view_own[e] = mul(inverse_rigid(world_from_eye), mul(sm_Down_, a4)), view_sh[e] = mul(inverse_rigid(world_from_eye), mul(sm_Dsh_, a4)), view_tr[e] = mul(inverse_rigid(world_from_eye), mul(sm_Dtr_, a4));
@@ -5370,6 +5559,7 @@ private:
             if (mesh_) age_fields_.add(static_cast<double>(g.newest_field.load() - mesh_->field));
             const std::uint64_t ovl_dump_ver = skyo::opt::g_version.load();
             const bool ovl_dump_now = !dump_dir_.empty() && skyo::opt::enabled() && std::getenv("SKYO_PC_OPTIONS_DUMP") && skyo::opt::wanted() && ovl_dump_ver != ovl_dump_ver_;   // B69 (test only): a picture of every change of what the PC OPTIONS menu shows
+            ghost_prepare(a4, gpre);   // B122 SKYO_GHOST (VR, offscreen)
             record_eyes({0, 0}, proj, view, sky, want_dump || time_dump || want_cov || ovl_dump_now || pzv_dump_now, sm_active_ ? &view_own : nullptr, sm_active_ ? &view_sh : nullptr, sm_active_ ? &view_tr : nullptr);
             end_submit();
             vk_check(vkQueueWaitIdle(queue_), "vkQueueWaitIdle");
@@ -5417,6 +5607,7 @@ private:
 #include "vr_flat_render.inc"   // SKYO_FLAT members: window swapchain, flat camera, HUD placement, hand-over, test output
 #include "vr_landing_render.inc"   // SKYO_LANDING_GUIDE: the landing guide's plates
 #include "vr_options_gpu.inc"   // B69: the PC OPTIONS menu: picture, draw calls, live settings (docs\PC_OPTIONS.md)
+#include "vr_speedrun_gpu.inc"   // B112 SKYO_SPEEDRUN_HUD: the speedrun timer on screen (docs\SPEEDRUN.md)
     // ---------------------------------------------------------------------------------------- SKYO_VR_SMOOTH_TEST (offscreen proof 2, docs\SMOOTH_MOTION.md)
     // For each listed field A (meshes A and A + 1 kept by the builder): mesh A drawn normally, mesh A + 1 drawn with D set exactly to the camera of field A, the same head pose; the two pictures
     // are compared (pixel differences, a difference image) and the own-aircraft classifier is scored against the prims that are fixed in the un-steered camera frame between the two fields.

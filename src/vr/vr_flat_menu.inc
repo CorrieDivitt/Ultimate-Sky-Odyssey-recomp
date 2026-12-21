@@ -1,7 +1,7 @@
 // Sky Odyssey flat mode: sharp menus and side areas (docs\MENUS.md, B60). This file is #included INSIDE class Renderer, from vr_flat_render.inc.
 //  1. SKYO_FLAT_MENU3D (default 1; 0 = every non-flight screen is the GS picture as before): the newest non-flight mesh is drawn by our own panel pass into the last tile picture
 //     (2560 x 1792 with mips), shown in the 4:3 box through the trilinear quad (the mips are the anti-aliasing). The GS keeps drawing everything outside flight, so the GS picture is always there to fall back to.
-//  2. Per field: the GS picture when the mesh has previous-frame prims, unsupported prims, prims on another buffer, over 4000 points (the intro movie) or textures not uploaded yet.
+//  2. Per field: the GS picture when the mesh has previous-frame prims, unsupported prims, prims on another buffer, over 4000 points (a movie, unless B117 weaves it: SKYO_MOVIE_WEAVE) or textures not uploaded yet.
 //     SKYO_FLAT_MENU_GOOD (default 3) good fields in a row before our picture is shown, back at once on a bad one, an empty field keeps the last picture. Every switch is logged with its reason.
 //  4. SKYO_FLAT_SIDES = black | edge | blur | auto (default auto); key Scroll Lock (SKYO_FLAT_SIDES_KEY=<virtual-key>, 0 = no key) cycles them. Only outside flight, only left / right of the 4:3 box.
 
@@ -14,7 +14,7 @@
     double menu_dx_ = 0.5;                // our picture moved right by this many game pixels (of 640): the GS picture sits half a game pixel to the right (MENUS.md)
     std::shared_ptr<const Mesh> menu_cand_;   // the newest non-flight mesh
     bool menu_newest_menu_ = false;           // the newest mesh of all is that one
-    std::uint64_t menu_judged_ = ~0ull;
+    std::uint64_t menu_judged_ = ~0ull, menu_movie_seq_ = ~0ull;   // B117: menu_movie_seq_ = the movie frame (movie_seq_) the menu picture was drawn with
     int menu_verdict_ = 1;                    // 0 good, 1 bad, 2 empty
     char menu_reason_[160] = "no mesh yet";
     int menu_run_ = 0;
@@ -103,7 +103,7 @@
         int v = 0;
         char *r = menu_reason_;
         std::snprintf(r, sizeof menu_reason_, "good");
-        if (m.st.hud_points > 4000) v = 1, std::snprintf(r, sizeof menu_reason_, "movie: %u points in the field (limit 4000)", m.st.hud_points);
+        if (m.st.hud_points > 4000 && !m.movie) v = 1, std::snprintf(r, sizeof menu_reason_, "movie: %u points in the field (limit 4000)", m.st.hud_points);
         else if (m.st.feedback) v = 1, std::snprintf(r, sizeof menu_reason_, "%u previous-frame prims", m.st.feedback);
         else if (m.st.hud_unsupported) v = 1, std::snprintf(r, sizeof menu_reason_, "%u unsupported prims", m.st.hud_unsupported);
         else if (m.st.hud_never) v = 1, std::snprintf(r, sizeof menu_reason_, "%u prims with a state we cannot draw", m.st.hud_never);
@@ -150,7 +150,7 @@
         if (tile_mips_ > 1) make_tile_mips(k);
         tiles_valid_ = false;
         flat_panel_field_ = ~0ull;   // the flight's own panel is drawn again when flight returns
-        menu_have_pic_ = true, menu_pic_field_ = m.field;
+        menu_have_pic_ = true, menu_pic_field_ = m.field, menu_movie_seq_ = m.movie ? movie_seq_ : ~0ull;
         ++menu_pics_;
         menu_rec_ms_.add(ms_between(t0, Clock::now()));
         if (static_cast<std::uint32_t>(missing_tex_draws_) != miss0) std::fprintf(stderr, "[skyo-flat] menu: field %llu drew %u prims with a missing texture (white)\n", static_cast<unsigned long long>(m.field), static_cast<std::uint32_t>(missing_tex_draws_) - miss0);
@@ -172,7 +172,7 @@
         }
         if (menu_ours_) {
             if (menu_verdict_ == 1) { menu_ours_ = false; flat_menu_log("OURS -> GS picture", menu_reason_); return false; }
-            if (menu_verdict_ == 0 && newfield) flat_menu_render();
+            if (menu_verdict_ == 0 && newfield && (!menu_cand_->movie || movie_seq_ != menu_movie_seq_)) flat_menu_render();   // B117: a movie picture is drawn again only when the movie texture has a new frame
             return menu_have_pic_;
         }
         if (menu_verdict_ == 0 && menu_run_ >= menu_good_n_ && flat_menu_render()) {
@@ -385,6 +385,7 @@
         const flat::Rect box = flat::fit_rect(W, H, 4.0 / 3.0);
         flat_sides_prepare();
         ovl_prepare();   // B69: the PC OPTIONS bitmap
+        spd_prepare();   // B112 SKYO_SPEEDRUN_HUD
         VkClearValue cv[2] = {};
         cv[0].color = {{0.0f, 0.0f, 0.0f, 1.0f}};
         cv[1].depthStencil = {0.0f, 0};
@@ -409,6 +410,7 @@
             vkCmdPushConstants(cmd_, layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
             vkCmdDraw(cmd_, 6, 1, 3, 0);
             ovl_record_box(box);   // B69: the PC OPTIONS menu board (the hint is in the menu picture itself)
+            spd_record_flat();   // B112 SKYO_SPEEDRUN_HUD: the timer over our menu picture (the game's own picture, blitted after this pass, has none)
         }
         vkCmdEndRenderPass(cmd_);
         flat_barrier(eyes_[0].images[0], VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,

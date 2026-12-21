@@ -2,6 +2,7 @@
 //   x_gs = cx + fx*X/w, y_gs = cy + fy*Y/w (GS pixels, vertex words are 12.4), Q = 1/w for textured prims, Zgs = A/w + B (untextured prims:
 //   Q is stale, w comes from Z). View space is x right, y down, z forward; the mesh is turned into x right, y up, -z forward (OpenXR).
 #include "vr_mesh.h"
+#include "vr_movie.h"   // B117 (docs\MOVIES.md): the movies woven from their fields
 #include "vr_next.h"
 #include "vr_smooth.h"
 #include "vr_steer.h"
@@ -1294,6 +1295,68 @@ static void lt_build_glow(Mesh &out, const LtBoltAcc &B) {
 }
 
 LiveBuild &live_build() { static thread_local LiveBuild lb; return lb; }
+// B117 (docs\MOVIES.md, SKYO_MOVIE_WEAVE): a movie field is 100,000+ PATH1 points of one W x H2 half-picture (OP.PSS 720 x 240); the points carry the colours. They are put into the half-picture buffer of skyo::movie (an even
+// field then the next odd one = one frame, uploaded by the renderer) and the mesh gets one quad with that texture in place of the points. Returns true when the field's points were taken (the caller then skips them); false = the
+// layout is not the known one (point count, ranges): nothing is changed, the old path (the points are dropped) stays.
+bool movie_weave(Mesh &out, const std::uint8_t *records, std::uint32_t count, std::uint32_t main_fbp) {
+    static std::vector<std::uint32_t> sc(720u * 512u);
+    static std::uint32_t last_sig = 0;
+    static std::uint64_t rejects = 0;
+    int minx = 1 << 30, maxx = -1, miny = 1 << 30, maxy = -1;
+    std::uint32_t n = 0, bad = 0;
+    for (std::uint32_t r = 0; r < count; ++r) {
+        const std::uint8_t *rec = records + static_cast<std::size_t>(r) * SKYO_VR_REC_BYTES;
+        std::uint32_t magic;
+        std::memcpy(&magic, rec, 4);
+        if (magic != 0x31504B53u || rec[6] || rec[4] != 1) continue;
+        std::uint64_t attr, frame, xyoff;
+        std::memcpy(&attr, rec + 8, 8), std::memcpy(&frame, rec + 8 + 8 * 7, 8), std::memcpy(&xyoff, rec + 8 + 8 * 9, 8);
+        if ((attr & 7) != 0 || (attr & 0x10) || (frame & 0x1ff) != main_fbp) continue;
+        std::uint32_t vx, vy, c;
+        std::memcpy(&vx, rec + 128, 4), std::memcpy(&vy, rec + 132, 4), std::memcpy(&c, rec + 160, 4);
+        const int xi = static_cast<int>((static_cast<std::int64_t>(vx) - static_cast<std::int64_t>(xyoff & 0xFFF0u)) >> 4);
+        const int yi = static_cast<int>((static_cast<std::int64_t>(vy) - static_cast<std::int64_t>((xyoff >> 32) & 0xFFF0u)) >> 4);
+        if (static_cast<unsigned>(xi) >= 720u || static_cast<unsigned>(yi) >= 512u) { ++bad; continue; }
+        sc[static_cast<std::size_t>(yi) * 720 + xi] = c | 0xFF000000u;
+        minx = std::min(minx, xi), maxx = std::max(maxx, xi), miny = std::min(miny, yi), maxy = std::max(maxy, yi);
+        ++n;
+    }
+    const int w = maxx + 1, h2 = maxy - miny + 1;
+    const int parity = miny == 0 ? 0 : (miny >= 128 ? 1 : -1);
+    const bool ok = n >= 100000 && bad <= 16 && minx == 0 && w >= 320 && w <= 720 && h2 >= 112 && h2 <= 256 && parity >= 0 && n == static_cast<std::uint32_t>(w) * static_cast<std::uint32_t>(h2);
+    const std::uint32_t sig = ok ? static_cast<std::uint32_t>(w | (h2 << 10)) : 0xFFFFFFFFu;
+    if (sig != last_sig) {
+        last_sig = sig;
+        if (ok) std::fprintf(stderr, "[skyo-movie] field %llu: movie layout %d x %d (a field of %d rows, y from %d: %s rows at this field, %u points), woven into a %d x %d frame (SKYO_MOVIE_WEAVE %s, SKYO_MOVIE_CROP %d)\n", static_cast<unsigned long long>(out.field), w, 2 * h2, h2, miny,
+                             parity ? "odd" : "even", n, w, 2 * h2, "ON", skyo::movie::crop());
+        else if (rejects++ < 8) std::fprintf(stderr, "[skyo-movie] field %llu: a movie field in a layout that is not known (points %u, bad %u, x %d..%d, y %d..%d, %d x %d): the old path (black panel / GS picture)\n", static_cast<unsigned long long>(out.field), n, bad, minx, maxx, miny, maxy, w, h2);
+    }
+    if (!ok) { ++skyo::movie::st().rejected; return false; }
+    skyo::movie::submit(sc.data() + static_cast<std::size_t>(miny) * 720, 720, w, h2, parity, out.field);
+    out.movie = true;
+    {
+        skyo::movie::State &ms = skyo::movie::st();
+        if (ms.frames >= ms.last_log_frames + 300) {
+            ms.last_log_frames = ms.frames;
+            std::fprintf(stderr, "[skyo-movie] field %llu: %llu fields seen, %llu frames woven, %llu fields without their even partner, %llu with a missed even field\n", static_cast<unsigned long long>(out.field), static_cast<unsigned long long>(ms.fields), static_cast<unsigned long long>(ms.frames),
+                         static_cast<unsigned long long>(ms.odd_alone), static_cast<unsigned long long>(ms.unpaired));
+        }
+    }
+    if (skyo::movie::have_frame()) {   // one quad over the whole panel (640 x 224 field px), the movie texture on it; decal, clamped, no depth
+        PrimInfo p;
+        p.k.tme = 1, p.k.tfx = 1, p.k.tcc = 1, p.k.wrap_u = p.k.wrap_v = 1, p.k.filter = 1, p.k.color_write = 1, p.k.tex = skyo::movie::kTexHash;
+        p.tme = true, p.flat = true, p.type = 4, p.n = 6, p.tex = skyo::movie::kTexHash, p.rgba = 0x80808080u;
+        const float u0 = (skyo::movie::crop() && w > 640) ? static_cast<float>(w - 640) * 0.5f / static_cast<float>(w) : 0.0f, u1 = 1.0f - u0;
+        auto V = [&](float x, float y, float u, float v) { Vertex o; o.x = x, o.y = y, o.z = 0.0f, o.rgba = p.rgba, o.fog = 1.0f, o.u = u, o.v = v; return o; };
+        const Vertex a = V(0, 0, u0, 0), b = V(640, 0, u1, 0), c = V(0, 224, u0, 1), d = V(640, 224, u1, 1);
+        p.q[0] = a, p.q[1] = b, p.q[2] = c, p.q[3] = b, p.q[4] = d, p.q[5] = c;
+        p.x0 = 0, p.y0 = 0, p.x1 = 640, p.y1 = 224;
+        push_panel(out.panel, out, p, 255);
+        ++out.st.hud_prims;
+    }
+    return true;
+}
+
 void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCamera *cam, float scale, Mesh &out) {
     const auto t0 = std::chrono::steady_clock::now();
     out.verts.clear();
@@ -1305,6 +1368,7 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
     out.land_game.clear(); out.land_at = 0;
     out.world.clear();
     out.st = MeshStats{};
+    out.movie = false;
     out.st.recs = count;
     out.field = cam ? cam->field : 0;
     out.verts.reserve(static_cast<std::size_t>(count) * 3);
@@ -1400,6 +1464,7 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
             if (cnt[i] > cnt[main_fbp]) main_fbp = i;
         if (cnt[0] > cnt[main_fbp]) main_fbp = 0;
     }
+    const bool mv_on = hud && !flight && skyo::movie::on() && count >= 100000 && movie_weave(out, records, count, main_fbp);   // B117: the movie's points are taken here (woven); the loop below skips them
     const bool pause_try = hud && skyo::opt::pause_ours_on() && !lbq.on && (flight ? out.flight_known : (p1n >= 200 && have_p1));   // B78 (SKYO_PAUSE_OURS): flight fields keep their HUD's structure; a non-flight field with a frozen 3D scene is tested for the pause rule
     g_pend.clear(), g_logq.clear(), g_points_font = 0, g_letters_seen = false;   // HUD2: build state of the held-back prims
     std::FILE *pd = nullptr;
@@ -1479,6 +1544,7 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
         std::uint64_t tex = 0;
         std::memcpy(&tex, rec + 112, 8);
         const unsigned type = attr & 7;
+        if (mv_on && path == 1 && type == 0 && !(attr & 0x10)) { ++out.st.hud_points; continue; }   // B117: a movie point, already in the woven frame
         if (!out.has_bg && path != 1 && type == 6 && !(attr & 0x50) && need >= 2) {   // the field's first full-screen opaque sprite = the game's clear colour (the sky)
             const RecVert c = read_vert(rec, 1);
             const std::uint32_t x0 = read_vert(rec, 0).x, x1 = c.x;
