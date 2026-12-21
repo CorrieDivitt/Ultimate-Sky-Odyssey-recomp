@@ -272,6 +272,7 @@ struct Eng {
     bool hidden = false;                  // B123: the stopped run's panel is hidden (see end_p8c_seen)
     bool end_p8c_seen = false;
     int end_ld_run = 0;
+    bool early_pub = false;               // B124 SKYO_SPEEDRUN_EARLY_PANEL: the early (0:00.00) panel state last published
 };
 inline Eng &eng() { static Eng e; return e; }
 inline std::atomic<std::uint32_t> g_ql{0};   // quick loads (skyo_vr_qs_loaded)
@@ -503,6 +504,15 @@ template <class Rd> inline void engine(const std::uint8_t *ram, std::uint64_t fr
             publish(e);
         }
     }
+    {   // B124 SKYO_SPEEDRUN_EARLY_PANEL: LEVELS, a Begin Mission read is pending, the flight picture is up (flight_note) and the mission timer has not started: the panel shows 0:00.00 now, the run still starts at the timer's first count
+        const bool want = early_panel_on() && level_start_on() && category() == kLevels && autostart_mode() != 0 && e.pic_pend && !e.running && demo == 0 && tmr == 0 && rd(0x283F7C) == 0 && g_flight_now.load() == 1;
+        if (want != e.early_pub) {
+            e.early_pub = want;
+            { std::lock_guard<std::mutex> l(st_m()); State &s = st_ref(); s.early = want; }
+            std::fprintf(stderr, "[skyo-speedrun] EARLY PANEL %s at field %llu: %s (SKYO_SPEEDRUN_EARLY_PANEL=0 = the panel appears at the timer's first count as B123)\n", want ? "SHOWN" : "hidden", static_cast<unsigned long long>(frame),
+                         want ? "LEVELS run pending, flight picture is up, mission timer 0: 0:00.00 until the timer starts" : "the run started, or the flight ended / the read expired without a timer start");
+        }
+    }
     if (e.running && e.full && load_ms() > 0) {   // B114 SKYO_SPEEDRUN_LOAD_MS (full runs only): loading screens inside the run (the renderer's picture class, debounced: 3 fields on, 20 fields off so a fade between two loading pictures stays one load)
         const bool ld = g_loading.load();
         const Clock::time_point now = Clock::now();
@@ -650,6 +660,7 @@ inline void poll(const std::uint8_t *ram, std::uint64_t frame) {
                      env_on("SKYO_SPEEDRUN_HUD") && !on() ? "; SKYO_SPEEDRUN is off, so ignored" : "");
         std::fprintf(stderr, "[skyo-speedrun] B123 switches: SKYO_SPEEDRUN_LEVEL_START %s (LEVELS: the run starts when the level loads (the mission timer's first count), not at the PICITEM.DAT read of the briefing; 0 = B122), SKYO_SPEEDRUN_BM_CONFIRM %s (NG+: starts only when a PICITEM.DAT read is followed by a flight start; 0 = B122), SKYO_SPEEDRUN_HIDE_IDLE %s (the panel is hidden when no run is running; a stopped run's panel stays through its results menu; 0 = B122)\n",
                      level_start_on() ? "ON" : "off", bm_confirm_on() ? "ON" : "off", hide_idle_on() ? "ON" : "off");
+        std::fprintf(stderr, "[skyo-speedrun] B124 switch: SKYO_SPEEDRUN_EARLY_PANEL %s (LEVELS: the panel shows 0:00.00 from the first flight field after a Begin Mission read, before the mission timer starts; 0 = as B123: from the timer's first count)\n", early_panel_on() ? "ON" : "off");
         std::fprintf(stderr, "[skyo-speedrun] SKYO_SPEEDRUN_AUTOSTART_TEST %s (test aid: starts the timer at the first flight)\n", autostart_test() ? "ON" : "off");
         if (on() && ls_on()) { detail::Ls &L = detail::ls(); std::lock_guard<std::mutex> lk(L.m); if (!L.started) { L.started = true; std::thread(detail::ls_main).detach(); } }   // connect early so the first command goes at once
     }

@@ -1370,6 +1370,7 @@ void flight_note(std::uint64_t frame) {   // at vblank `frame`: classifies field
         g_fl_ring[(frame - 1) & 7u] = {frame - 1, static_cast<std::uint8_t>(flight ? 1 : 0)};
     }
     (flight ? g_fl_flight_fields : g_fl_menu_fields)++;
+    skyo::spd::g_flight_now.store(flight ? 1 : 0);   // B124 SKYO_SPEEDRUN_EARLY_PANEL: the engine reads the newest class (it runs at the next vblank, before this call)
     if (static_cast<int>(flight) != g_fl_state) {
         g_fl_state = flight ? 1 : 0;
         std::fprintf(stderr, "[skyo-vr] game state: field %llu is %s (flight-loop camera build %s; flight fields so far %llu, other %llu)\n", static_cast<unsigned long long>(frame - 1),

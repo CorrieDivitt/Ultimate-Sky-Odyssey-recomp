@@ -50,6 +50,9 @@ inline int final_stage() { static const int v = [] { const char *e = std::getenv
 inline bool level_start_on() { static const bool v = env_int("SKYO_SPEEDRUN_LEVEL_START", 1) != 0; return v; }
 inline bool bm_confirm_on() { static const bool v = env_int("SKYO_SPEEDRUN_BM_CONFIRM", 1) != 0; return v; }
 inline bool hide_idle_on() { static const bool v = env_int("SKYO_SPEEDRUN_HIDE_IDLE", 1) != 0; return v; }
+// B124 SKYO_SPEEDRUN_EARLY_PANEL (default 1; 0 = B123): LEVELS shows the panel at 0:00.00 from the first FLIGHT field after a Begin Mission read (the game's flight-loop camera build, vr_bridge flight_note), not only from the mission timer's first count ~3 s later. Times and start field unchanged.
+inline bool early_panel_on() { static const bool v = env_int("SKYO_SPEEDRUN_EARLY_PANEL", 1) != 0; return v; }
+inline std::atomic<int> g_flight_now{-1};   // B124: 1 = the newest classified field is a flight field, 0 = not, -1 = not classified yet (vr_bridge flight_note)
 inline std::atomic<bool> g_loading{false};   // B114: the renderer's newest picture is a loading screen (vr_options_gpu.inc ovl_note_mesh; the picture fingerprint, may lag a field or two)
 // ---- time text ---------------------------------------------------------------------------------------------------------------------------------------------------------
 inline std::string fmt_ms(long long ms, bool sign = false) {   // [+-]h:mm:ss.mmm or m:ss.mmm
@@ -87,6 +90,7 @@ struct State {
     bool in_flight = false;             // timer word != 0 and no demo / replay
     bool last_gold = false, last_pb = false;   // the last split was a gold segment / a new PB
     // B114
+    bool early = false;                 // B124 SKYO_SPEEDRUN_EARLY_PANEL: a LEVELS run is pending (Begin Mission read, flight on, mission timer still 0): the panel shows 0:00.00 before the run starts
     bool hidden = false;                // B123 SKYO_SPEEDRUN_HIDE_IDLE: the stopped run has been left (results / pause menu over, a load or a new flight): the panel is not drawn
     bool ended = false;                 // a run that stopped at its mission's end: the panel shows its final time until the next start (running is false then)
     int end_kind = 0;                   // 1 clear, 2 fail, 3 pause EXIT, 4 reset by key

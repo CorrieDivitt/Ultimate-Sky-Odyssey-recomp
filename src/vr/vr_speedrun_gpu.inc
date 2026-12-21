@@ -56,8 +56,10 @@
         spd_have_ = false;
         if (spd_failed_ || !skyo::spd::hud_on()) return;
         if (skyo::opt::enabled() && skyo::opt::g_open.load()) return;   // the PC OPTIONS menu is up: not over the menu
-        const skyo::spd::State s = skyo::spd::state();
-        if (!s.running && (!s.ended || s.hidden)) return;   // no run: nothing on the title screen, in movies, in the menus (B114: a run that stopped at its mission's end stays until the next start)
+        skyo::spd::State s = skyo::spd::state();
+        const bool early = s.early && !s.running;   // B124 SKYO_SPEEDRUN_EARLY_PANEL: a pending LEVELS run shows 0:00.00 (the previous run's stopped state is not shown)
+        if (early) s.ended = false, s.hidden = false, s.practice = false, s.full_kind = false, s.in_flight = true, s.il_frames = 0, s.splits = 0, s.category = skyo::spd::kLevels, s.new_record = false, s.beat_chosen = false;
+        if (!s.running && !early && (!s.ended || s.hidden)) return;   // no run: nothing on the title screen, in movies, in the menus (B114: a run that stopped at its mission's end stays until the next start)
         const long long now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
         long long shown_ms;
         if (s.ended) shown_ms = s.final_ms;
@@ -71,7 +73,7 @@
         if (mrun) {
             const std::uint32_t il = s.ended ? s.final_il : (s.in_flight ? s.il_frames : 0u);
             l1 = skyo::spd::fmt_il(il);
-            l2 = "RTA " + spd_fmt_t(s.ended ? s.final_ms : now_ms - s.t0_steady_ms);
+            l2 = "RTA " + spd_fmt_t(early ? 0 : s.ended ? s.final_ms : now_ms - s.t0_steady_ms);
         } else {
             l1 = spd_fmt_t(shown_ms);
             if (s.ended) l2 = s.final_il ? "MISSION " + skyo::spd::fmt_il(s.final_il) : std::string("MISSION --");
@@ -79,7 +81,7 @@
         }
         std::string l3, l3d, gl;
         // B114: the ghost's clear time (SKYO_GHOST on, SKYO_SPEEDRUN_GHOST_TIME)
-        if (skyo::ghost::on() && skyo::spd::ghost_time_on()) gl = skyo::ghost::g_info_loaded.load() ? "GHOST " + skyo::spd::fmt_il(skyo::ghost::g_info_clear.load()) + (skyo::ghost::g_info_other.load() ? " (chosen)" : "") : std::string(s.in_flight || s.ended ? "GHOST: none yet" : "GHOST --");  // the ghost is loaded at the flight start
+        if (skyo::ghost::on() && skyo::spd::ghost_time_on()) gl = skyo::ghost::g_info_loaded.load() ? "GHOST " + skyo::spd::fmt_il(skyo::ghost::g_info_clear.load()) + (skyo::ghost::g_info_other.load() ? " (chosen)" : "") : std::string((s.in_flight || s.ended) && !early ? "GHOST: none yet" : "GHOST --");  // the ghost is loaded at the flight start
         const bool rec1 = s.ended && s.new_record, rec2 = s.ended && !s.new_record && s.beat_chosen;   // B115: rec2 = beat the ghost that was chosen, not the fastest
         const bool rec = rec1 || rec2;
         if (rec) { l3 = rec1 ? "NEW RECORD" : "BEAT CHOSEN GHOST"; char b[40]; std::snprintf(b, sizeof b, "-%.2f s", (static_cast<double>(s.rec_prev_frames) - s.final_il) / 60.0); l3d = b; }
