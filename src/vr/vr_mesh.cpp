@@ -145,6 +145,21 @@ bool text_line_one_tile() {
     static const bool on = [] { const char *v = std::getenv("SKYO_TEXT_LINE_ONE_TILE"); return !(v && v[0] == '0' && v[1] == 0); }();
     return on;
 }
+// B138 SKYO_DIAG_TEXW=all | <TBP hex list, comma separated> (default off, log only), SKYO_DIAG_TEXW_FROM / _TO = field window
+struct TexwAcc { unsigned n = 0; double wmin = 1e30, wmax = -1e30, dmin = 1e30, dmax = -1e30, first[3] = {0, 0, 0}, pmin = 1e30; unsigned pn = 0; };
+static bool texw_pool(double *c) { static double v[4] = {107529.0, -994.0, 138586.0, 400.0}; static bool init = false; if (!init) { init = true; if (const char *e = std::getenv("SKYO_DIAG_TEXW_POOL")) std::sscanf(e, "%lf,%lf,%lf,%lf", v, v + 1, v + 2, v + 3); } for (int i = 0; i < 4; ++i) c[i] = v[i]; return true; }
+static std::map<std::uint32_t, TexwAcc> g_texw;
+static std::uint64_t g_texw_field = ~0ull;
+static const char *texw_env() { static const char *v = std::getenv("SKYO_DIAG_TEXW"); return v && *v && std::strcmp(v, "0") ? v : nullptr; }
+static bool texw_on() { return texw_env() != nullptr; }
+static std::uint64_t texw_from() { static const char *v = std::getenv("SKYO_DIAG_TEXW_FROM"); static const std::uint64_t f = v && *v ? std::strtoull(v, nullptr, 10) : 0ull; return f; }
+static std::uint64_t texw_to() { static const char *v = std::getenv("SKYO_DIAG_TEXW_TO"); static const std::uint64_t f = v && *v ? std::strtoull(v, nullptr, 10) : ~0ull; return f; }
+static bool texw_want(std::uint32_t tbp) {
+    static std::vector<std::uint32_t> l; static bool all = false, init = false;
+    if (!init) { init = true; const char *v = texw_env(); if (v && !std::strcmp(v, "all")) all = true; else if (v) for (const char *p = v; *p;) { char *e = nullptr; const unsigned long x = std::strtoul(p, &e, 16); if (e == p) break; l.push_back(static_cast<std::uint32_t>(x)); p = *e ? e + 1 : e; }
+        if (v) std::fprintf(stderr, "[skyo-texw] SKYO_DIAG_TEXW=%s window fields %llu..%llu (log only: per field, per TBP: prims, view w range, eye distance range, world position of the first vertex)\n", v, static_cast<unsigned long long>(texw_from()), static_cast<unsigned long long>(texw_to())); }
+    return all || std::find(l.begin(), l.end(), tbp) != l.end();
+}
 unsigned text_line_tbp() {
     static const unsigned t = [] { const char *v = std::getenv("SKYO_TEXT_LINE_TBP"); return v && *v ? static_cast<unsigned>(std::strtoul(v, nullptr, 0)) : 0x1A41u; }();
     return t;
@@ -2119,6 +2134,24 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
         }
         list.back().count += nv;
         out.verts.insert(out.verts.end(), out_v, out_v + nv);
+        if (texw_on() && out.far_valid && out.field >= texw_from() && out.field <= texw_to()) {   // B138 SKYO_DIAG_TEXW (log only)
+            if (g_texw_field != out.field) g_texw_field = out.field, g_texw.clear();
+            const std::uint32_t tb = static_cast<std::uint32_t>(tex0 & 0x3FFF);
+            if (texw_want(tb)) {
+                TexwAcc &e = g_texw[(tb << 8) | (sky ? 0x80u : 0u) | (tme ? 0x40u : 0u) | (k.blend & 15u)];
+                for (int i = 0; i < 3; ++i) {
+                    const double d = std::sqrt(double(px[i]) * px[i] + double(py[i]) * py[i] + double(pw[i]) * pw[i]);
+                    e.wmin = std::min(e.wmin, double(pw[i])), e.wmax = std::max(e.wmax, double(pw[i])), e.dmin = std::min(e.dmin, d), e.dmax = std::max(e.dmax, d);
+                }
+                {   // vertices within the pool radius (SKYO_DIAG_TEXW_POOL=x,y,z,r; default the first Labyrinth fall's farobj record position, 400 m)
+                    double pc[4]; texw_pool(pc); bool hit = false;
+                    for (int i = 0; i < 3; ++i) { double q[3]; for (int j = 0; j < 3; ++j) q[j] = out.far_eye[j] + out.far_m[j * 3 + 0] * px[i] + out.far_m[j * 3 + 1] * py[i] + out.far_m[j * 3 + 2] * pw[i]; const double d = std::sqrt((q[0] - pc[0]) * (q[0] - pc[0]) + (q[1] - pc[1]) * (q[1] - pc[1]) + (q[2] - pc[2]) * (q[2] - pc[2])); if (d < pc[3]) hit = true; e.pmin = std::min(e.pmin, d); }
+                    if (hit) ++e.pn;
+                }
+                if (!e.n) for (int j = 0; j < 3; ++j) e.first[j] = out.far_eye[j] + out.far_m[j * 3 + 0] * px[0] + out.far_m[j * 3 + 1] * py[0] + out.far_m[j * 3 + 2] * pw[0];
+                ++e.n;
+            }
+        }
         ++out.st.prims;
         if (nsat) ++out.st.near_kept;
         if (sky) ++out.st.sky_prims;
@@ -2170,6 +2203,12 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
         }
     }
     if (ltb.glow) lt_build_glow(out, ltb);   // B59: our own glow and sky light of the bolt (additive, own vertices at the end of the lists)
+    if (texw_on() && out.far_valid && out.field >= texw_from() && out.field <= texw_to() && g_texw_field == out.field) {   // B138: one line per field: per (TBP, sky, tme, blend): prims, w range, eye distance range, world position of the first prim's first vertex
+        std::fprintf(stderr, "[skyo-texw] field %llu eye %.1f %.1f %.1f |", static_cast<unsigned long long>(out.field), out.far_eye[0], out.far_eye[1], out.far_eye[2]);
+        for (const auto &kv : g_texw) std::fprintf(stderr, " %x%s%s b%u n%u w%.0f-%.0f d%.0f-%.0f @%.0f,%.0f,%.0f P%u/%.0f;", kv.first >> 8, (kv.first & 0x80) ? "S" : "", (kv.first & 0x40) ? "" : "U", kv.first & 15u, kv.second.n, kv.second.wmin, kv.second.wmax, kv.second.dmin, kv.second.dmax, kv.second.first[0], kv.second.first[1], kv.second.first[2], kv.second.pn, kv.second.pmin);
+        std::fprintf(stderr, "\n");
+        g_texw_field = ~0ull;
+    }
     {   // SKYO_VR_LAND_LOG=1 (debug, works with the switch off too): one line per field with the number of prims and a hash of all vertices in order: the same with SKYO_VR_LAND_OWN on and off = no prim dropped or changed by the land list
         static const bool lg = [] { const char *v = std::getenv("SKYO_VR_LAND_LOG"); return v && v[0] == '1'; }();
         if (lg && out.far_valid) {
