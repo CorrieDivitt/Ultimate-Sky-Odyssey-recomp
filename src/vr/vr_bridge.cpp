@@ -2764,6 +2764,7 @@ extern "C" void skyo_vr_set_hide_parts(int aircraft, unsigned mask, int from_ini
 
 extern "C" const std::uint8_t *skyo_vu0_code_ptr();   // runtime/src/memory.cpp (clone patch): the VU0 micro (code) memory, read-only
 
+namespace ps2 { extern std::uint8_t g_vu0_code[4096]; namespace vu { void code_changed(int unit); } }   // B137: the runtime's VU0 micro memory (this file is compiled into the runtime)
 namespace skyovr {
 // SKYO_FAR=<game metres> (0 / unset = the stock game; docs\FAR_BUILD.md): the far distance of the game (stock 2000 m), run-time switchable in a build made with
 // tools\pnr_patches\far_cave (the skyo_vf test build). SKYO_FAR_VU0=0 leaves the VU0 micro-program constants (2000.0 x2, reject 3000.0) alone (default 1).
@@ -2839,12 +2840,38 @@ FogModel fog_model() {
     return m;
 }
 namespace {
-bool far_vu0() { static const bool on = env_on("SKYO_FAR_VU0", true); return on; }
+// B137: SKYO_FAR_SORTED (default: follows SKYO_FAR_VU0) = the VU0 far words (2000.0 x2, reject 3000.0) follow SKYO_FAR, so the game's sorted-polygon path (micro 0x338 / 0x460 / 0x500 / 0x5B0, the list 0x19C408)
+// keeps polygons deeper than 2000 m (the see-through water above the Labyrinth waterfall). The words are written into the VU0 micro memory itself at every vblank (not only into the RAM copy of the program), so it also holds after a state load.
+bool far_vu0() { static const bool on = [] { const char *e = std::getenv("SKYO_FAR_SORTED"); return e && *e ? env_on("SKYO_FAR_SORTED", true) : env_on("SKYO_FAR_VU0", true); }(); return on; }
+const char *far_vu0_src() { const char *e = std::getenv("SKYO_FAR_SORTED"); return e && *e ? "SKYO_FAR_SORTED" : "SKYO_FAR_VU0"; }
 std::uint32_t fbits(float f) { std::uint32_t u; std::memcpy(&u, &f, 4); return u; }
 int vu0_count(const std::uint8_t *code, std::uint32_t bits) {
     int n = 0;
     for (int i = 0; i < 4096; i += 4) { std::uint32_t w; std::memcpy(&w, code + i, 4); if (w == bits) ++n; }
     return n;
+}
+// B137: rewrite the VU0 micro-memory far words (stock 2000.0 x2 + reject 3000.0 x1, or the values written last) to far / far + 1000. Needed because a state load restores the micro memory of the save.
+void far_vu0_micro(std::uint64_t frame, float fm) {
+    static float cur = 2000.0f;   // what the micro memory is believed to hold now
+    static int nlog = 0;
+    std::uint8_t *vc = ::ps2::g_vu0_code;
+    const float cands[2] = {2000.0f, cur};
+    for (int k = 0; k < 2; ++k) {
+        const float c = cands[k];
+        if (k == 1 && c == 2000.0f) break;
+        if (c == fm) { if (vu0_count(vc, fbits(c)) == 2 && vu0_count(vc, fbits(c + 1000.0f)) == 1) return; continue; }   // already there
+        const int n = vu0_count(vc, fbits(c)), nr = vu0_count(vc, fbits(c + 1000.0f));
+        if (n != 2 || nr != 1) continue;   // not (this) program
+        for (int i = 0; i < 4096; i += 4) {
+            std::uint32_t w; std::memcpy(&w, vc + i, 4);
+            if (w == fbits(c)) { const std::uint32_t v = fbits(fm); std::memcpy(vc + i, &v, 4); }
+            else if (w == fbits(c + 1000.0f)) { const std::uint32_t v = fbits(fm + 1000.0f); std::memcpy(vc + i, &v, 4); }
+        }
+        ::ps2::vu::code_changed(0);
+        cur = fm;
+        if (nlog++ < 30) std::fprintf(stderr, "[skyo-far] field %llu: VU0 micro memory far words %.0f -> %.0f m (x2) and reject %.0f -> %.0f (x1) written (%s on; repeats after a state load or a re-upload of the program)\n", static_cast<unsigned long long>(frame), static_cast<double>(c), static_cast<double>(fm), static_cast<double>(c + 1000.0f), static_cast<double>(fm + 1000.0f), far_vu0_src());
+        return;
+    }
 }
 // writes the far words at every vblank (cheap, and it keeps them if the game ever re-uploads the VU0 program from its RAM copy) and logs at start and every 600 fields
 void far_vblank(std::uint64_t frame, std::uint8_t *ram) {
@@ -2854,7 +2881,7 @@ void far_vblank(std::uint64_t frame, std::uint8_t *ram) {
     const bool cave = w1768 == 0x3C010022u && w1da16c == 0x3C090022u;
     if (!started) {
         started = true;
-        std::fprintf(stderr, "[skyo-far] SKYO_FAR=%.1f m (0 = stock), SKYO_FAR_VU0=%d, cave installed: %s (ELF words 0x1B1768 = %08X, 0x1DA16C = %08X; installed = 3C010022 / 3C090022)%s\n", far_m, far_vu0() ? 1 : 0,
+        std::fprintf(stderr, "[skyo-far] SKYO_FAR=%.1f m (0 = stock), VU0 far words (set by %s; SKYO_FAR_SORTED, else SKYO_FAR_VU0) = %d, cave installed: %s (ELF words 0x1B1768 = %08X, 0x1DA16C = %08X; installed = 3C010022 / 3C090022)%s\n", far_m, far_vu0_src(), far_vu0() ? 1 : 0,
                      cave ? "YES" : "NO", w1768, w1da16c, (far_m > 0.0f && !cave) ? "; SKYO_FAR has NO effect on this build (not a skyo_vf ELF)" : "");
     }
     {   // B73: the DISTANCE page of the PC OPTIONS menu: the log line proves the switch and the start value, and every later change
@@ -2896,6 +2923,7 @@ void far_vblank(std::uint64_t frame, std::uint8_t *ram) {
         if (far_vu0()) {
             wr<float>(ram, 0x22DA78, fm), wr<float>(ram, 0x22DC40, fm);         // VU0 micro-program: the "2000.0" limit (two LOI words)
             wr<float>(ram, 0x22DCF0, fm + 1000.0f);                                // the "rejected" marker (stock 3000.0) must stay above far
+            far_vu0_micro(frame, fm);                                              // B137: and the VU0 micro memory itself
         }
     }
     // SKYO_RING_DIST=<metres> (unset/0 = stock 1800 m; docs\COURSE_MARKERS.md): the course-ring (and classes 0x60/0x61/0x66, same routine 0x1B3918) draw cut. Needs the skyo_vf ELF patch (0x1B3950 = 3C010022).

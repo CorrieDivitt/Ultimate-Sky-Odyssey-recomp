@@ -185,6 +185,7 @@ Details: docs\VR_SCENES.md.
 | What | Switch |
 | --- | --- |
 | The far waterfalls (type 52 far objects, seen from beyond 2000 m, flat and VR) are white water like the game's near waterfall instead of the red image with a white glyph (AIM 333): they now use AIM 332 | `SKYO_VR_FAROBJ_TEXFIX` (1; 0 = B135, red) |
+| Test switch: the VU0 far words (the game's 2000 m limit inside its VU0 programs) can follow SKYO_FAR, now also after a state load. It does NOT bring back the see-through water above the Labyrinth waterfall (that cap is the game's sort table, 2000 m), costs ~0.5 ms CPU, so it stays off | `SKYO_FAR_SORTED` (unset = follows `SKYO_FAR_VU0`, 0) |
 | Fallback: skip every far-object group that uses one AIM texture id | `SKYO_VR_FAROBJ_SKIP_TEX` (0 = off; 333 hides the far waterfalls) |
 
 Needs a rebuilt `build\farland\farobj.bin` (`tools\farland\build_farobj.py`; an old file keeps the red image and the log says so). Details: docs\OBJECT_POPIN.md (O8).
