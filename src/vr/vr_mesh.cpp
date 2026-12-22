@@ -146,7 +146,7 @@ bool text_line_one_tile() {
     return on;
 }
 // B138 SKYO_DIAG_TEXW=all | <TBP hex list, comma separated> (default off, log only), SKYO_DIAG_TEXW_FROM / _TO = field window
-struct TexwAcc { unsigned n = 0; double wmin = 1e30, wmax = -1e30, dmin = 1e30, dmax = -1e30, first[3] = {0, 0, 0}, pmin = 1e30; unsigned pn = 0; };
+struct TexwAcc { unsigned n = 0; double wmin = 1e30, wmax = -1e30, dmin = 1e30, dmax = -1e30, first[3] = {0, 0, 0}, pmin = 1e30; unsigned pn = 0; std::uint32_t zmin = 0xFFFFFFFFu, zmax = 0; };
 static bool texw_pool(double *c) { static double v[4] = {107529.0, -994.0, 138586.0, 400.0}; static bool init = false; if (!init) { init = true; if (const char *e = std::getenv("SKYO_DIAG_TEXW_POOL")) std::sscanf(e, "%lf,%lf,%lf,%lf", v, v + 1, v + 2, v + 3); } for (int i = 0; i < 4; ++i) c[i] = v[i]; return true; }
 static std::map<std::uint32_t, TexwAcc> g_texw;
 static std::uint64_t g_texw_field = ~0ull;
@@ -2140,6 +2140,7 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
             if (texw_want(tb)) {
                 TexwAcc &e = g_texw[(tb << 8) | (sky ? 0x80u : 0u) | (tme ? 0x40u : 0u) | (k.blend & 15u)];
                 for (int i = 0; i < 3; ++i) {
+                    e.zmin = std::min<std::uint32_t>(e.zmin, v[i].z), e.zmax = std::max<std::uint32_t>(e.zmax, v[i].z);   // B141 diag: raw Z
                     const double d = std::sqrt(double(px[i]) * px[i] + double(py[i]) * py[i] + double(pw[i]) * pw[i]);
                     e.wmin = std::min(e.wmin, double(pw[i])), e.wmax = std::max(e.wmax, double(pw[i])), e.dmin = std::min(e.dmin, d), e.dmax = std::max(e.dmax, d);
                 }
@@ -2205,7 +2206,7 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
     if (ltb.glow) lt_build_glow(out, ltb);   // B59: our own glow and sky light of the bolt (additive, own vertices at the end of the lists)
     if (texw_on() && out.far_valid && out.field >= texw_from() && out.field <= texw_to() && g_texw_field == out.field) {   // B138: one line per field: per (TBP, sky, tme, blend): prims, w range, eye distance range, world position of the first prim's first vertex
         std::fprintf(stderr, "[skyo-texw] field %llu eye %.1f %.1f %.1f |", static_cast<unsigned long long>(out.field), out.far_eye[0], out.far_eye[1], out.far_eye[2]);
-        for (const auto &kv : g_texw) std::fprintf(stderr, " %x%s%s b%u n%u w%.0f-%.0f d%.0f-%.0f @%.0f,%.0f,%.0f P%u/%.0f;", kv.first >> 8, (kv.first & 0x80) ? "S" : "", (kv.first & 0x40) ? "" : "U", kv.first & 15u, kv.second.n, kv.second.wmin, kv.second.wmax, kv.second.dmin, kv.second.dmax, kv.second.first[0], kv.second.first[1], kv.second.first[2], kv.second.pn, kv.second.pmin);
+        for (const auto &kv : g_texw) std::fprintf(stderr, " %x%s%s b%u n%u w%.0f-%.0f d%.0f-%.0f @%.0f,%.0f,%.0f P%u/%.0f Z%x-%x;", kv.first >> 8, (kv.first & 0x80) ? "S" : "", (kv.first & 0x40) ? "" : "U", kv.first & 15u, kv.second.n, kv.second.wmin, kv.second.wmax, kv.second.dmin, kv.second.dmax, kv.second.first[0], kv.second.first[1], kv.second.first[2], kv.second.pn, kv.second.pmin, kv.second.zmin, kv.second.zmax);
         std::fprintf(stderr, "\n");
         g_texw_field = ~0ull;
     }
