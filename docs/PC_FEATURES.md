@@ -152,3 +152,6 @@ Target flow (I): unzip, start the launcher, choose the disc, the launcher checks
 - Dear ImGui with our compiler (llvm-mingw).
 - The game's own options menu (sound, vibration, controls): menus drawn as pictures were not looked at.
 - The legal remarks are judgement, not legal advice.
+
+## B142: pause screen with many map markers (flat)
+- The widescreen pause (gameplay at the sides, `SKYO_PAUSE_OURS`) accepted at most 64 pause UI prims. A mission pause whose map box holds many waypoint markers (71 prims, about 6 per marker) fell back to the game's boxed 4:3 picture with blurred sides. `SKYO_PAUSE_UI_MAX` (flat only, default 160; 64 = as before; VR always 64) raises the limit. Log: `[skyo-pause] SKYO_PAUSE_UI_MAX=160` at start-up, `NO-FIT ... reason=ui>limit ... (limit N)` if refused.

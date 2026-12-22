@@ -169,6 +169,7 @@ Details: docs\VR_SCENES.md.
 | VR: speedrun panel turned 17 degrees left on the HUD board; hidden over the pause board / flat pause box where they overlap | `SKYO_VR_SR_PANEL_YAW` (-17), `SKYO_SR_PANEL_HIDE_IN_PAUSE` (1) |
 | Speedrun panel visible (preview time) while it is edited on the HUD page, flat and VR | `SKYO_SR_PANEL_IN_EDIT` (1) |
 | Flat: no flash of the pause UI on the corner tiles in the field before the pause screen | `SKYO_PAUSE_EARLY_HUD_FLAT` (1) |
+| Flat: the widescreen pause (gameplay at the sides) also when a mission pause has many map markers (up to 160 pause UI prims instead of 64); VR keeps 64 | `SKYO_PAUSE_UI_MAX` (160; 64 = as before) |
 
 Details: docs\VR_SCENES.md.
 
