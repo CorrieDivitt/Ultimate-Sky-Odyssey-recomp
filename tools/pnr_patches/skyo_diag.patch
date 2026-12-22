@@ -1,0 +1,683 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -83,6 +83,7 @@
+         runtime/src/cop.cpp
+         runtime/src/disc.cpp
+         runtime/src/blocklog.cpp
++        runtime/src/skyo_diag.cpp
+         runtime/src/disc_ram.cpp
+         runtime/src/disc_folder.cpp
+         runtime/src/disc_bundle.cpp
+--- a/host/crash.cpp
++++ b/host/crash.cpp
+@@ -6,6 +6,7 @@
+ #include "crash.hpp"
+ 
+ #include "ps2/crash.hpp"
++#include "ps2/skyo_diag.hpp"  // B134: SKYO_CRASH_FRAMES, thread labels
+ 
+ #include <cstdint>
+ #include <initializer_list>
+@@ -45,7 +46,7 @@
+ // table, read from the program file on disk only now (a stripped program just shows module + offset).
+ namespace {
+ 
+-constexpr int kMaxFrames = 8;  // the log stays short: the place itself and seven callers
++constexpr int kMaxFrames = 64;  // room for the deepest report; the depth used is s.depth (B134: SKYO_CRASH_FRAMES, default 24, 0 = the old 8; skyo_diag::crash_frames)
+ constexpr std::size_t kNameMax = 160;
+ 
+ struct Frame {
+@@ -69,7 +70,8 @@
+     int count;
+     crash::After after;
+     bool stopped;              // abort(), an exception nobody caught, a refused argument (not a fault at one instruction)
+-    char report[8192];         // every line written, for `after` (it may have to put them into the log file itself)
++    int depth = 24;            // frames reported (B134), set by install()
++    char report[16384];         // every line written, for `after` (it may have to put them into the log file itself)
+     std::size_t report_size;
+ #ifdef _WIN32
+     CONTEXT context;
+@@ -462,7 +464,7 @@
+ 
+ int capture_stack(CONTEXT *context, int skip) {
+     int count = 0;
+-    for (int step = 0; step < kMaxFrames + skip + 4 && count < kMaxFrames; ++step) {
++    for (int step = 0; step < s.depth + skip + 4 && count < s.depth; ++step) {
+         const std::uint64_t pc = context->Rip;
+         if (!pc) break;
+         if (step >= skip) {
+@@ -711,6 +713,10 @@
+         copy_text(to, size, name);
+         return;
+     }
++    if (const char *label = skyo_diag::thread_label()) {  // B134: a thread named by skyo_diag::name_thread (SKYO_THREAD_NAMES)
++        copy_text(to, size, label);
++        return;
++    }
+ #ifdef __linux__
+     char system[17] = {};
+     if (prctl(PR_GET_NAME, system, 0, 0, 0) == 0 && system[0]) {
+@@ -1015,7 +1021,7 @@
+ #ifdef PS2_CRASH_BACKTRACE
+     if (crashed) {
+         void *pcs[kMaxFrames + 8];
+-        const int total = backtrace(pcs, kMaxFrames + 8);
++        const int total = backtrace(pcs, s.depth + 8);
+         int first = 0;  // the frames of this handler and the signal return are not interesting: start at the instruction that failed
+         for (int i = 0; i < total; ++i)
+             if (reinterpret_cast<std::uint64_t>(pcs[i]) == fault_pc) {
+@@ -1028,7 +1034,7 @@
+             s.count = 1;
+             first = total;
+         }
+-        for (int i = first; i < total && s.count < kMaxFrames; ++i) {
++        for (int i = first; i < total && s.count < s.depth; ++i) {
+             s.frames[s.count].pc = reinterpret_cast<std::uint64_t>(pcs[i]);
+             fill_module(s.frames[s.count]);
+             ++s.count;
+@@ -1065,8 +1071,11 @@
+ 
+ namespace crash {
+ 
++void apply_settings() { s.depth = skyo_diag::crash_frames(); }
++
+ void install(After after) {
+     s.after = after;
++    s.depth = 24;  // B134: apply_settings() takes SKYO_CRASH_FRAMES later
+     ps2::crash::set_thread_hook(thread_hook);
+     thread_hook();  // the thread that installs (the main thread)
+ #ifdef _WIN32
+--- a/host/crash.hpp
++++ b/host/crash.hpp
+@@ -17,4 +17,8 @@
+ // elsewhere: SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP, SIGABRT and SIGHUP, and std::terminate). Call it first thing in main().
+ void install(After after);
+ 
++// B134: after switches.txt is in the environment: takes the stack depth from SKYO_CRASH_FRAMES (default 24; 0 = the old 8; skyo_diag.hpp).
++// install() already uses 24.
++void apply_settings();
++
+ }
+--- a/host/main.cpp
++++ b/host/main.cpp
+@@ -1,6 +1,7 @@
+ #include "crash.hpp"
+ #include "ps2/blocklog.hpp"
+ #include "ps2/crash.hpp"
++#include "ps2/skyo_diag.hpp"  // B134
+ #include "ps2/disc.hpp"
+ #include "ps2/disc_bundle.hpp"
+ #include "ps2/hide_home.hpp"
+@@ -839,6 +840,8 @@
+     // the switches the runtime tests as plain flags, now that switches.txt is in the environment (a global filled when the program loads
+     // would miss the file's switches); after the log's first lines, so the [interp] line lands in the log copy too
+     ps2::read_switches();
++    skyo_diag::startup();  // B134: SKYO_CRASH_FRAMES / SKYO_THREAD_NAMES / SKYO_PIPE_LOG, after switches.txt
++    crash::apply_settings();
+     ps2::crash::test_here("main");
+ #ifdef _WIN32
+     SetConsoleCtrlHandler(on_console_event, TRUE);
+--- a/host/window.cpp
++++ b/host/window.cpp
+@@ -51,6 +51,7 @@
+ #include "ps2/crash.hpp"
+ #include "ps2/hitch.hpp"
+ #include "ps2/blocklog.hpp"
++#include "ps2/skyo_diag.hpp"  // B134
+ #include "ps2/os.hpp"
+ #include "ps2/video.hpp"
+ #include "stretch.hpp"
+@@ -2496,6 +2497,7 @@
+ void while_window_answers(const std::function<void()> &work) {
+     std::atomic<bool> finished{false};
+     ps2::host::BigStackThread helper([&] {
++        skyo_diag::name_thread("start-up work (window stays answering)");  // B134
+         work();
+         finished.store(true);
+     });
+--- a/runtime/src/system.cpp
++++ b/runtime/src/system.cpp
+@@ -1,4 +1,5 @@
+ #include "dmac.hpp"
++#include "ps2/skyo_diag.hpp"  // B134
+ #include "gs/gif.hpp"
+ #include "vif.hpp"
+ #include "vu_micro.hpp"
+@@ -1895,6 +1896,7 @@
+ void enter_thread(Thread thread) {
+     const ThreadInfo &info = kThreads[static_cast<std::size_t>(thread)];
+     t_name = info.report;
++    skyo_diag::log_thread(info.report);  // B134: SKYO_THREAD_NAMES (one log line per thread)
+ #ifdef _WIN32
+     // SetThreadDescription (Windows 10 1607 on) names the thread for debuggers and profilers; looked up so older systems still start
+     using SetDescription = long(__stdcall *)(void *, const wchar_t *);
+--- a/runtime/src/gs/gpu/gpu.cpp
++++ b/runtime/src/gs/gpu/gpu.cpp
+@@ -1,4 +1,5 @@
+ #include "gpu.hpp"
++#include "ps2/skyo_diag.hpp"  // B134: SKYO_THREAD_NAMES / SKYO_PIPE_LOG
+ #include "hwdraw.hpp"
+ #include "overlay.hpp"
+ #include "setup.hpp"
+@@ -3589,6 +3590,7 @@
+ #elif defined(__linux__)
+     pthread_setname_np(pthread_self(), "ps2 submit");
+ #endif
++    skyo_diag::log_thread("ps2 submit");  // B134
+     std::unique_lock<std::mutex> lock(g_state->mutex);
+     for (;;) {
+         g_state->cv.wait(lock, [] { return g_state->busy; });
+@@ -5038,6 +5040,7 @@
+         g_vendor_id = info.vendorID;
+         const char *api = info.backendType == WGPUBackendType_Vulkan ? "Vulkan" : info.backendType == WGPUBackendType_D3D12 ? "Direct3D 12" : info.backendType == WGPUBackendType_Metal ? "Metal" : "other";
+         const bool software = info.adapterType == WGPUAdapterType_CPU;
++        skyo_diag::set_backend(api);  // B134: shown in the [skyo-pipe] lines
+         if (software && !software_ok)
+             std::fprintf(stderr, "[gpu] %s has only a software adapter (%.*s): looking for a real graphics chip on another API first\n", name, static_cast<int>(info.device.length), info.device.data);
+         else
+@@ -5299,7 +5302,9 @@
+     const bool trusted = (shader_text.empty() || os::env("PS2_GS_SHADER_TRUSTED") == "1") &&
+                          trusted_shader(g_vendor_id, is_windows, os::env("PS2_GPU_TRUSTED"), &trusted_why);
+     if (trusted) std::fprintf(stderr, "[gpu] draw program without wgpu's run-time checks (%s)\n", trusted_why);
+-    WGPUShaderModule module = trusted ? wgpuDeviceCreateShaderModuleTrusted(g_device, &md, WGPUShaderRuntimeChecks_None) : wgpuDeviceCreateShaderModule(g_device, &md);
++    WGPUShaderModule module = skyo_diag::timed("wgpu", "shader", skyo_diag::fnv_view(source.code), [&] {  // B134: SKYO_PIPE_LOG
++        return trusted ? wgpuDeviceCreateShaderModuleTrusted(g_device, &md, WGPUShaderRuntimeChecks_None) : wgpuDeviceCreateShaderModule(g_device, &md);
++    });
+ #endif
+     // a shader loaded with PS2_GS_SHADER may lack the later constants; TILE, EXPLICIT_FMA, SHARP, EDGE_CLAMP and HAS_MIP are listed only when it declares them
+     const bool has_tile = shader_text.empty() || shader_text.find("override TILE") != std::string::npos;
+@@ -5352,7 +5357,9 @@
+         set(has_strips, "ROWS", strips ? 2.0 : static_cast<double>(tile));
+         cd.compute.constantCount = count;
+         cd.compute.constants = constants;
+-        return wgpuDeviceCreateComputePipeline(g_device, &cd);
++        std::uint64_t pipe_key = skyo_diag::fnv_str(kEntryPoints[entry]);  // B134: SKYO_PIPE_LOG key = entry point + constants
++        for (std::size_t ci = 0; ci < count; ++ci) pipe_key = skyo_diag::fnv(&constants[ci].value, sizeof constants[ci].value, pipe_key);
++        return skyo_diag::timed("wgpu", "compute", pipe_key, [&] { return wgpuDeviceCreateComputePipeline(g_device, &cd); });
+     };
+     // The mipmap variant of the draw program: most games never use it, and on FXC it would double the start. Built in a thread beside the
+     // plain programs and the game's own start (the browser build has none and does it after them); a batch with a mipmap table waits for
+@@ -5379,6 +5386,7 @@
+     };
+     const bool strips = g_strips || g_split;
+     const auto build_mip = [make_pipeline, release_module, strips]() {
++        skyo_diag::name_thread("ps2 mip pipelines");  // B134
+         const auto start = std::chrono::steady_clock::now();
+         g_raster_mip = make_pipeline(kRaster, true);
+         if (strips) g_raster_strips_mip = make_pipeline(kRaster, true, true);
+@@ -6285,7 +6293,7 @@
+         source.code = code;
+         WGPUShaderModuleDescriptor md = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+         md.nextInChain = &source.chain;
+-        return wgpuDeviceCreateShaderModule(g_device, &md);
++        return skyo_diag::timed("wgpu", "shader", skyo_diag::fnv_view(code), [&] { return wgpuDeviceCreateShaderModule(g_device, &md); });  // B134
+     };
+     WGPUShaderModule module = make_module(blit_text.empty() ? view(kBlitShader) : WGPUStringView{blit_text.data(), blit_text.size()});
+     WGPUBindGroupLayoutEntry le[2] = {WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT, WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT};
+@@ -6317,7 +6325,7 @@
+     rd.vertex.module = module;
+     rd.vertex.entryPoint = view("vs");
+     rd.fragment = &fragment;
+-    g_blit = wgpuDeviceCreateRenderPipeline(g_device, &rd);
++    g_blit = skyo_diag::timed("wgpu", "render", skyo_diag::fnv_str("blit"), [&] { return wgpuDeviceCreateRenderPipeline(g_device, &rd); });  // B134
+     wgpuShaderModuleRelease(module);
+     if (const std::string path = os::env("PS2_BLIT_CHECK"); !path.empty() && !g_blit_ref) {
+         std::string ref_text;
+@@ -6330,7 +6338,7 @@
+             WGPUShaderModule ref = make_module(WGPUStringView{ref_text.data(), ref_text.size()});
+             fragment.module = ref;
+             rd.vertex.module = ref;
+-            g_blit_ref = wgpuDeviceCreateRenderPipeline(g_device, &rd);
++            g_blit_ref = skyo_diag::timed("wgpu", "render", skyo_diag::fnv_str("blit_ref"), [&] { return wgpuDeviceCreateRenderPipeline(g_device, &rd); });  // B134
+             wgpuShaderModuleRelease(ref);
+         }
+         std::fprintf(stderr, "[gpu] blit check against %s (%zu bytes)%s\n", path.c_str(), ref_text.size(), g_blit_ref ? "" : ": not made");
+@@ -6756,7 +6764,7 @@
+     source.code = view(kOverlayShader);
+     WGPUShaderModuleDescriptor md = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+     md.nextInChain = &source.chain;
+-    WGPUShaderModule module = wgpuDeviceCreateShaderModule(g_device, &md);
++    WGPUShaderModule module = skyo_diag::timed("wgpu", "shader", skyo_diag::fnv_view(source.code), [&] { return wgpuDeviceCreateShaderModule(g_device, &md); });  // B134
+     WGPUBindGroupLayoutEntry le[2] = {WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT, WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT};
+     le[0].binding = 0;
+     le[0].visibility = WGPUShaderStage_Fragment;
+@@ -6792,7 +6800,7 @@
+     rd.vertex.module = module;
+     rd.vertex.entryPoint = view("vs");
+     rd.fragment = &fragment;
+-    g_overlay.pipeline = wgpuDeviceCreateRenderPipeline(g_device, &rd);
++    g_overlay.pipeline = skyo_diag::timed("wgpu", "render", skyo_diag::fnv_str("overlay"), [&] { return wgpuDeviceCreateRenderPipeline(g_device, &rd); });  // B134
+     wgpuShaderModuleRelease(module);
+     wgpuPipelineLayoutRelease(pipeline_layout);
+     g_overlay.rect = make_buffer(16, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst);
+--- a/runtime/src/gs/gpu/hwcache.cpp
++++ b/runtime/src/gs/gpu/hwcache.cpp
+@@ -1,6 +1,7 @@
+ // The texture cache's bookkeeping. Page layouts come from the public GS memory descriptions (ps2tek) and from how
+ // gpu.cpp's region() reads them; nothing here is taken from another emulator. This file never touches the card in counting mode.
+ #include "hwcache.hpp"
++#include "ps2/skyo_diag.hpp"  // B134: SKYO_PIPE_LOG
+ 
+ #include <algorithm>
+ #include <array>
+@@ -845,11 +846,11 @@
+     ws.code = sv(kCacheShader);
+     WGPUShaderModuleDescriptor md = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+     md.nextInChain = &ws.chain;
+-    WGPUShaderModule mod = wgpuDeviceCreateShaderModule(dev, &md);
++    WGPUShaderModule mod = skyo_diag::timed("wgpu", "shader", skyo_diag::fnv_view(ws.code), [&] { return wgpuDeviceCreateShaderModule(dev, &md); });  // B134
+     WGPUComputePipelineDescriptor pd = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
+     pd.compute.module = mod;
+     pd.compute.entryPoint = sv("alpha_range");
+-    WGPUComputePipeline pipe = wgpuDeviceCreateComputePipeline(dev, &pd);
++    WGPUComputePipeline pipe = skyo_diag::timed("wgpu", "compute", skyo_diag::fnv_str("alpha_range"), [&] { return wgpuDeviceCreateComputePipeline(dev, &pd); });  // B134
+     if (!pipe) return 0;
+     WGPUBindGroupEntry e[3] = {WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT};
+     e[0].binding = 0, e[0].buffer = decoded, e[0].size = decoded_bytes;
+--- a/runtime/src/gs/gpu/hwdraw.cpp
++++ b/runtime/src/gs/gpu/hwdraw.cpp
+@@ -47,6 +47,7 @@
+ // hwcache:: functions, each behind a test of the switch).
+ // ============================================================================================================================================================
+ #include "hwdraw.hpp"
++#include "ps2/skyo_diag.hpp"  // B134: SKYO_PIPE_LOG / SKYO_THREAD_NAMES
+ #ifndef __EMSCRIPTEN__
+ 
+ #include "ps2/os.hpp"
+@@ -174,8 +175,29 @@
+     if (g_memlog && g) drop(S.grp, g);
+     wgpuBindGroupRelease(g);
+ }
++// B134: a short key of a render pipeline (SKYO_PIPE_LOG): entry points, the fragment constants, the colour target's format / mask / blend, the depth state.
++inline std::uint64_t rpipe_key(const WGPURenderPipelineDescriptor *pd) {
++    std::uint64_t h = 1469598103934665603ull;
++    const auto text = [&](WGPUStringView v) { h = skyo_diag::fnv_view(v, h); };
++    text(pd->vertex.entryPoint);
++    if (pd->fragment) {
++        text(pd->fragment->entryPoint);
++        for (std::size_t i = 0; i < pd->fragment->constantCount; ++i) h = skyo_diag::fnv(&pd->fragment->constants[i].value, sizeof(double), h);
++        for (std::size_t i = 0; i < pd->fragment->targetCount; ++i) {
++            const WGPUColorTargetState &t = pd->fragment->targets[i];
++            h = skyo_diag::fnv(&t.format, sizeof t.format, h);
++            h = skyo_diag::fnv(&t.writeMask, sizeof t.writeMask, h);
++            if (t.blend) h = skyo_diag::fnv(t.blend, sizeof *t.blend, h);
++        }
++    }
++    if (pd->depthStencil) {
++        h = skyo_diag::fnv(&pd->depthStencil->depthCompare, sizeof pd->depthStencil->depthCompare, h);
++        h = skyo_diag::fnv(&pd->depthStencil->depthWriteEnabled, sizeof pd->depthStencil->depthWriteEnabled, h);
++    }
++    return h;
++}
+ inline WGPURenderPipeline new_rpipe(WGPUDevice d, const WGPURenderPipelineDescriptor *pd) {
+-    WGPURenderPipeline p = wgpuDeviceCreateRenderPipeline(d, pd);
++    WGPURenderPipeline p = skyo_diag::timed("wgpu", "render", rpipe_key(pd), [&] { return wgpuDeviceCreateRenderPipeline(d, pd); });
+     if (g_memlog && p) note(S.rpipe, p, 0);
+     return p;
+ }
+@@ -1174,6 +1196,7 @@
+     void start(unsigned n) {
+         for (unsigned i = 0; i < n; ++i)
+             workers.emplace_back([this] {
++                skyo_diag::name_thread("ps2 check worker");  // B134
+                 for (;;) {
+                     std::shared_ptr<CheckJob> j;
+                     {
+@@ -2608,6 +2631,7 @@
+         if (!started) {
+             started = true;
+             std::thread([this] {
++                skyo_diag::name_thread("ps2 pipeline builder");  // B134
+                 for (;;) {
+                     PipeJob job;
+                     {
+@@ -2716,7 +2740,7 @@
+     ws.code = WGPUStringView{sync_source.data(), sync_source.size()};
+     WGPUShaderModuleDescriptor md = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+     md.nextInChain = &ws.chain;
+-    WGPUShaderModule sync_module = wgpuDeviceCreateShaderModule(c.device, &md);
++    WGPUShaderModule sync_module = skyo_diag::timed("wgpu", "shader", skyo_diag::fnv_view(ws.code), [&] { return wgpuDeviceCreateShaderModule(c.device, &md); });  // B134
+     WGPUConstantEntry scale = WGPU_CONSTANT_ENTRY_INIT;
+     scale.key = sv("SCALE");
+     scale.value = static_cast<double>(c.scale);
+@@ -2728,7 +2752,7 @@
+         d.compute.constantCount = 1;
+         d.compute.constants = &scale;
+         WGPUComputePipeline &p = which == 0 ? G.load : which == 1 ? G.store : which == 2 ? G.store_z : G.display;
+-        p = wgpuDeviceCreateComputePipeline(c.device, &d);
++        p = skyo_diag::timed("wgpu", "compute", skyo_diag::fnv_view(d.compute.entryPoint), [&] { return wgpuDeviceCreateComputePipeline(c.device, &d); });  // B134
+         if (!p) return false;
+     }
+     WGPUShaderSourceWGSL rs = WGPU_SHADER_SOURCE_WGSL_INIT;
+@@ -2738,7 +2762,7 @@
+     rs.code = WGPUStringView{hw_source.data(), hw_source.size()};
+     WGPUShaderModuleDescriptor rmd = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+     rmd.nextInChain = &rs.chain;
+-    G.render_module = wgpuDeviceCreateShaderModule(c.device, &rmd);
++    G.render_module = skyo_diag::timed("wgpu", "shader", skyo_diag::fnv_view(rs.code), [&] { return wgpuDeviceCreateShaderModule(c.device, &rmd); });  // B134
+     return true;
+ }
+ 
+--- a/runtime/src/ee_live.cpp
++++ b/runtime/src/ee_live.cpp
+@@ -1,4 +1,5 @@
+ #include "ps2/ee_live.hpp"
++#include "ps2/skyo_diag.hpp"  // B134
+ 
+ #ifdef __EMSCRIPTEN__
+ 
+@@ -1489,6 +1490,7 @@
+     std::optional<Result> result;
+     std::atomic<bool> finished{false};
+     std::thread helper([&] {
++        skyo_diag::name_thread("ps2 live helper");  // B134
+         result.emplace(work());
+         finished.store(true);
+     });
+--- a/runtime/src/vu_live.cpp
++++ b/runtime/src/vu_live.cpp
+@@ -1,6 +1,7 @@
+ #include "ps2/vu_live.hpp"
+ 
+ #include "ps2/crash.hpp"
++#include "ps2/skyo_diag.hpp"  // B134
+ #include "ps2/os.hpp"
+ 
+ #ifdef __EMSCRIPTEN__
+@@ -320,6 +321,7 @@
+     say("compiling vector programs the build does not know with %s, into %s", ps2::os::utf8(g->compiler).c_str(), cache.c_str());
+     std::atexit(stop);  // (lb::stop_all() is registered by the toolchain itself; this also wakes the worker)
+     std::thread([] {
++        skyo_diag::name_thread("ps2 vu compiler");  // B134
+         if (!lb::write_headers(g->cache / "include", {{"cpu.hpp", kLiveHdrCpu}, {"fpu.hpp", kLiveHdrFpu}, {"vu.hpp", kLiveHdrVu}, {"vu_ops.hpp", kLiveHdrVuOps}})) {
+             say("cannot write into %s: no vector programs are built", ps2::os::utf8(g->cache).c_str());
+             std::lock_guard lock(g->mutex);
+--- a/runtime/src/disc_ram.cpp
++++ b/runtime/src/disc_ram.cpp
+@@ -6,6 +6,7 @@
+ #include "disc_ram.hpp"
+ 
+ #include "ps2/blocklog.hpp"
++#include "ps2/skyo_diag.hpp"  // B134
+ #include "ps2/os.hpp"
+ 
+ #include <algorithm>
+@@ -78,6 +79,7 @@
+ }
+ 
+ void loader(std::shared_ptr<Cache> c) {
++    skyo_diag::name_thread("ps2 disc loader");  // B134
+ #ifdef _WIN32
+     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+ #endif
+--- a/runtime/src/blocklog.cpp
++++ b/runtime/src/blocklog.cpp
+@@ -1,6 +1,7 @@
+ // Sky Odyssey port (docs/HITCH.md of the Sky Odyssey project, 2026-12-16): the block timer (ps2::blk) and the log writer thread (ps2::alog).
+ // See ps2/blocklog.hpp. MIT, like the rest of this runtime.
+ #include "ps2/blocklog.hpp"
++#include "ps2/skyo_diag.hpp"  // B134
+ #include "ps2/hitch.hpp"
+ #include "ps2/os.hpp"
+ #include "ps2/system.hpp"
+@@ -220,6 +221,7 @@
+ }
+ 
+ void writer_main() {
++    skyo_diag::name_thread("ps2 log writer");  // B134
+     State &s = st();
+     std::vector<Sink *> sinks;
+     std::deque<Item> batch;
+--- /dev/null
++++ b/runtime/include/ps2/skyo_diag.hpp
+@@ -0,0 +1,64 @@
++#pragma once
++
++// Sky Odyssey port, B134 (2026-12-22), MIT like the rest of this runtime. Crash-diagnostic helpers, all ON by default, no effect on the game or the pictures:
++//   SKYO_THREAD_NAMES  (default 1; 0 = off)  every thread of ours is named (SetThreadDescription, looked up so an older Windows still starts) and
++//                      logs one line "[threads] <name> id <tid>" when it starts; the crash report names the thread from this too.
++//   SKYO_PIPE_LOG      (default 1; 0 = off)  one "[skyo-pipe] ..." line per shader / pipeline we create (wgpu: render, compute, shader module; the
++//                      VR/flat renderer: Vulkan pipelines, shader modules): number, backend, kind, key, frame, thread, ms. After PIPE_LINES_FULL
++//                      lines only one summary line per minute ("[skyo-pipe] last 60 s: ...").
++//   SKYO_CRASH_FRAMES  (default 24; 0 = the old depth of 8) stack depth of the crash report: host/crash.cpp.
++// A crash inside the graphics driver (nvgpucomp64.dll, nvoglv64.dll, nvwgf2umx.dll, vulkan-1.dll) then shows the thread, and the recent
++// "[skyo-pipe] #N" lines show which pipeline was being built.
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++#include <chrono>
++
++namespace skyo_diag {
++
++bool threads_on();
++bool pipe_on();
++int crash_frames();   // SKYO_CRASH_FRAMES: 24 default, 0 -> 8 (old), capped at 64
++void startup();       // writes the three start-up lines once (call early in main)
++
++// Names the calling thread (SetThreadDescription / pthread_setname_np) and logs it once. No-op when SKYO_THREAD_NAMES=0.
++void name_thread(const char *name);
++// Only logs (for threads the runtime already names, ps2::crash::enter_thread). `name` must be a string with static lifetime.
++void log_thread(const char *name);
++// The name given to this thread by name_thread / log_thread, null when none.
++const char *thread_label();
++
++void set_backend(const char *name);   // "Vulkan", "Direct3D 12": the backend of the wgpu pipelines (shown in the lines)
++// One pipeline / shader created: kind e.g. "render", "compute", "shader"; backend e.g. "wgpu", "vulkan"; key a short hash of what it is.
++void pipe_done(const char *backend, const char *kind, std::uint64_t key, double ms);
++
++inline std::uint64_t fnv(const void *data, std::size_t bytes, std::uint64_t h = 1469598103934665603ull) {
++    const unsigned char *p = static_cast<const unsigned char *>(data);
++    for (std::size_t i = 0; i < bytes; ++i) h = (h ^ p[i]) * 1099511628211ull;
++    return h;
++}
++inline std::uint64_t fnv_str(const char *s, std::uint64_t h = 1469598103934665603ull) {
++    for (; s && *s; ++s) h = (h ^ static_cast<unsigned char>(*s)) * 1099511628211ull;
++    return h;
++}
++
++// The key of a WGPUStringView-like {data, length} (a shader's source text).
++template <class V>
++inline std::uint64_t fnv_view(const V &v, std::uint64_t h = 1469598103934665603ull) {
++    if (!v.data) return h;
++    const std::size_t n = v.length == static_cast<std::size_t>(-1) ? std::strlen(v.data) : static_cast<std::size_t>(v.length);  // WGPU_STRLEN: a C string
++    return fnv(v.data, n, h);
++}
++
++// Times f() and logs it as one pipeline line; returns what f returns. With SKYO_PIPE_LOG=0 it only calls f.
++template <class F>
++auto timed(const char *backend, const char *kind, std::uint64_t key, F &&f) {
++    if (!pipe_on()) return f();
++    const auto t0 = std::chrono::steady_clock::now();
++    auto r = f();
++    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
++    pipe_done(backend, kind, key, ms);
++    return r;
++}
++
++}  // namespace skyo_diag
+--- /dev/null
++++ b/runtime/src/skyo_diag.cpp
+@@ -0,0 +1,183 @@
++// Sky Odyssey port, B134 (2026-12-22), MIT like the rest of this runtime. See ps2/skyo_diag.hpp.
++#include "ps2/skyo_diag.hpp"
++
++#include "ps2/crash.hpp"
++
++#include <atomic>
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <mutex>
++
++#ifdef _WIN32
++#define WIN32_LEAN_AND_MEAN
++#define NOMINMAX
++#include <windows.h>
++#else
++#include <pthread.h>
++#include <unistd.h>
++#ifdef __linux__
++#include <sys/syscall.h>
++#endif
++#endif
++
++namespace skyo_diag {
++namespace {
++
++constexpr int PIPE_LINES_FULL = 200;  // after this many lines: one summary line per minute
++thread_local const char *t_label = nullptr;
++
++// "0" = off, "" / unset = the default, anything else = on
++bool env_on(const char *name, bool dflt, const char **shown) {
++    const char *v = std::getenv(name);
++    if (!v || !*v) {
++        *shown = dflt ? "on, default" : "off, default";
++        return dflt;
++    }
++    const bool on = !(v[0] == '0' && !v[1]);
++    *shown = on ? "on, set" : "off, set";
++    return on;
++}
++
++unsigned long tid() {
++#ifdef _WIN32
++    return GetCurrentThreadId();
++#elif defined(__linux__)
++    return static_cast<unsigned long>(syscall(SYS_gettid));
++#else
++    return static_cast<unsigned long>(reinterpret_cast<std::uintptr_t>(pthread_self()));
++#endif
++}
++
++struct Config {
++    bool threads, pipes;
++    int frames;
++    const char *threads_shown, *pipes_shown;
++    char frames_shown[48];
++    Config() {
++        threads = env_on("SKYO_THREAD_NAMES", true, &threads_shown);
++        pipes = env_on("SKYO_PIPE_LOG", true, &pipes_shown);
++        frames = 24;
++        std::snprintf(frames_shown, sizeof frames_shown, "default");
++        if (const char *v = std::getenv("SKYO_CRASH_FRAMES"); v && *v) {
++            const long n = std::strtol(v, nullptr, 10);
++            frames = n <= 0 ? 8 : n > 64 ? 64 : static_cast<int>(n);
++            std::snprintf(frames_shown, sizeof frames_shown, "SKYO_CRASH_FRAMES=%s", v);
++        }
++    }
++};
++// Until startup() has run (before switches.txt is in the environment) the values are read from the environment each time; then fixed.
++Config g_cfg;
++std::atomic<bool> g_cfg_ready{false};
++Config cfg() {
++    if (g_cfg_ready.load(std::memory_order_acquire)) return g_cfg;
++    return Config();
++}
++
++void set_system_name(const char *name) {
++#ifdef _WIN32
++    using SetDescription = long(__stdcall *)(void *, const wchar_t *);
++    if (HMODULE kernel = GetModuleHandleW(L"kernel32.dll"))
++        if (const auto set = reinterpret_cast<SetDescription>(reinterpret_cast<void *>(GetProcAddress(kernel, "SetThreadDescription")))) {
++            wchar_t wide[64];
++            std::size_t i = 0;
++            for (; name[i] && i < 63; ++i) wide[i] = static_cast<unsigned char>(name[i]);
++            wide[i] = 0;
++            set(GetCurrentThread(), wide);
++        }
++#elif defined(__linux__)
++    char shortname[16];
++    std::snprintf(shortname, sizeof shortname, "%s", name);
++    pthread_setname_np(pthread_self(), shortname);
++#else
++    (void)name;
++#endif
++}
++
++}  // namespace
++
++bool threads_on() { return cfg().threads; }
++bool pipe_on() { return g_cfg_ready.load(std::memory_order_acquire) ? g_cfg.pipes : cfg().pipes; }
++int crash_frames() { return cfg().frames; }
++
++void startup() {
++    static std::once_flag once;
++    std::call_once(once, [] {
++        g_cfg = Config();
++        g_cfg_ready.store(true, std::memory_order_release);
++        const Config &c = g_cfg;
++        std::fprintf(stderr, "[crash] stack depth: %d frames (%s; SKYO_CRASH_FRAMES=0 = the old 8)\n", c.frames, c.frames_shown);
++        std::fprintf(stderr, "[threads] thread names and ids in the log: %s (SKYO_THREAD_NAMES=0 = off)\n", c.threads_shown);
++        std::fprintf(stderr, "[skyo-pipe] a line per shader / pipeline built (backend, key, frame, thread, ms; summary per minute after %d): %s (SKYO_PIPE_LOG=0 = off)\n",
++                     PIPE_LINES_FULL, c.pipes_shown);
++        std::fflush(stderr);
++    });
++}
++
++const char *thread_label() { return t_label; }
++
++void log_thread(const char *name) {
++    if (!threads_on() || !name) return;
++    if (t_label && !std::strcmp(t_label, name)) return;
++    t_label = name;
++    std::fprintf(stderr, "[threads] %s id %lu\n", name, tid());
++}
++
++void name_thread(const char *name) {
++    if (!threads_on() || !name) return;
++    set_system_name(name);
++    log_thread(name);
++}
++
++namespace {
++std::mutex g_pipe_mutex;
++const char *g_backend = "?";
++std::uint64_t g_lines = 0, g_total = 0;
++// the per-minute summary after PIPE_LINES_FULL lines
++std::chrono::steady_clock::time_point g_window_start;
++std::uint64_t g_window_count = 0;
++double g_window_ms = 0, g_window_max = 0;
++std::uint64_t g_window_max_key = 0;
++}  // namespace
++
++void set_backend(const char *name) {
++    std::lock_guard<std::mutex> lock(g_pipe_mutex);
++    g_backend = name ? name : "?";
++}
++
++void pipe_done(const char *backend, const char *kind, std::uint64_t key, double ms) {
++    if (!pipe_on()) return;
++    const auto now = std::chrono::steady_clock::now();
++    const std::uint64_t frame = ps2::crash::where().frame;
++    const char *label = t_label ? t_label : "unnamed";
++    std::lock_guard<std::mutex> lock(g_pipe_mutex);
++    ++g_total;
++    char api[40];
++    if (!std::strcmp(backend, "wgpu")) std::snprintf(api, sizeof api, "wgpu/%s", g_backend);
++    else std::snprintf(api, sizeof api, "%s", backend);
++    if (g_lines < PIPE_LINES_FULL) {
++        ++g_lines;
++        std::fprintf(stderr, "[skyo-pipe] #%llu %s %s key %012llx frame %llu thread \"%s\" (id %lu) %.2f ms\n", static_cast<unsigned long long>(g_total), api, kind,
++                     static_cast<unsigned long long>(key & 0xFFFFFFFFFFFFull), static_cast<unsigned long long>(frame), label, tid(), ms);
++        if (g_lines == PIPE_LINES_FULL) {
++            std::fprintf(stderr, "[skyo-pipe] %d lines written: from here on one summary line per minute\n", PIPE_LINES_FULL);
++            g_window_start = now;
++        }
++        return;
++    }
++    if (now - g_window_start >= std::chrono::seconds(60)) {
++        if (g_window_count)
++            std::fprintf(stderr, "[skyo-pipe] last 60 s: %llu built (all so far %llu), %.1f ms in total, slowest %.2f ms (key %012llx), frame %llu\n",
++                         static_cast<unsigned long long>(g_window_count), static_cast<unsigned long long>(g_total - 1), g_window_ms, g_window_max,
++                         static_cast<unsigned long long>(g_window_max_key & 0xFFFFFFFFFFFFull), static_cast<unsigned long long>(frame));
++        g_window_start = now;
++        g_window_count = 0;
++        g_window_ms = g_window_max = 0;
++    }
++    ++g_window_count;
++    g_window_ms += ms;
++    if (ms > g_window_max) g_window_max = ms, g_window_max_key = key;
++}
++
++}  // namespace skyo_diag

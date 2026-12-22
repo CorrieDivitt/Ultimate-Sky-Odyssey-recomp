@@ -13,6 +13,7 @@
 #include <openxr/openxr_platform.h>
 
 #include "vr_bridge.h"
+#include "ps2/skyo_diag.hpp"   // B134: SKYO_PIPE_LOG (a line per Vulkan shader module / pipeline we build)
 #include "ps2/blocklog.hpp"   // SKYO_BLOCK_LOG / SKYO_ASYNC_LOG: the runtime's block timer and log writer (docs/HITCH.md)
 #include "vr_cockpit.h"
 #include "vr_dash.h"
@@ -707,7 +708,7 @@ private:
         VkShaderModuleCreateInfo si{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
         si.codeSize = bytes, si.pCode = code;
         VkShaderModule m = VK_NULL_HANDLE;
-        vk_check(vkCreateShaderModule(dev_, &si, nullptr, &m), "vkCreateShaderModule");
+        skyo_diag::timed("vulkan", "shader", skyo_diag::fnv(code, bytes), [&] { vk_check(vkCreateShaderModule(dev_, &si, nullptr, &m), "vkCreateShaderModule"); return 0; });  // B134
         return m;
     }
 
@@ -1109,7 +1110,7 @@ private:
         pi.pMultisampleState = &ms, pi.pDepthStencilState = (kind & 8u) ? nullptr : &ds, pi.pColorBlendState = &bs, pi.pDynamicState = &dy, pi.layout = is_sh ? (is_far ? far_sh_layout_ : world_sh_layout_) : is_far ? far_layout_ : layout_;
         pi.renderPass = (kind & 3u) ? panel_rp_ : (kind & 8u) ? quad_rp_ : rp_;
         VkPipeline p;
-        vk_check(vkCreateGraphicsPipelines(dev_, pcache_, 1, &pi, nullptr, &p), "vkCreateGraphicsPipelines");
+        skyo_diag::timed("vulkan", "pipeline", skyo_diag::fnv(&key, sizeof key), [&] { vk_check(vkCreateGraphicsPipelines(dev_, pcache_, 1, &pi, nullptr, &p), "vkCreateGraphicsPipelines"); return 0; });  // B134: key = the pipeline key (blend, depth, kind bits)
         pipelines_[key] = p;
         return p;
     }

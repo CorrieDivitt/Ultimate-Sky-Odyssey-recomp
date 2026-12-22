@@ -23,7 +23,7 @@ $Beta = @{
     PnrUrl    = 'https://github.com/exoteric33/ps2-native-recomp.git'
     PnrBase   = 'b33a00b495a58476b037090f9ff30070fd18a61c'
     Patches   = @('skyo_trial_and_tap', 'skyo_flat', 'skyo_hitch', 'skyo_f9', 'skyo_flat6', 'skyo_own_range', 'skyo_flat8', 'skyo_land_tag',
-                  'skyo_minimap_clamp', 'skyo_speed_cap', 'skyo_hotas_recentre', 'skyo_halt_guard', 'skyo_pad_menu', 'skyo_pause_step', 'skyo_exfat', 'skyo_quicksave', 'skyo_qol', 'skyo_speedrun_search', 'skyo_rumble')
+                  'skyo_minimap_clamp', 'skyo_speed_cap', 'skyo_hotas_recentre', 'skyo_halt_guard', 'skyo_pad_menu', 'skyo_pause_step', 'skyo_exfat', 'skyo_quicksave', 'skyo_qol', 'skyo_speedrun_search', 'skyo_rumble', 'skyo_diag')
     VkTag     = 'v1.4.363'
     VkUrl     = 'https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/v1.4.363.zip'
     VkSha256  = '112c94f35e6ff2f85d4b92b50d0611883a6467dab202a2547312defb87351c16'
@@ -682,6 +682,11 @@ public static class SkyoLogCompact {
         for (int i = 0; i < Important.Length; i++) if (l.IndexOf(Important[i], StringComparison.Ordinal) >= 0) return true;
         return false;
     }
+    // B134: lines that must stay whole whatever their count: the moon's per-minute summary, the crash report, thread names, shader / pipeline lines
+    static bool NeverThin(string line) {
+        return line.StartsWith("[skyo-moon] last 60 s", StringComparison.Ordinal) || line.StartsWith("[crash]", StringComparison.Ordinal) ||
+               line.StartsWith("[threads]", StringComparison.Ordinal) || line.StartsWith("[skyo-pipe]", StringComparison.Ordinal);
+    }
     // stderr.txt: lines that repeat are thinned; everything else stays
     public static string Stderr(string path, int noisyOver, int every, int headN, int tailN) {
         long before = new FileInfo(path).Length;
@@ -700,7 +705,7 @@ public static class SkyoLogCompact {
             string k = keys[i]; int total = count[k];
             int s; seen.TryGetValue(k, out s); s++; seen[k] = s;
             bool keep = true;
-            if (total > noisyOver && i >= headN && i < lines.Count - tailN && !lines[i].StartsWith("[skyo-moon] last 60 s", StringComparison.Ordinal)) {   // B131: the moon's per-minute summary is never thinned
+            if (total > noisyOver && i >= headN && i < lines.Count - tailN && !NeverThin(lines[i])) {   // B131: the moon's per-minute summary is never thinned; B134: nor the crash, thread and pipeline lines
                 int ev = IsImportant(lines[i]) ? Math.Max(1, every / 4) : every;
                 keep = s <= 3 || s % ev == 0;
             }

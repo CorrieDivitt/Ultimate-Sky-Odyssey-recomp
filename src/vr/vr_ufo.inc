@@ -102,7 +102,7 @@
             VkGraphicsPipelineCreateInfo pi{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
             pi.stageCount = 2, pi.pStages = st, pi.pVertexInputState = &vin, pi.pInputAssemblyState = &ia, pi.pViewportState = &vp, pi.pRasterizationState = &rs;
             pi.pMultisampleState = &ms, pi.pDepthStencilState = &ds, pi.pColorBlendState = &bs, pi.pDynamicState = &dy, pi.layout = ufo_pl_, pi.renderPass = rp_;
-            vk_check(vkCreateGraphicsPipelines(dev_, pcache_, 1, &pi, nullptr, halo ? &ufo_halo_pipe_ : &ufo_pipe_), "vkCreateGraphicsPipelines(ufo)");
+            skyo_diag::timed("vulkan", "pipeline", skyo_diag::fnv_str(halo ? "ufo halo" : "ufo"), [&] { vk_check(vkCreateGraphicsPipelines(dev_, pcache_, 1, &pi, nullptr, halo ? &ufo_halo_pipe_ : &ufo_pipe_), "vkCreateGraphicsPipelines(ufo)"); return 0; });  // B134
         }
         if (far_qp_) {
             VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};

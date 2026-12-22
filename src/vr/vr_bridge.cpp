@@ -2,6 +2,7 @@
 // a field's records into a mesh; the renderer thread (vr_render.cpp) draws the newest mesh at the headset's rate.
 #include "vr_bridge.h"
 #include "ps2/system.hpp"
+#include "ps2/skyo_diag.hpp"   // B134: SKYO_THREAD_NAMES
 #include "ps2/blocklog.hpp"   // SKYO_BLOCK_LOG / SKYO_ASYNC_LOG: the runtime's block timer and log writer (docs/HITCH.md)
 
 #include "vr_internal.h"
@@ -448,6 +449,7 @@ bool early_hud_swap(Mesh &m, const Mesh &prev) {
 }
 
 void builder_main() {
+    skyo_diag::name_thread("skyo vr builder");  // B134
     std::vector<std::uint8_t> work;
     for (;;) {
         Raw r;
@@ -552,6 +554,7 @@ void smooth_push(const SkyoVrCamera *cam) {   // SKYO_VR_SMOOTH (docs\SMOOTH_MOT
 }
 
 void renderer_thread() {
+    skyo_diag::name_thread("skyo vr renderer");  // B134
     g.state = kStarting;
     renderer_main();
     if (g.state.load() != kFailed) g.state = kFailed;   // returned = not running any more

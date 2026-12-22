@@ -213,7 +213,7 @@ void sea2_make_pipeline(VkPipelineLayout layout, VkShaderModule fs, VkPipeline &
     VkGraphicsPipelineCreateInfo pi{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
     pi.stageCount = 2, pi.pStages = st, pi.pVertexInputState = &vin, pi.pInputAssemblyState = &ia, pi.pViewportState = &vp, pi.pRasterizationState = &rs;
     pi.pMultisampleState = &ms, pi.pDepthStencilState = &ds, pi.pColorBlendState = &bs, pi.pDynamicState = &dy, pi.layout = layout, pi.renderPass = rp_;
-    vk_check(vkCreateGraphicsPipelines(dev_, pcache_, 1, &pi, nullptr, &out), "vkCreateGraphicsPipelines(sea shadow)");
+    skyo_diag::timed("vulkan", "pipeline", skyo_diag::fnv_str("sea shadow"), [&] { vk_check(vkCreateGraphicsPipelines(dev_, pcache_, 1, &pi, nullptr, &out), "vkCreateGraphicsPipelines(sea shadow)"); return 0; });  // B134
 }
 
 // ---- resources
@@ -398,7 +398,7 @@ void create_shadow() {
         VkGraphicsPipelineCreateInfo pi{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
         pi.stageCount = 1, pi.pStages = &st, pi.pVertexInputState = &vin, pi.pInputAssemblyState = &ia, pi.pViewportState = &vp, pi.pRasterizationState = &rs;
         pi.pMultisampleState = &ms, pi.pDepthStencilState = &ds, pi.pColorBlendState = &bs, pi.pDynamicState = &dy, pi.layout = sh_cast_pl_, pi.renderPass = sh_rp_;
-        vk_check(vkCreateGraphicsPipelines(dev_, pcache_, 1, &pi, nullptr, &sh_cast_pipe_), "vkCreateGraphicsPipelines(shadow cast)");
+        skyo_diag::timed("vulkan", "pipeline", skyo_diag::fnv_str("shadow cast"), [&] { vk_check(vkCreateGraphicsPipelines(dev_, pcache_, 1, &pi, nullptr, &sh_cast_pipe_), "vkCreateGraphicsPipelines(shadow cast)"); return 0; });  // B134
     }
     if (sea2_on_ && sea2_dsl_) {   // the new sea with shadows: its own set 0, the shadow set as set 1
         const VkDescriptorSetLayout sl[2] = {sea2_dsl_, sh_dsl_};
