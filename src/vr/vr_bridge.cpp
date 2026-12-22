@@ -2976,6 +2976,62 @@ void far_vblank(std::uint64_t frame, std::uint8_t *ram) {
                       (fx_m > 0.0f && !fcave) ? "; SKYO_FX68_DIST has NO effect on this build" : "");
         if (last_fx != buf) { last_fx = buf; std::fprintf(stderr, "[skyo-fx68] field %llu: %s\n", static_cast<unsigned long long>(frame), buf); }
     }
+    // B143 SKYO_FX67_DIST=<metres> (unset = follows SKYO_FX68_DIST / SKYO_MARKER_DIST; 0 = stock 1800 / no sort clamp) and SKYO_POOL_SPAWN=<metres> (default 6000; 0 = stock 2300 / 2500): the class 0x67 see-through quads (the pool above the first
+    // Labyrinth waterfall, TBP 0x2f1f, routine 0x1A9A90, record type 134): per-quad cut 0x1CDDD4 (stock 1800.0, SKYO_FX67_CUT=0 leaves it), sort-depth clamp 0x1CDDD8 (stock 1e30; SKYO_FX67_SORT=0 leaves it; 1992 = on), and for record
+    // type 134 ONLY a bigger actor spawn box 0x1CDDDC (metres, stock 2300; SKYO_POOL_SPAWN_BOX=0 leaves it) with a despawn box 0x1CDDE0 (metres << 15, stock 2500, = spawn + 200 m; SKYO_POOL_SPAWN_DESPAWN=0 leaves it). Needs the far_cave
+    // pnach (B143 words). Every other actor type keeps 2300 / 2500 exactly. Log lines [skyo-pool]. Docs OBJECT_POPIN.md.
+    {
+        static const float fx67_m = [] {
+            const char *e = std::getenv("SKYO_FX67_DIST");
+            if (e && *e) { const float f = env_f("SKYO_FX67_DIST", 0.0f); return f > 0.0f ? std::min(f, 30000.0f) : 0.0f; }
+            const char *e2 = std::getenv("SKYO_FX68_DIST");
+            if (e2 && *e2) { const float f = env_f("SKYO_FX68_DIST", 0.0f); return f > 0.0f ? std::min(f, 30000.0f) : 0.0f; }
+            const float m = env_f("SKYO_MARKER_DIST", 0.0f); return m > 0.0f ? std::min(m, 30000.0f) : 0.0f; }();
+        static const bool c67_on = env_on("SKYO_FX67_CUT", true), s67_on = env_on("SKYO_FX67_SORT", true);
+        static const float pool_m = [] { const float f = env_f("SKYO_POOL_SPAWN", 6000.0f); return f > 0.0f ? std::min(f, 20000.0f) : 0.0f; }();
+        static const bool pb_on = env_on("SKYO_POOL_SPAWN_BOX", true), pd_on = env_on("SKYO_POOL_SPAWN_DESPAWN", true);
+        const bool pcave = rd<std::uint32_t>(ram, 0x1A9AC8) == 0x3C01001Du && rd<std::uint32_t>(ram, 0x1A9ACC) == 0xC42CDDD4u && rd<std::uint32_t>(ram, 0x1A9BA0) == 0x0C073779u &&
+                           rd<std::uint32_t>(ram, 0x1D959C) == 0x0C07377Du && rd<std::uint32_t>(ram, 0x1D95C4) == 0x0C07377Du && rd<std::uint32_t>(ram, 0x182D08) == 0x0C073786u && rd<std::uint32_t>(ram, 0x182D38) == 0x0C073786u &&
+                           rd<std::uint32_t>(ram, 0x1CDDE4) == 0x3C01001Du && rd<std::uint32_t>(ram, 0x1CDDEC) == 0x080670D4u && rd<std::uint32_t>(ram, 0x1CDDF4) == 0x04420001u && rd<std::uint32_t>(ram, 0x1CDE18) == 0x00A3102Au && rd<std::uint32_t>(ram, 0x1CDE3C) == 0x0065102Au;
+        const float spawn_use = pool_m > 2300.0f && pb_on ? pool_m : 2300.0f;
+        const float despawn_use = pool_m > 2300.0f && pd_on ? std::max(2500.0f, pool_m + 200.0f) : 2500.0f;
+        if (pcave) {
+            wr<float>(ram, 0x1CDDD4, fx67_m > 0.0f && c67_on ? fx67_m : 1800.0f);
+            wr<float>(ram, 0x1CDDD8, fx67_m > 0.0f && s67_on ? 1992.0f : 1.0e30f);
+            wr<std::uint32_t>(ram, 0x1CDDDC, static_cast<std::uint32_t>(spawn_use));
+            wr<std::uint32_t>(ram, 0x1CDDE0, static_cast<std::uint32_t>(despawn_use) << 15);
+        }
+        static std::string last_pool;
+        char buf[900];
+        float a = 0, c = 0; std::memcpy(&a, ram + 0x1CDDD4, 4); std::memcpy(&c, ram + 0x1CDDD8, 4);
+        std::snprintf(buf, sizeof buf, "SKYO_FX67_DIST=%.1f m (unset = SKYO_FX68_DIST / SKYO_MARKER_DIST, 0 = stock) CUT=%d SORT=%d, SKYO_POOL_SPAWN=%.0f m (0 = stock) BOX=%d DESPAWN=%d, class 0x67 / pool-spawn patch installed: %s; RAM quad cut 0x1CDDD4 = %.1f (stock 1800), sort clamp 0x1CDDD8 = %g (stock 1e30; 1992 = on), "
+                      "type-134 spawn box 0x1CDDDC = %u m (stock 2300), despawn box 0x1CDDE0 = %u m (stock 2500)%s",
+                      static_cast<double>(fx67_m), c67_on ? 1 : 0, s67_on ? 1 : 0, static_cast<double>(pool_m), pb_on ? 1 : 0, pd_on ? 1 : 0, pcave ? "YES" : "NO", static_cast<double>(a), static_cast<double>(c),
+                      rd<std::uint32_t>(ram, 0x1CDDDC), rd<std::uint32_t>(ram, 0x1CDDE0) >> 15, ((fx67_m > 0.0f || pool_m > 0.0f) && !pcave) ? "; SKYO_FX67_DIST / SKYO_POOL_SPAWN have NO effect on this build" : "");
+        if (last_pool != buf) { last_pool = buf; std::fprintf(stderr, "[skyo-pool] field %llu: %s\n", static_cast<unsigned long long>(frame), buf); }
+        // pool census (log only, every 30 fields): actors alive with type 134 (actor +0x17C != 0, type halfword +0x188), nearest one (max of |dx|, |dz| to the aircraft 0x457210, 17.15 fixed), actor pool (400; free count 0x284074) and node pool (512; free
+        // count 0x283F30) use now and the worst so far; a line when the number of type-134 actors changes and every 600 fields.
+        if (frame % 30 == 0) {
+            static int last_n = -1, worst_a = 0, worst_n = 0;
+            static std::uint64_t last_log = 0;
+            const int used_a = 400 - static_cast<int>(rd<std::uint32_t>(ram, 0x284074)), used_n = 512 - static_cast<int>(rd<std::uint32_t>(ram, 0x283F30));
+            worst_a = std::max(worst_a, used_a); worst_n = std::max(worst_n, used_n);
+            const std::int64_t ax = static_cast<std::int64_t>(rd<std::uint64_t>(ram, 0x457210 + 0x30)) >> 15, az = static_cast<std::int64_t>(rd<std::uint64_t>(ram, 0x457210 + 0x40)) >> 15;
+            int n134 = 0; std::int64_t nearest = -1;
+            for (int i = 0; i < 400; ++i) {
+                const std::uint32_t base = 0x458040u + 0x700u * static_cast<std::uint32_t>(i);
+                if (rd<std::uint32_t>(ram, base + 0x17C) == 0 || (rd<std::uint16_t>(ram, base + 0x188) & 0xFFFFu) != 134) continue;
+                ++n134;
+                const std::int64_t dx = std::llabs((static_cast<std::int64_t>(rd<std::uint64_t>(ram, base + 0x30)) >> 15) - ax), dz = std::llabs((static_cast<std::int64_t>(rd<std::uint64_t>(ram, base + 0x40)) >> 15) - az);
+                const std::int64_t d = std::max(dx, dz);
+                if (nearest < 0 || d < nearest) nearest = d;
+            }
+            if (n134 != last_n || frame - last_log >= 600) {
+                last_n = n134; last_log = frame;
+                std::fprintf(stderr, "[skyo-pool] field %llu: type-134 actors alive %d, nearest %lld m (max of |dx|,|dz|); actor pool used %d/400 (worst %d), node pool used %d/512 (worst %d)\n", static_cast<unsigned long long>(frame), n134, static_cast<long long>(nearest), used_a, worst_a, used_n, worst_n);
+            }
+        }
+    }
     if (frame % 600 == 0) {
         float f2834 = 0;
         std::memcpy(&f2834, ram + 0x2834A0, 4);
