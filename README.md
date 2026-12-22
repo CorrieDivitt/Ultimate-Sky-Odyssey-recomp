@@ -169,7 +169,7 @@ Details: docs\VR_SCENES.md.
 | VR: speedrun panel turned 17 degrees left on the HUD board; hidden over the pause board / flat pause box where they overlap | `SKYO_VR_SR_PANEL_YAW` (-17), `SKYO_SR_PANEL_HIDE_IN_PAUSE` (1) |
 | Speedrun panel visible (preview time) while it is edited on the HUD page, flat and VR | `SKYO_SR_PANEL_IN_EDIT` (1) |
 | Flat: no flash of the pause UI on the corner tiles in the field before the pause screen | `SKYO_PAUSE_EARLY_HUD_FLAT` (1) |
-| Flat: the widescreen pause (gameplay at the sides) also when a mission pause has many map markers (up to 160 pause UI prims instead of 64); VR keeps 64 | `SKYO_PAUSE_UI_MAX` (160; 64 = as before) |
+| The pause over the gameplay (flat: gameplay at the sides; VR: the pause board over the held flight view) also when a mission pause has many map markers (up to 160 pause UI prims instead of 64) | flat `SKYO_PAUSE_UI_MAX`, VR `SKYO_PAUSE_UI_MAX_VR` (both 160; 64 = as before) |
 
 Details: docs\VR_SCENES.md.
 
@@ -191,7 +191,7 @@ Details: docs\VR_SCENES.md.
 | The pool of water at the top of the first Labyrinth waterfall (effect class 0x67, record type 134) now shows from far away instead of filling in over the last few seconds (B143). The quad cut (stock 1800 m) and its sorted-list depth are raised, and for this one object type the game's actor spawn box (stock 2300 m, despawn 2500 m) is raised to 6000 m; every other object keeps the stock boxes. `SKYO_FX67_DIST=<m>` (default follows SKYO_FX68_DIST / SKYO_MARKER_DIST, 8000; 0 = as before), `SKYO_FX67_CUT` / `SKYO_FX67_SORT` = 0 switch one part off; `SKYO_POOL_SPAWN=<m>` (default 6000; 0 = as before), `SKYO_POOL_SPAWN_BOX` / `SKYO_POOL_SPAWN_DESPAWN` = 0 switch one part off. Flat and VR. No measurable CPU cost. |
 | Fallback: skip every far-object group that uses one AIM texture id | `SKYO_VR_FAROBJ_SKIP_TEX` (0 = off; 333 hides the far waterfalls) |
 
-Needs a rebuilt `build\farland\farobj.bin` (`tools\farland\build_farobj.py`; an old file keeps the red image and the log says so). Details: docs\OBJECT_POPIN.md (O8).
+Needs a rebuilt `build\farland\farobj.bin` (`tools\farland\build_farobj.py`; the beta set-up rebuilds an old file by itself since B144; an old file keeps the red image and the log says so). Details: docs\OBJECT_POPIN.md (O8).
 
 ### HOTAS (Thrustmaster T.Flight Hotas X)
 

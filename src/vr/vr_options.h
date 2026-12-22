@@ -57,9 +57,11 @@ inline bool pause_log() { static const bool v = envs("SKYO_PAUSE_LOG") != nullpt
 // makes the renderer take the next field of the game's pause as the held background (the pause redraws the frozen scene every field, vr_mesh.cpp / vr_bridge.cpp "live pause mesh") and, for TIME OF DAY, lets the game's light function run once in the pause (cave + system call 0xE4)
 inline bool live_on() { static const bool v = !env_is0("SKYO_OPT_LIVE") && enabled(); return v; }
 inline bool flat_mode() { const char *v = envs("SKYO_FLAT"); return v && !(v[0] == '0' && !v[1]); }
-// B142: SKYO_PAUSE_UI_MAX (flat only, default 160; 64 = as before B142): the most 2D prims after the HUD that the pause rule accepts as the pause UI. A pause page of 71 prims was refused at the old 64 and the game's boxed picture showed. VR always uses 64.
+// B142: SKYO_PAUSE_UI_MAX (flat only, default 160; 64 = as before B142): the most 2D prims after the HUD that the pause rule accepts as the pause UI. A pause page of 71 prims was refused at the old 64 and the game's boxed picture showed. This one is for flat only.
+// B144: SKYO_PAUSE_UI_MAX_VR (default 160; 64 = as in B143): the same limit for VR (the same 71-prim pause page was refused there).
 inline int pause_ui_max_cfg() { static const int v = [] { const char *e = envs("SKYO_PAUSE_UI_MAX"); long n = e ? std::strtol(e, nullptr, 10) : 160L; return static_cast<int>(n < 1 ? 1 : (n > 100000 ? 100000 : n)); }(); return v; }
-inline std::size_t pause_ui_max() { return flat_mode() ? static_cast<std::size_t>(pause_ui_max_cfg()) : 64u; }
+inline int pause_ui_max_vr_cfg() { static const int v = [] { const char *e = envs("SKYO_PAUSE_UI_MAX_VR"); long n = e ? std::strtol(e, nullptr, 10) : 160L; return static_cast<int>(n < 1 ? 1 : (n > 100000 ? 100000 : n)); }(); return v; }
+inline std::size_t pause_ui_max() { return static_cast<std::size_t>(flat_mode() ? pause_ui_max_cfg() : pause_ui_max_vr_cfg()); }
 inline void put_env(const char *n, const char *v) {
 #ifdef _WIN32
     _putenv_s(n, v);

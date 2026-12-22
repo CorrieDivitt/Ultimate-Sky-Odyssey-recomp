@@ -2496,7 +2496,7 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
                 if (!out.pause_valid) { ++nofit_n; if (in_pause && armed && skyo::opt::pause_nofit_log()) {
                     armed = false;
                     const char *why = best > n2d ? (ps.flight.empty() ? "no prefix (no flight field seen before this pause)" : "no prefix (no flight HUD sequence is a proper prefix of the tail)")
-                                    : ui0 >= n2d ? "ui0>=tail (nothing after the HUD / dim sprite)" : ui0 == 0 ? "ui0=0" : n2d - ui0 > skyo::opt::pause_ui_max() ? "ui>limit (SKYO_PAUSE_UI_MAX, 64 in VR)" : "other";
+                                    : ui0 >= n2d ? "ui0>=tail (nothing after the HUD / dim sprite)" : ui0 == 0 ? "ui0=0" : n2d - ui0 > skyo::opt::pause_ui_max() ? (skyo::opt::flat_mode() ? "ui>limit (SKYO_PAUSE_UI_MAX)" : "ui>limit (SKYO_PAUSE_UI_MAX_VR)") : "other";
                     std::fprintf(stderr, "[skyo-pause] NO-FIT field %llu reason=%s (limit %zu) hud_len=%s%zu tail_len=%zu rule=%s dim_at=%s%zu ui0=%zu ui=%zu PATH1=%u nofit_fields_total=%llu lengths=[", static_cast<unsigned long long>(out.field), why, skyo::opt::pause_ui_max(),
                                  best <= n2d ? "" : "none/", best <= n2d ? best : static_cast<std::size_t>(0), n2d, how, dimi < n2d ? "" : "none/", dimi < n2d ? dimi : static_cast<std::size_t>(0), ui0, ui0 <= n2d ? n2d - ui0 : static_cast<std::size_t>(0), p1n, static_cast<unsigned long long>(nofit_n));
                     for (std::size_t i = 0; i < ps.flight.size(); ++i) std::fprintf(stderr, "%s%zu", i ? "," : "", ps.flight[i].size());

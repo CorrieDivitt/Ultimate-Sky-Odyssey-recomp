@@ -391,6 +391,7 @@
         vkUpdateDescriptorSets(dev_, 1, &w, 0, nullptr);
         if (!pz_vb_) make_buffer(sizeof(Vertex) * 6, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, pz_vb_, pz_vb_mem_, reinterpret_cast<void **>(&pz_vb_ptr_));   // the dim sprite's quad
         pzv_ready_ = true;
+        std::fprintf(stderr, "[skyo-pause] SKYO_PAUSE_UI_MAX_VR=%zu (VR: most pause UI prims the pause rule accepts; 64 = as in B143)\n", skyo::opt::pause_ui_max());
         std::fprintf(stderr, "[skyo-pause] SKYO_PAUSE_OURS ON (VR): the game's pause in our look: the held flight picture in the world, the pause UI on a 4:3 board (%ux%u picture; 0 = the VR pause as before B79)\n", kPanelW, kPanelH);
     }
     // feed(): the pause state machine. true = do not adopt g.latest this frame (the held mesh stays)

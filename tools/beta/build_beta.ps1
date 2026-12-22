@@ -7,7 +7,7 @@
 # -Build <b>     both (default), vr or flat: which programs to build
 # -Root <dir>    the install folder (default: the folder that holds tools\)
 # -NoSelfTest    skip the hidden start at the end
-# -Redo <id>     forget one step and do it again (ids are printed in the log: iso portable extract pnr vulkan openxr numpy setup aot synth farland smartmist heights build-vr build-flat)
+# -Redo <id>     forget one step and do it again (ids are printed in the log: iso portable extract pnr vulkan openxr numpy setup aot synth farland smartmist heights farobj build-vr build-flat)
 # -Force         do every step again
 # -ForApp        also print "@beta ..." lines for the launcher window
 # -NoFarLand     B88: skip the far land (about 0.7 GB, a few minutes: far terrain, scenery, sea-level cliffs). The game still runs without it; only the
@@ -524,6 +524,44 @@ else {
             Invoke-Far 'terrain heights' @((Join-Path $T 'build_heightmap.py'), '--far', $tmp, '--out', (Join-Path $FarDir 'heightmap.bin'))
         }
         finally { Remove-Item -LiteralPath $tmp, "$tmp.tex.tmp" -Force -ErrorAction SilentlyContinue }
+    }
+}
+
+# B144: farobj.bin carries the revision of the builder that made it (header offset 28; build_farobj.py FAROBJ_REV). An older file is rebuilt, also when the
+# far land is unticked (the game reads an old file left from an earlier install). No far land and no file: nothing to do.
+function Get-FarObjRev([string]$file) {
+    if (-not (Test-Path -LiteralPath $file)) { return -1 }
+    $h = New-Object byte[] 48
+    $s = [IO.File]::OpenRead($file)
+    try { $got = $s.Read($h, 0, 48) } finally { $s.Dispose() }
+    if ($got -ne 48 -or [Text.Encoding]::ASCII.GetString($h, 0, 4) -ne 'SKOB') { return 0 }
+    [int64][BitConverter]::ToUInt32($h, 28)
+}
+function Get-FarObjWantRev {
+    $m = Select-String -LiteralPath (Join-Path $Root 'tools\farland\build_farobj.py') -Pattern '^FAROBJ_REV\s*=\s*(\d+)' | Select-Object -First 1
+    if (-not $m) { Fail 'tools\farland\build_farobj.py has no FAROBJ_REV line.' }
+    [int64]$m.Matches[0].Groups[1].Value
+}
+Add-Step 'farobj' 'Far scenery file is up to date (farobj.bin)' {
+    "rev $(Get-FarObjWantRev)|far $(-not $NoFarLand)"
+} {
+    $have = Get-FarObjRev (Join-Path $FarDir 'farobj.bin')
+    ($have -ge (Get-FarObjWantRev)) -or ($have -lt 0 -and $NoFarLand)
+} {
+    $f = Join-Path $FarDir 'farobj.bin'
+    $want = Get-FarObjWantRev
+    $have = Get-FarObjRev $f
+    if ($have -ge $want) { Say "  farobj.bin is current (revision $have): left alone" }
+    elseif ($have -lt 0 -and $NoFarLand) { Say '  no farobj.bin (far land skipped): nothing to do' }
+    else {
+        if ($have -lt 0) { Say "  farobj.bin is missing: building it (revision $want)" }
+        else { Say "  farobj.bin is old (revision $have; this version makes revision $want): rebuilding it" }
+        Ensure-Disc
+        New-Item -ItemType Directory -Force -Path $FarDir | Out-Null
+        Invoke-Far 'scenery' @((Join-Path $Root 'tools\farland\build_farobj.py'), '--mpd', (Join-Path $Disc 'SO.MPD'), '--amd', (Join-Path $Disc 'EDAT\OBJ.AMD'), '--aim', (Join-Path $Disc 'EDAT\IMAGE.AIM'), '--out', $f)
+        $now = Get-FarObjRev $f
+        if ($now -lt $want) { Fail "farobj.bin was rebuilt but reads revision $now, expected $want." }
+        Say "  farobj.bin rebuilt (revision $now)"
     }
 }
 

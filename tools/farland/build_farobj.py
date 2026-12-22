@@ -13,7 +13,7 @@ Formats (all re-derived from the disc, never shipped):
 Textures: RGBA8 as the PS2 stores it (alpha 0..128). The RGB of alpha-0 texels is set to black (they hold e.g. blue (18,148,214) in entry 321 and bled into the edges: O5).
 
 File (little endian):
-  header (48 B): 'SKOB', u32 version 1, u32 ntex, u32 nmodel, u32 nrec, u32 nchunk, u32 reserved x4, then u32 pad to 48
+  header (48 B): 'SKOB', u32 version 1, u32 ntex, u32 nmodel, u32 nrec, u32 nchunk, u32 (dynamic table, below), u32 builder revision (FAROBJ_REV; 0 = made before B144), pad to 48
   texture table (ntex x 16 B): u16 w, u16 h, u32 aim entry index, u64 offset (RGBA8)
   model table (nmodel x 40 B): u32 model id, u32 nverts, u32 ngroups, u32 reserved, u64 vertex offset, u64 group offset, u32 pad x2 (vertices are 28 B: f32 x y z, f32 u v, u8 r g b a (a = 128), s8 nx ny nz 0; non-indexed triangle lists, model space = node chain flattened)
   group (16 B): u32 texture (dense index into the texture table, 0xFFFFFFFF = untextured, 0xFFFFFFFE = skip), u32 first vertex, u32 vertex count, u32 reserved
@@ -26,6 +26,10 @@ import numpy as np
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))   # the project folder
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import build_farland as bf
+
+# B144: the revision of the CONTENT this builder makes, written at header offset 28. RAISE IT BY ONE whenever a change here should reach existing installs:
+# the set-up (tools\beta\build_beta.ps1, step "farobj") reads this line and rebuilds a farobj.bin with a lower number. 1 = B144 (includes the B136 TEXFIX).
+FAROBJ_REV = 1
 
 def unzp(path):
     d = open(path, 'rb').read()
@@ -237,7 +241,8 @@ def main():
     dyn_off = out.tell()
     out.write(struct.pack('<I', len(drows)) + b''.join(drows))
     out.seek(0)
-    out.write(b'SKOB' + struct.pack('<IIIIII', 1, len(tex_list), nm, nr, len(chunks), dyn_off) + b'\0' * (HDR - 28))
+    rev = 0 if a.no_texfix else FAROBJ_REV   # a --no-texfix test file counts as old: the set-up replaces it
+    out.write(b'SKOB' + struct.pack('<IIIIIII', 1, len(tex_list), nm, nr, len(chunks), dyn_off, rev) + b'\0' * (HDR - 32))
     for i, (aimi, (w, h, px)) in enumerate(tex_list): out.write(struct.pack('<HHIQ', w, h, aimi, toff[i]))
     for m in mrows: assert len(m) == MT; out.write(m)
     types = {}

@@ -76,7 +76,7 @@ python tools\farland\build_farobj.py
 python tools\farland\build_heightmap.py
 ```
 
-They write the far land, the land with sun shadows, the scenery and the terrain heights for the landing guide to `build\farland`, from your extracted disc files. The landing guide in caves needs one more file, which is made from a memory dump; without it, cave runways have no guide ([LANDING_GUIDE.md](LANDING_GUIDE.md)).
+`farobj.bin` carries the builder's revision; after an update, run `build_farobj.py` again if the builder changed (the beta set-up does this by itself). They write the far land, the land with sun shadows, the scenery and the terrain heights for the landing guide to `build\farland`, from your extracted disc files. The landing guide in caves needs one more file, which is made from a memory dump; without it, cave runways have no guide ([LANDING_GUIDE.md](LANDING_GUIDE.md)).
 
 ## 7. Build
 
