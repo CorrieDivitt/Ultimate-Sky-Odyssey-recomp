@@ -1288,7 +1288,14 @@ private:
             for (int j = 0; j < 3; ++j) r.m[j * 4 + i] = a[i * 3 + j];
         return r;
     }
-    Mat4 anchor4() const { return mesh_ ? mat4_from_r3(mesh_->anchor) : identity(); }
+    Mat4 anchor4() const {
+        if (!mesh_) return identity();
+        if (sc_on_ && sc_cv_still_ && sc_cv_m0_ok_ && mesh_->steer_valid) {   // B131 crash view 2: the steered frame -> the un-steered frame (no horizon lock) -> the frozen frame
+            const R3 an = anchor_from_steered(mesh_->steer_a, mesh_->steer_b);
+            return mul(mat4_from_r3(sc_still_d_), mat4_from_r3(an.m));
+        }
+        return mat4_from_r3(mesh_->anchor);
+    }
     Mat4 lock4() const { return mesh_ && mesh_->lock_on ? mat4_from_r3(mesh_->lock_r) : identity(); }   // B25: the plane camera's frame -> the locked base frame (the cockpit and the dash follow the plane, so they are rotated by it)
 
     // ---------------------------------------------------------------------------------------- SKYO_VR_SMOOTH (docs\SMOOTH_MOTION.md): the world at the display rate
@@ -1423,6 +1430,8 @@ private:
     void publish_head(const Q4 &q, const float omega[3], float ref_yaw, float lead_ms) {
         ps2::blk::Lock<std::mutex> l(g.steer_m, "g.steer_m");
         HeadSample &h = g.head;
+        h.still = sc_on_ && sc_cv_still_ && sc_cv_m0_ok_;   // B131: the still crash view turns the steering by D^T
+        std::memcpy(h.still_dt, sc_still_dt_, sizeof h.still_dt);
         h.valid = true, h.q = q, h.omega[0] = omega[0], h.omega[1] = omega[1], h.omega[2] = omega[2], h.host_ns = now_ns(), h.ref_yaw = ref_yaw, h.lead_ms = lead_ms;
     }
     // share of the eye's pixels whose view ray leaves the area the game drew around its steered camera (clip frustum), 16 x 16 samples
@@ -2063,6 +2072,7 @@ private:
                     record_list(mesh_->flare, true, mul(proj[e], sky_view[e]));
                 }
                 if (mesh_->hud && !sun_use_) record_fade_eye();
+                record_scene_fade();   // B131: the black of the map-piece scene / the crash view
             }
             if (flat_) { record_flat_hud(); record_pause_ui(); }   // SKYO_FLAT: gauge tiles in screen space, anchored to the left / right edges (vr_flat_render.inc); B78: the game's pause UI over the held flight frame
             else if (sphere_now()) record_sphere_eye(e);
@@ -4128,7 +4138,7 @@ private:
     }
 
     // shown: the placeholder is on, the newest mesh is a first-person flight field (camera mode 2 and the flight-loop gate), and the world is not hidden
-    bool cockpit_show_now() const { return cock_ready_ && mesh_ && !stale_ && mesh_->mode_valid && (mesh_->mode == 2 || cock_force_mode2_) && mesh_->fl_known && mesh_->fl; }
+    bool cockpit_show_now() const { return cock_ready_ && mesh_ && !stale_ && mesh_->mode_valid && (mesh_->mode == 2 || cock_force_mode2_) && mesh_->fl_known && mesh_->fl && !sc_hide_cockpit(); }
     // the cockpit's model matrix: `base` = the game camera's frame in the eye world (the recentre pose in the headset, identity offscreen). The eye's move along the view direction (the stick in first person) is taken out: the cockpit is fixed to the aircraft.
     Mat4 cockpit_model(const Mat4 &base) const {
         Mat4 sc = identity();
@@ -4420,7 +4430,7 @@ private:
     // B20: first person = the same test as dash_frame (camera mode 2, in flight); logs one line when the state changes
     bool thrbar_fp_hidden() {
         static const bool show_fp = env_num("SKYO_VR_THRBAR_FP", 0.0) != 0.0;
-        const bool fp = mesh_ && !stale_ && mesh_->mode_valid && (mesh_->mode == 2 || dash_anymode_) && mesh_->fl_known && mesh_->fl;
+        const bool fp = mesh_ && !stale_ && mesh_->mode_valid && (mesh_->mode == 2 || dash_anymode_) && mesh_->fl_known && mesh_->fl && !sc_hide_cockpit();   // B131: not in the scenes
         const bool hide = fp && !show_fp && !nocock_now_;   // B67: UFOs in first person keep the throttle bar on the HUD
         static int last = -1;
         if (mesh_ && static_cast<int>(hide) != last) {
@@ -4674,7 +4684,7 @@ private:
             const int ac = dash_val_.aircraft;
             dash_sec_ = (ac == 4 || ac == 7 || ac == 8) && dash_val_.seat_kind != 2 ? 1000 + ac : ac;
         }
-        const bool fp = mesh_ && !stale_ && mesh_->mode_valid && (mesh_->mode == 2 || dash_anymode_) && mesh_->fl_known && mesh_->fl;
+        const bool fp = mesh_ && !stale_ && mesh_->mode_valid && (mesh_->mode == 2 || dash_anymode_) && mesh_->fl_known && mesh_->fl && !sc_hide_cockpit();   // B131: no dash / stick in the scenes
         nocock_now_ = fp && dash_val_.valid && dash_val_.nocockpit;   // B67: UFOs: no controls, no dash (the tiles stay on the sphere)
         {   // B67: one line when the UFO rule starts or stops hiding the cockpit controls
             static int nc_last = -1;
@@ -4943,7 +4953,7 @@ private:
         std::fprintf(stderr, "[skyo-vr] HUD quad layer swapchain: %ux%u, format %d, %zu images\n", kPanelW, kPanelH, int(format_), quad_images_.size());
     }
 
-    bool panel_active() const { return hud_.on && mesh_ && mesh_->hud && panel_ready_ && !stale_ && (!ovl_menu_open() || hud_edit_now()) && !pzv_board_up(); }   // B116: HUD page EDIT mode: the menu board is hidden and the HUD shows   // (B69: the PC OPTIONS menu replaces the HUD while it is open)
+    bool panel_active() const { return hud_.on && mesh_ && mesh_->hud && panel_ready_ && !stale_ && (!ovl_menu_open() || hud_edit_now()) && !pzv_board_up() && !sc_hide_hud(); }   // B116: HUD page EDIT mode: the menu board is hidden and the HUD shows   // (B69: the PC OPTIONS menu replaces the HUD while it is open)
 
     void push_draw(const DrawKey &k, std::uint32_t kind_bits, PushConstants &pc, std::uint32_t &cur_pipe, std::uint32_t &cur_smp, VkDescriptorSet &cur_set, bool panel_draw) {
         const std::uint32_t pk = k.blend | (std::uint32_t(k.depth_test) << 3) | (std::uint32_t(k.depth_write) << 4) | (std::uint32_t(k.color_write) << 5) | kind_bits;
@@ -5202,7 +5212,7 @@ private:
 
     // panel_world_ from the seat frame (or the head's frame for SKYO_VR_HUD_LOCK=head): a unit square scaled to the panel's size in metres, `dist` ahead
     void set_panel_world(const Mat4 &base) {
-        const float w = hud_.size, h = w * 448.0f / 640.0f;
+        const float w = hud_.size * sc_panel_k(), h = w * 448.0f / 640.0f;   // B131: x1.6 in the map-piece scene
         Mat4 sc = identity();
         sc.m[0] = w, sc.m[5] = h;
         panel_base_ = base;
@@ -5434,6 +5444,7 @@ private:
                 bool changed = false;
                 feed(changed);
                 update_stale(changed);
+                scene_update();   // B131
                 if (hud_.on && mesh_ && mesh_->hud && (changed || !panel_ready_ || ovl_panel_stale())) record_panel(false);
                 pzv_render_ui();   // B79
                 std::array<std::uint32_t, 2> img{};
@@ -5453,7 +5464,7 @@ private:
                 const Mat4 cock_model = cockpit_now_ ? cockpit_model(mul(local_from_mesh_, lock4())) : identity();
                 const Mat4 a4 = anchor4();   // the mesh's vertices are in the STEERED game camera's frame; a4 takes them to the un-steered (anchor) frame
                 smooth_frame(static_cast<double>(now_ns()) + sm_dpred_ms_ * 1e6);   // SKYO_VR_SMOOTH: sm_active_ + the correction D for this display frame
-                if (ovl_preview_now() || pzv_active_) sm_active_ = false;   // B69: the frozen preview picture is not predicted (B79: nor the held pause picture)
+                if (ovl_preview_now() || pzv_active_ || (sc_on_ && sc_cv_still_)) sm_active_ = false;   // B69: the frozen preview picture is not predicted (B79: nor the held pause picture); B131: nor the still crash view
                 std::array<Mat4, 2> view_own, view_sh, view_tr, gpre;
                 double hole = 0;
                 for (int e = 0; e < 2; ++e) {
@@ -5509,7 +5520,7 @@ private:
                     layer.space = local_, layer.viewCount = 2, layer.views = pv.data();
                     layers.push_back(reinterpret_cast<const XrCompositionLayerBaseHeader *>(&layer));
                     if (quad_now) {   // the HUD / flat picture as a quad layer on top of the eyes' image (premultiplied alpha unless SKYO_VR_HUD_ALPHA=straight)
-                        const float qw = hud_.size, qh = hud_.size * 448.0f / 640.0f;
+                        const float qw = hud_.size * sc_panel_k(), qh = qw * 448.0f / 640.0f;
                         quad_layer = {XR_TYPE_COMPOSITION_LAYER_QUAD};
                         quad_layer.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT | (hud_.premul ? 0 : XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT);
                         quad_layer.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
@@ -5727,6 +5738,7 @@ private:
                 sea2_force_t_ = (static_cast<double>(burst_t_field) + static_cast<double>(burst_n)) / 59.94;
             }
             update_stale(changed);
+            scene_update();   // B131
             if (hud_.on && mesh_ && mesh_->hud && (changed || !panel_ready_ || ovl_panel_stale())) {   // (a dump frame is always a changed frame: the panel of the dumped field is read back)
                 const bool panel_dump = changed && !dump_dir_.empty() && want_dump && !burst_now;
                 record_panel(panel_dump);
@@ -5748,7 +5760,7 @@ private:
             const Mat4 head = mul(translation(px + burst_step[0] * bk, py + burst_step[1] * bk, pz + burst_step[2] * bk), mul(rot_y(cur_yaw * d2r), rot_x(cur_pitch * d2r)));
             const Mat4 a4 = anchor4();
             smooth_frame(static_cast<double>(now_ns()) + sm_dpred_ms_ * 1e6);   // SKYO_VR_SMOOTH (offscreen: the display time is now + SKYO_VR_SMOOTH_DPRED_MS)
-            if (ovl_preview_now() || pzv_active_) sm_active_ = false;   // B69 (B79: the held pause picture)
+            if (ovl_preview_now() || pzv_active_ || (sc_on_ && sc_cv_still_)) sm_active_ = false;   // B69 (B79: the held pause picture); B131: the still crash view
             cockpit_frame_begin();
             const Mat4 cock_model = cockpit_now_ ? cockpit_model(lock4()) : identity();
             std::array<Mat4, 2> proj, view, sky, view_own, view_sh, view_tr, gpre;
@@ -5822,6 +5834,7 @@ private:
 #include "vr_flat_render.inc"   // SKYO_FLAT members: window swapchain, flat camera, HUD placement, hand-over, test output
 #include "vr_landing_render.inc"   // SKYO_LANDING_GUIDE: the landing guide's plates
 #include "vr_options_gpu.inc"   // B69: the PC OPTIONS menu: picture, draw calls, live settings (docs\PC_OPTIONS.md)
+#include "vr_scene.inc"   // B131 (VR): the map-piece scene and the crash view
 #include "vr_speedrun_gpu.inc"   // B112 SKYO_SPEEDRUN_HUD: the speedrun timer on screen (docs\SPEEDRUN.md)
     // ---------------------------------------------------------------------------------------- SKYO_VR_SMOOTH_TEST (offscreen proof 2, docs\SMOOTH_MOTION.md)
     // For each listed field A (meshes A and A + 1 kept by the builder): mesh A drawn normally, mesh A + 1 drawn with D set exactly to the camera of field A, the same head pose; the two pictures

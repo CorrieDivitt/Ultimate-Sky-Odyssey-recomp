@@ -77,6 +77,9 @@ inline bool fd_from_file_cliff();
 // AND the part is one of SMART's defaults (kSmartSkirtDefault / kSmartFogDefault, chosen from the pictures, docs\FOG.md B80).
 inline bool smart_step_on() { static const bool v = !env_is0("SKYO_OPT_SMART") && enabled() && view_on(); return v; }
 inline std::atomic<std::uint32_t> g_gmode{0xFFFFFFFFu};   // B125: the game mode word 0x283F7C as read at the vblank (0 = missions = Adventure, 4 = Free Flight; docs\\LANDING_GUIDE.md, SPEEDRUN.md)
+// B131 (map-piece scene and crash view, vr_render.cpp): the end word 0x283FBC (a clear = bit 0, a fail = 0xA0000000, vr_speedrun.h), the aircraft's crash word 0x3766D0 (P+0x730) and the field they were read at, copied at every vblank by note_game
+inline std::atomic<std::uint32_t> g_state_clr{0}, g_state_crash{0};
+inline std::atomic<std::uint64_t> g_state_field{0}, g_state_crash_field{0}, g_state_clear_field{0};
 inline bool smart_adventure_allowed() { static const bool on = [] { const char *v = envs("SKYO_SMART_ADVENTURE"); return v && v[0] == '1' && !v[1]; }(); return on; }   // B125 (SKYO_SMART_ADVENTURE, default 0): 1 = SMART also in Adventure as before
 inline bool smart_selected_raw_fwd();
 inline bool smart_adventure_block() {   // B125: owner decision 2026-12-21 (crashes in Adventure with SMART fog on): in Adventure (mode word 0) SMART falls back to the non-SMART behaviour (MAX's distance, the game's fog)
@@ -287,6 +290,11 @@ struct Model {
             C("SKYO_VR_HIDE_PARTS", "vr", "HIDE COCKPIT PARTS", {{"2", "OFF"}, {"1", "ON"}}, "2", kOnResume, "First person: hides frame, glass, propeller and struts. Applies from the next camera of the flight."),
             C("SKYO_VR_HORIZON_LOCK", "vr", "HORIZON LOCK", offon, "0", kOnResume, "First person: keeps the horizon level while the aircraft rolls."),
         };
+        {   // B131 (B14): invert the right-stick orbit in the chase views 0 and 3 (vr_bridge.cpp, docs\\CAMERA_CONTROLS.md); flat and VR, read live every camera build; the environment variable of the same name wins over the saved value
+            const int ix = C("SKYO_CAM_INVERT_X", "common", "INVERT ORBIT X", offon, "0", kLive, "Chase views: reverses the right stick's left / right orbit round the aircraft.");
+            const int iy = C("SKYO_CAM_INVERT_Y", "common", "INVERT ORBIT Y", offon, "0", kLive, "Chase views: reverses the right stick's up / down orbit round the aircraft.");
+            for (int i : {ix, iy}) view.items.push_back(i), vrp.items.push_back(i);
+        }
         for (Item &it : items) if (!std::strcmp(it.key, "SKYO_VR_TEXPACK_START")) it.needs_pack = true;
         for (Item &it : items) for (const char *k : {"SKYO_VR_SHADOW_START", "SKYO_FAR_SKIRT_SEA"}) if (!std::strcmp(it.key, k)) it.needs_far = true;   // B88
         // B79: the rows the game's code or the mesh build decides (SKYO_OPT_LIVE): through the live pause mesh they show at once behind the open menu (help line, g_live_ok); `when` stays what happens without it. Which of them really work is in docs\PC_OPTIONS.md "B79".
@@ -948,6 +956,13 @@ inline unsigned pad2(std::uint16_t *buttons2, std::uint8_t *axes2) {
 inline void note_game(const std::uint8_t *ram, std::uint64_t frame) {
     g_field.store(frame);
     { std::uint32_t gm; std::memcpy(&gm, ram + 0x283F7C, 4); g_gmode.store(gm, std::memory_order_relaxed); }   // B125 (SKYO_SMART_ADVENTURE)
+    {   // B131: the clear / fail word and the crash word, with the field of the last change
+        std::uint32_t cl, cr;
+        std::memcpy(&cl, ram + 0x283FBC, 4), std::memcpy(&cr, ram + 0x3766D0, 4);
+        if (cl != g_state_clr.load(std::memory_order_relaxed) && (cl & 1u)) g_state_clear_field.store(frame, std::memory_order_relaxed);
+        if (cr != g_state_crash.load(std::memory_order_relaxed) && cr != 0) g_state_crash_field.store(frame, std::memory_order_relaxed);
+        g_state_clr.store(cl, std::memory_order_relaxed), g_state_crash.store(cr, std::memory_order_relaxed), g_state_field.store(frame, std::memory_order_relaxed);
+    }
     if (!enabled()) return;
     auto rd = [&](std::uint32_t a) { std::uint32_t v; std::memcpy(&v, ram + a, 4); return v; };
     const std::uint32_t w8c = rd(0x282E8C), w48 = rd(0x283F48), scr = rd(0x282EA4), mode = rd(0x283F7C);

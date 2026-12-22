@@ -179,6 +179,7 @@
         else if (!std::strcmp(p, "bc")) x = (W - qw) * 0.5f, y = H - my - qh;
         else if (!std::strcmp(p, "br")) x = W - mx - qw, y = H - my - qh;
         else if (std::strcmp(p, "ml")) { float a, b; if (std::sscanf(p, "%f,%f", &a, &b) == 2) x = a, y = b; }
+        if (!std::strcmp(p, "ml") || !std::strcmp(p, "tl") || !std::strcmp(p, "bl")) x += skyo::spd::panel_x();   // B131: SKYO_SR_PANEL_X (default -14 picture px), the left places only
         x0 = x, y0 = y;
     }
     // inside a pass: the quad. vp maps the unit quad (+-0.5, y up) to clip space

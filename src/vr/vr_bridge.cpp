@@ -787,6 +787,14 @@ bool cam_unified() {
     }();
     return on;
 }
+// B131 (B14): SKYO_CAM_INVERT_X / SKYO_CAM_INVERT_Y (default 0; PC OPTIONS rows INVERT ORBIT X / Y, which put the value into the environment): reverse the right-stick ORBIT of the chase views 0 and 3 (left / right = yaw round the aircraft, up / down = elevation). Read live. Zoom / height (L3, view 1) and first person are not touched.
+bool cam_invert(const char *n) { const char *v = std::getenv(n); return v && (v[0] == '1' || v[0] == 'o' || v[0] == 'O'); }
+void cam_invert_log() {
+    static bool done = false;
+    if (done) return;
+    done = true;
+    std::fprintf(stderr, "[skyo-cam] SKYO_CAM_INVERT_X=%d SKYO_CAM_INVERT_Y=%d (PC OPTIONS INVERT ORBIT X / Y; default 0 = off): invert the right stick's orbit (left / right, up / down) in the chase views 0 and 3 only\n", cam_invert("SKYO_CAM_INVERT_X") ? 1 : 0, cam_invert("SKYO_CAM_INVERT_Y") ? 1 : 0);
+}
 bool cam_save_on() {
     static const bool on = [] { const bool o = cam_env("SKYO_CAM_SAVE"); std::fprintf(stderr, "[skyo-cam] SKYO_CAM_SAVE=%d: per-aircraft camera view %s\n", o ? 1 : 0, o ? "saved to skyo_camera.ini and restored at flight start" : "not saved"); return o; }();
     return on;
@@ -1173,10 +1181,12 @@ void rig_offset_eye(std::uint8_t *ram, std::uint32_t record, SkyoTerrainFn terra
         if (mode == 1) zoom(), height();   // the camera locked to the plane: zoom + height only, no L3 needed, no orbit
         else if (g_u_l3) zoom(), height();
         else {
-            o.yaw += ux * fc.orbit_deg_s * fc.speed * rad * dt;
+            cam_invert_log();
+            const double ox = cam_invert("SKYO_CAM_INVERT_X") ? -1.0 : 1.0, oy = cam_invert("SKYO_CAM_INVERT_Y") ? -1.0 : 1.0;   // B131: the orbit only
+            o.yaw += ox * ux * fc.orbit_deg_s * fc.speed * rad * dt;
             if (o.yaw > 3.14159265358979) o.yaw -= 6.28318530717959;
             if (o.yaw < -3.14159265358979) o.yaw += 6.28318530717959;
-            o.el -= uy * fc.elev_deg_s * fc.speed * rad * dt;   // stick up = the camera rises
+            o.el -= oy * uy * fc.elev_deg_s * fc.speed * rad * dt;   // stick up = the camera rises
         }
     } else if (fmap0) {   // skyo_flat4: left / right = orbit round the aircraft, up / down = the camera up / down round it, L3 + up / down = distance; first person has no eye offset (it looks around by steering, skyo_vr_vblank)
         if (mode != 2) {
@@ -3449,7 +3459,11 @@ extern "C" void skyo_vr_vblank(uint64_t frame, uint8_t *ram) {
                 float fl[3];
                 q_rotate(q, fwd, fl);
                 const float c = std::cos(s.ref_yaw), sn = std::sin(s.ref_yaw);   // anchor <- local: rot_y(-ref_yaw)
-                const float fa[3] = {c * fl[0] - sn * fl[2], fl[1], sn * fl[0] + c * fl[2]};
+                float fa[3] = {c * fl[0] - sn * fl[2], fl[1], sn * fl[0] + c * fl[2]};
+                if (s.still) {   // B131: SKYO_VR_CRASH_VIEW=2: the direction in the frozen frame -> the shown field's own camera frame
+                    const float f0[3] = {fa[0], fa[1], fa[2]};
+                    for (int i = 0; i < 3; ++i) fa[i] = s.still_dt[i * 3] * f0[0] + s.still_dt[i * 3 + 1] * f0[1] + s.still_dt[i * 3 + 2] * f0[2];
+                }
                 steer_from_forward(fa, a, b);
                 g_req_fa[0] = fa[0], g_req_fa[1] = fa[1], g_req_fa[2] = fa[2], g_req_fa_valid = true;   // B25: the hook turns this into the plane camera's frame when a lock is on
                 const float lim = 80.0f * kDeg;
@@ -3613,6 +3627,8 @@ void skyo_vr_start(void) {
         else
             std::fprintf(stderr, "[skyo-flat] right-stick camera %s (SKYO_FLAT_STICK=%s; SKYO_VR_STICK_CAM %s)\n", fc.mode == 2 ? "uses the VR MAPPING (left / right = camera height, up / down = distance)" : "OFF", std::getenv("SKYO_FLAT_STICK") ? std::getenv("SKYO_FLAT_STICK") : "(unset)", skyovr::rig_cfg().stick_cam ? "on" : "off");
     }
+    skyovr::cam_invert_log();   // B131
+    skyovr::mesh_switches_log();
     g_builder = std::thread(builder_main);
     g_renderer = std::thread(renderer_thread);
     std::atexit([] { skyo_vr_shutdown(); });

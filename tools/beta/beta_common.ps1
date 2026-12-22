@@ -700,7 +700,7 @@ public static class SkyoLogCompact {
             string k = keys[i]; int total = count[k];
             int s; seen.TryGetValue(k, out s); s++; seen[k] = s;
             bool keep = true;
-            if (total > noisyOver && i >= headN && i < lines.Count - tailN) {
+            if (total > noisyOver && i >= headN && i < lines.Count - tailN && !lines[i].StartsWith("[skyo-moon] last 60 s", StringComparison.Ordinal)) {   // B131: the moon's per-minute summary is never thinned
                 int ev = IsImportant(lines[i]) ? Math.Max(1, every / 4) : every;
                 keep = s <= 3 || s % ev == 0;
             }

@@ -37,6 +37,9 @@ bool wash_full();                                       // B16: SKYO_VR_WASH_FUL
 bool wash_debug();                                      // B16 debug: SKYO_VR_WASH_DEBUG=1 draws the game's wash lattice red and our extension green
 bool fullscreen_panel();                              // B17: SKYO_VR_FULLSCREEN_PANEL (default 1; 0 = a full-screen 2D layer in a flight field stays cut into the sphere gauge tiles)
 bool acro_tile();                                       // B18b: SKYO_VR_ACRO_TILE (default 1; 0 = the points counter and the bar beside the throttle stay outside every tile = not shown)
+bool popup_skip_fullscreen();                        // B131: SKYO_POPUP_SKIP_FULLSCREEN (default 1; 0 = B130: the pop-up rule runs also in fields with a full-screen layer)
+bool pause_dim_not_fullscreen();                     // B131: SKYO_PAUSE_DIM_NOT_FULLSCREEN (default 1; 0 = the pause dim sprite counts as a full-screen layer as in B130)
+void mesh_switches_log();                            // B131: start-up lines of the mesh switches (moon, pop-up, pause dim)
 bool popup_tile();                                      // B18: SKYO_VR_POPUP_TILE (default 1; 0 = a pop-up outside every gauge tile is lost on the sphere layout)
 bool tile_owner();                                      // B22: SKYO_VR_TILE_OWNER (default 1; 0 = every tile shows whatever of the one shared panel picture lies in its rectangle, neighbours' pieces included)
 bool hud_clip();                                        // HUD2 (docs\HUD_MISSION.md): SKYO_VR_HUD_CLIP (1 = every flight-field panel prim is cut at the game's own GS SCISSOR; default off, on in skyo_next2)

@@ -106,5 +106,8 @@ Bug (owner, run sr04, flat): on a HUD part's page, LEFT / RIGHT on SHOWN seemed 
 
 **B121** (owner request): on a HUD part page, CROSS on the SHOWN row no longer toggles; it does what BACK / TRIANGLE does (back to the HUD list, cursor on the part; the value is already saved on each change). LEFT / RIGHT still switch ON / OFF. Help line: "LEFT / RIGHT: ON or OFF. CROSS: done." EDIT, RESET, BACK and the other pages unchanged. Switch `SKYO_HUD_CROSS_BACK` (default 1; 0 = as B120, CROSS toggles), logged at start-up as `[skyo-hud] SKYO_HUD_CROSS_BACK ON ...`.
 
+## B131: INVERT ORBIT X / Y
+Two rows (keys `SKYO_CAM_INVERT_X`, `SKYO_CAM_INVERT_Y`; OFF / ON, default OFF, live) on the VIEW page (flat) and the VR page: reverse the right stick's orbit in the chase views 0 and 3 (docs\CAMERA_CONTROLS.md). Other B131 switches that have no row: docs\VR_SCENES.md.
+
 ## B126: DRAW DISTANCE without SMART in Adventure
 At the pause screen of an Adventure mission (mode word 0x283F7C == 0) the DRAW DISTANCE row has no SMART step and shows MAX if SMART is saved; the saved setting is kept (see DRAW_DISTANCE.md). `SKYO_SMART_ADVENTURE=1` = as before. Free Flight and the other modes offer SMART.

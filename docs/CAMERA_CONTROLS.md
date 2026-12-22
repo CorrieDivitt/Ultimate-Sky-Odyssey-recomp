@@ -21,6 +21,9 @@ Camera mode word 0x283FC0: 0 = first outside view ("lagging chase"), 1 = second 
 - Written 1.5 s after the last change, at a flight start and when the aircraft changes (so a pause or leaving the flight does not lose it; pausing does not count as leaving).
 - Restored at the first flight-loop camera build of a flight (a gap of more than half a second without builds, or another aircraft): the offsets come from the file, and the camera mode word is written to the saved view (the mission start had set the game's own). That first build is skipped, so for one field the old view shows. R3 resets the offsets (and that is saved too).
 
+### B131: invert the orbit (`SKYO_CAM_INVERT_X`, `SKYO_CAM_INVERT_Y`, default 0)
+PC OPTIONS rows INVERT ORBIT X and INVERT ORBIT Y (page VIEW in flat, page VR in VR; live, saved like the other rows). They reverse the right stick's left / right (X) and up / down (Y) ORBIT of the chase views 0 and 3 only. Zoom and height (L3 held, and view 1) and first person are unchanged. A variable of the same name in the environment wins over the saved value. Log: `[skyo-cam] SKYO_CAM_INVERT_X=0 SKYO_CAM_INVERT_Y=0 ...` at start-up. The older `SKYO_FLAT_STICK_INVERT_X/_Y` and `SKYO_VR_STICK_INVERT_X/_Y` (all stick uses) still work and combine with these.
+
 ## 2. SMART off in Adventure (`SKYO_SMART_ADVENTURE`, default 0; 1 = as before)
 Owner decision after crashes in Adventure with SMART fog on. Game mode word 0x283F7C = 0 (the missions = Adventure; 4 = Free Flight; docs\LANDING_GUIDE.md, SPEEDRUN.md): `smart_selected()` and `smart_fog_on()` (vr_options.h) return false, MAX's distance and the game's fog stay. Log: `[skyo-smart] SKYO_SMART_ADVENTURE=0: game mode 0: SMART is OFF in Adventure`. The DRAW DISTANCE row's help says so. Other modes keep SMART.
 

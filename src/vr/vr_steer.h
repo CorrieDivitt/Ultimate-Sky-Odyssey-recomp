@@ -107,6 +107,8 @@ struct HeadSample {
     float omega[3] = {0, 0, 0};
     std::int64_t host_ns = 0;   // steady_clock ns when the sample was made
     float ref_yaw = 0;
+    bool still = false;         // B131 (crash view 2): the steering direction is turned by still_dt (D^T, anchor axes, row-major) before the words are made: the game draws what the frozen view looks at
+    float still_dt[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
     float lead_ms = 0;          // how far ahead of host_ns the pose is meant to be (target time of the prediction)
 };
 

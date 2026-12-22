@@ -121,6 +121,18 @@ bool fullscreen_panel() {
     static const bool on = [] { const char *v = std::getenv("SKYO_VR_FULLSCREEN_PANEL"); return !(v && v[0] == '0' && v[1] == 0); }();
     return on;
 }
+bool popup_skip_fullscreen() {   // B131: SKYO_POPUP_SKIP_FULLSCREEN (default 1; 0 = B130: the pop-up rule also runs in fields with a full-screen layer)
+    static const bool on = [] { const char *v = std::getenv("SKYO_POPUP_SKIP_FULLSCREEN"); return !(v && v[0] == '0' && v[1] == 0); }();
+    return on;
+}
+bool pause_dim_not_fullscreen() {   // B131: SKYO_PAUSE_DIM_NOT_FULLSCREEN (default 1; 0 = B130: the pause dim sprite counts as a full-screen layer)
+    static const bool on = [] { const char *v = std::getenv("SKYO_PAUSE_DIM_NOT_FULLSCREEN"); return !(v && v[0] == '0' && v[1] == 0); }();
+    return on;
+}
+void mesh_switches_log() {   // B131: the switches of this file, once at start-up
+    std::fprintf(stderr, "[skyo-moon] SKYO_MOON_SKY=%d (1 = the night moon is sky: its fan is drawn at infinity before land and world; 0 = the 0.3.1 behaviour) | SKYO_FLAT_KEEP_UNTEX=%d | a per-minute summary line follows: [skyo-moon] last 60 s: N fields detected, M triangles\n", moon_sky() ? 1 : 0, flat_keep_untex() ? 1 : 0);
+    std::fprintf(stderr, "[skyo-vr] SKYO_POPUP_SKIP_FULLSCREEN=%d (1 = the pop-up rule moves nothing while a full-screen layer is up; 0 = B130) | SKYO_PAUSE_DIM_NOT_FULLSCREEN=%d (1 = the pause dim sprite is no full-screen layer; 0 = B130)\n", popup_skip_fullscreen() ? 1 : 0, pause_dim_not_fullscreen() ? 1 : 0);
+}
 bool popup_tile() {
     static const bool on = [] { const char *v = std::getenv("SKYO_VR_POPUP_TILE"); return !(v && v[0] == '0' && v[1] == 0); }();
     return on;
@@ -602,7 +614,7 @@ void route_prim(Mesh &out, const PrimInfo &p, int forced_owner = -1) {
         ++out.st.hud_prims, ++out.st.banner_prims;
         return;
     }
-    if (forced_owner < 0 && !flat && !p.lineish && popup_tile()) {   // B18: a prim that lies in no gauge tile at all, centred in the message zone between the top gauges and the message box (the "MISS!" / points / trick pop-ups): it would be lost on the sphere layout
+    if (forced_owner < 0 && !flat && !p.lineish && popup_tile() && !(popup_skip_fullscreen() && out.st.fullscreen_prims > 0)) {   // B18: a prim that lies in no gauge tile at all, centred in the message zone between the top gauges and the message box (the "MISS!" / points / trick pop-ups): it would be lost on the sphere layout
         const float cx = (p.x0 + p.x1) * 0.75f, cy = (p.y0 + p.y1) * 1.5f;   // picture px
         if (p.x1 - p.x0 >= 3.0f && p.y1 - p.y0 >= 3.0f && p.x1 - p.x0 <= 300.0f && p.y1 - p.y0 <= 45.0f && hud_tile_share(p.x0, p.y0, p.x1, p.y1) < 0.35f && cx >= kPopZone[0] && cx <= kPopZone[2] && cy >= kPopZone[1] && cy <= kPopZone[3]) {
             push_panel(out.popup, out, p, 255);
@@ -738,7 +750,18 @@ void add_panel_prim(Mesh &out, const std::uint8_t *rec, bool flat, const FlareXf
     if (!flat && !fxf && fullscreen_panel() && k.color_write && (attr & 0x40)) {   // B17: a full-screen alpha-blended 2D layer in a flight field (the mission-results dimmer: two black triangles of 640 x 224 field px, alpha 0x64). No flight gauge is that big and blended.
         float bx0 = pv[0].x, bx1 = pv[0].x, by0 = pv[0].y, by1 = pv[0].y;
         for (int i = 1; i < nv; ++i) bx0 = std::fmin(bx0, pv[i].x), bx1 = std::fmax(bx1, pv[i].x), by0 = std::fmin(by0, pv[i].y), by1 = std::fmax(by1, pv[i].y);
-        if (bx1 - bx0 >= 560.0f && by1 - by0 >= 180.0f) ++out.st.fullscreen_prims;
+        // B131: the game's pause dim is two full-field SPRITES with alpha < 128 that ramp up (an untextured black one, the signature of pause_dim_prim, and a textured grey 0x808080 one); the results dimmer is two TRIANGLES (alpha 0x64). The dim is not a layer of its own: pause-ours takes over 2 to 3 fields later.
+        const bool pause_dim = pause_dim_not_fullscreen() && sprite && (v[nv - 1].rgba >> 24) < 128u;
+        if (bx1 - bx0 >= 560.0f && by1 - by0 >= 180.0f) {
+            if (pause_dim) {
+                static int logged = 0;
+                if (logged < 4) { ++logged; std::fprintf(stderr, "[skyo-vr] PAUSE_DIM: field %llu: the pause dim sprite (alpha %u) is not counted as a full-screen layer (SKYO_PAUSE_DIM_NOT_FULLSCREEN=0 = counted, as B130)\n", static_cast<unsigned long long>(out.field), static_cast<unsigned>(v[nv - 1].rgba >> 24)); }
+            } else {
+                ++out.st.fullscreen_prims;
+                static int logged = 0;
+                if (logged < 12) { ++logged; std::fprintf(stderr, "[skyo-vr] FULLSCREEN_PRIM: field %llu: type %u tme %d rgba %08x bbox %.0f %.0f %.0f %.0f counted as a full-screen layer\n", static_cast<unsigned long long>(out.field), type, tme ? 1 : 0, v[nv - 1].rgba, static_cast<double>(bx0), static_cast<double>(by0), static_cast<double>(bx1), static_cast<double>(by1)); }
+            }
+        }
     }
     if (fxf) {   // B15: the flare: each vertex's screen position back to a direction through the steered game camera, placed dist_m ahead on the view axis (the sky pass draws it rotation-only = at infinity, no depth)
         k.depth_test = k.depth_write = 0;
@@ -941,6 +964,7 @@ void dump_post_prim(std::FILE *fd, const std::uint8_t *rec, std::uint32_t r, boo
 // B18b: a pop-up whose bounding box touches a gauge tile is moved (whole) up or down in the panel image until it touches none, so no sliver of it stays in a tile and no tile content is drawn twice
 void settle_popup(Mesh &out) {
     if (out.popup.empty() || !out.st.popup_prims) return;
+    if (popup_skip_fullscreen() && out.st.fullscreen_prims > 0) return;   // B131: a full-screen layer (mission results) is up: the counting digits stay on their line, nothing is moved
     static const float T[][4] = {{14, 16, 246, 236}, {570, 30, 814, 112}, {814, 36, 916, 136}, {745, 134, 932, 414}, {752, 416, 936, 652}, {14, 402, 104, 656}, {158, 425, 720, 620}, {235, 170, 730, 310}, {14, 236, 246, 302}, {104, 510, 146, 650}};
     const int nt = acro_tile() ? 10 : 8;
     float *r = out.popup_rect, dy = 0.0f;
@@ -2108,6 +2132,13 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
         if (first) { first = false; std::fprintf(stderr, "[skyo-vr] FLARE_WORLD ON (SKYO_VR_FLARE_WORLD=0 = the flare prims go to the HUD panel as before): additive flare prims are drawn in each eye at infinity\n"); }
         if (out.st.flare_prims && (with <= 3 || with % 120 == 0)) std::fprintf(stderr, "[skyo-vr] FLARE_WORLD field %llu: %u flare prims redrawn in the eyes, %u prims left on the HUD panel (flight fields so far %llu, with flare %llu)\n", static_cast<unsigned long long>(out.field), out.st.flare_prims, out.st.hud_prims, static_cast<unsigned long long>(n), static_cast<unsigned long long>(with));
         (void)tot;
+    }
+    {   // B131: once per minute: how many fields had the moon fan and how many fan triangles that was (the launcher's log thinning keeps this line: tools\\beta\\beta_common.ps1)
+        static std::uint64_t t0 = 0, fields = 0, tris = 0;
+        const std::uint64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        if (!t0) t0 = now;
+        if (moon_sky() || out.st.moon_tris) { if (out.st.moon_tris) ++fields, tris += out.st.moon_tris; }
+        if (now - t0 >= 60000) { std::fprintf(stderr, "[skyo-moon] last 60 s: %llu fields detected, %llu triangles (SKYO_MOON_SKY=%d)\n", static_cast<unsigned long long>(fields), static_cast<unsigned long long>(tris), moon_sky() ? 1 : 0); t0 = now, fields = tris = 0; }
     }
     if (out.st.moon_tris) { static std::uint32_t last_n = 0; static int lines = 0; if (out.st.moon_tris != last_n && lines < 40) { ++lines; last_n = out.st.moon_tris; std::fprintf(stderr, "[skyo-moon] field %llu: %u moon fan triangles this field (a full fan is 32)\n", static_cast<unsigned long long>(out.field), out.st.moon_tris); } }
     if (hud && flight) {   // B97: star lines: the first ones, then one per 240 flight fields; SKYO_VR_STAR_LOG=1: every flight field (aircraft, stars, other untextured PATH3 points)

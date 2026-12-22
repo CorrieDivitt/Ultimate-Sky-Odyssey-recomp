@@ -116,6 +116,9 @@ inline State &st_ref() { static State *s = new State; return *s; }
 // B114: the panel's switch is SKYO_SPEEDRUN_HUD (unset: on when SKYO_SPEEDRUN_MENU is on, i.e. the timer ON of the menu / launcher shows the panel; 0 = off); needs on() (live).
 inline bool hud_on() { static const int e = [] { const char *v = std::getenv("SKYO_SPEEDRUN_HUD"); return (v && *v) ? (v[0] == '1' && !v[1] ? 1 : 0) : (menu_on() ? 1 : 0); }(); return e != 0 && on(); }
 inline int hud_scale_pct() { static const int v = [] { int p = env_int("SKYO_SPEEDRUN_HUD_SCALE", 100); return p < 30 ? 30 : p > 300 ? 300 : p; }(); return v; }
+// B131 (B16): SKYO_SR_PANEL_X = a shift of the timer panel in HUD picture pixels (960 wide), added to its place (the left places ml / tl / bl only); default -14 = the 14 px margin of the left places is gone (flush with the screen edge, so the panel ends left of the
+// labels of the Mission Clear screen at 16:9). Positive = right. Not meant for the HUD page's own offset (that stays).
+inline float panel_x() { static const float v = [] { const char *e = std::getenv("SKYO_SR_PANEL_X"); return e && *e ? static_cast<float>(std::atof(e)) : -14.0f; }(); return v; }
 inline const char *hud_pos_text() { static const std::string v = [] { const char *e = std::getenv("SKYO_SPEEDRUN_HUD_POS"); return std::string(e && *e ? e : "ml"); }(); return v.c_str(); }
 inline State state() { std::lock_guard<std::mutex> l(detail::st_m()); return detail::st_ref(); }
 

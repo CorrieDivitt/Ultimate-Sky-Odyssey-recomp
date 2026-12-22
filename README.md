@@ -145,6 +145,20 @@ The Sports Model is the extra entry after the last UFO on the Select Aircraft sc
 | Title menu, third item EXIT | Choose it (Cross, as for the other items): the memory card is written and the game closes. Flat and VR. With the switch at 0 the item stays and does nothing | `SKYO_QUIT_ITEM` (default 1) |
 | After a flight | The "Do you want to save the replay?" screen is skipped (the game goes on as if you had answered No; the career save is not affected). Launcher: graphics tab, "Skip the save replay screen"; in game: PC OPTIONS (Select), GAME, SAVE REPLAY QUESTION: SKIP / ASK (live, saved to the same settings file; the last change wins); the settings file key is the switch | `SKYO_SKIP_REPLAY_SAVE` (default 1 in the beta; 0 = the original screen) |
 
+### B131 additions
+
+| What | Switch |
+| --- | --- |
+| Invert the right-stick orbit of the chase views (PC OPTIONS rows INVERT ORBIT X / Y) | `SKYO_CAM_INVERT_X`, `SKYO_CAM_INVERT_Y` (default 0) |
+| VR: stage clear fades to black while the camera zooms out, then the results / map-piece panel as a big quad | `SKYO_VR_MAPPIECE_VIEW` (default 1), `SKYO_VR_MAPPIECE_TIMEOUT_S` (4), `SKYO_VR_MAPPIECE_LOG` (1) |
+| VR: crash view: 0 = as before, 1 = fade, 2 = still view (cockpit hidden) | `SKYO_VR_CRASH_VIEW` (default 2), `SKYO_VR_CRASH_LOG` (1) |
+| Mission Clear digits stay on their lines | `SKYO_POPUP_SKIP_FULLSCREEN` (default 1) |
+| Flat widescreen: no HUD flash when pausing | `SKYO_PAUSE_DIM_NOT_FULLSCREEN` (default 1) |
+| Speedrun timer panel flush with the left edge | `SKYO_SR_PANEL_X` (default -14 picture px) |
+| Moon: start-up line and a per-minute summary `[skyo-moon] last 60 s` | `SKYO_MOON_SKY` (default 1) |
+
+Details: docs\VR_SCENES.md.
+
 ### HOTAS (Thrustmaster T.Flight Hotas X)
 
 On by default; set `SKYO_HOTAS=0` to turn it off. The default mapping is `config\hotas.ini`; the build copies it to the game's folder (`external\ps2-native-recomp\games\skyo_beta\hotas.ini` for VR, `...\games\skyo_flat_beta\hotas.ini` for flat), and that copy is the one the game reads and re-reads about once a second, so you can edit it while the game runs (button numbers are the Windows ones, as in `joy.cpl`: 1 to 12).
