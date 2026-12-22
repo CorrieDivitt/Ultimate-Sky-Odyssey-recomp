@@ -80,6 +80,9 @@ inline std::atomic<std::uint32_t> g_gmode{0xFFFFFFFFu};   // B125: the game mode
 // B131 (map-piece scene and crash view, vr_render.cpp): the end word 0x283FBC (a clear = bit 0, a fail = 0xA0000000, vr_speedrun.h), the aircraft's crash word 0x3766D0 (P+0x730) and the field they were read at, copied at every vblank by note_game
 inline std::atomic<std::uint32_t> g_state_clr{0}, g_state_crash{0};
 inline std::atomic<std::uint64_t> g_state_field{0}, g_state_crash_field{0}, g_state_clear_field{0};
+// B133 (map-piece scene): the Labyrinth piece state word 0x284104 (4 = the scene runs, 5 = done) and the scene object pointer 0x2833F0 (non-zero while the scene object exists), copied at every vblank; g_scene_nosteer = the head steering is not added now (see vr_bridge.cpp)
+inline std::atomic<std::uint32_t> g_state_mp{0}, g_state_mpobj{0};
+inline std::atomic<bool> g_scene_nosteer{false};
 inline bool smart_adventure_allowed() { static const bool on = [] { const char *v = envs("SKYO_SMART_ADVENTURE"); return v && v[0] == '1' && !v[1]; }(); return on; }   // B125 (SKYO_SMART_ADVENTURE, default 0): 1 = SMART also in Adventure as before
 inline bool smart_selected_raw_fwd();
 inline bool smart_adventure_block() {   // B125: owner decision 2026-12-21 (crashes in Adventure with SMART fog on): in Adventure (mode word 0) SMART falls back to the non-SMART behaviour (MAX's distance, the game's fog)
@@ -962,6 +965,9 @@ inline void note_game(const std::uint8_t *ram, std::uint64_t frame) {
         if (cl != g_state_clr.load(std::memory_order_relaxed) && (cl & 1u)) g_state_clear_field.store(frame, std::memory_order_relaxed);
         if (cr != g_state_crash.load(std::memory_order_relaxed) && cr != 0) g_state_crash_field.store(frame, std::memory_order_relaxed);
         g_state_clr.store(cl, std::memory_order_relaxed), g_state_crash.store(cr, std::memory_order_relaxed), g_state_field.store(frame, std::memory_order_relaxed);
+        std::uint32_t mp, mo;
+        std::memcpy(&mp, ram + 0x284104, 4), std::memcpy(&mo, ram + 0x2833F0, 4);
+        g_state_mp.store(mp, std::memory_order_relaxed), g_state_mpobj.store(mo, std::memory_order_relaxed);
     }
     if (!enabled()) return;
     auto rd = [&](std::uint32_t a) { std::uint32_t v; std::memcpy(&v, ram + a, 4); return v; };

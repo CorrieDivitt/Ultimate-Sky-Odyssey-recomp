@@ -159,6 +159,19 @@ The Sports Model is the extra entry after the last UFO on the Select Aircraft sc
 
 Details: docs\VR_SCENES.md.
 
+### B133 additions
+
+| What | Switch |
+| --- | --- |
+| Map-piece subtitle and "Earthquake!" lines stay in one piece (flat and VR) | `SKYO_TEXT_LINE_ONE_TILE` (default 1), `SKYO_TEXT_LINE_TBP` (0x1A41) |
+| VR: the Labyrinth map-piece scene goes black (0.2 s out, 0.4 s in) only while the game camera moves fast, at most 5 s at a time; no fade on a plain mission clear; no head steering added in the scene | `SKYO_VR_MAPPIECE_VIEW` (1), `SKYO_VR_MAPPIECE_DPOS` (6), `SKYO_VR_MAPPIECE_DANG` (2), `SKYO_VR_MAPPIECE_CAP_S` (5), `SKYO_VR_MAPPIECE_NOSTEER` (1), `SKYO_VR_MAPPIECE_LOG` (1) |
+| VR: the still crash view freezes the eye position too | `SKYO_VR_CRASH_VIEW` (2), `SKYO_VR_CRASH_FREEZE_POS` (1) |
+| VR: speedrun panel turned 17 degrees left on the HUD board; hidden over the pause board / flat pause box where they overlap | `SKYO_VR_SR_PANEL_YAW` (-17), `SKYO_SR_PANEL_HIDE_IN_PAUSE` (1) |
+| Speedrun panel visible (preview time) while it is edited on the HUD page, flat and VR | `SKYO_SR_PANEL_IN_EDIT` (1) |
+| Flat: no flash of the pause UI on the corner tiles in the field before the pause screen | `SKYO_PAUSE_EARLY_HUD_FLAT` (1) |
+
+Details: docs\VR_SCENES.md.
+
 ### HOTAS (Thrustmaster T.Flight Hotas X)
 
 On by default; set `SKYO_HOTAS=0` to turn it off. The default mapping is `config\hotas.ini`; the build copies it to the game's folder (`external\ps2-native-recomp\games\skyo_beta\hotas.ini` for VR, `...\games\skyo_flat_beta\hotas.ini` for flat), and that copy is the one the game reads and re-reads about once a second, so you can edit it while the game runs (button numbers are the Windows ones, as in `joy.cpl`: 1 to 12).

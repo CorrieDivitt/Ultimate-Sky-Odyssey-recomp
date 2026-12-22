@@ -118,6 +118,12 @@ inline bool hud_on() { static const int e = [] { const char *v = std::getenv("SK
 inline int hud_scale_pct() { static const int v = [] { int p = env_int("SKYO_SPEEDRUN_HUD_SCALE", 100); return p < 30 ? 30 : p > 300 ? 300 : p; }(); return v; }
 // B131 (B16): SKYO_SR_PANEL_X = a shift of the timer panel in HUD picture pixels (960 wide), added to its place (the left places ml / tl / bl only); default -14 = the 14 px margin of the left places is gone (flush with the screen edge, so the panel ends left of the
 // labels of the Mission Clear screen at 16:9). Positive = right. Not meant for the HUD page's own offset (that stays).
+// B133 (VR only): the left places are also turned left on the HUD board by this many degrees (at the board's distance; default -17: the panel's right edge clears the pause screen's board and the whole HUD picture at the default HUD size; 0 = B132)
+inline float vr_panel_yaw() { static const float v = [] { const char *e = std::getenv("SKYO_VR_SR_PANEL_YAW"); return e && *e ? static_cast<float>(std::atof(e)) : -17.0f; }(); return v; }
+// B133: the panel is drawn (with a preview time when no run is on) while its HUD edit is active (PC OPTIONS page HUD, EDIT), in flat and VR (0 = B132: not shown there)
+inline bool in_edit() { static const bool v = [] { const char *e = std::getenv("SKYO_SR_PANEL_IN_EDIT"); return !(e && e[0] == '0' && !e[1]); }(); return v; }
+// B133: while the game's pause screen is up the panel is not drawn over it where they overlap (0 = B132: drawn over it)
+inline bool hide_in_pause() { static const bool v = [] { const char *e = std::getenv("SKYO_SR_PANEL_HIDE_IN_PAUSE"); return !(e && e[0] == '0' && !e[1]); }(); return v; }
 inline float panel_x() { static const float v = [] { const char *e = std::getenv("SKYO_SR_PANEL_X"); return e && *e ? static_cast<float>(std::atof(e)) : -14.0f; }(); return v; }
 inline const char *hud_pos_text() { static const std::string v = [] { const char *e = std::getenv("SKYO_SPEEDRUN_HUD_POS"); return std::string(e && *e ? e : "ml"); }(); return v.c_str(); }
 inline State state() { std::lock_guard<std::mutex> l(detail::st_m()); return detail::st_ref(); }

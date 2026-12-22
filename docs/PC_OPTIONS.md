@@ -109,5 +109,8 @@ Bug (owner, run sr04, flat): on a HUD part's page, LEFT / RIGHT on SHOWN seemed 
 ## B131: INVERT ORBIT X / Y
 Two rows (keys `SKYO_CAM_INVERT_X`, `SKYO_CAM_INVERT_Y`; OFF / ON, default OFF, live) on the VIEW page (flat) and the VR page: reverse the right stick's orbit in the chase views 0 and 3 (docs\CAMERA_CONTROLS.md). Other B131 switches that have no row: docs\VR_SCENES.md.
 
+## B133: no new rows
+The HUD page's EDIT now shows the SPEEDRUN PANEL part (with a preview time when no run is on; `SKYO_SR_PANEL_IN_EDIT`, default 1) in flat and VR, so it can be moved and resized like the other parts. Other B133 switches have no row: docs\VR_SCENES.md.
+
 ## B126: DRAW DISTANCE without SMART in Adventure
 At the pause screen of an Adventure mission (mode word 0x283F7C == 0) the DRAW DISTANCE row has no SMART step and shows MAX if SMART is saved; the saved setting is kept (see DRAW_DISTANCE.md). `SKYO_SMART_ADVENTURE=1` = as before. Free Flight and the other modes offer SMART.

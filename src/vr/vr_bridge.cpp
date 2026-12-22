@@ -420,7 +420,9 @@ void live_pause_build(const Raw &r, Mesh &mesh) {
 // B86 (SKYO_PAUSE_EARLY_HUD, default 1; 0 = B85; VR only): the fields just before a pause starts (the game is paused but still counts as flight: no camera build in the field's interval) carry the pause UI among their 2D prims: B85 hid the central pop-up tile, but
 // a yellow CONTINUE button still showed on another tile. In such a field, when the mesh before it showed no pop-up, the HUD / 2D parts (panel, banner, the tile statistics) are those of the previous mesh, one field late; the world, sky and the rest stay this field's.
 // Not applied to a joined split frame, and only when the previous mesh has a HUD of its own (a head published alone has none: then this field's own stays).
-bool early_hud_on() { static const bool on = !flat_env_on() && !(std::getenv("SKYO_PAUSE_EARLY_HUD") && std::getenv("SKYO_PAUSE_EARLY_HUD")[0] == '0' && !std::getenv("SKYO_PAUSE_EARLY_HUD")[1]); return on; }
+// B133 (SKYO_PAUSE_EARLY_HUD_FLAT, default 1; 0 = B132): the same for the flat build (the pause UI's buttons / map pieces showed in the corner tiles and on the 4:3 box for one present before the pause screen: owner's "flicker of the map in the corners")
+bool early_hud_flat_on() { static const bool on = !(std::getenv("SKYO_PAUSE_EARLY_HUD_FLAT") && std::getenv("SKYO_PAUSE_EARLY_HUD_FLAT")[0] == '0' && !std::getenv("SKYO_PAUSE_EARLY_HUD_FLAT")[1]); static bool logged = false; if (!logged && flat_env_on()) { logged = true; std::fprintf(stderr, "[skyo-pause] SKYO_PAUSE_EARLY_HUD_FLAT=%d (1 = the fields just before a pause keep the previous field's HUD in the flat build too; 0 = B132)\n", on ? 1 : 0); } return on; }
+bool early_hud_on() { static const bool on = (!flat_env_on() || early_hud_flat_on()) && !(std::getenv("SKYO_PAUSE_EARLY_HUD") && std::getenv("SKYO_PAUSE_EARLY_HUD")[0] == '0' && !std::getenv("SKYO_PAUSE_EARLY_HUD")[1]); return on; }
 bool early_hud_swap(Mesh &m, const Mesh &prev) {
     if (!m.nobuild || !m.flight || !m.hud || !prev.hud || !prev.flight || prev.panel.empty()) return false;
     if (popup_tile() && !prev.popup.empty() && prev.st.popup_prims > 0) return false;   // the mesh before showed a pop-up (a mission message, a trick score): that HUD stays as this field has it
@@ -3441,6 +3443,11 @@ extern "C" void skyo_vr_vblank(uint64_t frame, uint8_t *ram) {
                 if (std::fabs(g_look_b) < 1e-4f && tb == 0.0f) g_look_b = 0.0f;
                 a = g_look_a, b = g_look_b;
             }
+        }
+        else if (skyo::opt::g_scene_nosteer.load(std::memory_order_relaxed)) {   // B133: the map-piece scene (vr_scene.inc): the head steering is not added to the game's scripted camera
+            a = b = 0, on = true;
+            static std::atomic<bool> logged{false};
+            if (!logged.exchange(true)) std::fprintf(stderr, "[skyo-scene] MAPPIECE: steering words 0 (the head is not added to the scene camera; SKYO_VR_MAPPIECE_NOSTEER=0 = as before) at field %llu\n", static_cast<unsigned long long>(frame));
         }
         else if (g.steer_ready.load()) {
             HeadSample s;

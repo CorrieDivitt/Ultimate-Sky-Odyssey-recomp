@@ -1,33 +1,36 @@
 // Sky Odyssey B131 (VR only): two scenes where the game's own camera moves in a way that is uncomfortable in a headset. This file is #included INSIDE class Renderer (vr_render.cpp).
 //
-// 1. SKYO_VR_MAPPIECE_VIEW (default 1; 0 = B130): the stage clear in flight (end word 0x283FBC bit 0, game mode 0 = Adventure). The game zooms its camera out to show the ruins and then puts a full-screen layer
-//    (dim + results / map piece) on the picture. Here: the eyes fade to black, the HUD / cockpit / dash / stick are hidden; once the game camera has stopped (its eye and orientation change per field below a
-//    small threshold for SC_STABLE_FIELDS fields) and the full-screen layer is up (or SKYO_VR_MAPPIECE_TIMEOUT_S, default 4, has passed) the eyes fade back in, the full-screen panel is drawn as a large
-//    seat-locked quad (x1.6) and nothing else; the normal view is back when the layer ends or the flight ends. SKYO_VR_MAPPIECE_LOG (default 1): one compact line per 6 fields.
+// 1. SKYO_VR_MAPPIECE_VIEW (default 1; 0 = B130): the Labyrinth map-piece scene (B133, owner decision 2026-12-22: the scene is a mid-mission event, NOT a stage clear: no fade on a plain clear any more). Signal: the stage's piece
+//    state word 0x284104 == 4 together with the scene object pointer 0x2833F0 != 0 (start) until the pointer is 0 or the state is 5 (end). During the scene: whenever the game camera moves fast (eye position or orientation change per
+//    field above SKYO_VR_MAPPIECE_DPOS m / SKYO_VR_MAPPIECE_DANG deg) the eyes fade to black (0.2 s) and fade back in (0.4 s) once the camera has been slow for SC_STABLE_FIELDS fields; black never lasts longer than
+//    SKYO_VR_MAPPIECE_CAP_S (5) seconds at a time (then it fades in and does not go black again until the camera has been slow once). HUD / dash hidden while (fading to) black, cockpit hidden for the whole scene;
+//    the head steering is not added to the game's camera in the scene (SKYO_VR_MAPPIECE_NOSTEER, default 1); a full-screen layer (the parchment) is the x1.6 seat-locked quad. SKYO_VR_MAPPIECE_LOG (default 1: a line per 6 fields, 2 = every field).
 // 2. SKYO_VR_CRASH_VIEW (default 2; 0 = B130, 1 = fade, 2 = still view): the aircraft is down (word 0x3766D0 != 0, in flight). The game's crash camera snaps and then rises and orbits the wreck (docs\VR_SCENES.md).
-//    Both modes hide the cockpit, dash and virtual stick. Mode 1: fade to black in 0.3 s, back in at the fail screen. Mode 2: the camera's ROTATION is frozen at the crash moment (the world is turned by D = the
-//    rotation from this field's un-steered game camera to the frozen one, and the head steering is turned by D^T so that the game keeps drawing what we look at); the eye position still follows the game's camera.
-//    At the end (fail screen / flight ends / crash word cleared) a short fade hides the change back to the game's own camera.
+//    Both modes hide the cockpit, dash and virtual stick. Mode 1: fade to black in 0.3 s, back in at the fail screen. Mode 2: the camera's whole POSE is frozen at the crash moment (B133: rotation as in B131, and the eye position too):
+//    the world is turned by D = the rotation from this field's un-steered game camera to the frozen one and moved by the eye's displacement (in the frozen camera's frame), and the head steering is turned by D^T so that the game
+//    keeps drawing what we look at (SKYO_VR_CRASH_FREEZE_POS=0 = the B131 behaviour: only the rotation frozen). At the end (fail screen / flight ends / crash word cleared) a short fade hides the change back to the game's own camera.
 // Both only in VR (not the flat build). All state is read at the display frame (scene_update) from the newest mesh and the bridge's state words (skyo::opt::g_state_*).
     static bool sc_env_on(const char *n, bool def) { const char *v = std::getenv(n); return v && *v ? !(v[0] == '0' && !v[1]) : def; }
     static int sc_env_int(const char *n, int def) { const char *v = std::getenv(n); return v && *v ? std::atoi(v) : def; }
     static double sc_env_num(const char *n, double def) { const char *v = std::getenv(n); return v && *v ? std::atof(v) : def; }
     bool sc_on_ = false, sc_cfg_ = false, sc_mp_on_ = false, sc_mp_log_ = true, sc_cv_log_ = true;
     int sc_cv_mode_ = 0;
-    double sc_mp_timeout_s_ = 4.0;
     static constexpr int SC_STABLE_FIELDS = 10;
-    // map-piece scene
-    int sc_mp_state_ = 0;                 // 0 idle, 1 black (fading out / held), 2 fading in, 3 shown
+    // map-piece scene (B133)
+    int sc_mp_state_ = 0;                 // 0 idle, 1 the scene runs
     double sc_mp_level_ = 0.0;            // 0 = clear, 1 = black
+    bool sc_mp_black_ = false, sc_mp_capped_ = false, sc_mp_nosteer_ = true, sc_mp_fclock_ = false, sc_cv_freeze_pos_ = true;
+    int sc_mp_logv_ = 1, sc_mp_slow_ = 0, sc_mp_log_n_ = 0, sc_mp_fadeouts_ = 0;
+    double sc_mp_dpos_th_ = 6.0, sc_mp_dang_th_ = 2.0, sc_mp_cap_s_ = 5.0, sc_mp_black_s_ = 0.0, sc_mp_black_total_s_ = 0.0, sc_mp_t_ = 0.0;
     Clock::time_point sc_mp_t0_{};
-    int sc_mp_stable_ = 0, sc_mp_nolayer_ = 0;
-    bool sc_mp_layer_seen_ = false;
-    std::uint64_t sc_mp_clear_field_ = ~0ull, sc_mp_start_field_ = 0;
+    std::uint64_t sc_mp_start_field_ = 0, sc_mp_dt_field_ = ~0ull;
     // crash view
     int sc_cv_state_ = 0;                 // 0 idle, 1 crashed (black in mode 1 / still in mode 2), 2 closing (mode 2: fading out before the game's camera comes back), 3 fading in
     double sc_cv_level_ = 0.0;
     bool sc_cv_still_ = false, sc_cv_m0_ok_ = false;
     float sc_cv_m0_[9] = {};
+    double sc_cv_e0_[3] = {};   // B133: the eye of the frozen frame (far_eye, game units)
+    float sc_still_t_[3] = {};  // B133: the eye displacement since the frozen frame, in the anchor axes, metres (0 when not frozen)
     std::uint64_t sc_cv_start_field_ = 0, sc_cv_crash_field_ = 0;
     Clock::time_point sc_cv_t0_{};
     float sc_still_d_[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1}, sc_still_dt_[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};   // D and D^T (anchor axes, row-major); identity when not frozen
@@ -48,20 +51,21 @@
         sc_cfg_ = true;
         sc_on_ = !flat_;
         sc_mp_on_ = sc_env_on("SKYO_VR_MAPPIECE_VIEW", true);
-        sc_mp_log_ = sc_env_on("SKYO_VR_MAPPIECE_LOG", true);
+        sc_mp_logv_ = sc_env_int("SKYO_VR_MAPPIECE_LOG", 1), sc_mp_log_ = sc_mp_logv_ != 0;
         sc_cv_log_ = sc_env_on("SKYO_VR_CRASH_LOG", true);
-        sc_mp_timeout_s_ = std::fmax(1.0, sc_env_num("SKYO_VR_MAPPIECE_TIMEOUT_S", 4.0));
+        sc_mp_dpos_th_ = sc_env_num("SKYO_VR_MAPPIECE_DPOS", 6.0), sc_mp_dang_th_ = sc_env_num("SKYO_VR_MAPPIECE_DANG", 2.0), sc_mp_cap_s_ = std::fmax(1.0, sc_env_num("SKYO_VR_MAPPIECE_CAP_S", 5.0));
+        sc_mp_nosteer_ = sc_env_on("SKYO_VR_MAPPIECE_NOSTEER", true), sc_mp_fclock_ = sc_env_on("SKYO_VR_MAPPIECE_FIELD_CLOCK", false), sc_cv_freeze_pos_ = sc_env_on("SKYO_VR_CRASH_FREEZE_POS", true);
         const int m = sc_env_int("SKYO_VR_CRASH_VIEW", 2);
         sc_cv_mode_ = m < 0 ? 0 : m > 2 ? 2 : m;
-        std::fprintf(stderr, "[skyo-scene] SKYO_VR_MAPPIECE_VIEW=%d (VR only: on a stage clear the eyes fade to black, HUD / cockpit hidden; fade back in when the game camera has stopped for %d fields and the full-screen layer is up, or after SKYO_VR_MAPPIECE_TIMEOUT_S=%.1f s; the layer as a x1.6 seat-locked quad; 0 = B130) | SKYO_VR_CRASH_VIEW=%d (%s; 0 = B130, 1 = fade, 2 = still view) | logs SKYO_VR_MAPPIECE_LOG=%d SKYO_VR_CRASH_LOG=%d%s\n",
-                     sc_mp_on_ ? 1 : 0, SC_STABLE_FIELDS, sc_mp_timeout_s_, sc_cv_mode_, sc_cv_mode_ == 2 ? "still view: the camera's rotation frozen at the crash, cockpit hidden" : sc_cv_mode_ == 1 ? "fade to black at the crash, cockpit hidden" : "off", sc_mp_log_ ? 1 : 0, sc_cv_log_ ? 1 : 0, sc_on_ ? "" : " | flat build: both off");
+        std::fprintf(stderr, "[skyo-scene] SKYO_VR_MAPPIECE_VIEW=%d (VR only: the map-piece scene, state word 0x284104 == 4 and object 0x2833F0 != 0: black (0.2 s out, 0.4 s in after %d slow fields) while the game camera moves faster than %.2f m or %.2f deg per field (SKYO_VR_MAPPIECE_DPOS / _DANG), at most %.1f s at a time (SKYO_VR_MAPPIECE_CAP_S); HUD hidden while black, cockpit for the scene; head steering %s (SKYO_VR_MAPPIECE_NOSTEER); the layer as a x1.6 seat-locked quad; 0 = B130) | SKYO_VR_CRASH_VIEW=%d (%s; 0 = B130, 1 = fade, 2 = still view) SKYO_VR_CRASH_FREEZE_POS=%d | logs SKYO_VR_MAPPIECE_LOG=%d SKYO_VR_CRASH_LOG=%d%s\n",
+                     sc_mp_on_ ? 1 : 0, SC_STABLE_FIELDS, sc_mp_dpos_th_, sc_mp_dang_th_, sc_mp_cap_s_, sc_mp_nosteer_ ? "not added" : "added as always", sc_cv_mode_, sc_cv_mode_ == 2 ? "still view: the camera's pose frozen at the crash, cockpit hidden" : sc_cv_mode_ == 1 ? "fade to black at the crash, cockpit hidden" : "off", sc_cv_freeze_pos_ ? 1 : 0, sc_mp_logv_, sc_cv_log_ ? 1 : 0, sc_on_ ? "" : " | flat build: both off");
     }
     static void sc_ramp(double &v, double target, double rate, double dt) {
         if (v < target) v = std::fmin(target, v + rate * dt);
         else if (v > target) v = std::fmax(target, v - rate * dt);
     }
-    bool sc_mp_hide_hud() const { return sc_mp_state_ == 1 || (sc_mp_state_ != 0 && !fullscreen_now()); }
-    bool sc_mp_big() const { return (sc_mp_state_ == 2 || sc_mp_state_ == 3) && fullscreen_now(); }
+    bool sc_mp_hide_hud() const { return sc_mp_state_ != 0 && (sc_mp_black_ || sc_mp_level_ > 0.01); }   // B133: only while (fading to) black: the subtitle and the parchment are HUD prims
+    bool sc_mp_big() const { return sc_mp_state_ != 0 && fullscreen_now(); }
     bool sc_hide_hud() const { return sc_on_ && (sc_mp_hide_hud() || (sc_cv_mode_ == 1 && sc_cv_state_ == 1)); }
     bool sc_hide_cockpit() const { return sc_on_ && (sc_mp_state_ != 0 || sc_cv_state_ == 1 || sc_cv_state_ == 2); }
     float sc_panel_k() const { return sc_on_ && sc_mp_big() ? 1.6f : 1.0f; }
@@ -94,7 +98,7 @@
         float mn[9];
         const bool ok = sc_cv_still_ && sc_cv_m0_ok_ && mesh_ && !stale_ && sc_mesh_m3(*mesh_, mn);
         if (!ok) {
-            if (!sc_cv_still_) { static const float id[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1}; std::memcpy(sc_still_d_, id, sizeof id), std::memcpy(sc_still_dt_, id, sizeof id); }
+            if (!sc_cv_still_) { static const float id[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1}; std::memcpy(sc_still_d_, id, sizeof id), std::memcpy(sc_still_dt_, id, sizeof id); sc_still_t_[0] = sc_still_t_[1] = sc_still_t_[2] = 0.0f; }
             return;   // (frozen but this mesh has no camera: the last D stays)
         }
         R3 a{}, b{};
@@ -105,6 +109,18 @@
         std::memcpy(sc_still_d_, d.m, sizeof d.m);
         const R3 dt = r3_transpose(d);
         std::memcpy(sc_still_dt_, dt.m, sizeof dt.m);
+        sc_still_t_[0] = sc_still_t_[1] = sc_still_t_[2] = 0.0f;
+        if (sc_cv_freeze_pos_ && mesh_->far_valid) {   // B133: the eye's displacement since the frozen frame, as the game camera 0 sees it: t = P * M0^T * (eye_n - eye_0), game units -> metres
+            double diff[3];
+            for (int i = 0; i < 3; ++i) diff[i] = mesh_->far_eye[i] - sc_cv_e0_[i];
+            const double sc = std::fmax(1.0, static_cast<double>(world_scale()));
+            double tg[3];
+            for (int i = 0; i < 3; ++i) tg[i] = static_cast<double>(sc_cv_m0_[0 * 3 + i]) * diff[0] + static_cast<double>(sc_cv_m0_[1 * 3 + i]) * diff[1] + static_cast<double>(sc_cv_m0_[2 * 3 + i]) * diff[2];
+            sc_still_t_[0] = static_cast<float>(tg[0] * sc), sc_still_t_[1] = static_cast<float>(-tg[1] * sc), sc_still_t_[2] = static_cast<float>(-tg[2] * sc);
+            bool fin = true;
+            for (int i = 0; i < 3; ++i) fin = fin && std::isfinite(sc_still_t_[i]);
+            if (!fin) sc_still_t_[0] = sc_still_t_[1] = sc_still_t_[2] = 0.0f;
+        }
     }
     // once per display frame, after update_stale
     void scene_update() {
@@ -119,46 +135,60 @@
         const std::uint64_t clr_f = skyo::opt::g_state_clear_field.load(std::memory_order_relaxed), crash_f = skyo::opt::g_state_crash_field.load(std::memory_order_relaxed);
         const bool new_field = mesh_ && mesh_->field != sc_cam_field_;
         if (new_field) sc_cam_track(), sc_cam_field_ = mesh_->field;
-        const double secs_mp = ms_between(sc_mp_t0_, now) / 1000.0;
-        // ---- the map-piece scene
+        // ---- the map-piece scene (B133)
         if (sc_mp_on_) {
-            const bool clear = (clr & 1u) != 0 && gm == 0;
-            const bool layer = flight && mesh_->st.fullscreen_prims > 0;
+            const std::uint32_t mpw = skyo::opt::g_state_mp.load(std::memory_order_relaxed), mpo = skyo::opt::g_state_mpobj.load(std::memory_order_relaxed);
+            double sdt = dt;
+            if (sc_mp_fclock_) {   // test only: the ramps and the cap run on the game's fields (60 per second), so a faster-than-real-time offscreen replay shows the same fades
+                sdt = (mesh_ && sc_mp_dt_field_ != ~0ull && mesh_->field > sc_mp_dt_field_) ? std::fmin(0.1, static_cast<double>(mesh_->field - sc_mp_dt_field_) / 60.0) : 0.0;
+                if (mesh_) sc_mp_dt_field_ = mesh_->field;
+            }
             if (sc_mp_state_ == 0) {
-                if (flight && clear && clr_f != sc_mp_clear_field_ && sc_cv_state_ == 0) {
-                    sc_mp_state_ = 1, sc_mp_t0_ = now, sc_mp_stable_ = 0, sc_mp_nolayer_ = 0, sc_mp_layer_seen_ = false, sc_mp_clear_field_ = clr_f, sc_mp_start_field_ = mesh_->field;
-                    std::fprintf(stderr, "[skyo-scene] MAPPIECE start: field %llu, clear word 0x%08X (set at game field %llu), game mode %u: eyes to black, HUD / cockpit hidden (SKYO_VR_MAPPIECE_VIEW=0 = off)\n", static_cast<unsigned long long>(mesh_->field), clr, static_cast<unsigned long long>(clr_f), gm);
+                if (flight && mpw == 4 && mpo != 0 && sc_cv_state_ == 0) {
+                    sc_mp_state_ = 1, sc_mp_t0_ = now, sc_mp_t_ = 0.0, sc_mp_slow_ = SC_STABLE_FIELDS, sc_mp_black_ = false, sc_mp_capped_ = false, sc_mp_black_s_ = sc_mp_black_total_s_ = 0.0, sc_mp_fadeouts_ = 0, sc_mp_start_field_ = mesh_->field;
+                    std::fprintf(stderr, "[skyo-scene] MAPPIECE start: field %llu, piece state %u, scene object 0x%08X: HUD / cockpit hidden while black, cockpit hidden for the scene, head steering %s (SKYO_VR_MAPPIECE_VIEW=0 = off)\n", static_cast<unsigned long long>(mesh_->field), mpw, mpo, sc_mp_nosteer_ ? "not added" : "added");
                 }
             } else {
-                if (new_field) {
-                    if (sc_cam_dpos_ < 0.03 && sc_cam_dang_ < 0.25) ++sc_mp_stable_; else if (sc_cam_dpos_ < 1e8) sc_mp_stable_ = 0;
-                    sc_mp_nolayer_ = layer ? 0 : sc_mp_nolayer_ + 1;
-                    if (layer) sc_mp_layer_seen_ = true;
-                }
+                sc_mp_t_ += sdt;
                 const char *why = nullptr;
                 if (!flight) why = "flight ended";
-                else if (!(clr & 1u)) why = "clear word cleared";
-                else if (sc_mp_state_ == 3 && sc_mp_layer_seen_ && sc_mp_nolayer_ >= 3) why = "full-screen layer ended";
-                else if (secs_mp > 60.0) why = "60 s limit";
+                else if (mpo == 0) why = "scene object gone";
+                else if (mpw != 4) why = "piece state changed";
+                else if (sc_mp_t_ > 120.0) why = "120 s limit";
                 if (why) {
-                    std::fprintf(stderr, "[skyo-scene] MAPPIECE end: %s at field %llu (%.1f s, state %d): normal view back\n", why, mesh_ ? static_cast<unsigned long long>(mesh_->field) : 0ull, secs_mp, sc_mp_state_);
-                    sc_mp_state_ = 0;
-                } else if (sc_mp_state_ == 1) {
-                    sc_ramp(sc_mp_level_, 1.0, 4.0, dt);
-                    const bool still = sc_mp_stable_ >= SC_STABLE_FIELDS && layer;
-                    if (sc_mp_level_ >= 1.0 && (still || secs_mp >= sc_mp_timeout_s_)) {
-                        sc_mp_state_ = 2;
-                        std::fprintf(stderr, "[skyo-scene] MAPPIECE fade in: field %llu after %.2f s (%s; camera still for %d fields, full-screen prims %u)\n", static_cast<unsigned long long>(mesh_->field), secs_mp, still ? "camera stopped and the layer is up" : "timeout", sc_mp_stable_, mesh_->st.fullscreen_prims);
+                    std::fprintf(stderr, "[skyo-scene] MAPPIECE end: %s at field %llu (%.1f s, %d fade-outs, %.1f s black): normal view back\n", why, mesh_ ? static_cast<unsigned long long>(mesh_->field) : 0ull, sc_mp_t_, sc_mp_fadeouts_, sc_mp_black_total_s_);
+                    sc_mp_state_ = 0, sc_mp_black_ = false;
+                } else {
+                    bool fast = false, measured = false;
+                    if (new_field && sc_cam_dpos_ < 1e8) {
+                        measured = true;
+                        fast = sc_cam_dpos_ > sc_mp_dpos_th_ || sc_cam_dang_ > sc_mp_dang_th_;
+                        if (fast) sc_mp_slow_ = 0; else ++sc_mp_slow_;
                     }
-                } else if (sc_mp_state_ == 2) {
-                    sc_ramp(sc_mp_level_, 0.0, 2.0, dt);
-                    if (sc_mp_level_ <= 0.0) sc_mp_state_ = 3;
+                    if (measured && sc_mp_slow_ >= SC_STABLE_FIELDS) sc_mp_capped_ = false;
+                    if (!sc_mp_black_) {
+                        if (measured && fast && !sc_mp_capped_) {
+                            sc_mp_black_ = true, sc_mp_black_s_ = 0.0, ++sc_mp_fadeouts_;
+                            std::fprintf(stderr, "[skyo-scene] MAPPIECE fade out: field %llu, %.1f s into the scene: the game camera moves fast (%.3f m, %.3f deg per field; limits %.2f / %.2f)\n", static_cast<unsigned long long>(mesh_->field), sc_mp_t_, sc_cam_dpos_, sc_cam_dang_, sc_mp_dpos_th_, sc_mp_dang_th_);
+                        }
+                    } else {
+                        sc_mp_black_s_ += sdt, sc_mp_black_total_s_ += sdt;
+                        const char *why_in = nullptr;
+                        if (sc_mp_slow_ >= SC_STABLE_FIELDS) why_in = "the game camera has been slow for 10 fields";
+                        else if (sc_mp_black_s_ >= sc_mp_cap_s_) why_in = "the black reached its cap", sc_mp_capped_ = true;
+                        if (why_in) {
+                            sc_mp_black_ = false;
+                            std::fprintf(stderr, "[skyo-scene] MAPPIECE fade in: field %llu, %.1f s into the scene, black for %.1f s: %s (full-screen prims %u)\n", mesh_ ? static_cast<unsigned long long>(mesh_->field) : 0ull, sc_mp_t_, sc_mp_black_s_, why_in, mesh_ ? mesh_->st.fullscreen_prims : 0u);
+                        }
+                    }
+                    if (sc_mp_log_ && new_field && (sc_mp_logv_ >= 2 || mesh_->field % 6 == 0))
+                        std::fprintf(stderr, "[skyo-scene] map f%llu eye %.2f %.2f %.2f dpos %.3f dang %.3f slow %d black %d%s fade %.2f fs %u mode %u\n", static_cast<unsigned long long>(mesh_->field), mesh_->far_eye[0], mesh_->far_eye[1], mesh_->far_eye[2],
+                                     sc_cam_dpos_ > 1e8 ? -1.0 : sc_cam_dpos_, sc_cam_dang_ > 1e8 ? -1.0 : sc_cam_dang_, sc_mp_slow_, sc_mp_black_ ? 1 : 0, sc_mp_capped_ ? " capped" : "", sc_mp_level_, mesh_->st.fullscreen_prims, mesh_->mode_valid ? mesh_->mode : 99u);
                 }
-                if (sc_mp_log_ && sc_mp_state_ && new_field && mesh_->field % 6 == 0)
-                    std::fprintf(stderr, "[skyo-scene] map f%llu st %d clr %08X eye %.2f %.2f %.2f dpos %.3f dang %.3f stable %d fs %u fade %.2f\n", static_cast<unsigned long long>(mesh_->field), sc_mp_state_, clr, mesh_->far_eye[0], mesh_->far_eye[1], mesh_->far_eye[2],
-                                 sc_cam_dpos_ > 1e8 ? -1.0 : sc_cam_dpos_, sc_cam_dang_ > 1e8 ? -1.0 : sc_cam_dang_, sc_mp_stable_, mesh_->st.fullscreen_prims, sc_mp_level_);
             }
-            if (sc_mp_state_ == 0) sc_ramp(sc_mp_level_, 0.0, 8.0, dt);
+            if (sc_mp_state_ != 0) sc_ramp(sc_mp_level_, sc_mp_black_ ? 1.0 : 0.0, sc_mp_black_ ? 5.0 : 2.5, sdt);
+            else sc_ramp(sc_mp_level_, 0.0, 8.0, sdt > 0.0 ? sdt : dt);
+            skyo::opt::g_scene_nosteer.store(sc_mp_nosteer_ && sc_mp_state_ != 0, std::memory_order_relaxed);
         }
         // ---- the crash view
         if (sc_cv_mode_ > 0) {
@@ -172,8 +202,9 @@
             }
             if (sc_cv_state_ == 1) {
                 if (sc_cv_mode_ == 2 && sc_cv_still_ && !sc_cv_m0_ok_ && flight && mesh_->field >= sc_cv_crash_field_ + 2) {   // the first camera after the game's snap to the crash camera
-                    sc_cv_m0_ok_ = sc_mesh_m3(*mesh_, sc_cv_m0_);
-                    if (sc_cv_m0_ok_) std::fprintf(stderr, "[skyo-scene] CRASH still view: rotation frozen at field %llu (the game's crash camera at the crash + 2 fields)\n", static_cast<unsigned long long>(mesh_->field));
+                    sc_cv_m0_ok_ = sc_mesh_m3(*mesh_, sc_cv_m0_) && (mesh_->far_valid || !sc_cv_freeze_pos_);
+                    if (sc_cv_m0_ok_) for (int i = 0; i < 3; ++i) sc_cv_e0_[i] = mesh_->far_eye[i];
+                    if (sc_cv_m0_ok_) std::fprintf(stderr, "[skyo-scene] CRASH still view: pose frozen at field %llu (the game's crash camera at the crash + 2 fields), eye %.2f %.2f %.2f, position %s\n", static_cast<unsigned long long>(mesh_->field), mesh_->far_eye[0], mesh_->far_eye[1], mesh_->far_eye[2], sc_cv_freeze_pos_ ? "frozen too (SKYO_VR_CRASH_FREEZE_POS=0 = rotation only)" : "follows the game camera");
                 }
                 if (sc_cv_mode_ == 1) sc_ramp(sc_cv_level_, 1.0, 1.0 / 0.3, dt);
                 else if (!sc_cv_m0_ok_) {   // mode 2: black for the few fields until the frozen frame is known (the game's snap to the crash camera is not shown), then a quick fade in; no frame after 1 s: no freeze, back to the game's camera
@@ -193,8 +224,8 @@
                 if (sc_cv_level_ <= 0.0) sc_cv_state_ = 0;
             }
             if (sc_cv_log_ && sc_cv_state_ && new_field && mesh_->field % 6 == 0)
-                std::fprintf(stderr, "[skyo-scene] crash f%llu st %d mode %d crash 0x%X clr %08X eye %.2f %.2f %.2f dang %.3f still %d D %.3f %.3f %.3f fade %.2f\n", static_cast<unsigned long long>(mesh_->field), sc_cv_state_, sc_cv_mode_, crash, clr, mesh_->far_eye[0], mesh_->far_eye[1], mesh_->far_eye[2],
-                             sc_cam_dang_ > 1e8 ? -1.0 : sc_cam_dang_, sc_cv_still_ ? 1 : 0, static_cast<double>(sc_still_d_[0]), static_cast<double>(sc_still_d_[4]), static_cast<double>(sc_still_d_[8]), sc_cv_level_);
+                std::fprintf(stderr, "[skyo-scene] crash f%llu st %d mode %d crash 0x%X clr %08X eye %.2f %.2f %.2f dang %.3f still %d D %.3f %.3f %.3f t %.2f %.2f %.2f fade %.2f\n", static_cast<unsigned long long>(mesh_->field), sc_cv_state_, sc_cv_mode_, crash, clr, mesh_->far_eye[0], mesh_->far_eye[1], mesh_->far_eye[2],
+                             sc_cam_dang_ > 1e8 ? -1.0 : sc_cam_dang_, sc_cv_still_ ? 1 : 0, static_cast<double>(sc_still_d_[0]), static_cast<double>(sc_still_d_[4]), static_cast<double>(sc_still_d_[8]), static_cast<double>(sc_still_t_[0]), static_cast<double>(sc_still_t_[1]), static_cast<double>(sc_still_t_[2]), sc_cv_level_);
         }
         sc_still_update();
     }

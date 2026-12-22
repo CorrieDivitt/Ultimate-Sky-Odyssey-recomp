@@ -38,7 +38,7 @@ BASE=b33a00b495a58476b037090f9ff30070fd18a61c
 P="$PWD/tools/pnr_patches"
 git clone https://github.com/exoteric33/ps2-native-recomp.git external/ps2-native-recomp
 ( cd external/ps2-native-recomp && git checkout $BASE &&
-  for p in skyo_trial_and_tap skyo_flat skyo_hitch skyo_f9 skyo_flat6 skyo_own_range skyo_flat8 skyo_land_tag skyo_minimap_clamp skyo_speed_cap skyo_hotas_recentre skyo_halt_guard skyo_pad_menu skyo_pause_step skyo_exfat skyo_quicksave skyo_qol; do git apply "$P/$p.patch"; done )
+  for p in skyo_trial_and_tap skyo_flat skyo_hitch skyo_f9 skyo_flat6 skyo_own_range skyo_flat8 skyo_land_tag skyo_minimap_clamp skyo_speed_cap skyo_hotas_recentre skyo_halt_guard skyo_pad_menu skyo_pause_step skyo_exfat skyo_quicksave skyo_qol skyo_speedrun_search skyo_rumble; do git apply "$P/$p.patch"; done )
 ```
 
 Then run `scripts/setup.sh --native-only` with `bash` inside that copy.

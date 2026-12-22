@@ -1296,6 +1296,10 @@ private:
         }
         return mat4_from_r3(mesh_->anchor);
     }
+    Mat4 still_t4() const {   // B133: the still crash view also freezes the eye position: the world is moved by the eye's displacement since the frozen frame (anchor axes, metres)
+        if (!(sc_on_ && sc_cv_still_ && sc_cv_m0_ok_)) return identity();
+        return translation(sc_still_t_[0], sc_still_t_[1], sc_still_t_[2]);
+    }
     Mat4 lock4() const { return mesh_ && mesh_->lock_on ? mat4_from_r3(mesh_->lock_r) : identity(); }   // B25: the plane camera's frame -> the locked base frame (the cockpit and the dash follow the plane, so they are rotated by it)
 
     // ---------------------------------------------------------------------------------------- SKYO_VR_SMOOTH (docs\SMOOTH_MOTION.md): the world at the display rate
@@ -5471,7 +5475,7 @@ private:
                     proj[e] = projection(views[e].fov, 0.05f, far_z);
                     const Mat4 world_from_eye = from_pose(views[e].pose.orientation, views[e].pose.position);
                     const Mat4 eye_from_world = inverse_rigid(world_from_eye);
-                    view[e] = mul(eye_from_world, mul(local_from_mesh_, a4));
+                    view[e] = mul(eye_from_world, mul(local_from_mesh_, mul(still_t4(), a4)));
                     gpre[e] = mul(eye_from_world, local_from_mesh_);   // B122: the ghost's eye-from-mesh-space prefix (the same chain as the world's)
                     view_own[e] = view_sh[e] = view_tr[e] = view[e];
                     if (sm_active_) view[e] = mul(eye_from_world, mul(local_from_mesh_, mul(sm_D_, a4)));
@@ -5771,7 +5775,7 @@ private:
                 const Mat4 world_from_eye = mul(head, translation(side, 0, 0));
                 XrFovf fov{-hfov * 0.5f * d2r, hfov * 0.5f * d2r, vfov * 0.5f * d2r, -vfov * 0.5f * d2r};
                 proj[e] = projection(fov, 0.05f, host_far_plane());
-                view[e] = mul(inverse_rigid(world_from_eye), a4);
+                view[e] = mul(inverse_rigid(world_from_eye), mul(still_t4(), a4));
                 gpre[e] = inverse_rigid(world_from_eye);   // B122
                 view_own[e] = view_sh[e] = view_tr[e] = view[e];
                 if (sm_active_) view[e] = mul(inverse_rigid(world_from_eye), mul(sm_D_, a4));

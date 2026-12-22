@@ -54,12 +54,14 @@
     // OUTSIDE any render pass (the command buffer is recording): composes and uploads when the text changed; spd_have_ = a quad is to be drawn this frame
     void spd_prepare() {
         spd_have_ = false;
-        if (spd_failed_ || !skyo::spd::hud_on()) return;
-        if (skyo::opt::enabled() && skyo::opt::g_open.load()) return;   // the PC OPTIONS menu is up: not over the menu
+        const bool prev_edit = skyo::spd::in_edit() && skyo::spd::menu_on() && hud_edit_now();   // B133 (SKYO_SR_PANEL_IN_EDIT): the HUD page's EDIT is on: the panel shows (a preview time when no run is on) so it can be moved
+        if (spd_failed_ || !(skyo::spd::hud_on() || prev_edit)) return;
+        if (skyo::opt::enabled() && skyo::opt::g_open.load() && !prev_edit) return;   // the PC OPTIONS menu is up: not over the menu (B133: but its HUD edit shows the HUD)
         skyo::spd::State s = skyo::spd::state();
         const bool early = s.early && !s.running;   // B124 SKYO_SPEEDRUN_EARLY_PANEL: a pending LEVELS run shows 0:00.00 (the previous run's stopped state is not shown)
         if (early) s.ended = false, s.hidden = false, s.practice = false, s.full_kind = false, s.in_flight = true, s.il_frames = 0, s.splits = 0, s.category = skyo::spd::kLevels, s.new_record = false, s.beat_chosen = false;
-        if (!s.running && !early && (!s.ended || s.hidden)) return;   // no run: nothing on the title screen, in movies, in the menus (B114: a run that stopped at its mission's end stays until the next start)
+        bool preview = false;
+        if (!s.running && !early && (!s.ended || s.hidden)) { if (!prev_edit) return; preview = true; }   // no run: nothing on the title screen, in movies, in the menus (B114: a run that stopped at its mission's end stays until the next start)
         const long long now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
         long long shown_ms;
         if (s.ended) shown_ms = s.final_ms;
@@ -89,6 +91,7 @@
         else if (!gl.empty()) l3 = gl;
         else if (!mrun && s.splits > 0) l3 = "S" + std::to_string(s.splits) + "  " + spd_fmt_t(s.last_split_rta_ms);
         else l3 = s.full_kind ? "no split yet" : "";   // (a mission run has no split until its end)
+        if (preview) l1 = "1:23.4", l2 = "RTA 1:25.0", l3 = "PREVIEW", l3d.clear();   // B133: HUD edit with no run
         const char *tag = s.ended ? (s.end_kind == 1 ? "CLEARED" : s.end_kind == 2 ? "FAILED" : "QUIT") : s.practice ? "PRACTICE" : "";
         const int tr = !s.ended ? 255 : s.end_kind == 1 ? 120 : s.end_kind == 2 ? 245 : 190, tg = !s.ended ? 172 : s.end_kind == 1 ? 235 : s.end_kind == 2 ? 96 : 190, tb = !s.ended ? 60 : s.end_kind == 1 ? 140 : s.end_kind == 2 ? 84 : 190;   // tag colour
         const std::string key = l1 + "|" + l2 + "|" + l3 + "|" + l3d + "|" + gl + "|" + tag + (s.practice ? "|P" : "|-") + (s.last_gold ? "G" : "-") + (s.splits > 0 && s.last_has_delta ? (s.last_delta_ms < 0 ? "<" : ">") : "=") + (rec1 ? "R" : rec2 ? "B" : "-") + std::to_string(s.category);
@@ -209,6 +212,15 @@
         const float cxp0 = x0 + qw0 * 0.5f;   // the edge group is decided by the place without the offset (it never jumps while it is moved)
         const float cxp = cxp0 + (hm ? spd_part_.fx : 0.0f), cyp = y0 + qh0 * 0.5f + (hm ? spd_part_.fy : 0.0f);
         const float cpx = cxp0 < 479.0f ? cxp * k : cxp0 > 481.0f ? W - (960.0f - cxp) * k : W * 0.5f + (cxp - 480.0f) * k;   // left-anchored, right-anchored or centred (centre of the quad)
+        if (pz_active_ && pz_ui_ready_ && menu_cand_ && !skyo::opt::g_open.load() && tile_extra_ != 0 && skyo::spd::hide_in_pause()) {   // B133: the game's pause screen (the 4:3 box) is up: the panel is not drawn over it where they meet (a 16:9 window's side margin is narrower than the panel)
+            const flat::Rect pb = flat::fit_rect(static_cast<int>(W), static_cast<int>(H), 4.0 / 3.0);
+            const float px0 = cpx - qw * k * 0.5f, px1 = cpx + qw * k * 0.5f, py0 = (cyp - qh * 0.5f) * k, py1 = (cyp + qh * 0.5f) * k;
+            if (px1 > static_cast<float>(pb.x) && px0 < static_cast<float>(pb.x + pb.w) && py1 > static_cast<float>(pb.y) && py0 < static_cast<float>(pb.y + pb.h)) {
+                static bool logged = false;
+                if (!logged) { logged = true; std::fprintf(stderr, "[skyo-speedrun] flat pause screen up: the panel (x %.0f-%.0f of %.0f) would overlap the pause box (x %d-%d): hidden while the pause screen shows (SKYO_SR_PANEL_HIDE_IN_PAUSE=0 = drawn over it as B132)\n", static_cast<double>(px0), static_cast<double>(px1), static_cast<double>(W), pb.x, pb.x + pb.w); }
+                return;
+            }
+        }
         float m[16];
         flat_quad_vp(cpx, cyp * k, qw * k, qh * k, m);
         if (!spd_flat_logged_) { spd_flat_logged_ = true; std::fprintf(stderr, "[skyo-speedrun] HUD drawn (flat): window %.0fx%.0f, quad %.0fx%.0f px, position %s\n", W, H, qw * k, qh * k, skyo::spd::hud_pos_text()); }
@@ -228,9 +240,20 @@
         spd_anchor(qw0, qh0, x0, y0);
         const float pw = hud_.size * f, ph = hud_.size * 448.0f / 640.0f * f;   // the HUD picture (960 x 672) in metres at the board's distance
         const float d2r = 3.14159265358979f / 180.0f, boardd = hud_.dist * f;
-        const float cx = ((x0 + qw0 * 0.5f) / 960.0f - 0.5f) * pw + (hm ? std::tan(spd_part_.yaw * d2r) * boardd : 0.0f), cy = (0.5f - (y0 + qh0 * 0.5f) / 672.0f) * ph + (hm ? std::tan(spd_part_.pitch * d2r) * boardd : 0.0f);
+        const char *spl = skyo::spd::hud_pos_text();
+        const bool left_place = !std::strcmp(spl, "ml") || !std::strcmp(spl, "tl") || !std::strcmp(spl, "bl");
+        const float vr_yaw_m = left_place ? std::tan(skyo::spd::vr_panel_yaw() * d2r) * boardd : 0.0f;   // B133: the left places are turned left on the board (SKYO_VR_SR_PANEL_YAW)
+        const float cx = ((x0 + qw0 * 0.5f) / 960.0f - 0.5f) * pw + vr_yaw_m + (hm ? std::tan(spd_part_.yaw * d2r) * boardd : 0.0f), cy = (0.5f - (y0 + qh0 * 0.5f) / 672.0f) * ph + (hm ? std::tan(spd_part_.pitch * d2r) * boardd : 0.0f);
         Mat4 sc = identity();
         sc.m[0] = qw / 960.0f * pw, sc.m[5] = qh / 672.0f * ph;
+        if (pzv_board_up() && !skyo::opt::g_open.load() && skyo::spd::hide_in_pause()) {   // B133: the game's pause board (1.15 x the HUD width, same plane, centred) is up: the panel is not drawn over it
+            const float hw = qw / 960.0f * pw * 0.5f, half_board = hud_.size * 1.15f * 0.5f;
+            if (cx + hw > -half_board && cx - hw < half_board) {
+                static bool logged = false;
+                if (!logged) { logged = true; std::fprintf(stderr, "[skyo-speedrun] VR pause board up: the panel (centre %.2f m, half width %.2f m on the plane) would overlap the board (half width %.2f m): hidden while it shows (SKYO_SR_PANEL_HIDE_IN_PAUSE=0 = drawn over it)\n", static_cast<double>(cx), static_cast<double>(hw), static_cast<double>(half_board)); }
+                return;
+            }
+        }
         const Mat4 world = mul(panel_base_, mul(translation(cx, hud_.y + cy, -hud_.dist * f), sc));
         const Mat4 vp = mul(hud_eye_vp_[e], world);
         float m[16];

@@ -129,9 +129,20 @@ bool pause_dim_not_fullscreen() {   // B131: SKYO_PAUSE_DIM_NOT_FULLSCREEN (defa
     static const bool on = [] { const char *v = std::getenv("SKYO_PAUSE_DIM_NOT_FULLSCREEN"); return !(v && v[0] == '0' && v[1] == 0); }();
     return on;
 }
+// B133 (SKYO_TEXT_LINE_ONE_TILE, default 1; 0 = B132): a line of font glyphs (sprites of TBP SKYO_TEXT_LINE_TBP, default 0x1A41, same row, each next to the one before) whose letters the tile-owner rule would give to
+// different tiles (the map-piece subtitle "You've recovered a tattered piece of paper!" fell into thrbar / messages / other / speed) goes whole into the pop-up tile.
+bool text_line_one_tile() {
+    static const bool on = [] { const char *v = std::getenv("SKYO_TEXT_LINE_ONE_TILE"); return !(v && v[0] == '0' && v[1] == 0); }();
+    return on;
+}
+unsigned text_line_tbp() {
+    static const unsigned t = [] { const char *v = std::getenv("SKYO_TEXT_LINE_TBP"); return v && *v ? static_cast<unsigned>(std::strtoul(v, nullptr, 0)) : 0x1A41u; }();
+    return t;
+}
 void mesh_switches_log() {   // B131: the switches of this file, once at start-up
     std::fprintf(stderr, "[skyo-moon] SKYO_MOON_SKY=%d (1 = the night moon is sky: its fan is drawn at infinity before land and world; 0 = the 0.3.1 behaviour) | SKYO_FLAT_KEEP_UNTEX=%d | a per-minute summary line follows: [skyo-moon] last 60 s: N fields detected, M triangles\n", moon_sky() ? 1 : 0, flat_keep_untex() ? 1 : 0);
     std::fprintf(stderr, "[skyo-vr] SKYO_POPUP_SKIP_FULLSCREEN=%d (1 = the pop-up rule moves nothing while a full-screen layer is up; 0 = B130) | SKYO_PAUSE_DIM_NOT_FULLSCREEN=%d (1 = the pause dim sprite is no full-screen layer; 0 = B130)\n", popup_skip_fullscreen() ? 1 : 0, pause_dim_not_fullscreen() ? 1 : 0);
+    std::fprintf(stderr, "[skyo-hud] SKYO_TEXT_LINE_ONE_TILE=%d (1 = a text line whose letters would fall into several gauge tiles goes whole into the pop-up tile; 0 = B132) font TBP 0x%x (SKYO_TEXT_LINE_TBP)\n", text_line_one_tile() ? 1 : 0, text_line_tbp());
 }
 bool popup_tile() {
     static const bool on = [] { const char *v = std::getenv("SKYO_VR_POPUP_TILE"); return !(v && v[0] == '0' && v[1] == 0); }();
@@ -648,8 +659,49 @@ void hud_flush_pending(Mesh &out) {
     bool trick = false;
     for (const PrimInfo &p : g_pend)
         if (p.kind == 1 && (p.x0 + p.x1) * 0.75f < 250.0f) trick = true;
-    for (const PrimInfo &p : g_pend) {
+    // B133: clusters of font glyphs on one row, each within 14 field px of the next; a cluster of 3 or more whose letters belong to different tiles is routed whole to the pop-up tile
+    const std::size_t n = g_pend.size();
+    std::vector<int> cl(n, -1);
+    int ncl = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+        if (g_pend[i].kind != 3 || cl[i] >= 0) continue;
+        cl[i] = ncl;
+        for (bool grown = true; grown;) {
+            grown = false;
+            for (std::size_t a = 0; a < n; ++a) {
+                if (cl[a] != ncl) continue;
+                for (std::size_t b = 0; b < n; ++b) {
+                    if (g_pend[b].kind != 3 || cl[b] >= 0) continue;
+                    const PrimInfo &A = g_pend[a], &B = g_pend[b];
+                    if (std::fabs(A.y0 - B.y0) <= 2.0f && std::fabs(A.y1 - B.y1) <= 2.0f && B.x0 - A.x1 <= 14.0f && A.x0 - B.x1 <= 14.0f) cl[b] = ncl, grown = true;
+                }
+            }
+        }
+        ++ncl;
+    }
+    std::vector<char> whole(static_cast<std::size_t>(ncl), 0);
+    for (int c = 0; c < ncl; ++c) {
+        int cnt = 0, first_owner = -2;
+        bool differ = false;
+        float bx0 = 1e9f, by0 = 1e9f, bx1 = -1e9f, by1 = -1e9f;
+        for (std::size_t i = 0; i < n; ++i) {
+            if (cl[i] != c) continue;
+            const PrimInfo &p = g_pend[i];
+            const int o = hud_owner(p.x0, p.y0, p.x1, p.y1, p.tme, p.type, -1, nullptr, p.k.color_write != 0);
+            if (first_owner == -2) first_owner = o;
+            else if (o != first_owner) differ = true;
+            ++cnt, bx0 = std::fmin(bx0, p.x0), by0 = std::fmin(by0, p.y0), bx1 = std::fmax(bx1, p.x1), by1 = std::fmax(by1, p.y1);
+        }
+        if (cnt >= 3 && differ) {
+            whole[static_cast<std::size_t>(c)] = 1;
+            static int logged = 0;
+            if (logged < 8) { ++logged; std::fprintf(stderr, "[skyo-hud] TEXT_LINE: field %llu: a line of %d glyphs (picture rect %.0f,%.0f-%.0f,%.0f) would fall into several tiles: all of it goes into the pop-up tile (SKYO_TEXT_LINE_ONE_TILE=0 = B132)\n", static_cast<unsigned long long>(out.field), cnt, static_cast<double>(bx0 * 1.5f), static_cast<double>(by0 * 3.0f), static_cast<double>(bx1 * 1.5f), static_cast<double>(by1 * 3.0f)); }
+        }
+    }
+    for (std::size_t i = 0; i < n; ++i) {
+        const PrimInfo &p = g_pend[i];
         if (p.kind == 2) route_prim(out, p, out.cp_seen ? kGaugeCheckpoint : -1);
+        else if (p.kind == 3) route_prim(out, p, whole[static_cast<std::size_t>(cl[i])] ? -2 : -1);
         else route_prim(out, p, trick ? -2 : -1);
     }
     g_pend.clear();
@@ -808,6 +860,7 @@ void add_panel_prim(Mesh &out, const std::uint8_t *rec, bool flat, const FlareXf
     }
     if (!flat && hud_mission()) {   // HUD2: the "Checkpoint! n/ m" line and the trick-letter group (decided at the end of the field)
         if (hud_group_candidate(pi)) { g_pend.push_back(pi); return; }
+        if (text_line_one_tile() && pi.tme && pi.sprite && pi.fst && pi.tbp == text_line_tbp() && pi.x1 - pi.x0 <= 30.0f && pi.y1 - pi.y0 <= 30.0f) { pi.kind = 3; g_pend.push_back(pi); return; }   // B133: a font glyph: its line is judged at the end of the field
         if (hud_checkpoint_strip(pi)) { out.cp_seen = true; route_prim(out, pi, kGaugeCheckpoint); return; }
     }
     route_prim(out, pi);
