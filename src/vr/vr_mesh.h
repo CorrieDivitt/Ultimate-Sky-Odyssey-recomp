@@ -142,6 +142,7 @@ struct MeshStats {
     std::uint32_t land_prims = 0, land_recs = 0, land_interleaved = 0;   // SKYO_VR_LAND_OWN: prims kept in Mesh::land_game / records the runtime tagged as land (any path) / times a land prim followed a world prim after the first land prim
     std::uint32_t flare_prims = 0;   // B15: lens-flare prims drawn in the eyes (not on the panel)
     std::uint32_t star_prims = 0, star_other_points = 0;   // B97 (SKYO_VR_STARS): night-star points drawn as sky / other untextured PATH3 points of the field (not stars: left to the old routing)
+    std::uint32_t moon_tris = 0;   // B130 (SKYO_MOON_SKY): moon fan triangles of this field
 };
 
 struct Mesh {

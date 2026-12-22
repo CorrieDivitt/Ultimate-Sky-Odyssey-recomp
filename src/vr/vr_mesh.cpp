@@ -91,6 +91,10 @@ bool flat_keep_untex() {   // B126 (SKYO_FLAT_KEEP_UNTEX, default 0 since B128 (
     static const bool on = [] { const char *v = std::getenv("SKYO_FLAT_KEEP_UNTEX"); return v && v[0] == '1' && v[1] == 0; }();
     return on;
 }
+bool moon_sky() {   // B130 (SKYO_MOON_SKY, default 1; 0 = the 0.3.1 behaviour): the night moon (an untextured 32-triangle fan far away) is sky: all its triangles kept, placed by screen direction at infinity, drawn first (land, sea and objects cover it)
+    static const bool on = [] { const char *v = std::getenv("SKYO_MOON_SKY"); return !(v && v[0] == '0' && !v[1]); }();
+    return on;
+}
 bool sky_equalq() {   // B125 (SKYO_SKY_EQUALQ, default 1; 0 = as before): a textured triangle with all three Z = 0x140 (the sky-layer constant) is sky even when its three Q are equal (moon fan wedges on the horizontal diameter were dropped as "flat")
     static const bool on = [] { const char *v = std::getenv("SKYO_SKY_EQUALQ"); return v && v[0] == '1' && !v[1]; }();   // B126: default 0 (it drew glow quads and the horizon band that were dropped before and did not touch the moon)
     return on;
@@ -1633,13 +1637,38 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
         if (near_keep() ? (!tme && nsat == 3) : nsat > 0) { ++out.st.flat; ++out.st.flat_sat; continue; }
         if (tme && (tex0 & 0x3FFF) == (farsea_fix() ? 0x3480 : 3480) && tex) g_sea_hash.store(tex), g_sea_vc.store(v[2].rgba & 0xFFFFFFu), g_sea_tex0.store(tex0);   // B13: TBP is hex (0x3480; the old test compared with decimal 3480 and never matched)   // the game's sea surface (docs\FAR_LAND.md)
         const bool zsame = v[0].z == v[1].z && v[1].z == v[2].z, qsame = v[0].q == v[1].q && v[1].q == v[2].q;
+        bool moon_hit = false;   // B130: the moon fan: type 5 (fan), untextured, with three equal non-black vertex colours of alpha < 0x80 (the moon is 5fdeffff, alpha 0x5f; the land fans seen have alpha 0x80; its TEST is ZTE 1 ZTST GEQUAL, no ABE), all three at world depth 300..4000 m with nearly the same Z (a disc facing the camera), a real area, main framebuffer
+        if (type == 5 && !tme && !rain_line && nsat == 0 && v[0].rgba == v[1].rgba && v[1].rgba == v[2].rgba && (v[0].rgba >> 24) < 0x80u && (v[0].rgba & 0xFFFFFFu) != 0) {
+            const float w0 = A / std::max(static_cast<float>(v[0].z) - B, 1.0f), w1 = A / std::max(static_cast<float>(v[1].z) - B, 1.0f), w2 = A / std::max(static_cast<float>(v[2].z) - B, 1.0f);
+            const std::uint32_t zmn = std::min({v[0].z, v[1].z, v[2].z}), zmx = std::max({v[0].z, v[1].z, v[2].z});
+            const long long ar2 = (static_cast<long long>(v[1].x) - v[0].x) * (static_cast<long long>(v[2].y) - v[0].y) - (static_cast<long long>(v[2].x) - v[0].x) * (static_cast<long long>(v[1].y) - v[0].y);
+            if (std::min({w0, w1, w2}) > 300.0f && std::max({w0, w1, w2}) < 4000.0f && zmx - zmn <= 0x10 && ar2 != 0) {
+                std::uint64_t fr8; std::memcpy(&fr8, rec + 8 + 8 * 7, 8);
+                if ((fr8 & 0x1ff) == main_fbp) {
+                    moon_hit = true;
+                    static std::atomic<std::uint64_t> nm{0}; static std::set<std::uint64_t> seen_t; static std::uint64_t last_field = 0, last_logged = 0;
+                    ++out.st.moon_tris;
+                    if (out.field != last_field) {   // one line per stage-sized gap (600 fields without a moon) and per distinct TEST / ZBUF: the moon's depth state and its place in the record list
+                        const bool gap = out.field > last_logged + 600 || last_logged == 0;   /* last_logged = the last field that had a moon */
+                        const std::uint64_t key = test * 1000003ull ^ zbuf * 7919ull;
+                        const bool dist = seen_t.size() < 8 && seen_t.insert(key).second;
+                        const std::uint64_t prev = last_logged; last_logged = out.field; (void)prev;
+                        if ((gap || dist) && nm.load() < 40) {
+                            ++nm;
+                            std::fprintf(stderr, "[skyo-moon] field %llu: moon fan triangle at record %u of %u: TEST %llx (ZTE %d ZTST %d ATE %d) ZBUF %llx (ZMSK %d) FRAME %llx ALPHA %llx, Z %06x w %.0f m, rgba %08x, world draws before it %zu, verts so far %zu, land_at %u | %s\n", static_cast<unsigned long long>(out.field), r, count, static_cast<unsigned long long>(test), int((test >> 16) & 1), int((test >> 17) & 3), int(test & 1), static_cast<unsigned long long>(zbuf), int((zbuf >> 32) & 1), static_cast<unsigned long long>(frame), static_cast<unsigned long long>(alpha), v[0].z, w0, v[0].rgba, out.world.size(), out.verts.size(), out.land_at, moon_sky() ? "drawn as SKY (SKYO_MOON_SKY=1)" : "SKYO_MOON_SKY=0: 0.3.1 routing");
+                        }
+                        last_field = out.field;
+                    }
+                }
+            }
+        }
         const bool sky_eq = sky_equalq() && tme && !rain_line && zsame && qsame && v[0].z == 0x140u && v[0].q > 0.0f && std::isfinite(v[0].q)
                             && ((static_cast<long long>(v[1].x) - v[0].x) * (static_cast<long long>(v[2].y) - v[0].y) - (static_cast<long long>(v[2].x) - v[0].x) * (static_cast<long long>(v[1].y) - v[0].y)) != 0;   // B125: sky-layer constant Z, a real triangle
         if (sky_eq) {
             if (flatdiag()) { static int n = 0; if (n < 40) { ++n; std::fprintf(stderr, "[skyo-flatdiag] sky equal-Q tri: tbp %llx z %06x q %.6g rgba %08x xy %u,%u %u,%u %u,%u\n", static_cast<unsigned long long>(tex0 & 0x3FFF), v[0].z, v[0].q, v[0].rgba, v[0].x, v[0].y, v[1].x, v[1].y, v[2].x, v[2].y); } }
             static std::atomic<std::uint64_t> ne{0}; if (++ne == 1) std::fprintf(stderr, "[skyo-sky] sky equal-Q triangle kept (moon fix) (SKYO_SKY_EQUALQ=1; first: tbp %llx q %.6g)\n", static_cast<unsigned long long>(tex0 & 0x3FFF), v[0].q);
         }
-        if (zsame && qsame && !rain_line && !sky_eq) {
+        if (zsame && qsame && !rain_line && !sky_eq && !(moon_hit && moon_sky())) {
             if (flatdiag()) {   // (B126: untextured too) one line per distinct (tbp, z, q-bucket), first 200
                 static std::set<std::uint64_t> seen;
                 const std::uint64_t key = (tex0 & 0x3FFF) | (static_cast<std::uint64_t>(v[0].z) << 16) | (static_cast<std::uint64_t>(tme) << 40) | (static_cast<std::uint64_t>(static_cast<std::uint32_t>(std::min(1.0e6f, std::fabs(v[0].q) * 1.0e6f))) << 41);
@@ -1661,13 +1690,13 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
             { static std::atomic<std::uint64_t> n{0}; const std::uint64_t c = ++n; if (c == 1 || c % 2000 == 0) std::fprintf(stderr, "[skyo-flatkeep] SKYO_VR_FLAT_KEEP on: %llu equal-Z/Q marker-texture triangles kept so far (stock rule dropped them), last: z %06x w %.0f m\n", static_cast<unsigned long long>(c), v[0].z, 1.0f / v[0].q); }
         }
         // sky / cloud layer (docs\UNPROJECT_TEST.md k5): textured, one constant Z, Q varies. Position by Q, drawn at infinity.
-        bool sky = tme && zsame && (!qsame || sky_eq);
-        if (sky && !sky_eq && flat_keep_3d() && v[0].q > 0.0f && std::isfinite(v[0].q)) {   // PF1: a billboard whose three Q differ only by rounding is not the sky layer (its Z belongs to its Q)
+        bool sky = (tme && zsame && (!qsame || sky_eq)) || (moon_hit && moon_sky());   // B130: the moon is sky
+        if (sky && !sky_eq && !moon_hit && flat_keep_3d() && v[0].q > 0.0f && std::isfinite(v[0].q)) {   // PF1: a billboard whose three Q differ only by rounding is not the sky layer (its Z belongs to its Q)
             const float qmx = std::max({v[0].q, v[1].q, v[2].q}), qmn = std::min({v[0].q, v[1].q, v[2].q}), zq = A * qmx + B;
             if (qmx - qmn <= 1.0e-4f * qmx && 1.0f / qmx > 2.0f && std::fabs(static_cast<float>(v[0].z) - zq) <= std::max(4.0f, 0.02f * zq)) sky = false;
         }
         bool magenta = false;
-        if (sky && (sky_debug() || sky_band())) {
+        if (sky && !moon_hit && (sky_debug() || sky_band())) {
             const float farm = skyo_far_m() > 0.0f ? skyo_far_m() : 2000.0f;
             float wmn = 1e30f, wmx = 0.0f;
             for (int i = 0; i < 3; ++i) { const float w = v[i].q > 0.0f && std::isfinite(v[i].q) ? 1.0f / v[i].q : 1e30f; wmn = std::min(wmn, w); wmx = std::max(wmx, w); }
@@ -2080,6 +2109,7 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
         if (out.st.flare_prims && (with <= 3 || with % 120 == 0)) std::fprintf(stderr, "[skyo-vr] FLARE_WORLD field %llu: %u flare prims redrawn in the eyes, %u prims left on the HUD panel (flight fields so far %llu, with flare %llu)\n", static_cast<unsigned long long>(out.field), out.st.flare_prims, out.st.hud_prims, static_cast<unsigned long long>(n), static_cast<unsigned long long>(with));
         (void)tot;
     }
+    if (out.st.moon_tris) { static std::uint32_t last_n = 0; static int lines = 0; if (out.st.moon_tris != last_n && lines < 40) { ++lines; last_n = out.st.moon_tris; std::fprintf(stderr, "[skyo-moon] field %llu: %u moon fan triangles this field (a full fan is 32)\n", static_cast<unsigned long long>(out.field), out.st.moon_tris); } }
     if (hud && flight) {   // B97: star lines: the first ones, then one per 240 flight fields; SKYO_VR_STAR_LOG=1: every flight field (aircraft, stars, other untextured PATH3 points)
         static std::uint64_t n = 0, with = 0;
         static const bool all = std::getenv("SKYO_VR_STAR_LOG") != nullptr;
