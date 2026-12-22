@@ -23,7 +23,7 @@ Sizes: small = one builder task, medium = a few tasks, large = its own line of w
 | Key remapping | In the menu (Change keys), swaps conflicts, writes the file; also hot-reloaded on focus | `window.cpp:552,1406` |
 | Controller | Any controller SDL2 knows, hot-plug, two ports, extra layouts from `gamecontrollerdb.txt`. Buttons fixed in code: **no remapping** | `window.cpp:74-82,2257` |
 | HOTAS | One device opened by name or GUID, mapping in `hotas.ini`, hot-reloaded, no UI | `window.cpp:989`, `config\hotas.ini` |
-| Rumble | Sent to controllers, no strength or off setting. The game does set up vibration | `window.cpp:258-276`, `docs\RIGHT_STICK.md:62` |
+| Rumble | Sent to controllers; `PS2_RUMBLE=0` turns it off, `=1` forces it on. Unset: on, but off automatically in hidden or offscreen helper runs (`PS2_WINDOW_HIDDEN=1` / `SKYO_VR_OFFSCREEN`); log line `[pad] rumble to controllers: ...` (B132, patch `skyo_rumble`). No strength setting. The game does set up vibration | `window.cpp:258-276`, `docs\RIGHT_STICK.md:62` |
 | Sound | Default device, 48 kHz stereo, mute variable only. **No volume** (no gain code in `window.cpp` or `stretch.*`) | `window.cpp:2332-2334` |
 | Save states | F5 / F8 and the menu; newest 20 kept; written by a worker thread | `runtime\src\quick_keys.inc:1-30,1078` |
 | Memory card | Backups (10 kept), damage check and repair | PNR `README.md`, "Saves and checks" |
