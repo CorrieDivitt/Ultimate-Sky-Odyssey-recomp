@@ -180,6 +180,15 @@ Details: docs\VR_SCENES.md.
 
 Details: docs\VR_SCENES.md.
 
+### B136 additions
+
+| What | Switch |
+| --- | --- |
+| The far waterfalls (type 52 far objects, seen from beyond 2000 m, flat and VR) are white water like the game's near waterfall instead of the red image with a white glyph (AIM 333): they now use AIM 332 | `SKYO_VR_FAROBJ_TEXFIX` (1; 0 = B135, red) |
+| Fallback: skip every far-object group that uses one AIM texture id | `SKYO_VR_FAROBJ_SKIP_TEX` (0 = off; 333 hides the far waterfalls) |
+
+Needs a rebuilt `build\farland\farobj.bin` (`tools\farland\build_farobj.py`; an old file keeps the red image and the log says so). Details: docs\OBJECT_POPIN.md (O8).
+
 ### HOTAS (Thrustmaster T.Flight Hotas X)
 
 On by default; set `SKYO_HOTAS=0` to turn it off. The default mapping is `config\hotas.ini`; the build copies it to the game's folder (`external\ps2-native-recomp\games\skyo_beta\hotas.ini` for VR, `...\games\skyo_flat_beta\hotas.ini` for flat), and that copy is the one the game reads and re-reads about once a second, so you can edit it while the game runs (button numbers are the Windows ones, as in `joy.cpl`: 1 to 12).

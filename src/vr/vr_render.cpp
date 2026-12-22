@@ -2810,6 +2810,9 @@ private:
         }
     }
     float fo_bias_ = 3e-4f, fo_dist_ = 40000.0f, fo_t144_ = 2000.0f;   // fo_t144_: SKYO_VR_FAROBJ_T144 (m)
+    bool fo_texfix_ = true;            // B136 SKYO_VR_FAROBJ_TEXFIX (default 1; 0 = type 52 keeps its baked texture AIM 333, the red glyph image): the file's record override for type 52 (AIM 332, white water) is used
+    std::uint32_t fo_skip_tex_ = 0;    // B136 SKYO_VR_FAROBJ_SKIP_TEX (default 0 = off): an AIM id; far-object groups whose texture is that entry are not drawn
+    std::uint32_t fo_skip_groups_ = 0; // groups skipped by SKIP_TEX in the last frame (statistics only)
     std::uint64_t fo_last_field_ = ~0ull;
     std::uint32_t fo_stat_drawn_ = 0, fo_stat_hidden_ = 0, fo_stat_overlap_ = 0, fo_stat_culled_ = 0, fo_stat_far_ = 0, fo_events_ = 0, fo_stat_draws_ = 0;
     std::uint64_t fo_stat_tris_ = 0;
@@ -2837,7 +2840,9 @@ private:
         fo_overlap_ = std::max(0, static_cast<int>(env_num("SKYO_VR_FAROBJ_OVERLAP", 3)));
         fo_bias_ = static_cast<float>(env_num("SKYO_VR_FAROBJ_BIAS", 3e-4));
         fo_dist_ = static_cast<float>(env_num("SKYO_VR_FAROBJ_DIST", 40000.0)), fo_t144_ = static_cast<float>(env_num("SKYO_VR_FAROBJ_T144", 2000.0));
-        fo_sortcut_ = env_num("SKYO_VR_FAROBJ_SORTCUT", 1.0) != 0.0, fo_sortcut_log_ = env_num("SKYO_VR_FAROBJ_SORTCUT_LOG", 0.0) != 0.0;
+        fo_texfix_ = env_num("SKYO_VR_FAROBJ_TEXFIX", 1.0) != 0.0;
+        fo_skip_tex_ = static_cast<std::uint32_t>(std::max(0.0, env_num("SKYO_VR_FAROBJ_SKIP_TEX", 0.0)));
+                fo_sortcut_ = env_num("SKYO_VR_FAROBJ_SORTCUT", 1.0) != 0.0, fo_sortcut_log_ = env_num("SKYO_VR_FAROBJ_SORTCUT_LOG", 0.0) != 0.0;
         fo_cut_m_ = static_cast<float>(env_num("SKYO_VR_FAROBJ_SORTCUT_M", 2000.0)), fo_cut_margin_ = static_cast<float>(env_num("SKYO_VR_FAROBJ_SORTCUT_MARGIN", 0.0));
         {   // B6: filter mode, animation
             const char *fm = env("SKYO_VR_FAROBJ_FILTER");
@@ -2887,7 +2892,7 @@ private:
         auto model_index = [&](std::uint32_t mid) -> int { for (std::uint32_t i = 0; i < nm; ++i) if (mid_of[i] == mid) return static_cast<int>(i); return -1; };
         std::vector<FarVertex> baked;
         std::map<int, int> type_count;
-        std::uint32_t tris = 0;
+        std::uint32_t tris = 0, texfix_recs = 0, texfix_aim = 0;
         for (std::uint32_t r = 0; r < nr; ++r) {
             const std::uint8_t *e = d + rt + 40ull * r;
             std::uint16_t cx, cz, idx, typ, mid;
@@ -2895,6 +2900,7 @@ private:
             float pos[3], rot[3];
             std::memcpy(&cx, e, 2), std::memcpy(&cz, e + 2, 2), std::memcpy(&idx, e + 4, 2), std::memcpy(&typ, e + 6, 2), std::memcpy(&mid, e + 8, 2), std::memcpy(&ovr, e + 10, 2);
             std::memcpy(pos, e + 12, 12), std::memcpy(rot, e + 24, 12);
+            if (typ == 52 && ovr >= 0) { ++texfix_recs; if (!fo_texfix_) ovr = -1; else if (ovr < static_cast<int>(ntex)) texfix_aim = fo_tex_[ovr].aim; }   // B136 TEXFIX: type 52 record override (file) = AIM 332
             if (!want_types.empty() && std::find(want_types.begin(), want_types.end(), static_cast<int>(typ)) == want_types.end()) continue;
             const int mi = model_index(mid);
             if (mi < 0 || idx >= 0x400) continue;
@@ -3009,6 +3015,12 @@ private:
                          fo_sortcut_ ? "ON" : "off", static_cast<double>(fo_cut_m_), static_cast<double>(fo_cut_margin_), nrec, ntri, fo_polys_.size(), sl.empty() ? "" : " | ", sl.c_str());
         }
         fo_ready_ = true;
+        {
+            const std::string tfx = texfix_recs == 0 ? std::string("carry no texture override in this farobj.bin (old file: rebuild it with tools\\farland\\build_farobj.py; they keep AIM 333)")
+                                  : (fo_texfix_ ? "draw AIM " + std::to_string(texfix_aim) + " (white water) instead of AIM 333 (red glyph image)" : std::string("keep the baked AIM 333 (the old red image)"));
+            std::fprintf(stderr, "[skyo-obj] TEXFIX %s (SKYO_VR_FAROBJ_TEXFIX=0 off): %u type 52 records (the waterfalls) %s | SKIP_TEX %u (SKYO_VR_FAROBJ_SKIP_TEX=<AIM id>, 0 = off): far groups with that texture %s\n",
+                         fo_texfix_ ? "ON" : "off", texfix_recs, tfx.c_str(), fo_skip_tex_, fo_skip_tex_ ? "are not drawn" : "are all drawn");
+        }
         std::string tl;
         for (const auto &kv : type_count) tl += (tl.empty() ? "" : ", ") + std::to_string(kv.first) + " x" + std::to_string(kv.second);
         std::fprintf(stderr, "[skyo-obj] FAROBJ ON (SKYO_VR_FAROBJ=0 off): file %s, %zu records in %zu chunks (%u triangles baked, %.1f MB vertices), %u textures preloaded before the first draw | types drawn: %s%s | hand-over: ours hidden only when chunk resident AND flag set AND actor has nodes, kept for %d more fields (SKYO_VR_FAROBJ_OVERLAP) depth-biased behind by %.1e (_BIAS) | yaw flip %s (SKYO_VR_FAROBJ_YAWFLIP) | drawn to %.0f m (_DIST)%s\n",
@@ -3290,6 +3302,7 @@ private:
                         std::uint32_t tex = G.tex;
                         if (tex == 0xFFFFFFFEu) return false;
                         if (tex != 0xFFFFFFFFu && R.ovr >= 0) tex = static_cast<std::uint32_t>(R.ovr);
+                        if (fo_skip_tex_ && tex != 0xFFFFFFFFu && tex < fo_tex_.size() && fo_tex_[tex].aim == fo_skip_tex_) { ++fo_skip_groups_; return false; }   // B136 SKYO_VR_FAROBJ_SKIP_TEX
                         VkDescriptorSet set = white_.set;
                         if (tex != 0xFFFFFFFFu) {
                             set = fo_tex_[tex].gpu.set ? fo_tex_[tex].gpu.set : white_.set;

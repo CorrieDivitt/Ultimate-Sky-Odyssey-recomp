@@ -159,6 +159,7 @@ def main():
     ap.add_argument('--amd', default=os.path.join(ROOT, 'extracted', 'disc', 'EDAT', 'OBJ.AMD'))
     ap.add_argument('--aim', default=os.path.join(ROOT, 'extracted', 'disc', 'EDAT', 'IMAGE.AIM'))
     ap.add_argument('--out', default=os.path.join(ROOT, 'build', 'farland', 'farobj.bin'))
+    ap.add_argument('--no-texfix', action='store_true', help='B136: leave out the TEXFIX override table (the file then bakes type 52 with AIM 333 like B135)')
     a = ap.parse_args()
     # ---- records
     f = open(a.mpd, 'rb'); tab = struct.unpack('<%dI' % (0x5800 // 4), f.read(0x5800))
@@ -177,6 +178,12 @@ def main():
     print('records with a model:', len(recs))
     amd = Amd(unzp(a.amd)); D = unzp(a.aim); E = struct.unpack_from('<688I', D, 0)
     OVR = {144: 321, 1: 309, 168: 298}   # 168 windmill: 298 by day, 337 at night (O6); the game decides at spawn, ours is the day variant
+    # B136 TEXFIX (docs/OBJECT_POPIN.md O8): type 52 (the waterfalls, 31 records) has the node texture 333 in OBJ.AMD, but AIM entry 333 is a red image with a
+    # white glyph (64x64 for the shared object slot 0x1A40); the game's own near waterfall is drawn white (flat trace, field 10291 of the owner's state) and
+    # the best match for its streaks is AIM 332 (a white vertical-streak water texture, a resident see-through texture at GS 0x2750). Chosen by picture, the game's
+    # own binding of layer 333 was not found. The loader ignores this override with SKYO_VR_FAROBJ_TEXFIX=0.
+    TEXFIX = {52: 332}
+    if not a.no_texfix: OVR.update(TEXFIX)
     # ---- textures (dense numbering in first-use order)
     tex_list = []; tex_map = {}; skipped = set()
     def tex_dense(i):
