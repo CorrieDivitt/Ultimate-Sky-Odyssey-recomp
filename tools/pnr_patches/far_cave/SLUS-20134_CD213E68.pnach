@@ -40,3 +40,21 @@ patch=1,EE,001416AC,word,3C11001D
 patch=1,EE,001416B4,word,8E31DDB4
 patch=1,EE,001B412C,word,0C073768
 patch=1,EE,001B3A74,word,0C073768
+
+// B139 class 0x68/0x69 see-through quads (waterfall-top water, docs\OBJECT_POPIN.md "B139"; SKYO_FX68_DIST), three limits lifted with stock values in place (unset = original game):
+// 0x1CDDB8 = float quad cut (stock 1400.0, read by the per-quad builder 0x1A9F68 at 0x1A9FA4), 0x1CDDBC = float 3D cut (stock 1800.0, read by the class 0x68 draw routine 0x1A9BD0 at 0x1A9D34),
+// 0x1CDDC0 = float sort-depth clamp (stock 1.0e30 = no clamp), 0x1CDDC4.. = helper: clamp the sort depth f12 to the 0x1CDDC0 word (min.s), then j 0x19C350 (the sorted-list insert, window ~1999 m).
+// The helper's word at 0x1CDDC4 area and the three data words are in the same unused routine as the B19 words (0x1CDDA0..0x1CDE4C, no references). 0x1AA198: jal 0x19C350 -> jal 0x1CDDC4.
+// Sibling classes (0x67 at 0x1A9AC8, 0x6C, 0x93 ...) are NOT touched.
+patch=1,EE,001CDDB8,word,44AF0000
+patch=1,EE,001CDDBC,word,44E10000
+patch=1,EE,001CDDC0,word,7149F2CA
+patch=1,EE,001CDDC4,word,3C01001D
+patch=1,EE,001CDDC8,word,C420DDC0
+patch=1,EE,001CDDCC,word,080670D4
+patch=1,EE,001CDDD0,word,46006329
+patch=1,EE,001A9FA4,word,3C01001D
+patch=1,EE,001A9FA8,word,C421DDB8
+patch=1,EE,001A9D34,word,3C01001D
+patch=1,EE,001A9D38,word,C422DDBC
+patch=1,EE,001AA198,word,0C073771

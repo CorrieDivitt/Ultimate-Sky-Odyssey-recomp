@@ -2954,6 +2954,28 @@ void far_vblank(std::uint64_t frame, std::uint8_t *ram) {
                       static_cast<double>(mbox >> 15), rb, rd<std::uint32_t>(ram, 0x1B3A74), (mark_m > 0.0f && !mcave) ? "; SKYO_MARKER_DIST has NO effect on this build" : "");
         if (last_mark != buf) { last_mark = buf; std::fprintf(stderr, "[skyo-marker] field %llu: %s\n", static_cast<unsigned long long>(frame), buf); }
     }
+    // B139 SKYO_FX68_DIST=<metres> (unset = follows SKYO_MARKER_DIST; 0 = stock 1400 / 1800 / no sort clamp): the class 0x68/0x69 see-through quads (waterfall-top water, TBP 0x3048):
+    // quad cut 0x1CDDB8 (stock 1400.0, SKYO_FX68_QUAD=0 leaves it), 3D cut 0x1CDDBC (stock 1800.0, SKYO_FX68_3D=0), sort-depth clamp 0x1CDDC0 (stock 1e30; SKYO_FX68_SORT=0 leaves it; 1992 = quads past
+    // the sort window go to the farthest slot instead of being dropped). Needs the far_cave pnach (B139 words). Docs OBJECT_POPIN.md.
+    {
+        static const float fx_m = [] { const char *e = std::getenv("SKYO_FX68_DIST"); if (e && *e) { const float f = env_f("SKYO_FX68_DIST", 0.0f); return f > 0.0f ? std::min(f, 30000.0f) : 0.0f; } const float m = env_f("SKYO_MARKER_DIST", 0.0f); return m > 0.0f ? std::min(m, 30000.0f) : 0.0f; }();
+        static const bool q_on = env_on("SKYO_FX68_QUAD", true), d3_on = env_on("SKYO_FX68_3D", true), sort_on = env_on("SKYO_FX68_SORT", true);
+        const bool fcave = rd<std::uint32_t>(ram, 0x1A9FA4) == 0x3C01001Du && rd<std::uint32_t>(ram, 0x1A9FA8) == 0xC421DDB8u && rd<std::uint32_t>(ram, 0x1A9D34) == 0x3C01001Du &&
+                           rd<std::uint32_t>(ram, 0x1A9D38) == 0xC422DDBCu && rd<std::uint32_t>(ram, 0x1AA198) == 0x0C073771u &&
+                           rd<std::uint32_t>(ram, 0x1CDDC4) == 0x3C01001Du && rd<std::uint32_t>(ram, 0x1CDDCC) == 0x080670D4u && rd<std::uint32_t>(ram, 0x1CDDD0) == 0x46006329u;
+        if (fcave) {
+            wr<float>(ram, 0x1CDDB8, fx_m > 0.0f && q_on ? fx_m : 1400.0f);
+            wr<float>(ram, 0x1CDDBC, fx_m > 0.0f && d3_on ? fx_m : 1800.0f);
+            wr<float>(ram, 0x1CDDC0, fx_m > 0.0f && sort_on ? 1992.0f : 1.0e30f);
+        }
+        static std::string last_fx;
+        char buf[700];
+        float a = 0, b = 0, c = 0; std::memcpy(&a, ram + 0x1CDDB8, 4); std::memcpy(&b, ram + 0x1CDDBC, 4); std::memcpy(&c, ram + 0x1CDDC0, 4);
+        std::snprintf(buf, sizeof buf, "SKYO_FX68_DIST=%.1f m (unset = SKYO_MARKER_DIST, 0 = stock), QUAD=%d 3D=%d SORT=%d, class 0x68 patch installed: %s; RAM quad cut 0x1CDDB8 = %.1f (stock 1400), 3D cut 0x1CDDBC = %.1f (stock 1800), sort clamp 0x1CDDC0 = %g (stock 1e30; 1992 = on)%s",
+                      static_cast<double>(fx_m), q_on ? 1 : 0, d3_on ? 1 : 0, sort_on ? 1 : 0, fcave ? "YES" : "NO", static_cast<double>(a), static_cast<double>(b), static_cast<double>(c),
+                      (fx_m > 0.0f && !fcave) ? "; SKYO_FX68_DIST has NO effect on this build" : "");
+        if (last_fx != buf) { last_fx = buf; std::fprintf(stderr, "[skyo-fx68] field %llu: %s\n", static_cast<unsigned long long>(frame), buf); }
+    }
     if (frame % 600 == 0) {
         float f2834 = 0;
         std::memcpy(&f2834, ram + 0x2834A0, 4);
