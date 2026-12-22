@@ -87,8 +87,8 @@ std::uint64_t rain_diag_field() { static const std::uint64_t f = [] { const char
 bool rain_on() { return pic().rain.load(std::memory_order_relaxed); }   // PF3 (SKYO_VR_RAIN, default 0): the game's rain is GS line prims (PATH1, untextured, alpha-blended, with real Z); drawn as thin camera-facing ribbons in the world
 float rain_width() { static const float w = [] { const char *e = std::getenv("SKYO_VR_RAIN_WIDTH"); return e ? std::strtof(e, nullptr) : 1.0f; }(); return w; }
 bool flat_keep_3d() { return pic().keep.load(std::memory_order_relaxed); }   // PF1 (SKYO_VR_FLAT_KEEP_3D, default 0): also keep equal-Z/Q textured triangles whose Z fits their Q (birds, glows), and do not send near-equal-Q ones to the sky
-bool flat_keep_untex() {   // B126 (SKYO_FLAT_KEEP_UNTEX, default 1; 0 = B125): an UNTEXTURED world triangle (the moon fan, Z 0x4de..0x4e5, Q = 1) whose three integer Z happen to be equal is not "flat"; the equal-Z/Q rule dropped it
-    static const bool on = [] { const char *v = std::getenv("SKYO_FLAT_KEEP_UNTEX"); return !(v && v[0] == '0' && v[1] == 0); }();
+bool flat_keep_untex() {   // B126 (SKYO_FLAT_KEEP_UNTEX, default 0 since B128 (the moon was seen through the mine walls in VR); 1 = B126 behaviour): an UNTEXTURED world triangle (the moon fan, Z 0x4de..0x4e5, Q = 1) whose three integer Z happen to be equal is not "flat"; the equal-Z/Q rule dropped it
+    static const bool on = [] { const char *v = std::getenv("SKYO_FLAT_KEEP_UNTEX"); return v && v[0] == '1' && v[1] == 0; }();
     return on;
 }
 bool sky_equalq() {   // B125 (SKYO_SKY_EQUALQ, default 1; 0 = as before): a textured triangle with all three Z = 0x140 (the sky-layer constant) is sky even when its three Q are equal (moon fan wedges on the horizontal diameter were dropped as "flat")

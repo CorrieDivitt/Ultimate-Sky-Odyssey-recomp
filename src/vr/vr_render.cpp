@@ -1542,10 +1542,10 @@ private:
     // recently drawn ones that were not drawn for SKYO_VR_TEX_IDLE_S s are freed down to 80% (the image, its view, its range of the block, its descriptor set goes to a free list; the GPU is idle: begin_cmd has
     // waited the frame fence, nothing was recorded yet); (3) a draw (or the scan of a new mesh) that finds a freed texture in host_tex_ queues it and feed() uploads it again before the draws are recorded.
     // SKYO_VR_TEX_EVICT=0 = as B126 (no host copies, drop at the cap). With texture packs active a freed entry is first taken out of the pack manager (tp_.forget) and registered again when it is made again.
-    struct TexMemCfg { bool init = false, evict = true, logged = false; double cap_mb = 3072, host_mb = 1536, idle_s = 3, log_s = 0, min_mb = 128; } tm_;
+    struct TexMemCfg { bool init = false, evict = true, logged = false; double cap_mb = 3072, host_mb = 0, host_auto_mb = 1536, idle_s = 3, log_s = 0, min_mb = 128; } tm_;
     struct HostTex { PendingTexture t; std::uint64_t last = 0; };
     std::unordered_map<std::uint64_t, HostTex> host_tex_;
-    std::uint64_t host_bytes_ = 0, tex_now_ms_ = 0, tex_log_next_ms_ = 60000;
+    std::uint64_t host_bytes_ = 0, tex_now_ms_ = 0, tex_log_next_ms_ = 60000, tex_log_prev_ms_ = 0;
     std::vector<std::uint64_t> reup_;
     std::unordered_map<std::uint64_t, bool> reup_set_;
     VkDeviceSize evictable_bytes_ = 0;
@@ -1557,11 +1557,15 @@ private:
         tm_.init = true;
         tm_.cap_mb = std::max(64.0, env_num("SKYO_VR_TEX_CAP_MB", 3072));
         tm_.evict = env_num("SKYO_VR_TEX_EVICT", 1) != 0;
-        tm_.host_mb = std::max(0.0, env_num("SKYO_VR_TEX_HOST_MB", 1536));
+        tm_.host_mb = env_num("SKYO_VR_TEX_HOST_MB", 0);   // B128: 0 = auto (never smaller than the game-texture GPU budget: max(1536, cap - permanent)); > 0 = that many MB; < 0 = no host copies
         tm_.idle_s = std::max(0.0, env_num("SKYO_VR_TEX_IDLE_S", 3));
         tm_.log_s = std::max(0.0, env_num("SKYO_VR_TEX_LOG_S", 0));
         tm_.min_mb = std::max(8.0, env_num("SKYO_VR_TEX_MIN_MB", 128));   // test switch: the smallest budget of the evictable game textures
         if (tm_.log_s > 0) tex_log_next_ms_ = static_cast<std::uint64_t>(tm_.log_s * 1000.0);
+    }
+    std::uint64_t host_budget_bytes() const {   // B128: the host copies must be able to hold every texture the GPU may free, or a freed texture whose copy was trimmed is lost (draws white)
+        if (tm_.host_mb != 0) return tm_.host_mb < 0 ? 0 : static_cast<std::uint64_t>(tm_.host_mb * 1048576.0);
+        return std::max(static_cast<std::uint64_t>(tm_.host_auto_mb * 1048576.0), static_cast<std::uint64_t>(tex_budget()));
     }
     bool tex_evict_on() const { return tm_.init && tm_.evict && tp_inited_; }
     VkDeviceSize tex_budget() const {   // what the evictable game textures may take: the cap minus the permanent ones (at least 128 MB)
@@ -1582,17 +1586,17 @@ private:
     }
     void tex_miss_draw(std::uint64_t h) { ++missing_tex_draws_, ++miss_all_; if (host_tex_.count(h)) ++ev_miss_; }
     void host_put(PendingTexture &&t) {
-        if (tm_.host_mb <= 0 || t.px.empty()) return;
+        if (host_budget_bytes() == 0 || t.px.empty()) return;
         const std::uint64_t h = t.hash, bytes = static_cast<std::uint64_t>(t.px.size()) * 4;
         auto it = host_tex_.find(h);
         if (it != host_tex_.end()) { host_bytes_ -= static_cast<std::uint64_t>(it->second.t.px.size()) * 4; host_tex_.erase(it); }
         host_bytes_ += bytes;
         HostTex &e = host_tex_[h];
         e.last = tex_now_ms_, e.t = std::move(t);
-        if (host_bytes_ > static_cast<std::uint64_t>(tm_.host_mb * 1048576.0)) host_trim();
+        if (host_bytes_ > host_budget_bytes()) host_trim();
     }
     void host_trim() {   // the oldest uses first (a texture on the GPU counts by its last draw), down to 85% of the budget
-        const std::uint64_t budget = static_cast<std::uint64_t>(tm_.host_mb * 1048576.0), target = budget / 100 * 85;
+        const std::uint64_t budget = host_budget_bytes(), target = budget / 100 * 85;
         std::vector<std::pair<std::uint64_t, std::uint64_t>> c;
         c.reserve(host_tex_.size());
         for (const auto &kv : host_tex_) {
@@ -1617,7 +1621,7 @@ private:
         free_block_range(g.blk, g.boff, g.bsize);
         if (g.set) free_sets_.push_back(g.set);
         tex_bytes_ -= g.bsize, evictable_bytes_ -= g.bsize, ev_bytes_ += g.bsize, ++ev_n_;
-        if (!host_tex_.count(it->first)) { ++lost_n_; if (!lost_logged_) lost_logged_ = true, std::fprintf(stderr, "[skyo-vr] texture memory: a texture was freed that has no host copy any more (the host copies passed SKYO_VR_TEX_HOST_MB = %.0f MB): if the game draws it again it shows white (raise SKYO_VR_TEX_HOST_MB)\n", tm_.host_mb); }
+        if (!host_tex_.count(it->first)) { ++lost_n_; if (!lost_logged_) lost_logged_ = true, std::fprintf(stderr, "[skyo-vr] texture memory: a texture was freed that has no host copy any more (the host copies passed their budget of %.0f MB): if the game draws it again it shows white (raise SKYO_VR_TEX_HOST_MB)\n", static_cast<double>(host_budget_bytes()) / 1048576.0); }
         else host_tex_[it->first].last = g.last_used;
         tex_.erase(it);
     }
@@ -1661,12 +1665,14 @@ private:
     void tex_log_tick() {
         if (!tm_.init || tex_now_ms_ < tex_log_next_ms_) return;
         const double secs = tm_.log_s > 0 ? tm_.log_s : (tex_log_lines_ < 10 ? 60.0 : 600.0);   // by default: every 60 s for ten lines, then every 10 minutes (the player log thinner keeps lines that repeat 30 times or less)
+        const double since = static_cast<double>(tex_now_ms_ - tex_log_prev_ms_) / 1000.0;   // B128: the window the counters cover (it used to print the NEXT interval)
+        tex_log_prev_ms_ = tex_now_ms_;
         tex_log_next_ms_ = tex_now_ms_ + static_cast<std::uint64_t>(secs * 1000.0);
         ++tex_log_lines_;
         const double mb = 1048576.0, perm = static_cast<double>(tex_bytes_ - evictable_bytes_) / mb;
-        std::fprintf(stderr, "[skyo-vr] texture memory at %.0f s: GPU %.0f MB in use (game textures %.0f MB in %zu entries incl. permanent, permanent %.0f MB) of cap %.0f MB | host copies %.0f MB (%zu) of %.0f MB | %s | last %.0f s: received %llu (%.0f MB), freed %llu (%.0f MB), made again %llu, lost %llu, held back %llu, dropped at the cap %llu, missing-texture draws %llu | since start: freed %llu (%.0f MB), made again %llu, lost %llu, trimmed host copies %llu, missing-texture draws of freed textures %llu\n",
-                     static_cast<double>(tex_now_ms_) / 1000.0, static_cast<double>(tex_bytes_) / mb, static_cast<double>(evictable_bytes_) / mb, tex_.size(), perm, tm_.cap_mb, static_cast<double>(host_bytes_) / mb, host_tex_.size(), tm_.host_mb,
-                     tex_evict_on() ? "eviction ON" : "eviction off", secs, static_cast<unsigned long long>(uploads_total_ - w_up_n_), static_cast<double>(upload_bytes_total_ - w_up_b_) / mb, static_cast<unsigned long long>(ev_n_ - w_ev_n_), static_cast<double>(ev_bytes_ - w_ev_b_) / mb,
+        std::fprintf(stderr, "[skyo-vr] texture memory at %.0f s: GPU %.0f MB in use (game textures %.0f MB in %zu entries incl. permanent, permanent %.0f MB) of cap %.0f MB | host copies %.0f MB (%zu) of %.0f MB | %s | since the last line (%.0f s): received %llu (%.0f MB), freed %llu (%.0f MB), made again %llu, lost %llu, held back %llu, dropped at the cap %llu, missing-texture draws %llu | since start: freed %llu (%.0f MB), made again %llu, lost %llu, trimmed host copies %llu, missing-texture draws of freed textures %llu\n",
+                     static_cast<double>(tex_now_ms_) / 1000.0, static_cast<double>(tex_bytes_) / mb, static_cast<double>(evictable_bytes_) / mb, tex_.size(), perm, tm_.cap_mb, static_cast<double>(host_bytes_) / mb, host_tex_.size(), static_cast<double>(host_budget_bytes()) / 1048576.0,
+                     tex_evict_on() ? "eviction ON" : "eviction off", since, static_cast<unsigned long long>(uploads_total_ - w_up_n_), static_cast<double>(upload_bytes_total_ - w_up_b_) / mb, static_cast<unsigned long long>(ev_n_ - w_ev_n_), static_cast<double>(ev_bytes_ - w_ev_b_) / mb,
                      static_cast<unsigned long long>(reup_n_ - w_reup_), static_cast<unsigned long long>(lost_n_ - w_lost_), static_cast<unsigned long long>(defer_n_ - w_defer_), static_cast<unsigned long long>(drop_n_ - w_drop_), static_cast<unsigned long long>(miss_all_ - w_miss_),
                      static_cast<unsigned long long>(ev_n_), static_cast<double>(ev_bytes_) / mb, static_cast<unsigned long long>(reup_n_), static_cast<unsigned long long>(lost_n_), static_cast<unsigned long long>(host_trim_n_), static_cast<unsigned long long>(ev_miss_));
         w_up_n_ = uploads_total_, w_up_b_ = upload_bytes_total_, w_ev_n_ = ev_n_, w_ev_b_ = ev_bytes_, w_reup_ = reup_n_, w_lost_ = lost_n_, w_defer_ = defer_n_, w_drop_ = drop_n_, w_miss_ = miss_all_;
@@ -1726,8 +1732,8 @@ private:
         const bool ev = tex_evict_on();
         if (!tm_.logged) {
             tm_.logged = true;
-            std::fprintf(stderr, "[skyo-vr] texture memory: cap %.0f MB (SKYO_VR_TEX_CAP_MB), eviction %s (SKYO_VR_TEX_EVICT=%d%s), host copies up to %.0f MB (SKYO_VR_TEX_HOST_MB), a texture must be unused for %.1f s before it is freed (SKYO_VR_TEX_IDLE_S), usage line every %s (SKYO_VR_TEX_LOG_S)\n",
-                         tm_.cap_mb, ev ? "ON" : "off", tm_.evict ? 1 : 0, tp_.active() ? ", texture packs active: freed entries are taken out of the pack manager" : "", tm_.host_mb, tm_.idle_s, tm_.log_s > 0 ? "the set interval" : "60 s for ten lines, then 10 minutes");
+            std::fprintf(stderr, "[skyo-vr] texture memory: cap %.0f MB (SKYO_VR_TEX_CAP_MB), eviction %s (SKYO_VR_TEX_EVICT=%d%s), host copies up to %.0f MB (SKYO_VR_TEX_HOST_MB=%.0f; 0 = auto, at least the game-texture GPU budget; the budget grows with it), a texture must be unused for %.1f s before it is freed (SKYO_VR_TEX_IDLE_S), usage line every %s (SKYO_VR_TEX_LOG_S)\n",
+                         tm_.cap_mb, ev ? "ON" : "off", tm_.evict ? 1 : 0, tp_.active() ? ", texture packs active: freed entries are taken out of the pack manager" : "", static_cast<double>(host_budget_bytes()) / 1048576.0, tm_.host_mb, tm_.idle_s, tm_.log_s > 0 ? "the set interval" : "60 s for ten lines, then 10 minutes");
         }
         if (ev) {
             if (mesh_adopted && mesh_) tex_prescan(*mesh_);
