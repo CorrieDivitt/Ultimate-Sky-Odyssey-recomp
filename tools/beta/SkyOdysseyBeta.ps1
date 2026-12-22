@@ -302,6 +302,7 @@ if ($NoGui) {
                 $fail = (Test-RunLog $r.Out $mode $r.Launch $r.Process.ExitCode $info)
                 foreach ($l in $info) { Write-Host "  $l" }
                 if ($fail.Count -gt 0) { foreach ($f in $fail) { Write-Host "PLAY-TEST FAIL: $f" }; exit 1 }
+                foreach ($n in (Invoke-RunLogCompaction $r.Out)) { Write-LLog "log clean-up: $n"; Write-Host "  log clean-up: $n" }; foreach ($n in (Invoke-EngineLogThinning $Root)) { Write-LLog "log clean-up: $n"; Write-Host "  log clean-up: $n" }   # B129: the same clean-up the window does when the game ends (after the checks above read the raw logs)
                 Write-Host "PLAY-TEST PASS ($mode)"
             }
         }
