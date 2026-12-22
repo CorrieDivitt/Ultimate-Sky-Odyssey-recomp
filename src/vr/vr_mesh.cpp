@@ -131,6 +131,16 @@ bool pause_dim_not_fullscreen() {   // B131: SKYO_PAUSE_DIM_NOT_FULLSCREEN (defa
 }
 // B133 (SKYO_TEXT_LINE_ONE_TILE, default 1; 0 = B132): a line of font glyphs (sprites of TBP SKYO_TEXT_LINE_TBP, default 0x1A41, same row, each next to the one before) whose letters the tile-owner rule would give to
 // different tiles (the map-piece subtitle "You've recovered a tattered piece of paper!" fell into thrbar / messages / other / speed) goes whole into the pop-up tile.
+// B135 (SKYO_VR_MAPPIECE_PANEL, default 1; 0 = B134): while the map-piece scene is up (the game's piece state 4 with a scene object, the signal SKYO_VR_MAPPIECE_VIEW uses), a flight field counts as holding a full-screen 2D layer,
+// so the spinning map image (two textured fans, each smaller than 560 x 180 while it spins) goes whole to the one seat-locked panel instead of to whichever gauge tile holds each fan's centre. VR only (the flat build has no tiles).
+bool mappiece_panel_on() {
+    static const bool on = [] { const char *v = std::getenv("SKYO_VR_MAPPIECE_PANEL"); return !(v && v[0] == '0' && v[1] == 0); }();
+    return on;
+}
+bool mappiece_scene_now() {
+    static const bool view = [] { const char *v = std::getenv("SKYO_VR_MAPPIECE_VIEW"); return !(v && v[0] == '0' && v[1] == 0); }();
+    return view && skyo::opt::g_state_mp.load(std::memory_order_relaxed) == 4 && skyo::opt::g_state_mpobj.load(std::memory_order_relaxed) != 0;
+}
 bool text_line_one_tile() {
     static const bool on = [] { const char *v = std::getenv("SKYO_TEXT_LINE_ONE_TILE"); return !(v && v[0] == '0' && v[1] == 0); }();
     return on;
@@ -142,6 +152,7 @@ unsigned text_line_tbp() {
 void mesh_switches_log() {   // B131: the switches of this file, once at start-up
     std::fprintf(stderr, "[skyo-moon] SKYO_MOON_SKY=%d (1 = the night moon is sky: its fan is drawn at infinity before land and world; 0 = the 0.3.1 behaviour) | SKYO_FLAT_KEEP_UNTEX=%d | a per-minute summary line follows: [skyo-moon] last 60 s: N fields detected, M triangles\n", moon_sky() ? 1 : 0, flat_keep_untex() ? 1 : 0);
     std::fprintf(stderr, "[skyo-vr] SKYO_POPUP_SKIP_FULLSCREEN=%d (1 = the pop-up rule moves nothing while a full-screen layer is up; 0 = B130) | SKYO_PAUSE_DIM_NOT_FULLSCREEN=%d (1 = the pause dim sprite is no full-screen layer; 0 = B130)\n", popup_skip_fullscreen() ? 1 : 0, pause_dim_not_fullscreen() ? 1 : 0);
+    std::fprintf(stderr, "[skyo-vr] SKYO_VR_MAPPIECE_PANEL=%d (1 = while the map-piece scene is up every 2D panel prim goes to the one full-screen panel, nothing is split across tiles; 0 = B134)\n", mappiece_panel_on() ? 1 : 0);
     std::fprintf(stderr, "[skyo-hud] SKYO_TEXT_LINE_ONE_TILE=%d (1 = a text line whose letters would fall into several gauge tiles goes whole into the pop-up tile; 0 = B132) font TBP 0x%x (SKYO_TEXT_LINE_TBP)\n", text_line_one_tile() ? 1 : 0, text_line_tbp());
 }
 bool popup_tile() {
@@ -1562,6 +1573,12 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
     const bool mv_on = hud && !flight && skyo::movie::on() && count >= 100000 && movie_weave(out, records, count, main_fbp);   // B117: the movie's points are taken here (woven); the loop below skips them
     const bool pause_try = hud && skyo::opt::pause_ours_on() && !lbq.on && (flight ? out.flight_known : (p1n >= 200 && have_p1));   // B78 (SKYO_PAUSE_OURS): flight fields keep their HUD's structure; a non-flight field with a frozen 3D scene is tested for the pause rule
     g_pend.clear(), g_logq.clear(), g_points_font = 0, g_letters_seen = false;   // HUD2: build state of the held-back prims
+    if (hud && flight && mappiece_panel_on() && mappiece_scene_now()) {   // B135
+        out.st.fullscreen_prims += 1;
+        static std::uint64_t n = 0;
+        if (n == 0 || (++n % 600) == 0) std::fprintf(stderr, "[skyo-vr] MAPPIECE_PANEL: field %llu: the map-piece scene is up: the 2D panel is one full-screen layer\n", static_cast<unsigned long long>(out.field));
+        ++n;
+    }
     std::FILE *pd = nullptr;
     {
         PrimDump &d = prim_dump();

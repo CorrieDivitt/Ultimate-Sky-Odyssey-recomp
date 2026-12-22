@@ -172,6 +172,14 @@ Details: docs\VR_SCENES.md.
 
 Details: docs\VR_SCENES.md.
 
+### B135 additions
+
+| What | Switch |
+| --- | --- |
+| VR only: while the map-piece scene is up the whole 2D panel is the one seat-locked full-screen panel, so the spinning map image (spin-in and spin-out) is no longer cut across HUD tiles; flat unaffected | `SKYO_VR_MAPPIECE_PANEL` (1; 0 = B134) |
+
+Details: docs\VR_SCENES.md.
+
 ### HOTAS (Thrustmaster T.Flight Hotas X)
 
 On by default; set `SKYO_HOTAS=0` to turn it off. The default mapping is `config\hotas.ini`; the build copies it to the game's folder (`external\ps2-native-recomp\games\skyo_beta\hotas.ini` for VR, `...\games\skyo_flat_beta\hotas.ini` for flat), and that copy is the one the game reads and re-reads about once a second, so you can edit it while the game runs (button numbers are the Windows ones, as in `joy.cpl`: 1 to 12).
