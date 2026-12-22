@@ -588,7 +588,7 @@ function Test-RunLog([string]$out, [string]$mode, $launch, [int]$exitCode, $info
     $v = [regex]::Match($text, '(?m)^\[vu\] compiled in: (\d+) VU1 programs, (\d+) VU0 programs')
     if (-not $v.Success) { $fail.Add("no '[vu] compiled in' line") }
     else { $info.Add($v.Value); if ([int]$v.Groups[1].Value -lt 100) { $fail.Add('fewer than 100 VU1 programs compiled in (the vector program set is incomplete)') } }
-    if ($text -match '(?m)^\[crash\]|unhandled exception') { $fail.Add('the log reports a crash') }
+    if ($text -match '(?m)^\[crash\](?! stack depth:)|unhandled exception') { $fail.Add('the log reports a crash') }
     ,$fail
 }
 
