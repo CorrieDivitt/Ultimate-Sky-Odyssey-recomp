@@ -505,17 +505,7 @@ index 1bd06a6..434fd5f 100644
          for (int a = 0; a < 4; ++a) iop::sio2::set_axis(p, a, pads[p].axes[a]);
          iop::sio2::set_pressure(p, 8, pads[p].l2);
          iop::sio2::set_pressure(p, 9, pads[p].r2);
-@@ -1490,9 +1508,7 @@ int run() {
-                      100.0 * static_cast<double>(skipped) / static_cast<double>(std::max<std::uint64_t>(now() - started_at, 1)));
-     std::fprintf(stderr, "[ee] stopped after %llu frames, %llu cycles: %s\n",
-                  static_cast<unsigned long long>(g_frames), static_cast<unsigned long long>(now()), g_halt_reason.c_str());
--#ifdef SKYO_VR_BUILD
-     skyo_vr_halt(g_halt_reason.c_str());   // SKYO_VR: the window thread ends the process with _Exit (no atexit), so stop the VR threads here (src\vr\vr_bridge.cpp)
--#endif
-     return 0;
- }
- 
-@@ -1713,6 +1729,27 @@ int skyo_flight_state() {
+@@ -1713,6 +1731,27 @@ int skyo_flight_state() {
      return -1;
  #endif
  }
