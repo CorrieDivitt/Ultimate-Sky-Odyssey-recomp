@@ -775,7 +775,10 @@ function New-ReportForm([string]$preRun, [string]$runningDir) {
     $u.lblRun = New-Ctl Windows.Forms.Label $f 10 8 600 18 'Which start of the game is the report about?'
     $moments = Test-BetaSwitch 'SKYO_BETA_REPORT_MOMENT'   # B146
     $u.lstRun = New-Ctl Windows.Forms.ListBox $f 10 28 600 $(if ($moments) { 96 } else { 140 })
-    $u.Moments = @(); $u.MomentTouched = $false; $u.cmbMoment = $null
+    $u.Moments = @(); $u.MomentTouched = $false; $u.cmbMoment = $null; $u.chkPrivate = $null
+    # B147: the checkbox needs room: the two big boxes get 12 px smaller
+    $dy = 0; $less = 0
+    if ($moments -and (Test-BetaSwitch 'SKYO_BETA_REPORT_PRIVATE')) { $dy = 54; $less = 12; $f.ClientSize = New-Object Drawing.Size(620, (580 + $dy - 2 * $less)) }
     if (Test-BetaSwitch 'SKYO_BETA_REPORT_RUNPICK') {
         $u.Runs = Get-BetaRuns $Root $runningDir
         foreach ($r in $u.Runs) {
@@ -796,30 +799,35 @@ function New-ReportForm([string]$preRun, [string]$runningDir) {
         }
         $u.cmbMoment.SelectedIndex = 0
     }
-    [void](New-Ctl Windows.Forms.Label $f 10 174 600 18 'What happened? (optional)')
-    $u.txtHappened = New-Ctl Windows.Forms.TextBox $f 10 194 600 72
-    [void](New-Ctl Windows.Forms.Label $f 10 272 600 18 'What did you expect? (optional)')
-    $u.txtExpected = New-Ctl Windows.Forms.TextBox $f 10 292 600 52
+    if ($dy) {
+        $u.chkPrivate = New-Ctl Windows.Forms.CheckBox $f 10 174 600 20 'Also make a private zip with the quick save of this moment'
+        $u.chkPrivate.Enabled = $false
+        [void](New-Ctl Windows.Forms.Label $f 28 194 582 34 'It contains your memory card and parts of the game. It stays on your PC: do not attach it to the public issue. Send it to the developer only if asked.')
+    }
+    [void](New-Ctl Windows.Forms.Label $f 10 (174 + $dy) 600 18 'What happened? (optional)')
+    $u.txtHappened = New-Ctl Windows.Forms.TextBox $f 10 (194 + $dy) 600 (72 - $less)
+    [void](New-Ctl Windows.Forms.Label $f 10 (272 + $dy - $less) 600 18 'What did you expect? (optional)')
+    $u.txtExpected = New-Ctl Windows.Forms.TextBox $f 10 (292 + $dy - $less) 600 52
     foreach ($t in @($u.txtHappened, $u.txtExpected)) { $t.Multiline = $true; $t.AcceptsReturn = $true; $t.ScrollBars = 'Vertical'; $t.MaxLength = 4000 }
-    [void](New-Ctl Windows.Forms.Label $f 10 356 80 18 'How often?')
-    $u.cmbOften = New-Ctl Windows.Forms.ComboBox $f 92 352 170 24
+    [void](New-Ctl Windows.Forms.Label $f 10 (356 + $dy - $less) 80 18 'How often?')
+    $u.cmbOften = New-Ctl Windows.Forms.ComboBox $f 92 (352 + $dy - $less) 170 24
     $u.cmbOften.DropDownStyle = 'DropDownList'
     foreach ($x in '(not said)', 'every time', 'sometimes', 'once') { [void]$u.cmbOften.Items.Add($x) }
     $u.cmbOften.SelectedIndex = 0
-    [void](New-Ctl Windows.Forms.Label $f 330 356 70 18 'Played in:')
-    $u.cmbMode = New-Ctl Windows.Forms.ComboBox $f 404 352 206 24
+    [void](New-Ctl Windows.Forms.Label $f 330 (356 + $dy - $less) 70 18 'Played in:')
+    $u.cmbMode = New-Ctl Windows.Forms.ComboBox $f 404 (352 + $dy - $less) 206 24
     $u.cmbMode.DropDownStyle = 'DropDownList'
     foreach ($x in 'flat (screen)', 'VR (headset)') { [void]$u.cmbMode.Items.Add($x) }
     $u.cmbMode.SelectedIndex = $(if ((Get-PlayMode) -eq 'vr') { 1 } else { 0 })
-    [void](New-Ctl Windows.Forms.Label $f 10 388 600 18 'Pictures (optional: .png or .jpg, up to 5, 20 MB together)')
-    $u.lstPic = New-Ctl Windows.Forms.ListBox $f 10 408 490 72
-    $u.btnAdd = New-Ctl Windows.Forms.Button $f 510 408 100 28 'Add...'
-    $u.btnRemove = New-Ctl Windows.Forms.Button $f 510 440 100 28 'Remove'
-    $u.lblPic = New-Ctl Windows.Forms.Label $f 10 484 600 18 ''
+    [void](New-Ctl Windows.Forms.Label $f 10 (388 + $dy - $less) 600 18 'Pictures (optional: .png or .jpg, up to 5, 20 MB together)')
+    $u.lstPic = New-Ctl Windows.Forms.ListBox $f 10 (408 + $dy - $less) 490 (72 - $less)
+    $u.btnAdd = New-Ctl Windows.Forms.Button $f 510 (408 + $dy - $less) 100 28 'Add...'
+    $u.btnRemove = New-Ctl Windows.Forms.Button $f 510 (440 + $dy - $less) 100 28 'Remove'
+    $u.lblPic = New-Ctl Windows.Forms.Label $f 10 (484 + $dy - 2 * $less) 600 18 ''
     $u.lblPic.ForeColor = [Drawing.Color]::Firebrick
-    [void](New-Ctl Windows.Forms.Label $f 10 506 600 34 'This makes a zip file on your PC with these answers and the logs. Nothing is sent. Pictures go in as they are: look at them before you share the zip.')
-    $u.btnOk = New-Ctl Windows.Forms.Button $f 376 542 114 30 'Make report'
-    $u.btnCancel = New-Ctl Windows.Forms.Button $f 496 542 114 30 'Cancel'
+    [void](New-Ctl Windows.Forms.Label $f 10 (506 + $dy - 2 * $less) 600 34 'This makes a zip file on your PC with these answers and the logs. Nothing is sent. Pictures go in as they are: look at them before you share the zip.')
+    $u.btnOk = New-Ctl Windows.Forms.Button $f 376 (542 + $dy - 2 * $less) 114 30 'Make report'
+    $u.btnCancel = New-Ctl Windows.Forms.Button $f 496 (542 + $dy - 2 * $less) 114 30 'Cancel'
     $u.btnOk.DialogResult = [Windows.Forms.DialogResult]::OK
     $u.btnCancel.DialogResult = [Windows.Forms.DialogResult]::Cancel
     $f.CancelButton = $u.btnCancel
@@ -829,6 +837,7 @@ function New-ReportForm([string]$preRun, [string]$runningDir) {
     if ($u.cmbMoment) {
         $u.cmbMoment.Add_SelectionChangeCommitted({ $script:ReportUi.MomentTouched = $true })
         $u.lstRun.Add_SelectedIndexChanged({ Select-ReportMoment })
+        $u.cmbMoment.Add_SelectedIndexChanged({ Update-PrivateBox })
     }
     $u.lstRun.Add_SelectedIndexChanged({
         $v = $script:ReportUi
@@ -852,8 +861,17 @@ function New-ReportForm([string]$preRun, [string]$runningDir) {
         if ($preRun) { for ($i = 0; $i -lt $u.Runs.Count; $i++) { if ($u.Runs[$i].Dir -eq $preRun) { $sel = $i } } }
         $u.lstRun.SelectedIndex = $sel
     }
-    if ($u.cmbMoment) { Select-ReportMoment }
+    if ($u.cmbMoment) { Select-ReportMoment; Update-PrivateBox }
     $u
+}
+
+# B147: the checkbox works only for a moment that has a quick save; another moment = not ticked again
+function Update-PrivateBox {
+    $v = $script:ReportUi
+    if (-not $v.chkPrivate) { return }
+    $j = $v.cmbMoment.SelectedIndex - 1
+    $v.chkPrivate.Checked = $false
+    $v.chkPrivate.Enabled = ($j -ge 0 -and $j -lt $v.Moments.Count -and (Test-Path -LiteralPath (Join-Path $v.Moments[$j].Dir 'report.state') -PathType Leaf))
 }
 
 # B146: the in-game report that goes with the start picked in the list, unless the tester has picked one; "none" when that start has none
@@ -889,11 +907,12 @@ function Get-ReportFormValues($u) {
                         Often = $(if ($u.cmbOften.SelectedIndex -gt 0) { [string]$u.cmbOften.SelectedItem } else { '' })
                         Mode = $(if ($u.cmbMode.SelectedIndex -eq 1) { 'VR' } else { 'flat' }) } }
     if ($u.cmbMoment) { $j = $u.cmbMoment.SelectedIndex - 1; $o.Moment = $(if ($j -ge 0) { $u.Moments[$j].Dir } else { '' }) }
+    if ($u.chkPrivate -and $u.chkPrivate.Enabled -and $u.chkPrivate.Checked) { $o.Private = $true }
     $o
 }
 
-# The message after the zip is made, built but not shown
-function New-IssueForm([string]$zip, [string]$url) {
+# The message after the zip is made, built but not shown. $priv (B147) = $null or @{ Zip; Error }; $noIssue = SKYO_BETA_REPORT_ISSUE=0 (shown only for $priv)
+function New-IssueForm([string]$zip, [string]$url, $priv = $null, [bool]$noIssue = $false) {
     $f = New-Object Windows.Forms.Form
     $f.Text = 'Sky Odyssey beta: your report is saved'
     $f.ClientSize = New-Object Drawing.Size(580, 250)
@@ -908,15 +927,36 @@ function New-IssueForm([string]$zip, [string]$url) {
     $box.Multiline = $true; $box.ReadOnly = $true
     $text = "The zip file above is on your PC. Nothing has been sent; the launcher never uploads anything.`r`n`r`nTo report it on GitHub: press 'Open GitHub issue page' (you need a GitHub account), drag the zip into the text box of the page, then press the submit button yourself.`r`n`r`nIssues are PUBLIC: everyone can read what you write and open what you attach."
     if ($mb -gt 25) { $text += (' The zip is {0:N0} MB and GitHub accepts at most 25 MB: make the report again with fewer pictures.' -f $mb) }
+    if ($noIssue) { $text = "The zip file above is on your PC. Nothing has been sent; the launcher never uploads anything." }
     [void](New-Ctl Windows.Forms.Label $f 10 66 560 132 $text)
-    $open = New-Ctl Windows.Forms.Button $f 232 206 210 32 'Open GitHub issue page'
-    $close = New-Ctl Windows.Forms.Button $f 452 206 118 32 'Close'
+    $dy = 0; $privBox = $null; $privOpen = $null
+    if ($priv -and $priv.Zip) {
+        $dy = 100
+        $l = New-Ctl Windows.Forms.Label $f 10 200 560 36 'A second, PRIVATE zip was made. Do NOT attach this one to the issue: it holds your memory card and parts of the game. Keep it, and send it only if the developer asks for it.'
+        $l.ForeColor = [Drawing.Color]::Firebrick
+        $privBox = New-Ctl Windows.Forms.TextBox $f 10 240 560 54 $priv.Zip
+        $privBox.Multiline = $true; $privBox.ReadOnly = $true
+    }
+    elseif ($priv) {
+        $dy = 56
+        $l = New-Ctl Windows.Forms.Label $f 10 200 560 52 ("The private zip was NOT made: $($priv.Error). The public report above is complete without it.")
+        $l.ForeColor = [Drawing.Color]::Firebrick
+    }
+    if ($dy) { $f.ClientSize = New-Object Drawing.Size(580, (250 + $dy)) }
+    $open = New-Ctl Windows.Forms.Button $f 232 (206 + $dy) 210 32 'Open GitHub issue page'
+    $close = New-Ctl Windows.Forms.Button $f 452 (206 + $dy) 118 32 'Close'
+    if ($noIssue) { $open.Visible = $false }
+    if ($privBox) {
+        $privOpen = New-Ctl Windows.Forms.Button $f 10 (206 + $dy) 180 32 'Open private folder'
+        $privOpen.Tag = $priv.Zip
+        $privOpen.Add_Click({ param($s, $e) Invoke-Handler 'Open private folder' { param($p) Start-Process explorer.exe -ArgumentList "/select,`"$p`"" } ([string]$s.Tag) })
+    }
     $close.DialogResult = [Windows.Forms.DialogResult]::Cancel
     $f.CancelButton = $close
     $f.Tag = $url
     $open.Tag = $url
     $open.Add_Click({ param($s, $e) Invoke-Handler 'Open GitHub issue page' { param($u) Start-Process $u } ([string]$s.Tag) })
-    @{ Form = $f; Open = $open; Close = $close; Box = $box }
+    @{ Form = $f; Open = $open; Close = $close; Box = $box; PrivateBox = $privBox; PrivateOpen = $privOpen }
 }
 
 # "Make bug report" (and the offer after a crash, $preRun = that run's folder)
@@ -937,16 +977,24 @@ function Invoke-ReportFlow([string]$preRun) {
     $form.Cursor = [Windows.Forms.Cursors]::WaitCursor
     try { $z = New-BugReport $Root '' $opt } finally { $form.Cursor = [Windows.Forms.Cursors]::Default }
     Write-LLog "bug report made: $z"
-    Set-Status "Bug report saved (nothing was sent): $z`r`nPlease send this file to the tester contact."
+    $priv = $null; if ($opt.ContainsKey('PrivateResult')) { $priv = $opt.PrivateResult }   # B147
+    $privLine = ''
+    if ($priv) {
+        $privLine = $(if ($priv.Zip) { "`r`nPRIVATE zip (do not attach it): $($priv.Zip)" } else { "`r`nThe private zip was not made: $($priv.Error)" })
+        Write-LLog $(if ($priv.Zip) { "private quick save zip made: $($priv.Zip)" } else { "private quick save zip NOT made: $($priv.Error)" })
+    }
+    Set-Status "Bug report saved (nothing was sent): $z`r`nPlease send this file to the tester contact.$privLine"
     Start-Process explorer.exe -ArgumentList "/select,`"$z`""
-    if (-not (Test-BetaSwitch 'SKYO_BETA_REPORT_ISSUE')) { return }
-    Set-Status "Bug report saved (nothing was sent): $z"
+    $noIssue = -not (Test-BetaSwitch 'SKYO_BETA_REPORT_ISSUE')
+    if ($noIssue -and -not $priv) { return }
+    if (-not $noIssue) { Set-Status "Bug report saved (nothing was sent): $z$privLine" }
     $desc = @{}; if ($opt.ContainsKey('Description')) { $desc = $opt.Description }
     $mode = Get-PlayMode
     if ($desc.ContainsKey('Mode')) { $mode = $desc.Mode }
-    $url = New-BetaIssueUrl @{ Happened = [string]$desc['Happened']; Expected = [string]$desc['Expected']; Often = [string]$desc['Often']; Mode = $mode
+    $i = @{ Happened = [string]$desc['Happened']; Expected = [string]$desc['Expected']; Often = [string]$desc['Often']; Mode = $mode
         Version = (Get-Latest-Version); Gpu = (Get-GpuText); ZipName = [IO.Path]::GetFileName($z) }
-    $d = New-IssueForm $z $url
+    if (Test-BetaSwitch 'SKYO_BETA_REPORT_PRIVATE') { $i.Private = $(if ($priv -and $priv.Zip) { "yes, available on request ($([IO.Path]::GetFileName($priv.Zip)))" } else { 'no' }) }
+    $d = New-IssueForm $z (New-BetaIssueUrl $i) $priv $noIssue
     try { $d.Form.TopMost = $true; [void]$d.Form.ShowDialog($form) } finally { $d.Form.Dispose() }
 }
 
@@ -1039,12 +1087,14 @@ if ($env:SKYO_BETA_GUITEST) {   # test hook: the window is built and filled, but
         if ($u.cmbMoment) { Write-Host "REPORTTEST: moment selected=$($u.cmbMoment.SelectedIndex) '$($u.cmbMoment.SelectedItem)'"; foreach ($l in $u.cmbMoment.Items) { Write-Host "REPORTTEST: moment | $l" } }
         if ($env:SKYO_BETA_GUITEST_PNG) { $bmp = New-Object Drawing.Bitmap($u.Form.Width, $u.Form.Height); $u.Form.DrawToBitmap($bmp, (New-Object Drawing.Rectangle(0, 0, $u.Form.Width, $u.Form.Height))); $bmp.Save($env:SKYO_BETA_GUITEST_PNG); $bmp.Dispose() }
         Add-ReportPictures @($env:SKYO_BETA_GUITEST_REPORT -split ';')
+        if ($u.chkPrivate) { Write-Host "REPORTTEST: private box enabled=$($u.chkPrivate.Enabled) checked=$($u.chkPrivate.Checked)"; if ($env:SKYO_BETA_GUITEST_PRIVATE -eq '1' -and $u.chkPrivate.Enabled) { $u.chkPrivate.Checked = $true } }
         $v = Get-ReportFormValues $u
         Write-Host ("REPORTTEST: pictures={0} note='{1}' run={2}" -f $v.Pictures.Count, $u.lblPic.Text, $(if ($v.RunDir) { Split-Path -Leaf $v.RunDir } else { '(none)' }))
         foreach ($c in $u.Form.Controls) { if ($c.Right -gt $u.Form.ClientSize.Width -or $c.Bottom -gt $u.Form.ClientSize.Height) { Write-Host "REPORTTEST: OUTSIDE the window: $($c.GetType().Name) '$($c.Text)'" } }
         $u.Form.Dispose()
         $z = New-BugReport $Root (Join-Path $env:SKYO_BETA_LOGDIR 'guitest_reports') $v
-        $d = New-IssueForm $z (New-BetaIssueUrl @{ Happened = 'x'; Version = (Get-Latest-Version); Gpu = (Get-GpuText); Mode = 'flat'; ZipName = 'x.zip' })
+        $d = New-IssueForm $z (New-BetaIssueUrl @{ Happened = 'x'; Version = (Get-Latest-Version); Gpu = (Get-GpuText); Mode = 'flat'; ZipName = 'x.zip' }) $(if ($v.ContainsKey('PrivateResult')) { $v.PrivateResult } else { $null })
+        if ($d.PrivateBox) { Write-Host "REPORTTEST: private zip $($d.PrivateBox.Text)" }
         Write-Host ("REPORTTEST: issue dialog controls={0} url={1}" -f $d.Form.Controls.Count, $d.Form.Tag)
         $d.Form.Dispose()
     }

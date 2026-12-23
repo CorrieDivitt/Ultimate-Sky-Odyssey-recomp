@@ -23,3 +23,5 @@ docs/**/*.webp
 /docs/dashboard.html
 src/vr/vr_build_flags.h
 /logs/
+# bug reports (testers' files, private quick saves): never committed
+/reports/

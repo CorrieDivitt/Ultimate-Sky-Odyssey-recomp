@@ -46,6 +46,7 @@ $Beta = @{
 #   SKYO_BETA_REPORT_PRIVACY=0   the earlier name filter only (folder names outside the Windows user folder stay)
 #   SKYO_BETA_REPORT_ISSUE=0     no GitHub issue message after the zip is made
 #   SKYO_BETA_REPORT_MOMENT=0    no list of in-game reports (F9): the zip takes the newest one in saves\reports, whichever run it is from (6 MB in all)
+#   SKYO_BETA_REPORT_PRIVATE=0   no "private zip with the quick save" checkbox and no "Private quick save" line in the report (B147)
 # Not switchable (safety): only .txt .log .ini .png .jpg and verified text .inputs files ever go into the zip.
 function Test-BetaSwitch([string]$name) { [Environment]::GetEnvironmentVariable($name) -ne '0' }
 
@@ -685,10 +686,10 @@ function Get-GpuText {
     'unknown'
 }
 
-# $i keys: Happened, Expected, Often, Mode, Version, Gpu, ZipName. $template '' = title + body link; 'bug_report.yml' = the issue form's fields.
+# $i keys: Happened, Expected, Often, Mode, Version, Gpu, ZipName, Private (B147, optional). $template '' = title + body link; 'bug_report.yml' = the issue form's fields.
 function New-BetaIssueUrl($i, [int]$maxLength = 6000, [string]$template = $BetaIssueTemplate) {
     $v = @{}
-    foreach ($k in 'Happened', 'Expected', 'Often', 'Mode', 'Version', 'Gpu', 'ZipName') { $t = ''; if ($i.ContainsKey($k)) { $t = (Hide-Private ([string]$i[$k])).Trim() }; if ($t.Length -gt 4000) { $t = $t.Substring(0, 4000) }; $v[$k] = $t }
+    foreach ($k in 'Happened', 'Expected', 'Often', 'Mode', 'Version', 'Gpu', 'ZipName', 'Private') { $t = ''; if ($i.ContainsKey($k)) { $t = (Hide-Private ([string]$i[$k])).Trim() }; if ($t.Length -gt 4000) { $t = $t.Substring(0, 4000) }; $v[$k] = $t }
     $note = ' (cut here; the full text is in description.txt in the zip)'
     $cut = @{ Happened = $false; Expected = $false }
     while ($true) {
@@ -701,12 +702,13 @@ function New-BetaIssueUrl($i, [int]$maxLength = 6000, [string]$template = $BetaI
         $pairs = New-Object 'Collections.Generic.List[object]'
         if ($template) {
             $pairs.Add(@('template', $template)); $pairs.Add(@('title', $title))
-            foreach ($p in @(@('what-happened', $happened), @('expected', $expected), @('how-often', $v.Often), @('mode', $v.Mode), @('version', $v.Version), @('gpu', $v.Gpu))) { if ($p[1]) { $pairs.Add($p) } }
+            foreach ($p in @(@('what-happened', $happened), @('expected', $expected), @('how-often', $v.Often), @('mode', $v.Mode), @('version', $v.Version), @('gpu', $v.Gpu), @('private-save', $v.Private))) { if ($p[1]) { $pairs.Add($p) } }
         }
         else {
-            $body = @('## What happened', $(if ($happened) { $happened } else { '(please describe it here)' }), '', '## What I expected', $(if ($expected) { $expected } else { '(not filled in)' }), '',
-                "How often: $(if ($v.Often) { $v.Often } else { '(not said)' })", "Played in: $($v.Mode)", "Version: $($v.Version)", "Graphics: $($v.Gpu)", '',
-                "**Report zip:** drag $($v.ZipName) into this box before you submit.") -join "`n"
+            $body = (@('## What happened', $(if ($happened) { $happened } else { '(please describe it here)' }), '', '## What I expected', $(if ($expected) { $expected } else { '(not filled in)' }), '',
+                "How often: $(if ($v.Often) { $v.Often } else { '(not said)' })", "Played in: $($v.Mode)", "Version: $($v.Version)", "Graphics: $($v.Gpu)") +
+                $(if ($v.Private) { @("Private quick save: $($v.Private)") } else { @() }) +
+                @('', "**Report zip:** drag $($v.ZipName) into this box before you submit.")) -join "`n"
             $pairs.Add(@('title', $title)); $pairs.Add(@('body', $body))
         }
         $url = $BetaIssueUrl + '?' + (($pairs | ForEach-Object { $_[0] + '=' + [Uri]::EscapeDataString($_[1]) }) -join '&')
@@ -754,7 +756,109 @@ function Test-ReportPicture([string]$path, [long]$have = 0, [int]$count = 0) {
     ''
 }
 
-# $opt (all optional): RunDir (the run the tester picked), RunningDir (the game being played), Pictures (paths), Description = @{ Happened; Expected; Often; Mode }
+# ---------------------------------------------------------------- B147: the PRIVATE second zip (the quick save of one saved moment)
+# It holds game memory and the tester's save card: it goes into <reports>\private, is never attached anywhere by the launcher and only exists when the tester ticked the box.
+$script:PrivateFiles = @('report.state', 'report.state.ps2', 'recording.inputs', 'recording.inputs.ps2',
+    'recording.state', 'recording.state.ps2', 'recording.state.inputs', 'recording.state.inputs.ps2')   # the recording.state.* set: a recording begun by a quick load
+$script:PrivateMargin = 100MB   # free space wanted beyond the files themselves: the public report must still fit
+
+# A recording's text, header folder names replaced, line by line. The lines the replay reads stay as they are.
+function Copy-PrivateInputs([IO.Stream]$in, [IO.Stream]$out) {
+    $sr = New-Object IO.StreamReader($in, (New-Object Text.UTF8Encoding($false)), $true, 65536)
+    $sw = New-Object IO.StreamWriter($out, (New-Object Text.UTF8Encoding($false)), 65536)
+    $keep = New-Object Text.RegularExpressions.Regex('^(?:(?:h|e|p[12]) \d|ps2-inputs |check-every |pal |pace |start |rtc |card )')
+    while ($null -ne ($line = $sr.ReadLine())) {
+        if ($line -ne '' -and -not $keep.IsMatch($line)) { $line = Hide-Private $line }
+        $sw.Write($line); $sw.Write("`n")
+    }
+    $sw.Flush()
+}
+
+# Returns @{ Zip; Error }: the path of the private zip, or '' and why there is none. Never throws; a failure leaves no partial file.
+# $test (checks only): Free = pretend free bytes; FailAfter = throw after that many files.
+function New-PrivateSaveZip([string]$root, [string]$momentDir, [string]$outDir, [string]$stamp, [string]$publicName, $test = $null) {
+    $open = New-Object 'Collections.Generic.List[object]'
+    $part = ''; $fs = $null; $za = $null
+    try {
+        Add-Type -AssemblyName System.IO.Compression
+        if (-not $test) { $test = @{} }
+        if (-not (Test-Path -LiteralPath $momentDir -PathType Container)) { throw "the folder of the saved moment is gone" }
+        $state = Join-Path $momentDir 'report.state'
+        if (-not (Test-Path -LiteralPath $state -PathType Leaf) -or (Get-Item -LiteralPath $state).Length -eq 0) { throw "this moment has no quick save (report.state is missing)" }
+        $need = [long]$script:PrivateMargin
+        foreach ($n in $script:PrivateFiles) {
+            $p = Join-Path $momentDir $n
+            if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { continue }
+            # FileShare Read: fails while another program is still writing the file, and keeps it unchanged while we read it
+            try { $s = [IO.File]::Open($p, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read) }
+            catch { throw "$n is still being written or cannot be read (try again in a moment)" }
+            $open.Add(@{ Name = $n; Stream = $s }); $need += $s.Length
+        }
+        $dir = Join-Path $outDir 'private'
+        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+        $free = -1L
+        if ($test.ContainsKey('Free')) { $free = [long]$test.Free }
+        else { try { $free = (New-Object IO.DriveInfo([IO.Path]::GetPathRoot([IO.Path]::GetFullPath($dir)))).AvailableFreeSpace } catch { } }   # a network folder has no drive: not checked
+        if ($free -ge 0 -and $free -lt $need) { throw ('not enough free disk space ({0:N0} MB free, {1:N0} MB wanted)' -f ($free / 1MB), ($need / 1MB)) }
+
+        $zip = Join-Path $dir "PRIVATE_do_not_post_SkyOdysseySave_$stamp.zip"
+        $mode = 'unknown'; $frame = 'unknown'
+        try {
+            $i = Read-SharedText (Join-Path $momentDir 'info.txt') 262144
+            if ($i -match '(?m)^mode: (flat|VR)\r?$') { $mode = $Matches[1] }
+            if ($i -match '(?m)^(?:state frame|frame):\s+(\d+)') { $frame = $Matches[1] }
+        } catch { }
+        $readme = @(
+            'PRIVATE - DO NOT POST THIS ZIP PUBLICLY (not on a GitHub issue, not in a public chat).', '',
+            'It is the quick save of one moment of Sky Odyssey. It holds your memory card (your saved games) and parts of the game.',
+            'Keep it on your PC. Send it only to the developer, and only if asked.', '',
+            "Belongs to the public report: $publicName",
+            "Saved moment: $(Split-Path -Leaf $momentDir); played in: $mode; frame: $frame", '',
+            (Get-VersionText $root), '',
+            "Files: $((@($open | ForEach-Object { $_.Name })) -join ', ')", '',
+            'Names may remain: the save states and memory cards are raw data and are NOT filtered; only the folder names in the header of a',
+            'recording (*.inputs) are replaced.', '',
+            'For the developer: load the state with  ps2run <program> --load-state report.state  (--memcard = a copy of report.state.ps2).',
+            'Replay a recording with  --replay recording.inputs  (--memcard = a copy of recording.inputs.ps2, no --load-state);',
+            'recording.state.inputs goes with --load-state recording.state.') -join "`r`n"
+
+        $part = "$zip.part"
+        $fs = [IO.File]::Open($part, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::None)
+        $za = New-Object IO.Compression.ZipArchive($fs, [IO.Compression.ZipArchiveMode]::Create, $true)
+        $w = New-Object IO.StreamWriter($za.CreateEntry('README.txt').Open())
+        try { $w.Write((Hide-Private $readme)) } finally { $w.Dispose() }
+        $done = 0
+        foreach ($f in $open) {
+            if ($test.ContainsKey('FailAfter') -and $done -ge $test.FailAfter) { throw 'forced write failure (test)' }
+            $es = $za.CreateEntry($f.Name, [IO.Compression.CompressionLevel]::Optimal).Open()
+            try {
+                $head = New-Object byte[] 11; $got = $f.Stream.Read($head, 0, 11); $f.Stream.Position = 0
+                if ($f.Name -like '*.inputs' -and $got -eq 11 -and [Text.Encoding]::ASCII.GetString($head) -eq 'ps2-inputs ') { Copy-PrivateInputs $f.Stream $es }
+                else { $f.Stream.CopyTo($es, 1048576) }
+            } finally { $es.Dispose() }
+            $done++
+        }
+        $za.Dispose(); $za = $null
+        $fs.Dispose(); $fs = $null
+        if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
+        [IO.File]::Move($part, $zip); $part = ''
+        @{ Zip = $zip; Error = '' }
+    }
+    catch {
+        $e = $_.Exception
+        while ($e.InnerException) { $e = $e.InnerException }
+        @{ Zip = ''; Error = (Hide-Private $e.Message) }
+    }
+    finally {
+        if ($za) { try { $za.Dispose() } catch { } }
+        if ($fs) { try { $fs.Dispose() } catch { } }
+        foreach ($f in $open) { $f.Stream.Dispose() }
+        if ($part -and (Test-Path -LiteralPath $part)) { Remove-Item -LiteralPath $part -Force -ErrorAction SilentlyContinue }
+    }
+}
+
+# $opt (all optional): RunDir (the run the tester picked), RunningDir (the game being played), Pictures (paths), Description = @{ Happened; Expected; Often; Mode },
+# Private (B147: also make the private zip of Moment; the answer comes back in $opt.PrivateResult = @{ Zip; Error }), PrivateTest (checks only)
 function New-BugReport([string]$root, [string]$outDir, $opt = $null) {
     Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -897,11 +1001,32 @@ function New-BugReport([string]$root, [string]$outDir, $opt = $null) {
             } else { $info.Add('in-game report: none (saves\reports does not exist)') }
         } catch { $unread.Add("could not read saves\reports: $($_.Exception.Message)") }
         foreach ($u in $unread) { $info.Add($u) }
+        # B147: the private zip comes first, so that the public report can say whether there is one; it never throws
+        $priv = $null; $test = $null; $sayPrivate = Test-BetaSwitch 'SKYO_BETA_REPORT_PRIVATE'
+        if ($sayPrivate -and (Test-BetaSwitch 'SKYO_BETA_REPORT_MOMENT') -and $opt.ContainsKey('Private') -and $opt.Private -and $opt.ContainsKey('Moment') -and $opt.Moment) {
+            if ($opt.ContainsKey('PrivateTest')) { $test = $opt.PrivateTest }
+            $priv = New-PrivateSaveZip $root ([string]$opt.Moment) $outDir $stamp (Split-Path -Leaf $zipPath) $test
+            $opt['PrivateResult'] = $priv
+        }
+        $plain = $info.ToArray()
+        if ($sayPrivate) { $info.Add("Private quick save: $(if ($priv -and $priv.Zip) { "yes, available on request ($(Split-Path -Leaf $priv.Zip))" } else { 'no' })") }
         [IO.File]::WriteAllText((Join-Path $tmp 'info.txt'), (Hide-Private ($info -join "`r`n")))
         # the last gate: nothing of another type leaves this PC
         foreach ($x in @(Get-ChildItem -LiteralPath $tmp -File -Recurse)) { if ($x.Extension.ToLowerInvariant() -notin $script:ReportTypes) { Remove-Item -LiteralPath $x.FullName -Force } }
         if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
-        [IO.Compression.ZipFile]::CreateFromDirectory($tmp, $zipPath)
+        try {
+            if ($priv -and $priv.Zip -and $test -and $test.ContainsKey('FailPublic')) { throw 'forced failure of the public zip (test)' }
+            [IO.Compression.ZipFile]::CreateFromDirectory($tmp, $zipPath)
+        }
+        catch {
+            if (-not ($priv -and $priv.Zip)) { throw }
+            # B147: the public report comes first: give the private zip's space back and try once more
+            Remove-Item -LiteralPath $priv.Zip -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue
+            $priv.Zip = ''; $priv.Error = 'removed again to make room for the public report'
+            [IO.File]::WriteAllText((Join-Path $tmp 'info.txt'), (Hide-Private ((@($plain) + 'Private quick save: no') -join "`r`n")))
+            [IO.Compression.ZipFile]::CreateFromDirectory($tmp, $zipPath)
+        }
     }
     finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
     $zipPath

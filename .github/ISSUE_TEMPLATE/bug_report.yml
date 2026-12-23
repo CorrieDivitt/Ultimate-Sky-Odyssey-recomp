@@ -40,6 +40,11 @@ body:
     id: gpu
     attributes:
       label: Graphics card and driver
+  - type: input
+    id: private-save
+    attributes:
+      label: Private quick save
+      description: Filled in by the launcher. Do NOT attach a PRIVATE_do_not_post zip here; the developer asks for it if needed.
   - type: textarea
     id: report-zip
     attributes:

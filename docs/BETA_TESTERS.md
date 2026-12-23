@@ -87,7 +87,13 @@ The launcher keeps a log in the **`logs` folder next to `Start Sky Odyssey Beta.
 
 ### Mark the moment in the game (F9)
 
-When you see something wrong, press **F9** (flat) or **Shift + F9** (VR; plain F9 recentres the view there). The game goes on; after a moment **REPORT SAVED** shows for 2 seconds. A folder `saves\reports\<date>_<time>_f<frame>` then holds `picture.png` (flat: your window; VR: the left eye), `info.txt`, `log.txt`, a recording of your controller, and a save of that moment. The save files stay on your PC: they never go into the zip.
+When you see something wrong, press **F9** (flat) or **Shift + F9** (VR; plain F9 recentres the view there). The game goes on; after a moment **REPORT SAVED** shows for 2 seconds. A folder `saves\reports\<date>_<time>_f<frame>` then holds `picture.png` (flat: your window; VR: the left eye), `info.txt`, `log.txt`, a recording of your controller, and a save of that moment. The save files stay on your PC: they never go into the report zip.
+
+### The private zip with the quick save
+
+If the developer may need to replay your problem, tick **Also make a private zip with the quick save of this moment** in the **Make bug report** window (off by default; it works only when a saved moment with a quick save is chosen). A second file, `PRIVATE_do_not_post_SkyOdysseySave_<date>_<time>.zip`, is then made in `reports\private`. It holds that moment's save state and controller recording, **your memory card** and parts of the game, and a short `README.txt`. Its save states and cards are not filtered, so names may remain in them.
+
+**Do not attach it to the public issue and do not post it anywhere public.** It stays on your PC; the launcher sends nothing. Send it only to the developer, and only if asked. The public report and the GitHub text only say `Private quick save: yes, available on request` (with the file name) or `no`.
 
 In the **Make bug report** window, the list "Add a moment you marked" shows your last 10 of these. The newest one of the chosen start is preselected; pick **none** to leave it out.
 
@@ -114,6 +120,7 @@ Environment variables, set in the window that starts the launcher. Each is on by
 | `SKYO_BETA_REPORT_PRIVACY` | only the earlier name filter (other folder names stay readable) |
 | `SKYO_BETA_REPORT_ISSUE` | no GitHub message after the zip |
 | `SKYO_BETA_REPORT_MOMENT` | no list of in-game reports: the newest one goes in, whichever start it is from (6 MB in all) |
+| `SKYO_BETA_REPORT_PRIVATE` | no private-zip checkbox and no `Private quick save` line (B147) |
 
 ## What the game logs and how big it gets (B126)
 
