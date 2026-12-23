@@ -453,6 +453,8 @@ inline void toast_clear(int kind) {   // B102: take the message away at once, on
     if (hit && g_toast_until.load() > 0) { g_toast_until.store(0); g_version.fetch_add(1); }
 }
 inline bool toast_active() { return enabled() && g_toast_until.load() > steady_ms(); }
+constexpr int kToastReport = 6;   // B146: REPORT SAVED; unlike the quick save messages it also shows where the pause / menu hint is
+inline bool toast_over_hint() { if (!toast_active()) return false; std::lock_guard<std::mutex> l(g_toast_m); return g_toast_kind == kToastReport; }
 inline bool wanted() { return enabled() && (g_open.load() || hint_wanted() || toast_active()); }
 
 // ---- writing the file ------------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -1239,7 +1241,7 @@ inline bool compose(Canvas &cv, bool full) {
     const int ctx = g_ctx.load();
     const bool open = g_open.load();
     if (!open) {
-        if (!hint_wanted()) {
+        if (!hint_wanted() || toast_over_hint()) {
             if (!toast_active()) return false;
             std::string t;
             int kind;

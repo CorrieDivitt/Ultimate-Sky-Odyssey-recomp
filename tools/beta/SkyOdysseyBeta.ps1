@@ -773,7 +773,9 @@ function New-ReportForm([string]$preRun, [string]$runningDir) {
     $f.AutoScaleMode = 'Dpi'
     $u.Form = $f
     $u.lblRun = New-Ctl Windows.Forms.Label $f 10 8 600 18 'Which start of the game is the report about?'
-    $u.lstRun = New-Ctl Windows.Forms.ListBox $f 10 28 600 140
+    $moments = Test-BetaSwitch 'SKYO_BETA_REPORT_MOMENT'   # B146
+    $u.lstRun = New-Ctl Windows.Forms.ListBox $f 10 28 600 $(if ($moments) { 96 } else { 140 })
+    $u.Moments = @(); $u.MomentTouched = $false; $u.cmbMoment = $null
     if (Test-BetaSwitch 'SKYO_BETA_REPORT_RUNPICK') {
         $u.Runs = Get-BetaRuns $Root $runningDir
         foreach ($r in $u.Runs) {
@@ -783,6 +785,17 @@ function New-ReportForm([string]$preRun, [string]$runningDir) {
         if ($u.Runs.Count -eq 0) { [void]$u.lstRun.Items.Add('(the game has not been started yet)'); $u.lstRun.Enabled = $false }
     }
     else { $u.lblRun.Visible = $false; $u.lstRun.Visible = $false }
+    if ($moments) {
+        [void](New-Ctl Windows.Forms.Label $f 10 128 600 18 'Add a moment you marked in the game with F9 (VR: Shift+F9):')
+        $u.cmbMoment = New-Ctl Windows.Forms.ComboBox $f 10 147 600 24
+        $u.cmbMoment.DropDownStyle = 'DropDownList'
+        [void]$u.cmbMoment.Items.Add('none')
+        $u.Moments = Get-BetaMoments $Root
+        foreach ($m in $u.Moments) {
+            [void]$u.cmbMoment.Items.Add(('{0}    {1,-6} {2}' -f $m.Time.ToString('yyyy-MM-dd HH:mm:ss'), $(if ($m.Mode -eq 'vr') { 'VR' } elseif ($m.Mode -eq 'flat') { 'flat' } else { '' }), $(if ($m.Picture) { 'picture' } else { '' })))
+        }
+        $u.cmbMoment.SelectedIndex = 0
+    }
     [void](New-Ctl Windows.Forms.Label $f 10 174 600 18 'What happened? (optional)')
     $u.txtHappened = New-Ctl Windows.Forms.TextBox $f 10 194 600 72
     [void](New-Ctl Windows.Forms.Label $f 10 272 600 18 'What did you expect? (optional)')
@@ -813,6 +826,10 @@ function New-ReportForm([string]$preRun, [string]$runningDir) {
     $f.Tag = New-Object 'Collections.Generic.List[string]'
     $script:ReportUi = $u
     $u.cmbMode.Add_SelectionChangeCommitted({ $script:ReportUi.ModeTouched = $true })
+    if ($u.cmbMoment) {
+        $u.cmbMoment.Add_SelectionChangeCommitted({ $script:ReportUi.MomentTouched = $true })
+        $u.lstRun.Add_SelectedIndexChanged({ Select-ReportMoment })
+    }
     $u.lstRun.Add_SelectedIndexChanged({
         $v = $script:ReportUi
         $i = $v.lstRun.SelectedIndex
@@ -835,7 +852,19 @@ function New-ReportForm([string]$preRun, [string]$runningDir) {
         if ($preRun) { for ($i = 0; $i -lt $u.Runs.Count; $i++) { if ($u.Runs[$i].Dir -eq $preRun) { $sel = $i } } }
         $u.lstRun.SelectedIndex = $sel
     }
+    if ($u.cmbMoment) { Select-ReportMoment }
     $u
+}
+
+# B146: the in-game report that goes with the start picked in the list, unless the tester has picked one; "none" when that start has none
+function Select-ReportMoment {
+    $v = $script:ReportUi
+    if ($v.MomentTouched -or -not $v.cmbMoment) { return }
+    $runs = $v.Runs; $i = $v.lstRun.SelectedIndex
+    if (-not $runs.Count) { $runs = Get-BetaRuns $Root; $i = 0 }   # no run list (SKYO_BETA_REPORT_RUNPICK=0): the report is about the newest start
+    $k = -1
+    if ($i -ge 0 -and $i -lt $runs.Count) { $k = Get-DefaultMomentIndex $v.Moments $runs $runs[$i].Dir }
+    $v.cmbMoment.SelectedIndex = $k + 1
 }
 
 function Add-ReportPictures($paths) {
@@ -854,11 +883,13 @@ function Add-ReportPictures($paths) {
 function Get-ReportFormValues($u) {
     $i = $u.lstRun.SelectedIndex
     $run = ''; if ($i -ge 0 -and $i -lt $u.Runs.Count) { $run = $u.Runs[$i].Dir }
-    @{ RunDir = $run
+    $o = @{ RunDir = $run
        Pictures = @($u.Form.Tag.ToArray())
        Description = @{ Happened = $u.txtHappened.Text; Expected = $u.txtExpected.Text
                         Often = $(if ($u.cmbOften.SelectedIndex -gt 0) { [string]$u.cmbOften.SelectedItem } else { '' })
                         Mode = $(if ($u.cmbMode.SelectedIndex -eq 1) { 'VR' } else { 'flat' }) } }
+    if ($u.cmbMoment) { $j = $u.cmbMoment.SelectedIndex - 1; $o.Moment = $(if ($j -ge 0) { $u.Moments[$j].Dir } else { '' }) }
+    $o
 }
 
 # The message after the zip is made, built but not shown
@@ -1005,6 +1036,8 @@ if ($env:SKYO_BETA_GUITEST) {   # test hook: the window is built and filled, but
         $u = New-ReportForm '' ''
         Write-Host ("REPORTTEST: runs={0} selected={1} mode='{2}' controls={3}" -f $u.Runs.Count, $u.lstRun.SelectedIndex, $u.cmbMode.SelectedItem, $u.Form.Controls.Count)
         foreach ($l in $u.lstRun.Items) { Write-Host "REPORTTEST: run | $l" }
+        if ($u.cmbMoment) { Write-Host "REPORTTEST: moment selected=$($u.cmbMoment.SelectedIndex) '$($u.cmbMoment.SelectedItem)'"; foreach ($l in $u.cmbMoment.Items) { Write-Host "REPORTTEST: moment | $l" } }
+        if ($env:SKYO_BETA_GUITEST_PNG) { $bmp = New-Object Drawing.Bitmap($u.Form.Width, $u.Form.Height); $u.Form.DrawToBitmap($bmp, (New-Object Drawing.Rectangle(0, 0, $u.Form.Width, $u.Form.Height))); $bmp.Save($env:SKYO_BETA_GUITEST_PNG); $bmp.Dispose() }
         Add-ReportPictures @($env:SKYO_BETA_GUITEST_REPORT -split ';')
         $v = Get-ReportFormValues $u
         Write-Host ("REPORTTEST: pictures={0} note='{1}' run={2}" -f $v.Pictures.Count, $u.lblPic.Text, $(if ($v.RunDir) { Split-Path -Leaf $v.RunDir } else { '(none)' }))

@@ -761,8 +761,9 @@
                 flat_blit(eyes_[0].images[0], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, eyes_[0].w, eyes_[0].h, sc_img_[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, full);
                 ++flat_pnr_;
             } else if (ours) {
-                if (hud_.on && mesh_->hud && (flat_panel_field_ != mesh_->field || !panel_ready_)) {
+                if (hud_.on && mesh_->hud && (flat_panel_field_ != mesh_->field || !panel_ready_ || rpt_panel_dirty_)) {
                     record_panel(false);
+                    rpt_panel_dirty_ = false;
                     flat_panel_field_ = mesh_->field;
                 }
                 cockpit_frame_begin();
@@ -832,6 +833,9 @@
             // ---- test output: a thumbnail of what is presented, a full copy when a dump is wanted
             const std::uint64_t present_no = flat_presents_;
             flat_meta_ = FlatMeta{present_no, menu_show ? menu_pic_field_ : (mesh_ ? mesh_->field : 0), hold ? 4 : ours ? 1 : menu_show ? 2 : 0, pnr_tag_};
+            if (skyo::rpt::wanted())   // B146: an in-game report: the finished window picture, whatever path drew it
+                rpt_copy(sc_img_[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, sc_ext_.width, sc_ext_.height, sc_fmt_,
+                         skyo::opt::g_field.load(), "window");
             if (flat_rb_ptr_) {
                 const bool ring_on = flat_ring_on_;
                 bool full_copy = false;

@@ -80,10 +80,26 @@ The launcher keeps a log in the **`logs` folder next to `Start Sky Odyssey Beta.
 0. For a quick report press **Copy log** and paste it into your message.
 1. Press **Make bug report**. A small window asks what happened, what you expected, how often, flat or VR, and lets you add up to 5 pictures (.png or .jpg, 20 MB together). Every answer is optional; Cancel makes nothing. It also lists your last 10 starts of the game with a **CRASHED** mark; the newest crashed one is preselected if it is among the last 3, otherwise the newest. After the game crashes the launcher asks by itself whether to make a report about that run (once).
 2. **Make report** writes a zip into the `reports` folder of the install and opens that folder. **Nothing is sent anywhere; the launcher never uploads anything.** A message then offers **Open GitHub issue page**: your browser opens a new issue with your text, the version, flat/VR and your graphics card filled in. **Issues are public.** You must drag the zip into the page yourself and press the submit button yourself (GitHub accepts at most 25 MB per file). Or send the zip to whoever gave you the beta.
-   The zip holds: your answers (`description.txt`) and pictures, the launcher log (`logs` folder), the text logs of the chosen start and of the newest one (a long log keeps its first 1000 lines and its end), the last install logs, `saves\skyo_settings.ini`, the version stamp (which version and which patches), a list of your Windows version, graphics card, driver and OpenXR runtimes, `launcher_stderr.txt` and `launcher_probe.txt`, and the newest in-game report (F9 in flat, Shift+F9 in VR; `saves\reports`, at most 6 MB). A file that cannot be read is listed in `info.txt` and the report is made anyway.
+   The zip holds: your answers (`description.txt`) and pictures, the launcher log (`logs` folder), the text logs of the chosen start and of the newest one (a long log keeps its first 1000 lines and its end), the last install logs, `saves\skyo_settings.ini`, the version stamp (which version and which patches), a list of your Windows version, graphics card, driver and OpenXR runtimes, `launcher_stderr.txt` and `launcher_probe.txt`, and the in-game report you picked (see below; its text files at most 6 MB, the picture at most 20 MB more). A file that cannot be read is listed in `info.txt` and the report is made anyway.
    Only `.txt`, `.log`, `.ini`, `.png`, `.jpg` and text `.inputs` (the recording of your controller) files ever go in. Save states, memory cards, disc images and all other files stay on your PC; `info.txt` names what was left out.
    In the text files the install folder is written as `<install>`, your Windows user folder as `~`, your user and PC name as `<user>` and `<pc>`, and the folder names of other full paths as `<folder>` (the drive letter and the file name stay; paths under Windows, Program Files and ProgramData, the part of a Steam path from `steamapps` on, and standard folders such as `~\AppData\Local` stay readable). This is a filter and can miss something, and file names, pictures and what you type are not checked beyond it: **open the zip and read it before you share it.**
 3. If the install itself fails, send the report too: it includes the install log. Run Install again first; it often just needs a second try after a network hiccup.
+
+### Mark the moment in the game (F9)
+
+When you see something wrong, press **F9** (flat) or **Shift + F9** (VR; plain F9 recentres the view there). The game goes on; after a moment **REPORT SAVED** shows for 2 seconds. A folder `saves\reports\<date>_<time>_f<frame>` then holds `picture.png` (flat: your window; VR: the left eye), `info.txt`, `log.txt`, a recording of your controller, and a save of that moment. The save files stay on your PC: they never go into the zip.
+
+In the **Make bug report** window, the list "Add a moment you marked" shows your last 10 of these. The newest one of the chosen start is preselected; pick **none** to leave it out.
+
+`info.txt` and the log line `[skyo-report] saved ...` say where the picture came from: `window`, `left eye`, or `ps2 output (reason)`. The last is the game's own picture without our 3D world; it is used when ours cannot be had (for example a headset runtime that does not let the eye pictures be copied).
+
+| Variable (the game) | 0 means |
+|---|---|
+| `SKYO_REPORT_PIC` | the picture is the PS2-side one, as before |
+| `SKYO_REPORT_PIC_XR` | VR: the eye pictures are not asked to be copyable (the headset is set up exactly as before; the report then holds the PS2-side picture) |
+| `SKYO_REPORT_ASYNC` | the game waits up to half a second for the picture, as before |
+| `SKYO_REPORT_PNG` | `picture.png` is not compressed |
+| `SKYO_REPORT_MSG` | no REPORT SAVED message |
 
 ### Bug report switches (B145)
 
@@ -97,6 +113,7 @@ Environment variables, set in the window that starts the launcher. Each is on by
 | `SKYO_BETA_CRASH_OFFER` | no question after a crash |
 | `SKYO_BETA_REPORT_PRIVACY` | only the earlier name filter (other folder names stay readable) |
 | `SKYO_BETA_REPORT_ISSUE` | no GitHub message after the zip |
+| `SKYO_BETA_REPORT_MOMENT` | no list of in-game reports: the newest one goes in, whichever start it is from (6 MB in all) |
 
 ## What the game logs and how big it gets (B126)
 

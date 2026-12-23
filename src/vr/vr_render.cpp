@@ -13,6 +13,7 @@
 #include <openxr/openxr_platform.h>
 
 #include "vr_bridge.h"
+#include "vr_report.h"   // B146: the picture of an in-game report
 #include "ps2/skyo_diag.hpp"   // B134: SKYO_PIPE_LOG (a line per Vulkan shader module / pipeline we build)
 #include "ps2/blocklog.hpp"   // SKYO_BLOCK_LOG / SKYO_ASYNC_LOG: the runtime's block timer and log writer (docs/HITCH.md)
 #include "vr_cockpit.h"
@@ -238,6 +239,7 @@ public:
         std::fprintf(stderr, "[skyo-vr] SKYO_VR_RECENTRE_FOLLOW %s: the reference-space change event (XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING) for LOCAL %s (only a headset session gets such events; offscreen and flat runs never do); a HOTAS recentre request (button mapped to recentre) is taken by the headset loop only\n", recentre_follow() ? "on" : "off", recentre_follow() ? "makes our view recentre as F9 does" : "is ignored");
         std::fprintf(stderr, "[skyo-vr] renderer ready: %s, eye image %ux%u, format %d (%s), MSAA %ux, Vulkan device %s\n", offscreen_ ? "offscreen" : "headset", eyes_[0].w, eyes_[0].h,
                      int(format_), srgb_ ? "sRGB, shader converts to linear" : "not sRGB, colours written as they are", unsigned(samples_), gpu_name_.c_str());
+        skyo::rpt::box().alive.store(true);   // B146: reports can ask for the picture now
         if (flat_) loop_flat();
         else if (offscreen_) { loop_offscreen(); if (flat_val_layer_) std::fprintf(stderr, "[skyo-vr] offscreen shutdown: validation layer ON, validation messages %llu\n", static_cast<unsigned long long>(flat_dbg_errors_)); }
         else loop_xr();
@@ -456,7 +458,7 @@ private:
             if (views_cfg_[e].maxImageRectHeight && eye.h > views_cfg_[e].maxImageRectHeight) eye.h = views_cfg_[e].maxImageRectHeight & ~1u;
         }
         // PF2 (SKYO_VR_GAMMA_BLEND): both eye swapchains with the given usage; false (and nothing left behind) when the runtime refuses
-        auto make_scs = [&](XrSwapchainUsageFlags usage, XrResult &why) -> bool {
+        auto make_scs_plain = [&](XrSwapchainUsageFlags usage, XrResult &why) -> bool {
             for (int e = 0; e < 2; ++e) {
                 Eye &eye = eyes_[e];
                 XrSwapchainCreateInfo sc{XR_TYPE_SWAPCHAIN_CREATE_INFO};
@@ -477,6 +479,19 @@ private:
                 for (const auto &im : imgs) eye.images.push_back(im.image);
             }
             return true;
+        };
+        // B146: the eye images are asked for with TRANSFER_SRC too, so an in-game report can copy the left eye; a runtime that refuses gets exactly the earlier request (SKYO_REPORT_PIC_XR=0 = never asked)
+        const bool want_src = skyo::rpt::pic_on() && skyo::rpt::pic_xr_on();
+        bool src_refused_logged = false;
+        rpt_eye_src_ = false;
+        auto make_scs = [&](XrSwapchainUsageFlags usage, XrResult &why) -> bool {
+            if (want_src) {
+                if (make_scs_plain(usage | XR_SWAPCHAIN_USAGE_TRANSFER_SRC_BIT, why)) { rpt_eye_src_ = true; return true; }
+                if (!src_refused_logged) std::fprintf(stderr, "[skyo-report] eye swapchains with XR_SWAPCHAIN_USAGE_TRANSFER_SRC_BIT: REFUSED (XrResult %d, usage 0x%llx): created as before\n", int(why), static_cast<unsigned long long>(usage));
+                src_refused_logged = true;
+            }
+            rpt_eye_src_ = false;
+            return make_scs_plain(usage, why);
         };
         gamma_path_ = 0;
         const int gm = gamma_blend_mode();
@@ -510,6 +525,8 @@ private:
         }
         if (!have_sc && !make_scs(XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT, why)) fail("xrCreateSwapchain");
         std::fprintf(stderr, "[skyo-vr] GAMMA_BLEND path: %s\n", gamma_path_name());
+        if (rpt_eye_src_) std::fprintf(stderr, "[skyo-report] eye swapchains with XR_SWAPCHAIN_USAGE_TRANSFER_SRC_BIT: ACCEPTED (a report holds the left eye)\n");
+        else if (!want_src) std::fprintf(stderr, "[skyo-report] eye swapchains: TRANSFER_SRC not asked for (%s=0): a report holds the PS2-side picture\n", skyo::rpt::pic_on() ? "SKYO_REPORT_PIC_XR" : "SKYO_REPORT_PIC");
         create_render_pass();
         std::fprintf(stderr, "[skyo-vr] swapchains: 2 x %ux%u (SKYO_VR_RES %.2f of the recommended size), %zu images each\n", eyes_[0].w, eyes_[0].h, res, eyes_[0].images.size());
     }
@@ -987,8 +1004,66 @@ private:
             eyes_[e].images.push_back(img);
         }
         make_buffer(static_cast<VkDeviceSize>(w) * h * 4 * 2, VK_BUFFER_USAGE_TRANSFER_DST_BIT, readback_, readback_mem_, reinterpret_cast<void **>(&readback_ptr_));
+        rpt_eye_src_ = skyo::rpt::pic_xr_on();   // B146 (offscreen: SKYO_REPORT_PIC_XR=0 plays the headset runtime that refuses)
     }
     std::vector<VkDeviceMemory> offscreen_mem_;
+
+    // ------------------------------------------------------------------------------------------------ B146: the picture of an in-game report
+    bool rpt_eye_src_ = false;   // the eye images may be copied from
+    VkBuffer rpt_buf_ = VK_NULL_HANDLE;
+    VkDeviceMemory rpt_mem_ = VK_NULL_HANDLE;
+    std::uint8_t *rpt_ptr_ = nullptr;
+    VkDeviceSize rpt_cap_ = 0;
+    // records a copy of `img` (in layout `lay`, left in it) into the report buffer; the buffer is made at the first report, in cached memory where there is some (it is read by the CPU)
+    void rpt_copy(VkImage img, VkImageLayout lay, VkAccessFlags access, VkPipelineStageFlags stage, std::uint32_t w, std::uint32_t h, VkFormat fmt, std::uint64_t field, const char *source) {
+        const bool bgr = fmt == VK_FORMAT_B8G8R8A8_SRGB || fmt == VK_FORMAT_B8G8R8A8_UNORM;
+        if (!bgr && fmt != VK_FORMAT_R8G8B8A8_SRGB && fmt != VK_FORMAT_R8G8B8A8_UNORM) { skyo::rpt::decline("an image format we cannot read"); return; }
+        const VkDeviceSize need = static_cast<VkDeviceSize>(w) * h * 4;
+        skyo::rpt::Box &b = skyo::rpt::box();
+        std::lock_guard<std::mutex> l(b.m);
+        if (b.state.load() != skyo::rpt::kWanted) return;
+        if (need > rpt_cap_) {
+            if (rpt_buf_) vkDestroyBuffer(dev_, rpt_buf_, nullptr), vkFreeMemory(dev_, rpt_mem_, nullptr), rpt_buf_ = VK_NULL_HANDLE, rpt_mem_ = VK_NULL_HANDLE, rpt_ptr_ = nullptr, rpt_cap_ = 0, b.ptr = nullptr;
+            VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+            bi.size = need, bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+            VkMemoryRequirements rq{};
+            void *map = nullptr;
+            bool ok = vkCreateBuffer(dev_, &bi, nullptr, &rpt_buf_) == VK_SUCCESS;
+            if (ok) {
+                vkGetBufferMemoryRequirements(dev_, rpt_buf_, &rq);
+                VkPhysicalDeviceMemoryProperties mp;
+                vkGetPhysicalDeviceMemoryProperties(gpu_, &mp);
+                const VkMemoryPropertyFlags base = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+                std::uint32_t type = ~0u;
+                for (const VkMemoryPropertyFlags want : {base | VkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_CACHED_BIT), base})
+                    for (std::uint32_t i = 0; i < mp.memoryTypeCount && type == ~0u; ++i)
+                        if ((rq.memoryTypeBits & (1u << i)) && (mp.memoryTypes[i].propertyFlags & want) == want) type = i;
+                VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+                ai.allocationSize = rq.size, ai.memoryTypeIndex = type;
+                ok = type != ~0u && vkAllocateMemory(dev_, &ai, nullptr, &rpt_mem_) == VK_SUCCESS && vkBindBufferMemory(dev_, rpt_buf_, rpt_mem_, 0) == VK_SUCCESS && vkMapMemory(dev_, rpt_mem_, 0, need, 0, &map) == VK_SUCCESS;
+            }
+            if (!ok) {   // no memory for it: the report falls back, the game goes on
+                if (rpt_buf_) vkDestroyBuffer(dev_, rpt_buf_, nullptr), rpt_buf_ = VK_NULL_HANDLE;
+                if (rpt_mem_) vkFreeMemory(dev_, rpt_mem_, nullptr), rpt_mem_ = VK_NULL_HANDLE;
+                b.text = "no memory for the copy", b.state.store(skyo::rpt::kDeclined);
+                return;
+            }
+            rpt_ptr_ = static_cast<std::uint8_t *>(map), rpt_cap_ = need;
+        }
+        VkImageMemoryBarrier ib{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        ib.oldLayout = lay, ib.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, ib.srcAccessMask = access, ib.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        ib.srcQueueFamilyIndex = ib.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, ib.image = img, ib.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdPipelineBarrier(cmd_, stage, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &ib);
+        VkBufferImageCopy rg{};
+        rg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, rg.imageExtent = {w, h, 1};
+        vkCmdCopyImageToBuffer(cmd_, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rpt_buf_, 1, &rg);
+        ib.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, ib.newLayout = lay, ib.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT, ib.dstAccessMask = access;
+        VkMemoryBarrier host{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_TRANSFER_BIT, stage | VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &host, 0, nullptr, 1, &ib);
+        b.ptr = rpt_ptr_, b.w = w, b.h = h, b.bgr = bgr, b.field = field, b.text = source;
+        b.state.store(skyo::rpt::kRecorded);
+    }
 
     void make_image(std::uint32_t w, std::uint32_t h, VkFormat fmt, VkSampleCountFlagBits s, VkImageUsageFlags usage, VkImageAspectFlags aspect, VkImage &img, VkDeviceMemory &mem, VkImageView &view, std::uint32_t mips = 1) {   // mips > 1 (HUD2 tile pictures): the view `view` is level 0 only
         VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
@@ -2121,6 +2196,11 @@ private:
                 vkCmdCopyImageToBuffer(cmd_, eyes_[e].images[img[e]], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback_, 1, &rg);
             }
         }
+        if (!flat_ && skyo::rpt::wanted()) {   // B146: an in-game report: the left eye as it goes to the headset
+            if (!rpt_eye_src_) skyo::rpt::decline("the headset runtime does not let the eye images be copied, or SKYO_REPORT_PIC_XR=0");
+            else rpt_copy(eyes_[0].images[img[0]], dump ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, dump ? VK_ACCESS_TRANSFER_READ_BIT : VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                          dump ? VK_PIPELINE_STAGE_TRANSFER_BIT : VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, eyes_[0].w, eyes_[0].h, format_, skyo::opt::g_field.load(), hud_.on && hud_.quad ? "left eye (the HUD quad layer is not in it)" : "left eye");
+        }
     }
     // ---------------------------------------------------------------------------------------------- SKYO_VR_SUN_OCCLUDE (docs\SUN_FLARE.md "FAULT 19")
     // The game's flare prims are z-tested by the GS against a depth picture that this renderer no longer draws, so they showed through land. Here: a small disc round the sun (1.5 deg) is drawn at infinity (clip z = 0 = the far plane)
@@ -2300,6 +2380,7 @@ private:
         const auto t0 = Clock::now();
         vk_check(vkWaitForFences(dev_, 1, &fence_, VK_TRUE, UINT64_MAX), "vkWaitForFences");
         vkResetFences(dev_, 1, &fence_);
+        skyo::rpt::frame_done();   // B146
         fence_ms_.add(ms_between(t0, Clock::now()));
         if (far_ts_pending_ && far_qp_) {   // the previous frame's GPU timestamps (the fence has been waited)
             std::uint64_t r[6] = {};
@@ -6056,6 +6137,7 @@ private:
         tp_.log_stats(true);
         tp_.stop();
         if (dev_) vkDeviceWaitIdle(dev_);
+        skyo::rpt::shutdown();   // B146
         if (dev_ && pcache_) {   // B9: save the pipeline cache (to a temp file, then rename)
             std::size_t n = 0;
             if (vkGetPipelineCacheData(dev_, pcache_, &n, nullptr) == VK_SUCCESS && n) {

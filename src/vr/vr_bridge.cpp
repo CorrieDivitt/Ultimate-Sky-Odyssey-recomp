@@ -1,6 +1,7 @@
 // Sky Odyssey VR: the runtime-facing side of the VR renderer (see vr_bridge.h). Cheap copies on the calling thread; a builder thread turns
 // a field's records into a mesh; the renderer thread (vr_render.cpp) draws the newest mesh at the headset's rate.
 #include "vr_bridge.h"
+#include "vr_report.h"   // B146: the picture of an in-game report
 #include "ps2/system.hpp"
 #include "ps2/skyo_diag.hpp"   // B134: SKYO_THREAD_NAMES
 #include "ps2/blocklog.hpp"   // SKYO_BLOCK_LOG / SKYO_ASYNC_LOG: the runtime's block timer and log writer (docs/HITCH.md)
@@ -3894,6 +3895,37 @@ extern "C" void skyo_vr_quick_hint(int button, int state, unsigned ms) {   // B1
     if (state == 1) { std::fprintf(stderr, "[skyo-quick] HOTAS button %d held past a tap: HOLD TO LOAD... shown\n", button); skyo::opt::toast("HOLD TO LOAD...", 5, 700); return; }
     std::fprintf(stderr, "[skyo-quick] HOTAS button %d let go after %u ms (hold 500 ms)\n", button, ms);
     skyo::opt::toast_clear(5);
+}
+// B146 (vr_report.h): the picture of an in-game report, asked by the runtime (quick_keys.inc)
+extern "C" int skyo_vr_report_request(void) {
+    skyo::opt::toast_clear(skyo::opt::kToastReport);   // an earlier REPORT SAVED must not be in this picture
+    skyo::rpt::Box &b = skyo::rpt::box();
+    if (!skyo::rpt::pic_on() || !b.alive.load()) return 0;
+    std::lock_guard<std::mutex> l(b.m);
+    b.text = "", b.state.store(skyo::rpt::kWanted);
+    return 1;
+}
+extern "C" int skyo_vr_report_take(std::uint32_t *w, std::uint32_t *h, std::uint64_t *field, const char **text, void *ctx, std::uint32_t *(*alloc)(void *, std::uint32_t, std::uint32_t)) {
+    skyo::rpt::Box &b = skyo::rpt::box();
+    std::lock_guard<std::mutex> l(b.m);
+    const int s = b.state.load();
+    if (s == skyo::rpt::kDeclined) { *text = b.text, b.state.store(skyo::rpt::kIdle); return 2; }
+    if (s != skyo::rpt::kReady || !b.ptr) return 0;
+    *w = b.w, *h = b.h, *field = b.field, *text = b.text;
+    std::uint32_t *out = alloc(ctx, b.w, b.h);
+    const std::size_t n = static_cast<std::size_t>(b.w) * b.h;
+    std::memcpy(out, b.ptr, n * 4);   // as the image holds it (sRGB bytes, row 0 at the top)
+    if (b.bgr) for (std::size_t i = 0; i < n; ++i) out[i] = (out[i] & 0xFF00FF00u) | ((out[i] & 0xFFu) << 16) | ((out[i] >> 16) & 0xFFu);
+    b.state.store(skyo::rpt::kIdle);
+    return 1;
+}
+extern "C" void skyo_vr_report_cancel(void) {
+    skyo::rpt::Box &b = skyo::rpt::box();
+    std::lock_guard<std::mutex> l(b.m);
+    b.state.store(skyo::rpt::kIdle);
+}
+extern "C" void skyo_vr_report_message(void) {
+    if (skyo::opt::enabled()) skyo::opt::toast("REPORT SAVED", skyo::opt::kToastReport, 2000);
 }
 extern "C" void skyo_vr_qs_notice(int kind, const char *text) {
     if (!text || !skyo::opt::enabled()) return;

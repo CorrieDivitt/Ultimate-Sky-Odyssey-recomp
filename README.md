@@ -87,7 +87,9 @@ Keys the port adds:
 | Key | What it does | Where |
 | --- | --- | --- |
 | Tab | Opens PC OPTIONS (the same as Select) | Pause screen, the game's Options page and (B108) the game's other menu screens (not the title, loading screens, movies, replays); flat and VR |
-| F9 | Recentres the view on where you sit now (Shift + F9 is the runtime's problem report, not a recentre) | VR |
+| F9 | Recentres the view on where you sit now | VR |
+| F9 | In-game problem report: saves the picture you see, the log and a save of that moment in `saves\reports` ([docs/BETA_TESTERS.md](docs/BETA_TESTERS.md)). Shows REPORT SAVED for 2 seconds | Flat |
+| Shift + F9 | The same report in VR (the picture is the left eye) | VR |
 | F3 | Horizon lock on / off | VR, first-person flight only |
 | F4 | Pitch lock on / off | VR, first-person flight only |
 | F7 | Hides or shows the cockpit parts (frame, glass, propeller, struts) | VR, first-person flight |

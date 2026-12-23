@@ -23,7 +23,7 @@ $Beta = @{
     PnrUrl    = 'https://github.com/exoteric33/ps2-native-recomp.git'
     PnrBase   = 'b33a00b495a58476b037090f9ff30070fd18a61c'
     Patches   = @('skyo_trial_and_tap', 'skyo_flat', 'skyo_hitch', 'skyo_f9', 'skyo_flat6', 'skyo_own_range', 'skyo_flat8', 'skyo_land_tag',
-                  'skyo_minimap_clamp', 'skyo_speed_cap', 'skyo_hotas_recentre', 'skyo_halt_guard', 'skyo_pad_menu', 'skyo_pause_step', 'skyo_exfat', 'skyo_quicksave', 'skyo_qol', 'skyo_speedrun_search', 'skyo_rumble', 'skyo_diag')
+                  'skyo_minimap_clamp', 'skyo_speed_cap', 'skyo_hotas_recentre', 'skyo_halt_guard', 'skyo_pad_menu', 'skyo_pause_step', 'skyo_exfat', 'skyo_quicksave', 'skyo_qol', 'skyo_speedrun_search', 'skyo_rumble', 'skyo_diag', 'skyo_report')
     VkTag     = 'v1.4.363'
     VkUrl     = 'https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/v1.4.363.zip'
     VkSha256  = '112c94f35e6ff2f85d4b92b50d0611883a6467dab202a2547312defb87351c16'
@@ -45,6 +45,7 @@ $Beta = @{
 #   SKYO_BETA_CRASH_OFFER=0      no "make a report now?" question after the game crashed
 #   SKYO_BETA_REPORT_PRIVACY=0   the earlier name filter only (folder names outside the Windows user folder stay)
 #   SKYO_BETA_REPORT_ISSUE=0     no GitHub issue message after the zip is made
+#   SKYO_BETA_REPORT_MOMENT=0    no list of in-game reports (F9): the zip takes the newest one in saves\reports, whichever run it is from (6 MB in all)
 # Not switchable (safety): only .txt .log .ini .png .jpg and verified text .inputs files ever go into the zip.
 function Test-BetaSwitch([string]$name) { [Environment]::GetEnvironmentVariable($name) -ne '0' }
 
@@ -649,6 +650,35 @@ function Get-DefaultRunIndex($runs) {
     0
 }
 
+# ---------------------------------------------------------------- the in-game reports (B146: F9, or Shift+F9 in VR, writes saves\reports\<date>_<time>_f<frame>)
+# The newest $max, newest first: @{ Dir; Name; Time; Mode ('flat', 'vr' or '?'); Picture }
+function Get-BetaMoments([string]$root, [int]$max = 10) {
+    $all = @(Get-ChildItem -LiteralPath (Join-Path $root 'saves\reports') -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+        $time = $_.LastWriteTime
+        if ($_.Name -match '^(\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2})_') { try { $time = [datetime]::ParseExact($Matches[1], 'yyyy-MM-dd_HH-mm-ss', [Globalization.CultureInfo]::InvariantCulture) } catch { } }
+        @{ Dir = $_.FullName; Name = $_.Name; Time = $time; Mode = '?'; Picture = $false }
+    } | Sort-Object { $_.Time }, { $_.Name } -Descending | Select-Object -First $max)
+    foreach ($m in $all) {
+        $m.Picture = Test-Path -LiteralPath (Join-Path $m.Dir 'picture.png')
+        try { $i = Join-Path $m.Dir 'info.txt'; if ((Test-Path -LiteralPath $i) -and (Read-SharedText $i 262144) -match '(?m)^mode: (flat|VR)\r?$') { $m.Mode = $Matches[1].ToLowerInvariant() } } catch { }
+    }
+    ,$all
+}
+
+# The one to preselect for a run: the newest made between that start of the game and the next one, else -1 ("none"). $runs as Get-BetaRuns gives them.
+function Get-DefaultMomentIndex($moments, $runs, [string]$runDir) {
+    $run = $null; $until = [datetime]::MaxValue
+    for ($i = 0; $i -lt @($runs).Count; $i++) {
+        if (@($runs)[$i].Dir -eq $runDir) { $run = @($runs)[$i]; if ($i -gt 0) { $until = @($runs)[$i - 1].Time }; break }
+    }
+    if (-not $run) { return -1 }
+    for ($k = 0; $k -lt @($moments).Count; $k++) {
+        $m = @($moments)[$k]
+        if ($m.Time -ge $run.Time -and $m.Time -lt $until -and ($m.Mode -eq '?' -or $run.Mode -eq '?' -or $m.Mode -eq $run.Mode)) { return $k }
+    }
+    -1
+}
+
 # ---------------------------------------------------------------- the GitHub issue link (B145; nothing is sent: the tester's browser shows the page, the tester submits)
 function Get-GpuText {
     try { $g = @(Get-CimInstance Win32_VideoController -OperationTimeoutSec 5 | ForEach-Object { "$($_.Name), driver $($_.DriverVersion)" }); if ($g.Count) { return ($g -join '; ') } } catch { }
@@ -792,7 +822,7 @@ function New-BugReport([string]$root, [string]$outDir, $opt = $null) {
             if (Test-Path -LiteralPath $f) { & $addText $n { Read-SharedText $f } }
         }
         # B145: which runs: the one asked for (or the default), and the newest too when that is another one
-        $runDirs = @()
+        $runDirs = @(); $aboutDir = ''
         if (Test-BetaSwitch 'SKYO_BETA_REPORT_RUNPICK') {
             $running = ''; if ($opt.ContainsKey('RunningDir')) { $running = [string]$opt.RunningDir }
             $runs = Get-BetaRuns $root $running
@@ -801,6 +831,7 @@ function New-BugReport([string]$root, [string]$outDir, $opt = $null) {
                 if ($opt.ContainsKey('RunDir') -and $opt.RunDir) { $pick = @($runs | Where-Object { $_.Dir -eq $opt.RunDir }) | Select-Object -First 1 }
                 if (-not $pick) { $pick = $runs[(Get-DefaultRunIndex $runs)] }
                 $chosen = @($pick); if ($runs[0].Dir -ne $pick.Dir) { $chosen += $runs[0] }
+                $aboutDir = $pick.Dir
                 foreach ($r in $chosen) {
                     $info.Add("run included: $($r.Name)$(if ($r.Dir -eq $pick.Dir) { ' (the one the report is about)' } else { ' (the newest)' }): $(if ($r.Running) { 'still running' } elseif ($r.Crashed) { 'CRASHED' } else { 'no crash seen' })")
                     $runDirs += $r.Dir
@@ -809,7 +840,7 @@ function New-BugReport([string]$root, [string]$outDir, $opt = $null) {
         }
         else {
             $run = Get-ChildItem -LiteralPath (Join-Path $root 'runs') -Directory -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1
-            if ($run) { $runDirs += $run.FullName }
+            if ($run) { $runDirs += $run.FullName; $aboutDir = $run.FullName }
         }
         foreach ($dir in $runDirs) {
             $runName = Split-Path -Leaf $dir
@@ -827,6 +858,19 @@ function New-BugReport([string]$root, [string]$outDir, $opt = $null) {
             if (Test-Path -LiteralPath $rep) {
                 $items = @(Get-ChildItem -LiteralPath $rep -ErrorAction SilentlyContinue | Sort-Object LastWriteTime)
                 $newest = $items | Select-Object -Last 1
+                # B146: the one the tester picked ('' = none), else the one of the run the report is about
+                $byChoice = Test-BetaSwitch 'SKYO_BETA_REPORT_MOMENT'
+                if ($byChoice) {
+                    $want = ''
+                    if ($opt.ContainsKey('Moment')) { $want = [string]$opt.Moment }
+                    else {
+                        $mm = Get-BetaMoments $root; $k = Get-DefaultMomentIndex $mm (Get-BetaRuns $root) $aboutDir
+                        if ($k -ge 0) { $want = $mm[$k].Dir }
+                    }
+                    $newest = $null
+                    if ($want) { $newest = $items | Where-Object { $_.PSIsContainer -and $_.FullName -eq $want } | Select-Object -First 1 }
+                    if (-not $newest) { $info.Add("in-game report: none$(if ($opt.ContainsKey('Moment')) { ' chosen' } else { ' from that start of the game' })") }
+                }
                 if ($newest) {
                     $files = if ($newest.PSIsContainer) { @(Get-ChildItem -LiteralPath $newest.FullName -File -Recurse -ErrorAction SilentlyContinue) } else { @($items | Where-Object { -not $_.PSIsContainer -and ($newest.LastWriteTime - $_.LastWriteTime).TotalSeconds -le 10 }) }
                     $gd = Join-Path $tmp 'ingame_report'; New-Item -ItemType Directory -Force -Path $gd | Out-Null
@@ -835,7 +879,8 @@ function New-BugReport([string]$root, [string]$outDir, $opt = $null) {
                         $ext = $g.Extension.ToLowerInvariant()
                         # B145: save states, memory cards, disc images and every other type never go in, whatever their size
                         if ($ext -notin $script:ReportTypes) { $info.Add("left out (file type) ingame_report\$($g.Name) ($($g.Length) bytes)"); continue }
-                        if ($g.Length -gt $room) { $unread.Add("left out of ingame_report: $($g.Name) ($($g.Length) bytes, over the size cap)"); continue }
+                        $ownRoom = $byChoice -and $g.Name -eq 'picture.png' -and $g.Length -le $script:PictureBytes   # B146: the picture does not use up the 6 MB
+                        if (-not $ownRoom -and $g.Length -gt $room) { $unread.Add("left out of ingame_report: $($g.Name) ($($g.Length) bytes, over the size cap)"); continue }
                         try {
                             if ($ext -in @('.txt', '.log', '.ini')) { [IO.File]::WriteAllText((Join-Path $gd $g.Name), (Hide-Private (Read-SharedText $g.FullName))) }
                             elseif ($ext -eq '.inputs') {
@@ -844,7 +889,7 @@ function New-BugReport([string]$root, [string]$outDir, $opt = $null) {
                                 [IO.File]::WriteAllText((Join-Path $gd $g.Name), $t)
                             }
                             else { $fs = [IO.File]::Open($g.FullName, 'Open', 'Read', 'ReadWrite, Delete'); try { $os = [IO.File]::Create((Join-Path $gd $g.Name)); try { $fs.CopyTo($os) } finally { $os.Dispose() } } finally { $fs.Dispose() } }
-                            $room -= $g.Length; $added++
+                            if (-not $ownRoom) { $room -= $g.Length }; $added++
                         } catch { $unread.Add("could not read ingame_report\$($g.Name): $($_.Exception.Message)") }
                     }
                     $info.Add("in-game report included: $($newest.Name) ($added of $($files.Count) files)")

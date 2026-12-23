@@ -175,6 +175,12 @@ void skyo_vr_qs_after_save(uint8_t *ram);
 void skyo_vr_qs_loaded(uint8_t *ram, uint64_t frame);
 // the runtime's quick notice (kind 1 = saved, 2 = loaded, 4 = failed; 0 and 3 are ignored): shown for about 2 s, in flat over the picture, in VR on the HUD board (vr_options.h toast)
 void skyo_vr_qs_notice(int kind, const char *text);
+// B146 (vr_report.h, patch skyo_report): the picture of an in-game report. request: 1 = a renderer will try (flat: the window picture; VR: the left eye). take: 0 = not yet, 1 = here (*text = the source),
+// 2 = not available (*text = the reason). message: the REPORT SAVED note over the picture (SKYO_REPORT_MSG=0 = off).
+int skyo_vr_report_request(void);
+int skyo_vr_report_take(uint32_t *w, uint32_t *h, uint64_t *field, const char **text, void *ctx, uint32_t *(*alloc)(void *ctx, uint32_t w, uint32_t h));
+void skyo_vr_report_cancel(void);
+void skyo_vr_report_message(void);
 // B112 (SKYO_SPEEDRUN_AUTOSTART, docs\SPEEDRUN.md): the runtime calls this for every file the game searches on the disc (sceCdSearchFile, cdvdfsv.cpp, tools\pnr_patches\skyo_speedrun_search.patch; the game loads BRIEFING.DAT, PICITEM.DAT ... this way, not through the fileio open), on the IOP thread; the path as the game gave it.
 // Cheap tail compare; it only notes PICITEM.DAT (read when Begin Mission is pressed) and does nothing unless the autostart or SKYO_SR_LOG is on.
 void skyo_vr_file_open(const char *path);

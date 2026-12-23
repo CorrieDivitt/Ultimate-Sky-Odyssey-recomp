@@ -19,6 +19,7 @@
     Mat4 ovl_world_ = identity();
     std::deque<std::shared_ptr<const Mesh>> ovl_ring_;   // VR: the last flight meshes (the preview shows one from before the pause's first fields)
     bool ovl_prev_flight_ = false, ovl_panel_hint_ = false;
+    bool rpt_over_hint_ = false, rpt_panel_dirty_ = false;   // B146: REPORT SAVED stood where the pause / menu hint is: the panel picture is recorded again afterwards, or the hint would stay away
     std::uint64_t ovl_dump_ver_ = 0;
     std::uint64_t ovl_first_nf_ = 0;
     bool ovl_preview_now() const { return skyo::opt::enabled() && skyo::opt::g_open.load() && skyo::opt::g_preview.load() != 0; }
@@ -136,8 +137,10 @@
         ovl_have_ = false;
         if (!ovl_wanted()) return;
         const bool open = skyo::opt::g_open.load();
-        const int mode = open ? (skyo::opt::g_preview.load() ? 2 : 3) : (skyo::opt::hint_wanted() ? 1 : 4);   // 4: B101 the quick save / load message (no menu, no pause hint)
+        const int mode = open ? (skyo::opt::g_preview.load() ? 2 : 3) : (skyo::opt::hint_wanted() && !skyo::opt::toast_over_hint() ? 1 : 4);   // 4: B101 the quick save / load message (no menu, no pause hint)
         const std::uint64_t ver = skyo::opt::g_version.load();
+        const bool over = mode == 4 && skyo::opt::toast_over_hint();
+        if (over != rpt_over_hint_) rpt_over_hint_ = over, rpt_panel_dirty_ = true;
         try {
             if (!ovl_img_) ovl_create();
             if (ver != ovl_ver_ || mode != ovl_mode_ || !ovl_layout_ready_) {

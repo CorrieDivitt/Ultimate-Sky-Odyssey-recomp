@@ -1,0 +1,527 @@
+diff --git a/runtime/src/quick_keys.inc b/runtime/src/quick_keys.inc
+index 77650be..8e55b7e 100644
+--- a/runtime/src/quick_keys.inc
++++ b/runtime/src/quick_keys.inc
+@@ -736,6 +736,57 @@ std::uint32_t g_shot_w = 0, g_shot_h = 0;
+ bool g_shot_done = false, g_shot_ok = false;
+ gs::DisplayRegs g_last_regs{};  // the last picture the drawing thread presented
+ bool g_have_regs = false;
++std::uint64_t g_shot_frame = 0;  // B146: the picture number of g_shot
++
++// ---- B146: the in-game report (docs\BETA_TESTERS.md). Each part has a switch, 0 = as before:
++//   SKYO_REPORT_PIC    the picture is what the player sees (our renderer's window / left eye, src\vr\vr_report.h); 0 = the PS2-side picture
++//   SKYO_REPORT_PIC_XR (the renderer) the headset's eye images are asked for with TRANSFER_SRC
++//   SKYO_REPORT_ASYNC  the game thread does not wait for the picture: the file worker does; 0 = it waits up to 500 ms, as before
++//   SKYO_REPORT_PNG    picture.png is compressed; 0 = stored, as before
++//   SKYO_REPORT_MSG    REPORT SAVED over the picture for 2 s
++bool switch_on(const char *name) { const char *v = std::getenv(name); return !v || v[0] != '0'; }
++bool pic_on() { static const bool v = switch_on("SKYO_REPORT_PIC"); return v; }
++bool async_on() { static const bool v = switch_on("SKYO_REPORT_ASYNC"); return v; }
++bool small_png_on() { static const bool v = switch_on("SKYO_REPORT_PNG"); return v; }
++bool msg_on() { static const bool v = switch_on("SKYO_REPORT_MSG"); return v; }
++bool new_report() { return pic_on() || async_on() || msg_on(); }   // all off: info.txt and the log as before
++void log_switches() {
++    static bool done = false;
++    if (done) return;
++    done = true;
++    for (const char *n : {"SKYO_REPORT_PIC", "SKYO_REPORT_PIC_XR", "SKYO_REPORT_ASYNC", "SKYO_REPORT_PNG", "SKYO_REPORT_MSG"})
++        if (!switch_on(n)) std::fprintf(stderr, "[skyo-report] %s=0 (changed from the default 1)\n", n);
++}
++
++struct Press {
++    std::uint64_t frame = 0;
++    std::string time;              // HH:MM:SS
++    bool renderer = false;         // our renderer was asked for the picture
++};
++Press g_press;                     // guarded by g_shot_lock
++std::atomic<bool> g_busy{false};   // a report is on its way to the disk (SKYO_REPORT_ASYNC): a second press waits for it
++
++// F9 was pressed: ask for the picture now, so it shows the moment of the press. false = ignored.
++bool press_report() {
++    if (async_on() && g_busy.exchange(true)) {
++        std::fprintf(stderr, "[skyo-report] press ignored: the report before it is still being written\n");
++        return false;
++    }
++    Press p;
++    p.frame = g_frames;
++    const std::string now = stamp();
++    p.time = now.substr(11, 2) + ":" + now.substr(14, 2) + ":" + now.substr(17, 2);
++#ifdef SKYO_VR_BUILD
++    p.renderer = skyo_vr_report_request() != 0;
++#endif
++    {
++        std::lock_guard<std::mutex> hold(g_shot_lock);
++        g_shot_done = false;
++        g_press = p;
++    }
++    if (!p.renderer) g_shot_wanted = true;   // the PS2-side picture, at the next present
++    return true;
++}
+ 
+ // Called by the thread that draws, for every picture it presents. It is the one thread that may read the GPU back.
+ void on_present(const gs::DisplayRegs &regs) {
+@@ -747,6 +798,7 @@ void on_present(const gs::DisplayRegs &regs) {
+     const bool ok = gs::display(regs, pixels, w, h);
+     {
+         std::lock_guard<std::mutex> hold(g_shot_lock);
++        g_shot_frame = gs::present_frame();
+         g_shot.swap(pixels);
+         g_shot_w = w;
+         g_shot_h = h;
+@@ -759,22 +811,78 @@ void on_present(const gs::DisplayRegs &regs) {
+ // The picture on the screen now. With a drawing thread that thread takes it at its next present (a frame away); without one the
+ // calling thread draws, so it takes the picture itself. `drawing_thread` is the emergency path: the window thread is the drawing
+ // thread, and the emulation does not answer.
+-bool take_picture(std::vector<std::uint32_t> &pixels, std::uint32_t &w, std::uint32_t &h, bool drawing_thread) {
++bool take_picture(std::vector<std::uint32_t> &pixels, std::uint32_t &w, std::uint32_t &h, bool drawing_thread, int wait_ms = 500) {
+     if (drawing_thread) return g_have_regs && gs::display(g_last_regs, pixels, w, h);
+     if (!gs::queue::active()) {
+         g_shot_wanted = false;
+         return gs::display(pixels, w, h);
+     }
+     std::unique_lock<std::mutex> hold(g_shot_lock);
+-    if (!g_shot_cv.wait_for(hold, std::chrono::milliseconds(500), [] { return g_shot_done; }) || !g_shot_ok) return false;
++    if (!g_shot_cv.wait_for(hold, std::chrono::milliseconds(wait_ms), [] { return g_shot_done; }) || !g_shot_ok) return false;
+     pixels = g_shot;
+     w = g_shot_w;
+     h = g_shot_h;
+     return true;
+ }
+ 
+-// A PNG with the pixels as they are: the data is stored in the zlib stream without compression, which needs no library. About
+-// 0.9 MB for a normal picture.
++struct Picture {
++    std::vector<std::uint32_t> rgba;
++    std::uint32_t w = 0, h = 0;
++    std::uint64_t frame = 0;
++    std::string source;   // "window", "left eye", "ps2 output (why)" or "none (why)"
++};
++
++// The picture of the report: our renderer's when it was asked and has one, else the PS2-side picture (`ready` = one taken already).
++// Waits, so it is called on the file worker (on the game thread only with SKYO_REPORT_ASYNC=0).
++Picture get_picture(const Press &press, Picture ready) {
++    Picture p;
++    std::string why = !pic_on() ? "SKYO_REPORT_PIC=0" : "our renderer is not running";
++#ifdef SKYO_VR_BUILD
++    if (press.renderer) {
++        why = "the renderer drew no picture in time";
++        const auto until = Clock::now() + std::chrono::milliseconds(async_on() ? 1000 : 500);
++        while (Clock::now() < until) {
++            const char *text = "";
++            const int got = skyo_vr_report_take(&p.w, &p.h, &p.frame, &text, &p.rgba, [](void *ctx, std::uint32_t w, std::uint32_t h) {
++                auto *v = static_cast<std::vector<std::uint32_t> *>(ctx);
++                v->resize(static_cast<std::size_t>(w) * h);
++                return v->data();
++            });
++            if (got == 1) {
++                p.source = text;
++                return p;
++            }
++            if (got == 2) {
++                why = text;
++                break;
++            }
++            std::this_thread::sleep_for(std::chrono::milliseconds(2));
++        }
++        skyo_vr_report_cancel();
++    }
++#endif
++    if (ready.w && ready.h) {
++        p = std::move(ready);
++    } else if (gs::queue::active()) {
++        if (press.renderer) {   // not asked for at the press: ask now
++            {
++                std::lock_guard<std::mutex> hold(g_shot_lock);
++                g_shot_done = false;
++            }
++            g_shot_wanted = true;
++        }
++        if (take_picture(p.rgba, p.w, p.h, false, async_on() ? 1000 : 500)) {
++            std::lock_guard<std::mutex> hold(g_shot_lock);
++            p.frame = g_shot_frame;
++        } else {
++            p.w = p.h = 0;
++        }
++    }
++    p.source = (p.w && p.h ? "ps2 output (" : "none (") + why + ")";
++    return p;
++}
++
++// A PNG of the pixels: compressed with skyo_deflate.hpp, or (SKYO_REPORT_PNG=0) stored in the zlib stream as they are.
+ std::vector<std::uint8_t> make_png(const std::uint32_t *rgba, std::uint32_t w, std::uint32_t h) {
+     static std::uint32_t crc_table[256];
+     static bool have_table = false;
+@@ -786,9 +894,10 @@ std::vector<std::uint8_t> make_png(const std::uint32_t *rgba, std::uint32_t w, s
+         }
+         have_table = true;
+     }
++    const bool small = small_png_on();
+     std::vector<std::uint8_t> raw;
+-    raw.reserve(static_cast<std::size_t>(h) * (1 + 3u * w));
+-    for (std::uint32_t y = 0; y < h; ++y) {
++    raw.reserve(small ? 0 : static_cast<std::size_t>(h) * (1 + 3u * w));
++    for (std::uint32_t y = 0; y < h && !small; ++y) {
+         raw.push_back(0);  // filter: none
+         for (std::uint32_t x = 0; x < w; ++x) {
+             const std::uint32_t p = rgba[static_cast<std::size_t>(y) * w + x];
+@@ -803,7 +912,7 @@ std::vector<std::uint8_t> make_png(const std::uint32_t *rgba, std::uint32_t w, s
+         a = (a + byte) % 65521u;
+         b = (b + a) % 65521u;
+     }
+-    for (std::size_t at = 0; at < raw.size() || at == 0;) {
++    for (std::size_t at = 0; !small && (at < raw.size() || at == 0);) {
+         const std::size_t n = std::min<std::size_t>(65535, raw.size() - at);
+         const bool last = at + n >= raw.size();
+         z.push_back(last ? 1 : 0);
+@@ -817,6 +926,10 @@ std::vector<std::uint8_t> make_png(const std::uint32_t *rgba, std::uint32_t w, s
+     }
+     const std::uint32_t adler = (b << 16) | a;
+     for (int shift = 24; shift >= 0; shift -= 8) z.push_back(static_cast<std::uint8_t>(adler >> shift));
++    if (small) {
++        const std::vector<std::uint8_t> rows = skyo_zip::png_rows(rgba, w, h);
++        z = skyo_zip::zlib(rows.data(), rows.size());
++    }
+     std::vector<std::uint8_t> png{0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+     const auto chunk = [&](const char *type, const std::vector<std::uint8_t> &body) {
+         const auto be32 = [&](std::uint32_t v) {
+@@ -892,7 +1005,7 @@ std::string report_info(bool emergency, const fs::path &dir, bool has_state, boo
+     t += "\nfiles:\n";
+     t += has_state ? "    report.state       the machine at that moment (ps2run <program> --load-state report.state)\n" : "    (no save state)\n";
+     t += has_card ? "    report.state.ps2   the memory card at that moment\n" : "    (no memory card copy)\n";
+-    t += has_picture ? "    picture.png        the picture on the screen\n" : "    (no picture)\n";
++    t += new_report() ? "@PICTURE@" : has_picture ? "    picture.png        the picture on the screen\n" : "    (no picture)\n";   // B146: filled in by the writer
+     t += "    log.txt            the last lines of the runner's log\n";
+     if (has_state) t += "\nsave state size: " + megabytes(state_bytes) + "\n";
+     if (emergency) t += "\nThe emulation did not answer F9 within " + std::to_string(kGiveUpMs / 1000) + " seconds, so this report was written by the window.\nThe game is probably hanging inside the runner.\n";
+@@ -938,14 +1051,27 @@ void report(bool emergency) {
+     std::error_code error;
+     fs::create_directories(dir, error);
+     if (error) {
++        g_busy = false;
+         notice(4, "Could not write the report: no folder " + os::utf8(dir));
+         return;
+     }
+     std::vector<std::uint8_t> card;
+     const bool has_card = memory_card_image(card, !emergency);
+-    std::vector<std::uint32_t> pixels;
+-    std::uint32_t w = 0, h = 0;
+-    const bool has_picture = take_picture(pixels, w, h, emergency) && w && h;
++    // B146: with SKYO_REPORT_ASYNC the writer waits for the picture, not this thread. Taken here: the emergency path's PS2-side picture (only this, the drawing
++    // thread, can take it), and that of a run without a drawing thread.
++    Press press;
++    {
++        std::lock_guard<std::mutex> hold(g_shot_lock);
++        press = g_press;
++    }
++    Picture ready;
++    if (emergency || !gs::queue::active()) {
++        if (take_picture(ready.rgba, ready.w, ready.h, emergency)) ready.frame = gs::present_frame();
++        else ready.w = ready.h = 0;
++    }
++    const bool wait_in_writer = async_on();
++    if (!wait_in_writer) ready = get_picture(press, std::move(ready));
++    const std::uint64_t state_frame = g_frames;
+     // the pad recording since the last quick save or load (or the start of the run), and the state it began from: with those the
+     // report can be replayed (docs/replay.md)
+     std::string inputs;
+@@ -964,16 +1090,33 @@ void report(bool emergency) {
+     // The home folder shows as "~" in the text files of the report (ps2/hide_home.hpp): a report is posted in public,
+     // and the paths in it would name the player. The log copy has it already; the paths of info.txt and the recording's header do not.
+     const std::string log = os::hide_home(g_options.recent_log ? g_options.recent_log(kReportLines) : std::string("(the log was not captured in this run)\n"));
+-    const std::string info = os::hide_home(report_info(emergency, dir, has_state, has_card, has_picture, state.size()));
++    const std::string info = os::hide_home(report_info(emergency, dir, has_state, has_card, ready.w && ready.h, state.size()));
+     if (!inputs.empty()) inputs = os::hide_home(std::move(inputs));  // only the report's copy: the recording itself keeps the real paths
+-    worker().post([dir, state = std::move(state), card = std::move(card), pixels = std::move(pixels), w, h, log, info, has_state, has_card, has_picture, inputs = std::move(inputs), inputs_state, inputs_card]() {
++    worker().post([dir, state = std::move(state), card = std::move(card), ready = std::move(ready), press, wait_in_writer, state_frame, emergency, log, info = std::string(info), has_state, has_card, inputs = std::move(inputs), inputs_state, inputs_card]() mutable {
+         std::string why;
+-        bool ok = write_whole(dir / "info.txt", info.data(), info.size(), why);
+-        ok = write_whole(dir / "log.txt", log.data(), log.size(), why) && ok;
++        const Picture pic = wait_in_writer ? get_picture(press, std::move(ready)) : std::move(ready);
++        const bool has_picture = pic.w && pic.h;
++        bool ok = true;
++        if (new_report()) {
++            const std::size_t at = info.find("@PICTURE@");
++            if (at != std::string::npos) info.replace(at, 9, has_picture ? "    picture.png        the picture at the press\n" : "    (no picture)\n");
++            const char *flat = std::getenv("SKYO_FLAT");
++            info += "\nmode: " + std::string(flat && flat[0] == '1' ? "flat" : "VR") + "\n";
++            info += "picture: " + pic.source + "\n";
++            info += "state frame: " + (emergency ? std::string("none (the emulation did not answer)") : std::to_string(state_frame)) + "\n";
++            info += "picture frame: " + (has_picture ? std::to_string(pic.frame) : std::string("none")) + "\n";
++            info += "press frame: " + std::to_string(press.frame) + " at " + press.time + "\n";
++        }
+         if (has_picture) {
+-            const std::vector<std::uint8_t> png = make_png(pixels.data(), w, h);
++            const auto t0 = Clock::now();
++            const std::vector<std::uint8_t> png = make_png(pic.rgba.data(), pic.w, pic.h);
+             ok = write_whole(dir / "picture.png", png.data(), png.size(), why) && ok;
++            if (new_report()) std::fprintf(stderr, "[skyo-report] picture.png %ux%u %zu bytes, packed and written in %.0f ms off the game thread\n", pic.w, pic.h, png.size(), std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+         }
++        ok = write_whole(dir / "info.txt", info.data(), info.size(), why) && ok;
++        const std::string mark = new_report() ? "[skyo-report] saved " + os::utf8(dir.filename()) + " frame " + std::to_string(press.frame) + " time " + press.time + " picture " + pic.source + "\n" : std::string();
++        const std::string log_text = log + mark;
++        ok = write_whole(dir / "log.txt", log_text.data(), log_text.size(), why) && ok;
+         if (has_card) ok = write_whole(dir / "report.state.ps2", card.data(), card.size(), why) && ok;
+         if (has_state) ok = write_whole(dir / "report.state", state.data(), state.size(), why) && ok;
+         if (!inputs.empty()) {
+@@ -990,6 +1133,11 @@ void report(bool emergency) {
+             if (!inputs_card.empty() && fs::exists(inputs_card, copy_error)) fs::copy_file(inputs_card, dir / (recording_name + ".ps2"), fs::copy_options::overwrite_existing, copy_error);
+         }
+         std::fprintf(stderr, "[keys] report written: %s%s\n", os::utf8(dir).c_str(), ok ? "" : (" (a file failed: " + why + ")").c_str());
++        if (!mark.empty()) std::fputs(mark.c_str(), stderr);
++        g_busy = false;
++#ifdef SKYO_VR_BUILD
++        if (ok && msg_on()) skyo_vr_report_message();   // after the picture is taken, so it is not in it
++#endif
+         notice(ok ? 3 : 4, ok ? "Problem noted (F9), thank you" : "The report could not be written completely: " + why);
+     });
+ }
+@@ -1030,6 +1178,7 @@ std::vector<TestKey> &test_keys() {
+ bool vblank_tick() {
+     note_frame();
+     skyo_qs::on();   // B101: says SKYO_QUICKSAVE_FIX at the first frame
++    log_switches();  // B146
+     for (TestKey &k : test_keys())
+         if (!k.done && k.frame == g_frames) {
+             k.done = true;
+@@ -1038,13 +1187,7 @@ bool vblank_tick() {
+                 std::this_thread::sleep_for(std::chrono::seconds(12));
+                 continue;
+             }
+-            if (k.bits == kReport) {
+-                {
+-                    std::lock_guard<std::mutex> hold(g_shot_lock);
+-                    g_shot_done = false;
+-                }
+-                g_shot_wanted = true;
+-            }
++            if (k.bits == kReport && !press_report()) continue;
+             if (g_requests.fetch_or(k.bits) == 0) g_asked_at.store(now_ms());
+         }
+     return g_requests.load(std::memory_order_relaxed) != 0;
+@@ -1145,11 +1288,7 @@ void quick_request(QuickKey key) {
+     } else if (key == QuickKey::report) {
+         bit = quick::kReport;
+         text = "Writing a report (F9)...";
+-        {
+-            std::lock_guard<std::mutex> hold(quick::g_shot_lock);
+-            quick::g_shot_done = false;
+-        }
+-        quick::g_shot_wanted = true;
++        if (!quick::press_report()) return;
+     }
+     if (bit != quick::kReport && skyo_qs::on()) {   // B101: the same key reaches us from the window (SDL), the VR bridge's key poll and the pad chord: one request
+         static std::atomic<std::int64_t> last[2];
+diff --git a/runtime/src/skyo_deflate.hpp b/runtime/src/skyo_deflate.hpp
+new file mode 100644
+index 0000000..68e973e
+--- /dev/null
++++ b/runtime/src/skyo_deflate.hpp
+@@ -0,0 +1,196 @@
++// B146: a small zlib compressor for the picture of an in-game report (quick_keys.inc): LZ77 over a 32 KB window with hash chains, one block with its own
++// Huffman codes (RFC 1950 / 1951). No library is in the build for this, and nothing else needs one. Runs on the file worker thread only.
++#pragma once
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++#include <functional>
++#include <queue>
++#include <utility>
++#include <vector>
++
++namespace skyo_zip {
++
++// code lengths for the symbol counts `freq`, none longer than `limit` (counts are halved until the tree is that flat)
++inline std::vector<std::uint8_t> code_lengths(std::vector<std::uint32_t> freq, int limit) {
++    const int n = static_cast<int>(freq.size());
++    int used = 0;
++    for (std::uint32_t f : freq) used += f != 0;
++    for (int i = 0; used < 2 && i < n; ++i)
++        if (!freq[i]) freq[i] = 1, ++used;   // a code needs two symbols
++    for (;;) {
++        std::vector<int> parent;
++        std::priority_queue<std::pair<std::uint64_t, int>, std::vector<std::pair<std::uint64_t, int>>, std::greater<std::pair<std::uint64_t, int>>> q;
++        std::vector<int> leaf(n, -1);
++        for (int i = 0; i < n; ++i)
++            if (freq[i]) leaf[i] = static_cast<int>(parent.size()), q.push({freq[i], leaf[i]}), parent.push_back(-1);
++        while (q.size() > 1) {
++            const auto a = q.top();
++            q.pop();
++            const auto b = q.top();
++            q.pop();
++            const int node = static_cast<int>(parent.size());
++            parent.push_back(-1);
++            parent[a.second] = parent[b.second] = node;
++            q.push({a.first + b.first, node});
++        }
++        std::vector<std::uint8_t> len(n, 0);
++        int longest = 0;
++        for (int i = 0; i < n; ++i) {
++            if (leaf[i] < 0) continue;
++            int d = 0;
++            for (int k = leaf[i]; parent[k] >= 0; k = parent[k]) ++d;
++            len[i] = static_cast<std::uint8_t>(std::min(d, 255));
++            longest = std::max(longest, d);
++        }
++        if (longest <= limit) return len;
++        for (std::uint32_t &f : freq)
++            if (f) f = (f >> 1) | 1u;
++    }
++}
++
++// the canonical codes of those lengths, bit-reversed (deflate writes a code from its top bit, the stream from the low one)
++inline std::vector<std::uint16_t> codes_of(const std::vector<std::uint8_t> &len) {
++    std::uint32_t count[16] = {}, next[16] = {};
++    for (std::uint8_t l : len) ++count[l];
++    count[0] = 0;
++    for (int b = 1, c = 0; b < 16; ++b) c = (c + static_cast<int>(count[b - 1])) << 1, next[b] = static_cast<std::uint32_t>(c);
++    std::vector<std::uint16_t> out(len.size(), 0);
++    for (std::size_t i = 0; i < len.size(); ++i) {
++        if (!len[i]) continue;
++        std::uint32_t c = next[len[i]]++, r = 0;
++        for (int b = 0; b < len[i]; ++b) r = (r << 1) | ((c >> b) & 1u);
++        out[i] = static_cast<std::uint16_t>(r);
++    }
++    return out;
++}
++
++inline std::vector<std::uint8_t> zlib(const std::uint8_t *in, std::size_t size) {
++    static const std::uint16_t kLenBase[29] = {3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258};
++    static const std::uint8_t kLenExtra[29] = {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0};
++    static const std::uint16_t kDistBase[30] = {1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577};
++    static const std::uint8_t kDistExtra[30] = {0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13};
++    const auto len_sym = [](unsigned l) { int s = 28; while (kLenBase[s] > l) --s; return s; };
++    const auto dist_sym = [](unsigned d) { int s = 29; while (kDistBase[s] > d) --s; return s; };
++
++    // tokens: a byte, or 0x80000000 | length << 16 | distance
++    std::vector<std::uint32_t> tok;
++    tok.reserve(size / 3 + 16);
++    std::vector<std::int32_t> head(1u << 15, -1), prev(1u << 15, -1);
++    const auto hash = [&](std::size_t i) { return ((static_cast<std::uint32_t>(in[i]) | (static_cast<std::uint32_t>(in[i + 1]) << 8) | (static_cast<std::uint32_t>(in[i + 2]) << 16)) * 2654435761u) >> 17; };
++    const auto insert = [&](std::size_t i) {
++        if (i + 2 >= size) return;
++        const std::uint32_t h = hash(i);
++        prev[i & 32767] = head[h];
++        head[h] = static_cast<std::int32_t>(i);
++    };
++    for (std::size_t i = 0; i < size;) {
++        unsigned best = 0, best_d = 0;
++        if (i + 2 < size) {
++            const unsigned most = static_cast<unsigned>(std::min<std::size_t>(258, size - i));
++            std::int32_t j = head[hash(i)];
++            for (int tries = 0; j >= 0 && i - static_cast<std::size_t>(j) <= 32768 && tries < 24; ++tries) {
++                if (best < most && in[j + best] == in[i + best]) {
++                    unsigned l = 0;
++                    while (l < most && in[j + l] == in[i + l]) ++l;
++                    if (l > best) best = l, best_d = static_cast<unsigned>(i - static_cast<std::size_t>(j));
++                    if (l >= most) break;
++                }
++                const std::int32_t k = prev[j & 32767];
++                if (k >= j) break;
++                j = k;
++            }
++        }
++        if (best >= 4 || (best == 3 && best_d < 4096)) {
++            tok.push_back(0x80000000u | (best << 16) | best_d);
++            for (unsigned k = 0; k < best; ++k) insert(i + k);
++            i += best;
++        } else {
++            tok.push_back(in[i]);
++            insert(i);
++            ++i;
++        }
++    }
++
++    std::vector<std::uint32_t> flit(286, 0), fdist(30, 0), fcl(19, 0);
++    for (std::uint32_t t : tok) {
++        if (t & 0x80000000u) ++flit[257 + len_sym((t >> 16) & 0x1FF)], ++fdist[dist_sym(t & 0xFFFF)];
++        else ++flit[t];
++    }
++    ++flit[256];
++    const std::vector<std::uint8_t> llit = code_lengths(flit, 15), ldist = code_lengths(fdist, 15);
++    for (std::uint8_t l : llit) ++fcl[l];
++    for (std::uint8_t l : ldist) ++fcl[l];
++    const std::vector<std::uint8_t> lcl = code_lengths(fcl, 7);
++    const std::vector<std::uint16_t> clit = codes_of(llit), cdist = codes_of(ldist), ccl = codes_of(lcl);
++
++    std::vector<std::uint8_t> out{0x78, 0x9C};
++    out.reserve(size / 3 + 1024);
++    std::uint64_t acc = 0;
++    int bits = 0;
++    const auto put = [&](std::uint32_t v, int n) {
++        acc |= static_cast<std::uint64_t>(v) << bits;
++        for (bits += n; bits >= 8; bits -= 8) out.push_back(static_cast<std::uint8_t>(acc)), acc >>= 8;
++    };
++    put(1, 1);  // the last block
++    put(2, 2);  // its own codes
++    put(286 - 257, 5);
++    put(30 - 1, 5);
++    put(19 - 4, 4);
++    static const int kOrder[19] = {16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15};
++    for (int s : kOrder) put(lcl[s], 3);
++    for (std::uint8_t l : llit) put(ccl[l], lcl[l]);
++    for (std::uint8_t l : ldist) put(ccl[l], lcl[l]);
++    for (std::uint32_t t : tok) {
++        if (t & 0x80000000u) {
++            const unsigned len = (t >> 16) & 0x1FF, d = t & 0xFFFF;
++            const int ls = len_sym(len), ds = dist_sym(d);
++            put(clit[257 + ls], llit[257 + ls]);
++            put(len - kLenBase[ls], kLenExtra[ls]);
++            put(cdist[ds], ldist[ds]);
++            put(d - kDistBase[ds], kDistExtra[ds]);
++        } else {
++            put(clit[t], llit[t]);
++        }
++    }
++    put(clit[256], llit[256]);
++    if (bits) out.push_back(static_cast<std::uint8_t>(acc));
++    std::uint32_t a = 1, b = 0;
++    for (std::size_t i = 0; i < size;) {
++        const std::size_t stop = std::min(size, i + 5000);
++        for (; i < stop; ++i) a += in[i], b += a;
++        a %= 65521u, b %= 65521u;
++    }
++    const std::uint32_t adler = (b << 16) | a;
++    for (int shift = 24; shift >= 0; shift -= 8) out.push_back(static_cast<std::uint8_t>(adler >> shift));
++    return out;
++}
++
++// PNG rows with a filter each: of none, sub, up and Paeth the one whose bytes are nearest to zero. `rgba` row 0 at the top; the alpha is dropped.
++inline std::vector<std::uint8_t> png_rows(const std::uint32_t *rgba, std::uint32_t w, std::uint32_t h) {
++    const std::size_t line = 3u * static_cast<std::size_t>(w);
++    std::vector<std::uint8_t> out, cur(line), up(line, 0), f[4];
++    out.reserve((line + 1) * h);
++    for (auto &v : f) v.resize(line);
++    for (std::uint32_t y = 0; y < h; ++y) {
++        const std::uint32_t *p = rgba + static_cast<std::size_t>(y) * w;
++        for (std::uint32_t x = 0; x < w; ++x) cur[3 * x] = static_cast<std::uint8_t>(p[x]), cur[3 * x + 1] = static_cast<std::uint8_t>(p[x] >> 8), cur[3 * x + 2] = static_cast<std::uint8_t>(p[x] >> 16);
++        std::uint64_t cost[4] = {};
++        for (std::size_t i = 0; i < line; ++i) {
++            const int v = cur[i], l = i >= 3 ? cur[i - 3] : 0, u = up[i], c = i >= 3 ? up[i - 3] : 0;
++            const int e = l + u - c, pa = e > l ? e - l : l - e, pb = e > u ? e - u : u - e, pc = e > c ? e - c : c - e;
++            const int paeth = pa <= pb && pa <= pc ? l : pb <= pc ? u : c;
++            f[0][i] = static_cast<std::uint8_t>(v), f[1][i] = static_cast<std::uint8_t>(v - l), f[2][i] = static_cast<std::uint8_t>(v - u), f[3][i] = static_cast<std::uint8_t>(v - paeth);
++            for (int k = 0; k < 4; ++k) cost[k] += f[k][i] < 128 ? f[k][i] : 256 - f[k][i];
++        }
++        int best = 0;
++        for (int k = 1; k < 4; ++k)
++            if (cost[k] < cost[best]) best = k;
++        out.push_back(static_cast<std::uint8_t>(best == 3 ? 4 : best));
++        out.insert(out.end(), f[best].begin(), f[best].end());
++        up.swap(cur);
++    }
++    return out;
++}
++
++}  // namespace skyo_zip
+diff --git a/runtime/src/system.cpp b/runtime/src/system.cpp
+index 7ea1e3d..da7b3ba 100644
+--- a/runtime/src/system.cpp
++++ b/runtime/src/system.cpp
+@@ -16,6 +16,7 @@
+ #include "iop/spu2.hpp"
+ #include "ipu/ipu.hpp"
+ #include "ps2/blocklog.hpp"
++#include "skyo_deflate.hpp"  // B146: the compressed picture of a report (quick_keys.inc)
+ #include "ps2/crash.hpp"
+ #include "ps2/disc.hpp"
+ #include "ps2/ee_live.hpp"
