@@ -78,12 +78,25 @@ The launcher keeps a log in the **`logs` folder next to `Start Sky Odyssey Beta.
 ## Reporting a problem
 
 0. For a quick report press **Copy log** and paste it into your message.
-1. Press **Make bug report**. It makes a zip in the `reports` folder of the install and opens that folder. **Nothing is sent anywhere.**
-2. Send the zip to whoever gave you the beta, together with a few words: what you did, what you saw on the screen, what you expected.
-   The zip holds: the launcher log (`logs` folder), the text logs of your last game start, the last install log, `saves\skyo_settings.ini`, the version stamp (which version and which patches), and a list of your Windows version, graphics card, driver and OpenXR runtimes.
-   B125: it also holds `launcher_stderr.txt` and `launcher_probe.txt` from the `logs` folder, and the newest in-game report (F9 in flat, Shift+F9 in VR; `saves\reports`, pictures included, at most 6 MB). Every file is read in a way that works while another program has it open (the launcher keeps `launcher_stderr.txt` open for writing as long as it runs: before B125 that made Make bug report stop with "The process cannot access the file ... launcher_stderr.txt"). A file that still cannot be read is listed in `info.txt` ("could not read ...") and the report is made anyway. There is no switch (launcher scripts have none).
-   It does **not** hold your save card, the disc, game data or pictures other than the in-game report's own. Your user name and folder names are replaced by `~` or `<user>` in the text. Open the zip and read it before you send it if you like.
+1. Press **Make bug report**. A small window asks what happened, what you expected, how often, flat or VR, and lets you add up to 5 pictures (.png or .jpg, 20 MB together). Every answer is optional; Cancel makes nothing. It also lists your last 10 starts of the game with a **CRASHED** mark; the newest crashed one is preselected if it is among the last 3, otherwise the newest. After the game crashes the launcher asks by itself whether to make a report about that run (once).
+2. **Make report** writes a zip into the `reports` folder of the install and opens that folder. **Nothing is sent anywhere; the launcher never uploads anything.** A message then offers **Open GitHub issue page**: your browser opens a new issue with your text, the version, flat/VR and your graphics card filled in. **Issues are public.** You must drag the zip into the page yourself and press the submit button yourself (GitHub accepts at most 25 MB per file). Or send the zip to whoever gave you the beta.
+   The zip holds: your answers (`description.txt`) and pictures, the launcher log (`logs` folder), the text logs of the chosen start and of the newest one (a long log keeps its first 1000 lines and its end), the last install logs, `saves\skyo_settings.ini`, the version stamp (which version and which patches), a list of your Windows version, graphics card, driver and OpenXR runtimes, `launcher_stderr.txt` and `launcher_probe.txt`, and the newest in-game report (F9 in flat, Shift+F9 in VR; `saves\reports`, at most 6 MB). A file that cannot be read is listed in `info.txt` and the report is made anyway.
+   Only `.txt`, `.log`, `.ini`, `.png`, `.jpg` and text `.inputs` (the recording of your controller) files ever go in. Save states, memory cards, disc images and all other files stay on your PC; `info.txt` names what was left out.
+   In the text files the install folder is written as `<install>`, your Windows user folder as `~`, your user and PC name as `<user>` and `<pc>`, and the folder names of other full paths as `<folder>` (the drive letter and the file name stay; paths under Windows, Program Files and ProgramData, the part of a Steam path from `steamapps` on, and standard folders such as `~\AppData\Local` stay readable). This is a filter and can miss something, and file names, pictures and what you type are not checked beyond it: **open the zip and read it before you share it.**
 3. If the install itself fails, send the report too: it includes the install log. Run Install again first; it often just needs a second try after a network hiccup.
+
+### Bug report switches (B145)
+
+Environment variables, set in the window that starts the launcher. Each is on by default; 0 gives the earlier behaviour.
+
+| Variable | 0 means |
+|---|---|
+| `SKYO_BETA_REPORT_FORM` | no dialog: the zip is made at once |
+| `SKYO_BETA_REPORT_RUNPICK` | no run list or crash marks: only the run folder changed last |
+| `SKYO_BETA_LOG_HEAD` | long logs keep their end only |
+| `SKYO_BETA_CRASH_OFFER` | no question after a crash |
+| `SKYO_BETA_REPORT_PRIVACY` | only the earlier name filter (other folder names stay readable) |
+| `SKYO_BETA_REPORT_ISSUE` | no GitHub message after the zip |
 
 ## What the game logs and how big it gets (B126)
 
@@ -112,7 +125,7 @@ Switches, set as environment variables in the window that starts the launcher (t
 | `SKYO_VR_TEX_IDLE_S` | 3 | a texture must be unused this long before it is freed |
 | `SKYO_VR_TEX_LOG_S` | 0 | seconds between the `texture memory at ...` lines in `stderr.txt` (0 = every 60 s for ten lines, then every 10 minutes) |
 
-If the game is killed or the PC loses power, the thinning happens at the next start instead. Make bug report takes the newest run folder (thinned or not).
+If the game is killed or the PC loses power, the thinning happens at the next start instead. Make bug report takes the chosen run folder (thinned or not).
 
 ## Drives: NTFS, exFAT, FAT32 (B98)
 

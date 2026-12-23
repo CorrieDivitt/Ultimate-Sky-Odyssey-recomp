@@ -37,6 +37,22 @@ $Beta = @{
     FlatGame  = 'skyo_flat_beta'
 }
 
+# ---------------------------------------------------------------- B145: the tester bug report, its switches (ONE place)
+# Every part is ON by default; set the variable to 0 (an environment variable in the window that starts the launcher) to get the earlier behaviour back.
+#   SKYO_BETA_REPORT_FORM=0      "Make bug report" makes the zip at once, with no dialog (no description, no pictures, no run list)
+#   SKYO_BETA_REPORT_RUNPICK=0   no run list and no "crashed" marks: the zip holds the run folder changed last, only
+#   SKYO_BETA_LOG_HEAD=0         a long log is cut to its end only (the first 1000 lines are not kept)
+#   SKYO_BETA_CRASH_OFFER=0      no "make a report now?" question after the game crashed
+#   SKYO_BETA_REPORT_PRIVACY=0   the earlier name filter only (folder names outside the Windows user folder stay)
+#   SKYO_BETA_REPORT_ISSUE=0     no GitHub issue message after the zip is made
+# Not switchable (safety): only .txt .log .ini .png .jpg and verified text .inputs files ever go into the zip.
+function Test-BetaSwitch([string]$name) { [Environment]::GetEnvironmentVariable($name) -ne '0' }
+
+# Where "Open GitHub issue page" goes. IssueTemplate: leave '' while the issue form is not on GitHub (the link carries title + body);
+# set it to 'bug_report.yml' once .github\ISSUE_TEMPLATE\bug_report.yml is on the default branch (the link then fills the form's fields).
+$BetaIssueUrl = 'https://github.com/CorrieDivitt/Ultimate-Sky-Odyssey-recomp/issues/new'
+$BetaIssueTemplate = ''
+
 function Get-BetaRoot {
     # the install folder: the parent of tools\
     $here = Split-Path -Parent $PSCommandPath
@@ -443,22 +459,98 @@ function New-HomePattern {
 $script:HomePattern = $null
 try { $script:HomePattern = New-HomePattern } catch { }
 
+# B145: the install folder is written as <install> (the parts below it stay: they say which file it was)
+$script:RootPattern = $null
+function Set-PrivateRoot([string]$root) {
+    $script:RootPattern = $null
+    if (-not $root) { return }
+    try {
+        $r = $root.TrimEnd('\', '/')
+        if ($r -notmatch '^[A-Za-z]:[\\/].') { return }   # a drive root alone is not replaced
+        $forms = New-Object 'Collections.Generic.List[string]'
+        $forms.Add($r)
+        try { $s = (New-Object -ComObject Scripting.FileSystemObject).GetFolder($r).ShortPath; if ($s -and -not $forms.Contains($s)) { $forms.Add($s) } } catch { }
+        foreach ($f in @($forms.ToArray())) { if ($f -match '^([A-Za-z]):(.*)$') { $forms.Add('/' + $Matches[1].ToLowerInvariant() + $Matches[2]) } }
+        $parts = @($forms | Sort-Object Length -Descending | ForEach-Object { (($_ -split '[\\/]') | ForEach-Object { [Text.RegularExpressions.Regex]::Escape($_) }) -join '[\\/]{1,2}' })
+        $pattern = '(?<![A-Za-z0-9_])(?:' + ($parts -join '|') + ')(?=[\\/]|\z|["''\r\n\t,;:)\]|<>]| --|  )'
+        $script:RootPattern = New-Object Text.RegularExpressions.Regex($pattern, [Text.RegularExpressions.RegexOptions]'IgnoreCase, CultureInvariant')
+    } catch { }
+}
+
+# B145: absolute paths: the folder names are replaced by <folder>; the drive letter and the file name stay. A path under Windows, Program Files or ProgramData stays
+# (no personal names there, and it says which driver / runtime file it was); so does everything from "steamapps" on, and the usual folders under ~.
+$script:PathExt = 'txt|log|ini|iso|bin|elf|exe|dll|json|ps2|state|inputs|png|jpg|jpeg|bmp|ppm|zip|7z|rar|chd|cso|cue|cmd|bat|ps1|dat|mpd|aim|amd|cxm|irx|cpp|hpp|inc|h|c|py|patch|md|tsv|csv|toml|yml|yaml|xml|pdb|obj|lib|a|o|ok|tmp|cache|ninja|cmake|map|mcd|mc2|mp4|wav|whl|lnk|sum'
+$script:PathPattern = $(
+    $ch = '[^\\/:*?"<>|\r\n\t]'
+    $stop = '(?!, |; |[;,][A-Za-z]:| --|  |''(?=[.,;:)\]]|\s*$|''))'   # where a path written inside a sentence or a command line ends
+    $seg = '(?:(?!\.(?:' + $script:PathExt + ')\s| --)' + $ch + ')+'
+    $pre = '(?<pre>(?<![A-Za-z0-9_])[A-Za-z]:(?=[\\/])|(?<=^|[\s"''=(])/[a-z](?=/[^/\r\n]+/)|\\\\<server>\\<share>(?=\\)|(?<![\w~.])~(?=[\\/]))'
+    $p = $pre + '(?<s>[\\/]{1,2})(?:(?<dir>' + $seg + ')(?<sep>[\\/]{1,2}))*(?<last>(?:' + $stop + $ch + ')*?\.(?:' + $script:PathExt + ')(?!\w|\.\w)|(?:' + $stop + $ch + ')*)'
+    New-Object Text.RegularExpressions.Regex($p, [Text.RegularExpressions.RegexOptions]'IgnoreCase, CultureInvariant, Multiline')
+)
+$script:PathEvaluator = [Text.RegularExpressions.MatchEvaluator]{
+    param($m)
+    $pre = $m.Groups['pre'].Value
+    $sep = $m.Groups['s'].Value
+    $dirs = @($m.Groups['dir'].Captures | ForEach-Object { $_.Value })
+    $last = $m.Groups['last'].Value
+    $tail = ''
+    $trim = $last.TrimEnd(' ', '.', ',', ')', ']', '''')
+    if ($trim.Length -lt $last.Length) { $tail = $last.Substring($trim.Length); $last = $trim }
+    $file = ''
+    if ($last -match ('\.(?:' + $script:PathExt + ')$')) { $file = $last } elseif ($last -ne '') { $dirs += $last }
+    if ($dirs.Count -eq 0) { return $m.Value }
+    $keepHead = 0
+    if ($pre -eq '~') {
+        while ($keepHead -lt $dirs.Count -and $dirs[$keepHead] -match '^(?:AppData|Local|LocalLow|Roaming|Temp|Desktop|Documents|Downloads|OneDrive|OneDrive - <org>|SkyOdysseyBeta)$') { $keepHead++ }
+    }
+    elseif ($dirs[0] -match '^(?:Windows|Program Files|Program Files \(x86\)|ProgramData|PROGRA~\d)$') { return $m.Value }
+    $keepTail = $dirs.Count
+    for ($i = $keepHead; $i -lt $dirs.Count; $i++) { if ($dirs[$i] -eq 'steamapps') { $keepTail = $i; break } }
+    $hidden = $keepTail - $keepHead
+    if ($hidden -le 0) { return $m.Value }
+    $out = New-Object 'Collections.Generic.List[string]'
+    for ($i = 0; $i -lt $keepHead; $i++) { $out.Add($dirs[$i]) }
+    $out.Add('<folder>'); if ($hidden -gt 1) { $out.Add('...') }
+    for ($i = $keepTail; $i -lt $dirs.Count; $i++) { $out.Add($dirs[$i]) }
+    if ($file) { $out.Add($file) }
+    $j = $sep.Substring(0, 1)
+    $pre + $j + ($out.ToArray() -join $j) + $tail
+}
+
 function Hide-Private([string]$text) {
     if ([string]::IsNullOrEmpty($text)) { return $text }
     $o = [Text.RegularExpressions.RegexOptions]'IgnoreCase, CultureInvariant'
     $R = [Text.RegularExpressions.Regex]
+    $full = Test-BetaSwitch 'SKYO_BETA_REPORT_PRIVACY'
+    if ($full -and $null -ne $script:RootPattern) { $text = $script:RootPattern.Replace($text, '<install>') }
     if ($null -ne $script:HomePattern) { $text = $script:HomePattern.Replace($text, '~') }
     $text = $R::Replace($text, '(?<![\w.~$\\/-])[a-z]:[\\/](?:users|documents and settings)[\\/][^\\/\r\n"''<>|:*?]+', '~', $o)
     $text = $R::Replace($text, '(?<![\w.~$\\/-])/(?:[a-z]/users|home|users)/[^/\s"''<>|:*?]+', '~', $o)
     $text = $R::Replace($text, 'OneDrive - [^\\/\r\n"''<>|:*?]+', 'OneDrive - <org>', $o)
     $text = $R::Replace($text, '(?<![\w\\])\\\\[\w.$-]+\\[^\\\s"''<>|]+', '\\<server>\<share>', $o)
+    if ($full) { $text = $script:PathPattern.Replace($text, $script:PathEvaluator) }
+    # B145: the name is also hidden inside words such as bob_games or bob2 (only a letter on either side keeps it: "Bob" in "Bobsleigh")
+    $edge = $(if ($full) { '\p{L}' } else { '\w' })
     foreach ($pair in @(@($env:USERNAME, '<user>'), @($env:USERDOMAIN, '<pc>'), @($env:COMPUTERNAME, '<pc>'))) {
         $word = [string]$pair[0]
-        if ($word.Length -ge 3) { $text = $R::Replace($text, '(?<![\w])' + $R::Escape($word) + '(?![\w])', $pair[1], $o) }
+        if ($word.Length -ge 3) { $text = $R::Replace($text, "(?<![$edge])" + $R::Escape($word) + "(?![$edge])", $pair[1], $o) }
     }
     $text = $R::Replace($text, '[\w.+-]+@[\w-]+(?:\.[\w-]+)+', '<e-mail>', $o)
     $text = $R::Replace($text, '\bS-1-\d{1,2}(?:-\d+){1,14}\b', '<sid>', $o)
     $text
+}
+
+# B145: a recording of the pad (*.inputs) is a text file whose header holds folder names. Only the header lines go through the filter (the frame lines are numbers
+# and hashes); returns $null when the file is not such a text file (it then stays out of the report).
+function Get-InputsText([string]$path) {
+    $t = Read-SharedText $path
+    if (-not $t.StartsWith('ps2-inputs ') -or $t.IndexOf([char]0) -ge 0) { return $null }
+    $lines = $t -split "`n"
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        if ($lines[$i] -notmatch '^(?:h \d+ [0-9a-f]+|p[12] [0-9a-f ]+|e \d+)\r?$' -and $lines[$i] -ne '') { $lines[$i] = Hide-Private $lines[$i] }
+    }
+    $lines -join "`n"
 }
 
 # B125: read a file that another process may hold open for writing (the launcher's own stderr redirection, a running game): FileShare.ReadWrite + Delete. ReadAllText / ReadAllLines ask for FileShare.Read and fail then.
@@ -481,15 +573,169 @@ function Read-SharedTail([string]$path, [int]$lines) {   # the last $lines lines
     ,@($a)
 }
 
+# B145: a long log keeps its beginning too (GPU, driver, effective settings and VR runtime are said there). $lines = how much of the END is kept.
+function Read-SharedCut([string]$path, [int]$lines, [int]$head = 1000) {
+    if (-not (Test-BetaSwitch 'SKYO_BETA_LOG_HEAD')) { return ,(Read-SharedTail $path $lines) }
+    $fs = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]'ReadWrite, Delete')
+    $len = $fs.Length
+    $first = New-Object 'Collections.Generic.List[string]'
+    try {
+        if ($len -gt 33554432) {
+            $sr = New-Object IO.StreamReader($fs, [Text.Encoding]::UTF8, $true)
+            while ($first.Count -lt $head -and $null -ne ($l = $sr.ReadLine())) { $first.Add($l) }
+        }
+    } finally { $fs.Dispose() }
+    if ($len -le 33554432) {
+        $a = (Read-SharedText $path) -split "`r?`n"
+        if ($a.Count -gt 0 -and $a[$a.Count - 1] -eq '') { $a = @($a | Select-Object -First ($a.Count - 1)) }
+        if ($a.Count -le $head + $lines) { return ,@($a) }
+        $mark = "[skyo-report] ---- $($a.Count - $head - $lines) lines left out here; above: the first $head lines, below: the last $lines ----"
+        return ,@(@($a[0..($head - 1)]) + $mark + @($a[($a.Count - $lines)..($a.Count - 1)]))
+    }
+    $mark = "[skyo-report] ---- lines left out here (the file is over 32 MB); above: the first $head lines, below: the end of the file ----"
+    ,@($first.ToArray() + $mark + (Read-SharedTail $path $lines))
+}
+
+# ---------------------------------------------------------------- the runs of this install
+$script:CrashPattern = '(?m)^\[crash\](?! stack depth:)|unhandled exception'   # B134: the start-up line "[crash] stack depth: ..." is not a crash
+
+# Did the run in this folder crash? The launcher's note of the exit code (exit_code.txt), else what the game's log says.
+function Test-RunCrashed([string]$dir) {
+    $ec = Join-Path $dir 'exit_code.txt'
+    try { if ((Test-Path -LiteralPath $ec) -and (Read-SharedText $ec).Trim() -notin @('0', '')) { return $true } } catch { }
+    foreach ($n in 'stderr.txt', 'stdout.txt') {
+        $f = Join-Path $dir $n
+        try { if ((Test-Path -LiteralPath $f) -and (Read-SharedText $f 4194304) -match $script:CrashPattern) { return $true } } catch { }
+    }
+    $false
+}
+
+# Notes the exit code in the run folder (the folder's time stays, the run order does not change)
+function Save-RunExitCode([string]$dir, [int]$code) {
+    try {
+        $t = (Get-Item -LiteralPath $dir).LastWriteTime
+        [IO.File]::WriteAllText((Join-Path $dir 'exit_code.txt'), "$code`r`n")
+        (Get-Item -LiteralPath $dir).LastWriteTime = $t
+    } catch { }
+}
+
+# The newest $max runs, newest first: @{ Dir; Name; Time; Mode; Crashed; Running }. $runningDir = the run folder of the game this launcher is watching.
+function Get-BetaRuns([string]$root, [string]$runningDir = '', [int]$max = 10) {
+    $all = @(Get-ChildItem -LiteralPath (Join-Path $root 'runs') -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+        $time = $_.LastWriteTime; $mode = '?'
+        if ($_.Name -match '^(\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2})_(vr|flat)$') {
+            $mode = $Matches[2]
+            $time = [datetime]::ParseExact($Matches[1], 'yyyy-MM-dd_HH-mm-ss', [Globalization.CultureInfo]::InvariantCulture)
+        }
+        @{ Dir = $_.FullName; Name = $_.Name; Time = $time; Mode = $mode; Crashed = $false; Running = $false }
+    } | Sort-Object { $_.Time } -Descending | Select-Object -First $max)
+    # a game of this install that this launcher did not start (the launcher was closed and opened again): the newest run without an exit code is that one
+    $other = $false
+    if (-not $runningDir) {
+        try { foreach ($p in @(Get-Process -Name ps2run -ErrorAction SilentlyContinue)) { $pp = ''; try { $pp = [string]$p.Path } catch { }; if ($pp -and $pp.StartsWith($root + '\', [StringComparison]::OrdinalIgnoreCase)) { $other = $true } } } catch { }
+    }
+    for ($i = 0; $i -lt $all.Count; $i++) {
+        $r = $all[$i]
+        $r.Running = ($runningDir -and $r.Dir -eq $runningDir) -or ($other -and $i -eq 0 -and -not (Test-Path -LiteralPath (Join-Path $r.Dir 'exit_code.txt')))
+        if (-not $r.Running) { $r.Crashed = Test-RunCrashed $r.Dir }
+    }
+    ,$all
+}
+
+# the run a report is about unless the tester picks another: the newest crashed one among the last 3, else the newest. Returns an index, -1 = no runs.
+function Get-DefaultRunIndex($runs) {
+    if (@($runs).Count -eq 0) { return -1 }
+    for ($i = 0; $i -lt [Math]::Min(3, @($runs).Count); $i++) { if (@($runs)[$i].Crashed) { return $i } }
+    0
+}
+
+# ---------------------------------------------------------------- the GitHub issue link (B145; nothing is sent: the tester's browser shows the page, the tester submits)
+function Get-GpuText {
+    try { $g = @(Get-CimInstance Win32_VideoController -OperationTimeoutSec 5 | ForEach-Object { "$($_.Name), driver $($_.DriverVersion)" }); if ($g.Count) { return ($g -join '; ') } } catch { }
+    'unknown'
+}
+
+# $i keys: Happened, Expected, Often, Mode, Version, Gpu, ZipName. $template '' = title + body link; 'bug_report.yml' = the issue form's fields.
+function New-BetaIssueUrl($i, [int]$maxLength = 6000, [string]$template = $BetaIssueTemplate) {
+    $v = @{}
+    foreach ($k in 'Happened', 'Expected', 'Often', 'Mode', 'Version', 'Gpu', 'ZipName') { $t = ''; if ($i.ContainsKey($k)) { $t = (Hide-Private ([string]$i[$k])).Trim() }; if ($t.Length -gt 4000) { $t = $t.Substring(0, 4000) }; $v[$k] = $t }
+    $note = ' (cut here; the full text is in description.txt in the zip)'
+    $cut = @{ Happened = $false; Expected = $false }
+    while ($true) {
+        foreach ($k in @($v.Keys)) { if ($v[$k].Length -gt 0 -and [char]::IsHighSurrogate($v[$k][$v[$k].Length - 1])) { $v[$k] = $v[$k].Substring(0, $v[$k].Length - 1) } }
+        $happened = $v.Happened + $(if ($cut.Happened) { $note } else { '' })
+        $expected = $v.Expected + $(if ($cut.Expected) { $note } else { '' })
+        $firstLine = ($v.Happened -split "[`r`n]+")[0]
+        if ($firstLine.Length -gt 70) { $firstLine = $firstLine.Substring(0, 70); if ([char]::IsHighSurrogate($firstLine[69])) { $firstLine = $firstLine.Substring(0, 69) } }
+        $title = $(if ($firstLine) { "Bug: $firstLine" } else { "Bug report ($($v.Mode))" })
+        $pairs = New-Object 'Collections.Generic.List[object]'
+        if ($template) {
+            $pairs.Add(@('template', $template)); $pairs.Add(@('title', $title))
+            foreach ($p in @(@('what-happened', $happened), @('expected', $expected), @('how-often', $v.Often), @('mode', $v.Mode), @('version', $v.Version), @('gpu', $v.Gpu))) { if ($p[1]) { $pairs.Add($p) } }
+        }
+        else {
+            $body = @('## What happened', $(if ($happened) { $happened } else { '(please describe it here)' }), '', '## What I expected', $(if ($expected) { $expected } else { '(not filled in)' }), '',
+                "How often: $(if ($v.Often) { $v.Often } else { '(not said)' })", "Played in: $($v.Mode)", "Version: $($v.Version)", "Graphics: $($v.Gpu)", '',
+                "**Report zip:** drag $($v.ZipName) into this box before you submit.") -join "`n"
+            $pairs.Add(@('title', $title)); $pairs.Add(@('body', $body))
+        }
+        $url = $BetaIssueUrl + '?' + (($pairs | ForEach-Object { $_[0] + '=' + [Uri]::EscapeDataString($_[1]) }) -join '&')
+        if ($url.Length -le $maxLength) { return $url }
+        $k = $(if ($v.Happened.Length -ge $v.Expected.Length) { 'Happened' } else { 'Expected' })
+        if ($v[$k].Length -gt 20) { $v[$k] = $v[$k].Substring(0, [int]($v[$k].Length * 0.85)); $cut[$k] = $true }
+        elseif ($v.Gpu.Length -gt 20) { $v.Gpu = $v.Gpu.Substring(0, [int]($v.Gpu.Length * 0.8)) }
+        else { return $url.Substring(0, $maxLength) -replace '%[0-9A-F]?$', '' }
+    }
+}
+
+# ---------------------------------------------------------------- the third party's "Send a report" button (B145)
+# ps2-native-recomp ships its own app (Start.cmd, app\app.ps1) with a "Send a report" button that posts to its author's server. This install does not use that app,
+# so it is removed from the downloaded copy. Only a copy made by this beta's set-up (marker .skyo_patched) is touched. Returns lines for the log.
+function Remove-ThirdPartySender([string]$root) {
+    $pnr = Join-Path $root 'external\ps2-native-recomp'
+    if (-not (Test-Path -LiteralPath (Join-Path $pnr '.skyo_patched'))) { return ,@() }
+    $notes = New-Object 'Collections.Generic.List[string]'
+    foreach ($n in 'Start.cmd', 'app\app.ps1', 'app\report-send.ps1') {
+        $f = Join-Path $pnr $n
+        if (Test-Path -LiteralPath $f) {
+            try { Remove-Item -LiteralPath $f -Force -ErrorAction Stop; $notes.Add("removed the unused third-party app file external\ps2-native-recomp\$n (it could send reports to a third party)") }
+            catch { $notes.Add("could not remove external\ps2-native-recomp\${n}: $($_.Exception.Message)") }
+        }
+    }
+    ,$notes.ToArray()
+}
+
 # ---------------------------------------------------------------- the bug report: a local zip only, nothing is sent anywhere
-function New-BugReport([string]$root, [string]$outDir) {
+$script:ReportTypes = @('.txt', '.log', '.ini', '.png', '.jpg', '.inputs')   # .inputs only when it is verified text (Get-InputsText). No switch: safety.
+$script:PictureMax = 5
+$script:PictureBytes = 20MB
+
+# '' = the file may be attached, else why not ($have = bytes already attached, $count = pictures already attached)
+function Test-ReportPicture([string]$path, [long]$have = 0, [int]$count = 0) {
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return 'the file does not exist' }
+    $f = Get-Item -LiteralPath $path
+    if ($f.Extension.ToLowerInvariant() -notin @('.png', '.jpg', '.jpeg')) { return 'only .png and .jpg pictures' }
+    if ($count -ge $script:PictureMax) { return "at most $($script:PictureMax) pictures" }
+    if ($have + $f.Length -gt $script:PictureBytes) { return ('all pictures together are limited to {0} MB' -f [int]($script:PictureBytes / 1MB)) }
+    $b = New-Object byte[] 4
+    $s = [IO.File]::Open($f.FullName, 'Open', 'Read', 'ReadWrite, Delete')
+    try { [void]$s.Read($b, 0, 4) } finally { $s.Dispose() }
+    if (-not (($b[0] -eq 0x89 -and $b[1] -eq 0x50 -and $b[2] -eq 0x4E -and $b[3] -eq 0x47) -or ($b[0] -eq 0xFF -and $b[1] -eq 0xD8 -and $b[2] -eq 0xFF))) { return 'this is not a PNG or JPEG picture' }
+    ''
+}
+
+# $opt (all optional): RunDir (the run the tester picked), RunningDir (the game being played), Pictures (paths), Description = @{ Happened; Expected; Often; Mode }
+function New-BugReport([string]$root, [string]$outDir, $opt = $null) {
     Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
+    if (-not $opt) { $opt = @{} }
+    Set-PrivateRoot $root
     if (-not $outDir) { $outDir = Join-Path $root 'reports' }
     New-Item -ItemType Directory -Force -Path $outDir | Out-Null
     $stamp = Get-Date -Format 'yyyy-MM-dd_HH-mm-ss'
     $zipPath = Join-Path $outDir "SkyOdysseyBetaReport_$stamp.zip"
     $tmp = Join-Path ([IO.Path]::GetTempPath()) "skyo_report_$stamp"
+    if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force }
     New-Item -ItemType Directory -Force -Path $tmp | Out-Null
     try {
         $info = New-Object 'Collections.Generic.List[string]'
@@ -514,26 +760,65 @@ function New-BugReport([string]$root, [string]$outDir) {
             try { [IO.File]::WriteAllText((Join-Path $tmp $name), (Hide-Private ([string](& $get)))) }
             catch { $unread.Add("could not read ${name}: $($_.Exception.Message)") }
         }
+        # B145: the tester's own words and pictures
+        if ($opt.ContainsKey('Description') -and $opt.Description) {
+            $d = $opt.Description
+            $say = { param($k) $t = ''; if ($d.ContainsKey($k)) { $t = ([string]$d[$k]).Trim() }; if ($t) { $t } else { '(not filled in)' } }
+            & $addText 'description.txt' { @('What happened:', (& $say 'Happened'), '', 'What I expected:', (& $say 'Expected'), '', "How often: $(& $say 'Often')", "Played in: $(& $say 'Mode')") -join "`r`n" }
+        }
+        if ($opt.ContainsKey('Pictures') -and @($opt.Pictures).Count) {
+            $pd = Join-Path $tmp 'pictures'; New-Item -ItemType Directory -Force -Path $pd | Out-Null
+            $have = 0L; $n = 0
+            foreach ($p in @($opt.Pictures)) {
+                try {
+                    $why = Test-ReportPicture $p $have $n
+                    if ($why) { $unread.Add("left out picture $([IO.Path]::GetFileName($p)): $why"); continue }
+                    $n++; $ext = $(if ([IO.Path]::GetExtension($p) -ieq '.png') { '.png' } else { '.jpg' })
+                    Copy-Item -LiteralPath $p -Destination (Join-Path $pd "picture_$n$ext")   # renamed: a file name can hold a name
+                    $have += (Get-Item -LiteralPath $p).Length
+                } catch { $unread.Add("could not read picture $([IO.Path]::GetFileName($p)): $($_.Exception.Message)") }
+            }
+        }
         if (Test-Path -LiteralPath $st.Ini) { & $addText 'skyo_settings.ini' { Read-SharedText $st.Ini } }
         $vt = Join-Path $root 'build\beta\version.txt'
         if (Test-Path -LiteralPath $vt) { & $addText 'build_version.txt' { Read-SharedText $vt } }
-        # the newest build logs and the newest run folder (its text logs; frames.txt cut to its last 3000 lines)
-        foreach ($bl in @(Get-ChildItem -LiteralPath (Join-Path $root 'build\beta\logs') -Filter '*.log' -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike 'launcher*' } | Sort-Object LastWriteTime | Select-Object -Last 2)) { $f = $bl.FullName; & $addText ('build_' + $bl.Name) { (Read-SharedTail $f 4000) -join "`r`n" } }
+        # the newest build logs and the chosen run folder(s) (text logs; frames.txt cut to its last 3000 lines)
+        foreach ($bl in @(Get-ChildItem -LiteralPath (Join-Path $root 'build\beta\logs') -Filter '*.log' -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike 'launcher*' } | Sort-Object LastWriteTime | Select-Object -Last 2)) { $f = $bl.FullName; & $addText ('build_' + $bl.Name) { (Read-SharedCut $f 4000) -join "`r`n" } }
         # B91: the launcher's own logs (and the older ones, the transcript is left out) and the .cmd's stderr file: <install>\logs, or the fallback folder
         $ll = Get-LauncherLogDir $root
-        foreach ($lf in @(Get-ChildItem -LiteralPath $ll -Filter 'launcher*.log' -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike '*transcript*' } | Sort-Object LastWriteTime | Select-Object -Last 3)) { $f = $lf.FullName; & $addText ('launcher_log_' + $lf.Name) { (Read-SharedTail $f 3000) -join "`r`n" } }
+        foreach ($lf in @(Get-ChildItem -LiteralPath $ll -Filter 'launcher*.log' -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike '*transcript*' } | Sort-Object LastWriteTime | Select-Object -Last 3)) { $f = $lf.FullName; & $addText ('launcher_log_' + $lf.Name) { (Read-SharedCut $f 3000) -join "`r`n" } }
         foreach ($n in 'launcher_stderr.txt', 'launcher_probe.txt') {   # B125: launcher_probe.txt was asked for by BETA_TESTERS.md but left out of the zip
             $f = Join-Path $ll $n
             if (Test-Path -LiteralPath $f) { & $addText $n { Read-SharedText $f } }
         }
-        $run = Get-ChildItem -LiteralPath (Join-Path $root 'runs') -Directory -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1
-        if ($run) {
-            $rd = Join-Path $tmp ('run_' + $run.Name); New-Item -ItemType Directory -Force -Path $rd | Out-Null
-            foreach ($f0 in @(Get-ChildItem -LiteralPath $run.FullName -File)) {
-                if ($f0.Extension -notin @('.txt', '.log', '.ini')) { continue }   # no pictures, no cards
+        # B145: which runs: the one asked for (or the default), and the newest too when that is another one
+        $runDirs = @()
+        if (Test-BetaSwitch 'SKYO_BETA_REPORT_RUNPICK') {
+            $running = ''; if ($opt.ContainsKey('RunningDir')) { $running = [string]$opt.RunningDir }
+            $runs = Get-BetaRuns $root $running
+            if ($runs.Count) {
+                $pick = $null
+                if ($opt.ContainsKey('RunDir') -and $opt.RunDir) { $pick = @($runs | Where-Object { $_.Dir -eq $opt.RunDir }) | Select-Object -First 1 }
+                if (-not $pick) { $pick = $runs[(Get-DefaultRunIndex $runs)] }
+                $chosen = @($pick); if ($runs[0].Dir -ne $pick.Dir) { $chosen += $runs[0] }
+                foreach ($r in $chosen) {
+                    $info.Add("run included: $($r.Name)$(if ($r.Dir -eq $pick.Dir) { ' (the one the report is about)' } else { ' (the newest)' }): $(if ($r.Running) { 'still running' } elseif ($r.Crashed) { 'CRASHED' } else { 'no crash seen' })")
+                    $runDirs += $r.Dir
+                }
+            }
+        }
+        else {
+            $run = Get-ChildItem -LiteralPath (Join-Path $root 'runs') -Directory -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1
+            if ($run) { $runDirs += $run.FullName }
+        }
+        foreach ($dir in $runDirs) {
+            $runName = Split-Path -Leaf $dir
+            $rd = Join-Path $tmp ('run_' + $runName); New-Item -ItemType Directory -Force -Path $rd | Out-Null
+            foreach ($f0 in @(Get-ChildItem -LiteralPath $dir -File)) {
+                if ($f0.Extension -notin @('.txt', '.log', '.ini')) { $info.Add("left out (file type) run_$runName\$($f0.Name) ($($f0.Length) bytes)"); continue }   # no pictures, no cards
                 $f = $f0.FullName; $nm = $f0.Name; $cut = if ($nm -eq 'frames.txt') { 3000 } else { 20000 }
-                try { [IO.File]::WriteAllText((Join-Path $rd $nm), (Hide-Private ((Read-SharedTail $f $cut) -join "`r`n"))) }
-                catch { $unread.Add("could not read run_$($run.Name)\${nm}: $($_.Exception.Message)") }
+                try { [IO.File]::WriteAllText((Join-Path $rd $nm), (Hide-Private ((Read-SharedCut $f $cut) -join "`r`n"))) }
+                catch { $unread.Add("could not read run_$runName\${nm}: $($_.Exception.Message)") }
             }
         }
         # B125: the newest in-game report (F9 in flat, Shift+F9 in VR: saves\reports): the newest folder, or the newest group of files, pictures included; at most 6 MB in all, text through the same filter
@@ -545,21 +830,31 @@ function New-BugReport([string]$root, [string]$outDir) {
                 if ($newest) {
                     $files = if ($newest.PSIsContainer) { @(Get-ChildItem -LiteralPath $newest.FullName -File -Recurse -ErrorAction SilentlyContinue) } else { @($items | Where-Object { -not $_.PSIsContainer -and ($newest.LastWriteTime - $_.LastWriteTime).TotalSeconds -le 10 }) }
                     $gd = Join-Path $tmp 'ingame_report'; New-Item -ItemType Directory -Force -Path $gd | Out-Null
-                    $room = 6MB
+                    $room = 6MB; $added = 0
                     foreach ($g in $files) {
+                        $ext = $g.Extension.ToLowerInvariant()
+                        # B145: save states, memory cards, disc images and every other type never go in, whatever their size
+                        if ($ext -notin $script:ReportTypes) { $info.Add("left out (file type) ingame_report\$($g.Name) ($($g.Length) bytes)"); continue }
                         if ($g.Length -gt $room) { $unread.Add("left out of ingame_report: $($g.Name) ($($g.Length) bytes, over the size cap)"); continue }
                         try {
-                            if ($g.Extension -in @('.txt', '.log', '.ini')) { [IO.File]::WriteAllText((Join-Path $gd $g.Name), (Hide-Private (Read-SharedText $g.FullName))) }
+                            if ($ext -in @('.txt', '.log', '.ini')) { [IO.File]::WriteAllText((Join-Path $gd $g.Name), (Hide-Private (Read-SharedText $g.FullName))) }
+                            elseif ($ext -eq '.inputs') {
+                                $t = Get-InputsText $g.FullName
+                                if ($null -eq $t) { $info.Add("left out (not a text recording) ingame_report\$($g.Name) ($($g.Length) bytes)"); continue }
+                                [IO.File]::WriteAllText((Join-Path $gd $g.Name), $t)
+                            }
                             else { $fs = [IO.File]::Open($g.FullName, 'Open', 'Read', 'ReadWrite, Delete'); try { $os = [IO.File]::Create((Join-Path $gd $g.Name)); try { $fs.CopyTo($os) } finally { $os.Dispose() } } finally { $fs.Dispose() } }
-                            $room -= $g.Length
+                            $room -= $g.Length; $added++
                         } catch { $unread.Add("could not read ingame_report\$($g.Name): $($_.Exception.Message)") }
                     }
-                    $info.Add("in-game report included: $($newest.Name) ($($files.Count) files)")
+                    $info.Add("in-game report included: $($newest.Name) ($added of $($files.Count) files)")
                 }
             } else { $info.Add('in-game report: none (saves\reports does not exist)') }
         } catch { $unread.Add("could not read saves\reports: $($_.Exception.Message)") }
         foreach ($u in $unread) { $info.Add($u) }
         [IO.File]::WriteAllText((Join-Path $tmp 'info.txt'), (Hide-Private ($info -join "`r`n")))
+        # the last gate: nothing of another type leaves this PC
+        foreach ($x in @(Get-ChildItem -LiteralPath $tmp -File -Recurse)) { if ($x.Extension.ToLowerInvariant() -notin $script:ReportTypes) { Remove-Item -LiteralPath $x.FullName -Force } }
         if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
         [IO.Compression.ZipFile]::CreateFromDirectory($tmp, $zipPath)
     }
@@ -588,7 +883,7 @@ function Test-RunLog([string]$out, [string]$mode, $launch, [int]$exitCode, $info
     $v = [regex]::Match($text, '(?m)^\[vu\] compiled in: (\d+) VU1 programs, (\d+) VU0 programs')
     if (-not $v.Success) { $fail.Add("no '[vu] compiled in' line") }
     else { $info.Add($v.Value); if ([int]$v.Groups[1].Value -lt 100) { $fail.Add('fewer than 100 VU1 programs compiled in (the vector program set is incomplete)') } }
-    if ($text -match '(?m)^\[crash\](?! stack depth:)|unhandled exception') { $fail.Add('the log reports a crash') }
+    if ($text -match $script:CrashPattern) { $fail.Add('the log reports a crash') }
     ,$fail
 }
 

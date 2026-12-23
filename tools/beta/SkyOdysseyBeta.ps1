@@ -177,6 +177,8 @@ $ProgressPreference = 'SilentlyContinue'
 if (-not $Root) { $Root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot) }
 $Root = [IO.Path]::GetFullPath($Root).TrimEnd('\')
 . (Join-Path $PSScriptRoot 'beta_common.ps1')
+Set-PrivateRoot $Root
+foreach ($n in (Remove-ThirdPartySender $Root)) { Write-LLog $n }   # B145
 if ($env:SKYO_BETA_FAIL -eq 'early') { throw 'forced failure before the window (SKYO_BETA_FAIL=early)' }
 
 $BetaDir = Join-Path $Root 'build\beta'
@@ -298,6 +300,7 @@ if ($NoGui) {
             Write-Host "started $($r.Launch.Game) (pid $($r.Process.Id)); logs: $($r.Out)"
             if ($Hidden) {
                 if (-not $r.Process.WaitForExit(300000)) { & taskkill.exe /PID $r.Process.Id /T /F | Out-Null; Write-Host 'PLAY-TEST FAIL: still running after 300 s (killed)'; exit 1 }
+                Save-RunExitCode $r.Out $r.Process.ExitCode
                 $info = New-Object 'Collections.Generic.List[string]'
                 $fail = (Test-RunLog $r.Out $mode $r.Launch $r.Process.ExitCode $info)
                 foreach ($l in $info) { Write-Host "  $l" }
@@ -692,6 +695,7 @@ $btnCancel.Add_Click({ Invoke-Handler 'Cancel' {
 $timer = New-Object Windows.Forms.Timer
 $timer.Interval = 400
 $timer.Add_Tick({
+    $crashedRun = ''
     try {
         if ($null -ne $script:Child) {
             $lines = Read-ChildOutput $script:Child
@@ -722,6 +726,7 @@ $timer.Add_Tick({
         if ($null -ne $script:Game -and $script:Game.Process.HasExited) {
             $code = $script:Game.Process.ExitCode
             Write-LLog "game ended: exit code $code"
+            if (Invoke-CrashCheck $script:Game $code) { $crashedRun = $script:Game.Out }   # B145
             foreach ($n in (Invoke-RunLogCompaction $script:Game.Out)) { Write-LLog "log clean-up: $n" }; foreach ($n in (Invoke-EngineLogThinning $Root)) { Write-LLog "log clean-up: $n" }   # B126: SKYO_FRAMES_LOG / SKYO_LOG_QUIET
             Set-Status "The game closed (exit code $code). Logs: $($script:Game.Out)"
             $script:Game = $null
@@ -734,6 +739,7 @@ $timer.Add_Tick({
         $m = $_.Exception.Message
         if ($m -ne $script:LastTickError) { $script:LastTickError = $m; Write-LLog ("ERROR in the timer: $m`r`n" + $_.ScriptStackTrace) }   # once per message: the timer runs every 0.4 s
     }
+    if ($crashedRun) { Invoke-Handler 'Crash report offer' { param($d) Show-CrashOffer $d } $crashedRun }   # B145: after the tick's own work (the question waits for the tester)
 })
 $timer.Start()
 
@@ -750,6 +756,186 @@ function Do-Play {
     Refresh-Built
     Sync-FromFile
 }
+# ------------------------------------------------------------------ B145: the bug report (switches: beta_common.ps1 Test-BetaSwitch)
+$script:CrashOffered = @{}   # run folder -> offered already (at most once per run)
+
+# The report dialog, built but not shown. Returns a table of its parts; .Form.Tag holds the picture paths.
+function New-ReportForm([string]$preRun, [string]$runningDir) {
+    $u = @{ Runs = @(); ModeTouched = $false }
+    $f = New-Object Windows.Forms.Form
+    $f.Text = 'Sky Odyssey beta: make a bug report'
+    $f.ClientSize = New-Object Drawing.Size(620, 580)
+    $f.StartPosition = 'CenterParent'
+    $f.FormBorderStyle = 'FixedDialog'
+    $f.MaximizeBox = $false; $f.MinimizeBox = $false
+    $f.Font = New-Object Drawing.Font('Segoe UI', 9)
+    $f.AutoScaleDimensions = New-Object Drawing.SizeF(96, 96)
+    $f.AutoScaleMode = 'Dpi'
+    $u.Form = $f
+    $u.lblRun = New-Ctl Windows.Forms.Label $f 10 8 600 18 'Which start of the game is the report about?'
+    $u.lstRun = New-Ctl Windows.Forms.ListBox $f 10 28 600 140
+    if (Test-BetaSwitch 'SKYO_BETA_REPORT_RUNPICK') {
+        $u.Runs = Get-BetaRuns $Root $runningDir
+        foreach ($r in $u.Runs) {
+            $mark = $(if ($r.Running) { 'still running' } elseif ($r.Crashed) { '*** CRASHED ***' } else { '' })
+            [void]$u.lstRun.Items.Add(('{0}    {1,-6} {2}' -f $r.Time.ToString('yyyy-MM-dd HH:mm'), $(if ($r.Mode -eq 'vr') { 'VR' } elseif ($r.Mode -eq 'flat') { 'flat' } else { $r.Name }), $mark))
+        }
+        if ($u.Runs.Count -eq 0) { [void]$u.lstRun.Items.Add('(the game has not been started yet)'); $u.lstRun.Enabled = $false }
+    }
+    else { $u.lblRun.Visible = $false; $u.lstRun.Visible = $false }
+    [void](New-Ctl Windows.Forms.Label $f 10 174 600 18 'What happened? (optional)')
+    $u.txtHappened = New-Ctl Windows.Forms.TextBox $f 10 194 600 72
+    [void](New-Ctl Windows.Forms.Label $f 10 272 600 18 'What did you expect? (optional)')
+    $u.txtExpected = New-Ctl Windows.Forms.TextBox $f 10 292 600 52
+    foreach ($t in @($u.txtHappened, $u.txtExpected)) { $t.Multiline = $true; $t.AcceptsReturn = $true; $t.ScrollBars = 'Vertical'; $t.MaxLength = 4000 }
+    [void](New-Ctl Windows.Forms.Label $f 10 356 80 18 'How often?')
+    $u.cmbOften = New-Ctl Windows.Forms.ComboBox $f 92 352 170 24
+    $u.cmbOften.DropDownStyle = 'DropDownList'
+    foreach ($x in '(not said)', 'every time', 'sometimes', 'once') { [void]$u.cmbOften.Items.Add($x) }
+    $u.cmbOften.SelectedIndex = 0
+    [void](New-Ctl Windows.Forms.Label $f 330 356 70 18 'Played in:')
+    $u.cmbMode = New-Ctl Windows.Forms.ComboBox $f 404 352 206 24
+    $u.cmbMode.DropDownStyle = 'DropDownList'
+    foreach ($x in 'flat (screen)', 'VR (headset)') { [void]$u.cmbMode.Items.Add($x) }
+    $u.cmbMode.SelectedIndex = $(if ((Get-PlayMode) -eq 'vr') { 1 } else { 0 })
+    [void](New-Ctl Windows.Forms.Label $f 10 388 600 18 'Pictures (optional: .png or .jpg, up to 5, 20 MB together)')
+    $u.lstPic = New-Ctl Windows.Forms.ListBox $f 10 408 490 72
+    $u.btnAdd = New-Ctl Windows.Forms.Button $f 510 408 100 28 'Add...'
+    $u.btnRemove = New-Ctl Windows.Forms.Button $f 510 440 100 28 'Remove'
+    $u.lblPic = New-Ctl Windows.Forms.Label $f 10 484 600 18 ''
+    $u.lblPic.ForeColor = [Drawing.Color]::Firebrick
+    [void](New-Ctl Windows.Forms.Label $f 10 506 600 34 'This makes a zip file on your PC with these answers and the logs. Nothing is sent. Pictures go in as they are: look at them before you share the zip.')
+    $u.btnOk = New-Ctl Windows.Forms.Button $f 376 542 114 30 'Make report'
+    $u.btnCancel = New-Ctl Windows.Forms.Button $f 496 542 114 30 'Cancel'
+    $u.btnOk.DialogResult = [Windows.Forms.DialogResult]::OK
+    $u.btnCancel.DialogResult = [Windows.Forms.DialogResult]::Cancel
+    $f.CancelButton = $u.btnCancel
+    $f.Tag = New-Object 'Collections.Generic.List[string]'
+    $script:ReportUi = $u
+    $u.cmbMode.Add_SelectionChangeCommitted({ $script:ReportUi.ModeTouched = $true })
+    $u.lstRun.Add_SelectedIndexChanged({
+        $v = $script:ReportUi
+        $i = $v.lstRun.SelectedIndex
+        if (-not $v.ModeTouched -and $i -ge 0 -and $i -lt $v.Runs.Count -and $v.Runs[$i].Mode -ne '?') { $v.cmbMode.SelectedIndex = $(if ($v.Runs[$i].Mode -eq 'vr') { 1 } else { 0 }) }
+    })
+    $u.btnAdd.Add_Click({ Invoke-Handler 'Add pictures' {
+        $d = New-Object Windows.Forms.OpenFileDialog
+        $d.Filter = 'Pictures (*.png;*.jpg;*.jpeg)|*.png;*.jpg;*.jpeg'
+        $d.Multiselect = $true
+        $d.Title = 'Choose pictures for the report'
+        if ($d.ShowDialog() -eq 'OK') { Add-ReportPictures $d.FileNames }
+    } })
+    $u.btnRemove.Add_Click({ Invoke-Handler 'Remove picture' {
+        $v = $script:ReportUi
+        $i = $v.lstPic.SelectedIndex
+        if ($i -ge 0) { $v.Form.Tag.RemoveAt($i); $v.lstPic.Items.RemoveAt($i); $v.lblPic.Text = '' }
+    } })
+    if ($u.Runs.Count) {
+        $sel = Get-DefaultRunIndex $u.Runs
+        if ($preRun) { for ($i = 0; $i -lt $u.Runs.Count; $i++) { if ($u.Runs[$i].Dir -eq $preRun) { $sel = $i } } }
+        $u.lstRun.SelectedIndex = $sel
+    }
+    $u
+}
+
+function Add-ReportPictures($paths) {
+    $v = $script:ReportUi
+    $v.lblPic.Text = ''
+    foreach ($p in @($paths)) {
+        $have = 0L; foreach ($q in $v.Form.Tag) { $have += (Get-Item -LiteralPath $q).Length }
+        if ($v.Form.Tag.Contains($p)) { continue }
+        $why = Test-ReportPicture $p $have $v.Form.Tag.Count
+        if ($why) { $v.lblPic.Text = "Not added: $([IO.Path]::GetFileName($p)): $why"; continue }
+        $v.Form.Tag.Add($p); [void]$v.lstPic.Items.Add([IO.Path]::GetFileName($p))
+    }
+}
+
+# what the dialog says -> the options of New-BugReport
+function Get-ReportFormValues($u) {
+    $i = $u.lstRun.SelectedIndex
+    $run = ''; if ($i -ge 0 -and $i -lt $u.Runs.Count) { $run = $u.Runs[$i].Dir }
+    @{ RunDir = $run
+       Pictures = @($u.Form.Tag.ToArray())
+       Description = @{ Happened = $u.txtHappened.Text; Expected = $u.txtExpected.Text
+                        Often = $(if ($u.cmbOften.SelectedIndex -gt 0) { [string]$u.cmbOften.SelectedItem } else { '' })
+                        Mode = $(if ($u.cmbMode.SelectedIndex -eq 1) { 'VR' } else { 'flat' }) } }
+}
+
+# The message after the zip is made, built but not shown
+function New-IssueForm([string]$zip, [string]$url) {
+    $f = New-Object Windows.Forms.Form
+    $f.Text = 'Sky Odyssey beta: your report is saved'
+    $f.ClientSize = New-Object Drawing.Size(580, 250)
+    $f.StartPosition = 'CenterParent'
+    $f.FormBorderStyle = 'FixedDialog'
+    $f.MaximizeBox = $false; $f.MinimizeBox = $false
+    $f.Font = New-Object Drawing.Font('Segoe UI', 9)
+    $f.AutoScaleDimensions = New-Object Drawing.SizeF(96, 96)
+    $f.AutoScaleMode = 'Dpi'
+    $mb = (Get-Item -LiteralPath $zip).Length / 1MB
+    $box = New-Ctl Windows.Forms.TextBox $f 10 10 560 48 $zip
+    $box.Multiline = $true; $box.ReadOnly = $true
+    $text = "The zip file above is on your PC. Nothing has been sent; the launcher never uploads anything.`r`n`r`nTo report it on GitHub: press 'Open GitHub issue page' (you need a GitHub account), drag the zip into the text box of the page, then press the submit button yourself.`r`n`r`nIssues are PUBLIC: everyone can read what you write and open what you attach."
+    if ($mb -gt 25) { $text += (' The zip is {0:N0} MB and GitHub accepts at most 25 MB: make the report again with fewer pictures.' -f $mb) }
+    [void](New-Ctl Windows.Forms.Label $f 10 66 560 132 $text)
+    $open = New-Ctl Windows.Forms.Button $f 232 206 210 32 'Open GitHub issue page'
+    $close = New-Ctl Windows.Forms.Button $f 452 206 118 32 'Close'
+    $close.DialogResult = [Windows.Forms.DialogResult]::Cancel
+    $f.CancelButton = $close
+    $f.Tag = $url
+    $open.Tag = $url
+    $open.Add_Click({ param($s, $e) Invoke-Handler 'Open GitHub issue page' { param($u) Start-Process $u } ([string]$s.Tag) })
+    @{ Form = $f; Open = $open; Close = $close; Box = $box }
+}
+
+# "Make bug report" (and the offer after a crash, $preRun = that run's folder)
+function Invoke-ReportFlow([string]$preRun) {
+    $running = ''
+    if ($null -ne $script:Game -and -not $script:Game.Process.HasExited) { $running = $script:Game.Out }
+    $opt = @{ RunningDir = $running; RunDir = $preRun }
+    if (Test-BetaSwitch 'SKYO_BETA_REPORT_FORM') {
+        $u = New-ReportForm $preRun $running
+        try {
+            if ($u.Form.ShowDialog($form) -ne [Windows.Forms.DialogResult]::OK) { Set-Status 'No report made.'; return }
+            $v = Get-ReportFormValues $u
+            foreach ($k in $v.Keys) { $opt[$k] = $v[$k] }
+        }
+        finally { $u.Form.Dispose() }
+    }
+    Set-Status 'Making the report (this can take a little while)...'
+    $form.Cursor = [Windows.Forms.Cursors]::WaitCursor
+    try { $z = New-BugReport $Root '' $opt } finally { $form.Cursor = [Windows.Forms.Cursors]::Default }
+    Write-LLog "bug report made: $z"
+    Set-Status "Bug report saved (nothing was sent): $z`r`nPlease send this file to the tester contact."
+    Start-Process explorer.exe -ArgumentList "/select,`"$z`""
+    if (-not (Test-BetaSwitch 'SKYO_BETA_REPORT_ISSUE')) { return }
+    Set-Status "Bug report saved (nothing was sent): $z"
+    $desc = @{}; if ($opt.ContainsKey('Description')) { $desc = $opt.Description }
+    $mode = Get-PlayMode
+    if ($desc.ContainsKey('Mode')) { $mode = $desc.Mode }
+    $url = New-BetaIssueUrl @{ Happened = [string]$desc['Happened']; Expected = [string]$desc['Expected']; Often = [string]$desc['Often']; Mode = $mode
+        Version = (Get-Latest-Version); Gpu = (Get-GpuText); ZipName = [IO.Path]::GetFileName($z) }
+    $d = New-IssueForm $z $url
+    try { $d.Form.TopMost = $true; [void]$d.Form.ShowDialog($form) } finally { $d.Form.Dispose() }
+}
+
+# Called once when the game has closed ($game = what Start-Play returned)
+function Invoke-CrashCheck($game, [int]$code) {
+    $pick = Test-BetaSwitch 'SKYO_BETA_REPORT_RUNPICK'
+    $offer = Test-BetaSwitch 'SKYO_BETA_CRASH_OFFER'
+    if (-not $pick -and -not $offer) { return $false }
+    Save-RunExitCode $game.Out $code
+    if (-not $offer -or $script:CrashOffered.ContainsKey($game.Out) -or -not (Test-RunCrashed $game.Out)) { return $false }
+    $script:CrashOffered[$game.Out] = $true
+    Write-LLog "the run ended as a crash (exit code $code): a bug report is offered"
+    $true
+}
+function Show-CrashOffer([string]$runDir) {
+    if ($env:SKYO_BETA_NOBOX) { Write-Host "CRASH OFFER: $runDir"; return }
+    $a = [Windows.Forms.MessageBox]::Show($form, "The game stopped unexpectedly (it looks like a crash).`r`n`r`nMake a bug report about it now? Nothing is sent: it makes a zip file on your PC.", 'Sky Odyssey beta', 'YesNo', 'Question')
+    if ($a -eq 'Yes') { Invoke-ReportFlow $runDir }
+}
+
 function Get-DiagnosticText {
     $t = New-Object 'Collections.Generic.List[string]'
     $t.Add('==== launcher.log (last 300 lines) ====')
@@ -764,12 +950,7 @@ function Get-DiagnosticText {
     Hide-Private ($t -join "`r`n")
 }
 $btnPlay.Add_Click({ Invoke-Handler 'Play' { Do-Play } })
-$btnReport.Add_Click({ Invoke-Handler 'Make bug report' {
-    $z = New-BugReport $Root ''
-    Write-LLog "bug report made: $z"
-    Set-Status "Bug report saved (nothing was sent): $z`r`nPlease send this file to the tester contact."
-    Start-Process explorer.exe -ArgumentList "/select,`"$z`""
-} })
+$btnReport.Add_Click({ Invoke-Handler 'Make bug report' { Invoke-ReportFlow '' } })
 $btnFolder.Add_Click({ Invoke-Handler 'Open install folder' { Start-Process explorer.exe -ArgumentList "`"$Root`"" } })
 $btnCopyLog.Add_Click({ Invoke-Handler 'Copy log' {
     $text = Get-DiagnosticText
@@ -820,6 +1001,20 @@ if ($env:SKYO_BETA_GUITEST) {   # test hook: the window is built and filled, but
     Write-Host ("GUITEST: graphics: " + ((@('far', 'lightning', 'smooth', 'ufo', 'shadows', 'cliff', 'texpack', 'discram', 'vrres', 'vrmsaa', 'vraniso', 'flatmsaa', 'flatscale', 'flataniso') | ForEach-Object { "$_=" + (Get-OptionControlValue $_) }) -join ' '))
     Write-Host ("GUITEST: window {0}x{1} (working area of this screen {2}x{3})" -f $form.Width, $form.Height, $wa0.Width, $wa0.Height)
     if ($env:SKYO_BETA_FAIL -eq 'handler') { Invoke-Handler 'Play' { Do-Play } }
+    if ($env:SKYO_BETA_GUITEST_REPORT) {   # test hook (B145): the report dialog and the message after it are built, never shown
+        $u = New-ReportForm '' ''
+        Write-Host ("REPORTTEST: runs={0} selected={1} mode='{2}' controls={3}" -f $u.Runs.Count, $u.lstRun.SelectedIndex, $u.cmbMode.SelectedItem, $u.Form.Controls.Count)
+        foreach ($l in $u.lstRun.Items) { Write-Host "REPORTTEST: run | $l" }
+        Add-ReportPictures @($env:SKYO_BETA_GUITEST_REPORT -split ';')
+        $v = Get-ReportFormValues $u
+        Write-Host ("REPORTTEST: pictures={0} note='{1}' run={2}" -f $v.Pictures.Count, $u.lblPic.Text, $(if ($v.RunDir) { Split-Path -Leaf $v.RunDir } else { '(none)' }))
+        foreach ($c in $u.Form.Controls) { if ($c.Right -gt $u.Form.ClientSize.Width -or $c.Bottom -gt $u.Form.ClientSize.Height) { Write-Host "REPORTTEST: OUTSIDE the window: $($c.GetType().Name) '$($c.Text)'" } }
+        $u.Form.Dispose()
+        $z = New-BugReport $Root (Join-Path $env:SKYO_BETA_LOGDIR 'guitest_reports') $v
+        $d = New-IssueForm $z (New-BetaIssueUrl @{ Happened = 'x'; Version = (Get-Latest-Version); Gpu = (Get-GpuText); Mode = 'flat'; ZipName = 'x.zip' })
+        Write-Host ("REPORTTEST: issue dialog controls={0} url={1}" -f $d.Form.Controls.Count, $d.Form.Tag)
+        $d.Form.Dispose()
+    }
     if ($env:SKYO_BETA_GUITEST_B2) {   # test: the launcher and the in-game menu share one file; the last change wins (B90)
         $sayB = { param($t) Write-Host "B2TEST: $t" }
         $showIni = { param($pat) Get-Content -LiteralPath $IniFile | Where-Object { $_ -match $pat } | ForEach-Object { $_ } }

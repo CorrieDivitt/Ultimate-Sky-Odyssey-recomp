@@ -1,0 +1,47 @@
+name: Bug report
+description: Something went wrong in the Sky Odyssey beta (flat or VR)
+title: "Bug: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Issues are public.** Everyone can read what you write here and open what you attach.
+        The launcher's **Make bug report** button makes a zip with the logs on your PC. It does not upload it: you attach it yourself.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What you did and what you saw.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect?
+  - type: dropdown
+    id: how-often
+    attributes:
+      label: How often?
+      options:
+        - every time
+        - sometimes
+        - once
+  - type: input
+    id: mode
+    attributes:
+      label: Played in
+      placeholder: flat or VR
+  - type: input
+    id: version
+    attributes:
+      label: Beta version
+      description: In the title bar of the launcher window.
+  - type: input
+    id: gpu
+    attributes:
+      label: Graphics card and driver
+  - type: textarea
+    id: report-zip
+    attributes:
+      label: Report zip and pictures
+      description: Drag the file SkyOdysseyBetaReport_....zip (the reports folder of your install) into this box and wait until the upload finishes. GitHub accepts at most 25 MB per file.

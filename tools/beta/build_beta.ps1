@@ -339,6 +339,7 @@ Add-Step 'pnr' "Get ps2-native-recomp ($($Beta.PnrBase.Substring(0,7))) and appl
         Invoke-ToolOk "Applying $name" 'git' @('apply', '--whitespace=nowarn', (Join-Path $Root "tools\pnr_patches\$name.patch")) $Pnr
     }
     [IO.File]::WriteAllText((Join-Path $Pnr '.skyo_patched'), ($Beta.PnrBase + '|' + (Get-FilesHash $PatchFiles)))
+    foreach ($note in (Remove-ThirdPartySender $Root)) { Say $note }   # B145: also when a later step fails
 }
 
 # 5. Vulkan headers and import library ------------------------------------------
@@ -693,6 +694,7 @@ try {
             if ($rc -ne 0) { Fail "The flat self-test failed (exit code $rc). See above and the log: $LogFile" }
         }
     }
+    foreach ($note in (Remove-ThirdPartySender $Root)) { Say $note }   # B145
     # B88: clean up after a successful install (each part has its own switch)
     $tc = Get-Date
     $before = Get-FolderBytes $Root
