@@ -313,6 +313,20 @@ Add-Step 'extract' 'Unpack the files this build needs from the disc image (extra
     Invoke-Extract
 }
 
+# B152: the player's own hotas.ini lives in a game folder that set-up deletes (a new runtime copy, or a rebuild): copy it to saves\ first. The game takes an edited one over once (the VR copy wins); the copies are kept.
+function Save-HotasInis {
+    $saves = Join-Path $Root 'saves'
+    foreach ($g in @(@($Beta.VrGame, 'vr'), @($Beta.FlatGame, 'flat'))) {
+        $ini = Join-Path $Pnr "games\$($g[0])\hotas.ini"
+        $keep = Join-Path $saves "hotas_import_$($g[1]).ini"
+        if ((Test-Path -LiteralPath $ini) -and -not (Test-Path -LiteralPath $keep)) {
+            New-Item -ItemType Directory -Force -Path $saves | Out-Null
+            Copy-Item -LiteralPath $ini -Destination $keep
+            Say "  kept your HOTAS mapping: $keep"
+        }
+    }
+}
+
 # 4. the recompiler with our patches ---------------------------------------
 $PatchFiles = @($Beta.Patches | ForEach-Object { Join-Path $Root "tools\pnr_patches\$_.patch" })
 Add-Step 'pnr' "Get ps2-native-recomp ($($Beta.PnrBase.Substring(0,7))) and apply our $($Beta.Patches.Count) patches" {
@@ -322,7 +336,7 @@ Add-Step 'pnr' "Get ps2-native-recomp ($($Beta.PnrBase.Substring(0,7))) and appl
     (Test-Path -LiteralPath $m) -and ((Get-Content -LiteralPath $m -Raw).Trim() -eq ($Beta.PnrBase + '|' + (Get-FilesHash $PatchFiles)))
 } {
     foreach ($p in $PatchFiles) { if (-not (Test-Path -LiteralPath $p)) { Fail "A patch file is missing: $p. The install folder is incomplete." } }
-    if (Test-Path -LiteralPath $Pnr) { Say '  removing an unfinished or outdated copy'; Remove-Item -LiteralPath $Pnr -Recurse -Force }
+    if (Test-Path -LiteralPath $Pnr) { Save-HotasInis; Say '  removing an unfinished or outdated copy'; Remove-Item -LiteralPath $Pnr -Recurse -Force }
     New-Item -ItemType Directory -Force -Path $Pnr | Out-Null
     Invoke-ToolOk 'git init' 'git' @('init', '--quiet') $Pnr
     Invoke-ToolOk 'git config' 'git' @('config', 'core.autocrlf', 'true') $Pnr
@@ -571,6 +585,7 @@ function Get-BuildKey { Get-FilesHash @((Join-Path $Root 'src\vr'), (Join-Path $
 # The build scripts copy the vector program set into games\<game> only when that folder is new, so a rebuild (changed inputs, an update, an interrupted
 # build) starts from scratch: the game folder, its generated code and its build folder are removed first (about 40 s to build again).
 function Reset-GameDir([string]$game) {
+    Save-HotasInis   # B152
     foreach ($d in @((Join-Path $Pnr "games\$game"), (Join-Path $Pnr "generated\$game"), (Join-Path $Pnr "build\native-$game"))) {
         if (Test-Path -LiteralPath $d) { Remove-Item -LiteralPath $d -Recurse -Force }
     }

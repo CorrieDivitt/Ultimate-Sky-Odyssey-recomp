@@ -2,6 +2,8 @@
 
 Status: built and measured headless and in a window run on the build PC. The SKYO_VR path was compiled (the build is the VR build), not run with a headset.
 
+**B149:** PC OPTIONS > GAME > INTRO SKIP = OFF / ON writes `SKYO_SKIP_INTRO` = 0 / 2 to `saves\skyo_settings.ini`; default ON; acts from the next start. A file value of 1 shows as ON and is kept until the row is changed.
+
 ## What it does
 Boot goes: logos (Activision, Cross, XAX, Future Creates, legal text; about 940 fields) -> intro movie (about 3100 fields) -> "Press START" -> title menu (NEW GAME / LOAD GAME).
 With `SKYO_SKIP_INTRO` set, the runtime presses Start for you and the game is on the title menu at field ~1220. The switch is off by default: unset or `0` means no code path runs, no log line, same pictures.

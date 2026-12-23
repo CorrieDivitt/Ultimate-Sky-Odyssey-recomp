@@ -1,0 +1,545 @@
+diff --git a/host/skyo_input_probe.inc b/host/skyo_input_probe.inc
+new file mode 100644
+index 0000000..19600f5
+--- /dev/null
++++ b/host/skyo_input_probe.inc
+@@ -0,0 +1,369 @@
++// Sky Odyssey B150: SKYO_INPUT_PROBE, a LOG-ONLY input probe for one test run (patch skyo_input_probe.patch). Included by window.cpp inside its
++// anonymous namespace. Default 0 = nothing at all: no extra device is opened, no line is written, no hint is changed.
++// With 1: input_probe.txt in the run's log folder (SKYO_RUN_DIR, else beside PS2_FRAME_LOG, else stderr), one flushed line per event:
++// every joystick (opened by the probe too, so ignored ones report), keys from a FIXED list only (any other key is "other key", no name, no
++// scancode, no typed text), window focus, OpenXR session state, PC OPTIONS open / closed, the pad word the game receives, and a summary at exit.
++// While the game window is not in front, only the arrows, Enter, Esc and Space are looked at (GetAsyncKeyState), nothing else of the keyboard.
++// Test aids (helper runs only): SKYO_INPUT_PROBE_TEST_FRONT=1 treats the window as in front; SKYO_INPUT_PROBE_TEST_STICK=<frame> plugs two
++// virtual non-gamepad joysticks and works them from that game frame on.
++
++struct ProbeKey {
++    SDL_Scancode sc;
++    int vk;
++    const char *name;
++    bool background;  // may be looked at while the game window is not in front
++};
++// (virtual key codes as numbers: VK_LEFT 0x25 ...)
++constexpr ProbeKey kProbeKeys[] = {
++    {SDL_SCANCODE_UP, 0x26, "Up", true},          {SDL_SCANCODE_DOWN, 0x28, "Down", true},       {SDL_SCANCODE_LEFT, 0x25, "Left", true},
++    {SDL_SCANCODE_RIGHT, 0x27, "Right", true},    {SDL_SCANCODE_RETURN, 0x0D, "Enter", true},    {SDL_SCANCODE_KP_ENTER, 0x0D, "numpad Enter", false},
++    {SDL_SCANCODE_ESCAPE, 0x1B, "Esc", true},     {SDL_SCANCODE_SPACE, 0x20, "Space", true},     {SDL_SCANCODE_TAB, 0x09, "Tab", false},
++    {SDL_SCANCODE_W, 'W', "W", false},            {SDL_SCANCODE_A, 'A', "A", false},             {SDL_SCANCODE_S, 'S', "S", false},
++    {SDL_SCANCODE_D, 'D', "D", false},            {SDL_SCANCODE_F1, 0x70, "F1", false},          {SDL_SCANCODE_F2, 0x71, "F2", false},
++    {SDL_SCANCODE_F3, 0x72, "F3", false},         {SDL_SCANCODE_F4, 0x73, "F4", false},          {SDL_SCANCODE_F5, 0x74, "F5", false},
++    {SDL_SCANCODE_F6, 0x75, "F6", false},         {SDL_SCANCODE_F7, 0x76, "F7", false},          {SDL_SCANCODE_F8, 0x77, "F8", false},
++    {SDL_SCANCODE_F9, 0x78, "F9", false},         {SDL_SCANCODE_F10, 0x79, "F10", false},        {SDL_SCANCODE_F11, 0x7A, "F11", false},
++    {SDL_SCANCODE_F12, 0x7B, "F12", false},       {SDL_SCANCODE_HOME, 0x24, "Home", false},      {SDL_SCANCODE_END, 0x23, "End", false},
++    {SDL_SCANCODE_PAGEUP, 0x21, "PgUp", false},   {SDL_SCANCODE_PAGEDOWN, 0x22, "PgDn", false},  {SDL_SCANCODE_INSERT, 0x2D, "Ins", false},
++    {SDL_SCANCODE_DELETE, 0x2E, "Del", false},    {SDL_SCANCODE_KP_MULTIPLY, 0x6A, "numpad *", false}, {SDL_SCANCODE_KP_DIVIDE, 0x6F, "numpad /", false},
++};
++
++struct ProbeDevice {
++    SDL_Joystick *joystick = nullptr;
++    SDL_JoystickID id = -1;
++    std::string label;              // "joy 3 \"name\""
++    std::vector<int> rest, last;    // per axis
++    std::vector<Uint8> hat;
++};
++struct ProbeCount {
++    unsigned n[4] = {};             // [front ? 0 : 1] + [PC OPTIONS open ? 0 : 2]
++};
++
++struct Probe {
++    bool on = false;
++    std::FILE *file = nullptr;
++    Uint32 t0 = 0;
++    bool front = false;
++    int options = 0;
++    bool devices_dirty = true;
++    std::vector<ProbeDevice> devices;
++    std::vector<std::pair<std::string, ProbeCount>> counts;   // "device: control", in the order first seen
++    std::vector<std::pair<std::string, std::pair<int, int>>> ranges;   // "device: axis n" -> lowest, highest
++    bool back_key[sizeof kProbeKeys / sizeof kProbeKeys[0]] = {};
++    bool test_front = false;
++    long long test_stick_from = -1;
++    int test_index[2] = {-1, -1};
++    SDL_Joystick *test_joy[2] = {};
++    int test_step = 0;
++} g_probe;
++
++void probe_line(const char *fmt, ...) {
++    char text[1024];
++    va_list ap;
++    va_start(ap, fmt);
++    std::vsnprintf(text, sizeof text, fmt, ap);
++    va_end(ap);
++    std::FILE *out = g_probe.file ? g_probe.file : stderr;
++    std::fprintf(out, "%st=%ums frame=%llu front=%d pcoptions=%s | %s\n", g_probe.file ? "" : "[input-probe] ", static_cast<unsigned>(SDL_GetTicks() - g_probe.t0),
++                 static_cast<unsigned long long>(ps2::frames_run()), g_probe.front ? 1 : 0, g_probe.options > 0 ? "OPEN" : "closed", text);
++    std::fflush(out);
++}
++
++void probe_count(const std::string &what) {
++    const int column = (g_probe.front ? 0 : 1) + (g_probe.options > 0 ? 0 : 2);
++    for (auto &c : g_probe.counts)
++        if (c.first == what) { ++c.second.n[column]; return; }
++    g_probe.counts.push_back({what, {}});
++    ++g_probe.counts.back().second.n[column];
++}
++
++bool probe_in_front() {
++    if (g_probe.test_front) return true;
++    if (!g_window) return false;
++#ifdef _WIN32
++    SDL_SysWMinfo info;
++    SDL_VERSION(&info.version);
++    if (SDL_GetWindowWMInfo(g_window, &info) && info.subsystem == SDL_SYSWM_WINDOWS) return GetForegroundWindow() == info.info.win.window;
++#endif
++    return (SDL_GetWindowFlags(g_window) & SDL_WINDOW_INPUT_FOCUS) != 0;
++}
++
++bool probe_async_down(int vk) {
++#ifdef _WIN32
++    return (GetAsyncKeyState(vk) & 0x8000) != 0;
++#else
++    (void)vk;
++    return false;
++#endif
++}
++
++// before SDL_Init: the file, the header, the background-joystick hint
++void probe_init() {
++    const std::string v = ps2::os::env("SKYO_INPUT_PROBE");
++    g_probe.on = !v.empty() && v != "0";
++    if (!g_probe.on) return;
++    g_probe.t0 = SDL_GetTicks();
++    std::string folder = ps2::os::env("SKYO_RUN_DIR");
++    if (folder.empty()) {
++        const std::string frames = ps2::os::env("PS2_FRAME_LOG");
++        if (!frames.empty()) folder = ps2::os::path(frames).parent_path().string();
++    }
++    if (!folder.empty()) g_probe.file = ps2::os::open((ps2::os::path(folder) / "input_probe.txt").string(), "w");
++    std::fprintf(stderr, "[input-probe] SKYO_INPUT_PROBE on: %s\n", g_probe.file ? "writing input_probe.txt in the run's log folder" : "no log folder, writing here");
++    g_probe.test_front = ps2::os::env("SKYO_INPUT_PROBE_TEST_FRONT") == "1";
++    const std::string ts = ps2::os::env("SKYO_INPUT_PROBE_TEST_STICK");
++    if (!ts.empty()) g_probe.test_stick_from = std::strtoll(ts.c_str(), nullptr, 10);
++    const bool had = SDL_GetHintBoolean(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, SDL_FALSE) == SDL_TRUE;
++    SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
++    probe_line("Sky Odyssey input probe (B150). Columns: t = ms since start, frame = game frame, front = the game window is the foreground window");
++    probe_line("background joystick events: ON (set by the probe whatever SKYO_HOTAS says; before the probe it was %s; HOTAS input is %s)", had ? "already on" : "off", g_hotas_on ? "on" : "off");
++    probe_line("devices the game does not use are opened by the probe as well, so that they report; the game reads none of them. Opening a game controller again only adds a reference in SDL; SDL may set a player light on a newly opened controller");
++}
++
++// test aid: two virtual joysticks that are no game controllers, before the HOTAS looks for its device
++void probe_test_attach() {
++    if (!g_probe.on || g_probe.test_stick_from < 0) return;
++    static const char *const kNames[2] = {"T.Flight Hotas X (probe test)", "probe test throttle"};
++    for (int n = 0; n < 2; ++n) {
++        SDL_VirtualJoystickDesc desc;
++        SDL_zero(desc);
++        desc.version = SDL_VIRTUAL_JOYSTICK_DESC_VERSION;
++        desc.type = n == 0 ? SDL_JOYSTICK_TYPE_FLIGHT_STICK : SDL_JOYSTICK_TYPE_THROTTLE;
++        desc.naxes = 5;
++        desc.nbuttons = 12;
++        desc.nhats = 1;
++        desc.name = kNames[n];
++        g_probe.test_index[n] = SDL_JoystickAttachVirtualEx(&desc);
++        if (g_probe.test_index[n] >= 0) g_probe.test_joy[n] = SDL_JoystickOpen(g_probe.test_index[n]);
++        if (!g_probe.test_joy[n]) probe_line("TEST: cannot attach virtual joystick %d: %s", n, SDL_GetError());
++    }
++}
++
++void probe_test_run() {
++    if (g_probe.test_stick_from < 0 || !g_probe.test_joy[0] || !g_probe.test_joy[1]) return;
++    const long long now = static_cast<long long>(ps2::frames_run()) - g_probe.test_stick_from;
++    SDL_Joystick *a = g_probe.test_joy[0], *b = g_probe.test_joy[1];
++    static const long long at[] = {0, 20, 40, 60, 80, 100, 120, 140, 160};
++    while (g_probe.test_step < 9 && now >= at[g_probe.test_step]) {
++        switch (g_probe.test_step++) {
++        case 0: SDL_JoystickSetVirtualButton(a, 2, SDL_PRESSED); break;
++        case 1: SDL_JoystickSetVirtualButton(a, 2, SDL_RELEASED); break;
++        case 2: SDL_JoystickSetVirtualHat(a, 0, SDL_HAT_UP); break;
++        case 3: SDL_JoystickSetVirtualHat(a, 0, SDL_HAT_CENTERED); break;
++        case 4: SDL_JoystickSetVirtualAxis(a, 0, 20000); break;
++        case 5: SDL_JoystickSetVirtualAxis(a, 0, 20500); break;   // below the 10 % step: not logged
++        case 6: SDL_JoystickSetVirtualAxis(a, 0, 0); SDL_JoystickSetVirtualButton(b, 1, SDL_PRESSED); break;
++        case 7: SDL_JoystickSetVirtualButton(b, 1, SDL_RELEASED); SDL_JoystickSetVirtualAxis(b, 2, -30000); break;
++        case 8: SDL_JoystickSetVirtualAxis(b, 2, 0); break;
++        }
++    }
++}
++
++ProbeDevice *probe_find(SDL_JoystickID id) {
++    for (ProbeDevice &d : g_probe.devices)
++        if (d.id == id) return &d;
++    return nullptr;
++}
++
++void probe_open(int index) {
++    const SDL_JoystickID id = SDL_JoystickGetDeviceInstanceID(index);
++    if (id < 0 || probe_find(id)) return;
++    ProbeDevice d;
++    d.id = id;
++    const char *name = SDL_JoystickNameForIndex(index);
++    d.label = "joy " + std::to_string(id) + " \"" + (name ? name : "?") + "\"";
++    d.joystick = SDL_JoystickOpen(index);
++    if (!d.joystick) {
++        probe_line("%s: the probe cannot open it: %s", d.label.c_str(), SDL_GetError());
++        return;
++    }
++    const int axes = SDL_JoystickNumAxes(d.joystick);
++    for (int a = 0; a < axes; ++a) {
++        const int v = SDL_JoystickGetAxis(d.joystick, a);
++        d.rest.push_back(v);
++        d.last.push_back(v);
++    }
++    d.hat.assign(static_cast<std::size_t>(std::max(0, SDL_JoystickNumHats(d.joystick))), SDL_HAT_CENTERED);
++    g_probe.devices.push_back(d);
++}
++
++std::string probe_use(int index, SDL_JoystickID id) {
++    for (int port = 0; port < 2; ++port)
++        if (g_pads[port] && SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(g_pads[port])) == id) return "USED as gamepad, port " + std::to_string(port + 1);
++    if (g_hjoy && SDL_JoystickInstanceID(g_hjoy) == id) return "USED as the HOTAS (port 1)";
++    if (SDL_IsGameController(index)) return g_pads[0] && g_pads[1] ? "IGNORED: a game controller, but both ports already have one" : "IGNORED: a game controller, not opened by the game";
++    if (!g_hotas_on) return "IGNORED: not a game controller and HOTAS input is off";
++    if (g_hjoy) return "IGNORED: not a game controller and another device is the HOTAS";
++    return "IGNORED: not a game controller and hotas.ini does not match its name or GUID";
++}
++
++void probe_list(const char *why) {
++    probe_line("---- devices (%s): %d", why, SDL_NumJoysticks());
++    for (int i = 0; i < SDL_NumJoysticks(); ++i) {
++        const SDL_JoystickID id = SDL_JoystickGetDeviceInstanceID(i);
++        char guid[40] = "?";
++        SDL_JoystickGetGUIDString(SDL_JoystickGetDeviceGUID(i), guid, sizeof guid);
++        const ProbeDevice *d = probe_find(id);
++        SDL_Joystick *j = d ? d->joystick : nullptr;
++        const char *name = SDL_JoystickNameForIndex(i);
++        probe_line("index %d instance %d \"%s\" GUID %s vendor %04x product %04x gamecontroller %s axes %d buttons %d hats %d balls %d -> %s", i, static_cast<int>(id), name ? name : "?", guid,
++                   SDL_JoystickGetDeviceVendor(i), SDL_JoystickGetDeviceProduct(i), SDL_IsGameController(i) ? "yes" : "no", j ? SDL_JoystickNumAxes(j) : -1, j ? SDL_JoystickNumButtons(j) : -1,
++                   j ? SDL_JoystickNumHats(j) : -1, j ? SDL_JoystickNumBalls(j) : -1, probe_use(i, id).c_str());
++        if (d)
++            for (std::size_t a = 0; a < d->rest.size(); ++a) probe_line("    instance %d axis %zu rest value at start %d", static_cast<int>(id), a, d->rest[a]);
++    }
++}
++
++void probe_start() {
++    if (!g_probe.on) return;
++    g_probe.front = probe_in_front();
++    ps2::skyo_probe_enable();
++    for (int i = 0; i < SDL_NumJoysticks(); ++i) probe_open(i);
++    probe_list("at start");
++    g_probe.devices_dirty = false;
++}
++
++void probe_key(const SDL_Event &e) {
++    const bool down = e.type == SDL_KEYDOWN;
++    if (down && e.key.repeat) return;
++    const ProbeKey *k = nullptr;
++    for (const ProbeKey &p : kProbeKeys)
++        if (p.sc == e.key.keysym.scancode) { k = &p; break; }
++    if (!g_probe.front) return;   // not in front: only the four background keys, through GetAsyncKeyState (probe_tick)
++    if (!k) {
++        probe_line("keyboard (SDL): other key %s", down ? "down" : "up");
++        if (down) probe_count("keyboard: other key");
++        return;
++    }
++    probe_line("keyboard (SDL): %s %s (GetAsyncKeyState sees it down: %s)", k->name, down ? "down" : "up", probe_async_down(k->vk) ? "yes" : "no");
++    if (down) probe_count(std::string("keyboard: ") + k->name);
++}
++
++// every SDL event, before the game or the quick menu takes it
++void probe_event(const SDL_Event &e) {
++    if (!g_probe.on) return;
++    g_probe.front = probe_in_front();
++    switch (e.type) {
++    case SDL_KEYDOWN: case SDL_KEYUP: probe_key(e); break;
++    case SDL_WINDOWEVENT:
++        if (e.window.event == SDL_WINDOWEVENT_FOCUS_GAINED || e.window.event == SDL_WINDOWEVENT_FOCUS_LOST)
++            probe_line("window keyboard focus %s", e.window.event == SDL_WINDOWEVENT_FOCUS_GAINED ? "GAINED" : "LOST");
++        break;
++    case SDL_JOYDEVICEADDED:
++        probe_open(e.jdevice.which);
++        g_probe.devices_dirty = true;
++        break;
++    case SDL_JOYDEVICEREMOVED:
++        for (std::size_t i = 0; i < g_probe.devices.size(); ++i)
++            if (g_probe.devices[i].id == e.jdevice.which) {
++                probe_line("%s UNPLUGGED", g_probe.devices[i].label.c_str());
++                SDL_JoystickClose(g_probe.devices[i].joystick);
++                g_probe.devices.erase(g_probe.devices.begin() + static_cast<std::ptrdiff_t>(i));
++                break;
++            }
++        g_probe.devices_dirty = true;
++        break;
++    case SDL_JOYBUTTONDOWN: case SDL_JOYBUTTONUP:
++        if (ProbeDevice *d = probe_find(e.jbutton.which)) {
++            const bool down = e.type == SDL_JOYBUTTONDOWN;
++            probe_line("%s button %d %s", d->label.c_str(), e.jbutton.button, down ? "down" : "up");
++            if (down) probe_count(d->label + ": button " + std::to_string(e.jbutton.button));
++        }
++        break;
++    case SDL_JOYHATMOTION:
++        if (ProbeDevice *d = probe_find(e.jhat.which)) {
++            const Uint8 v = e.jhat.value;
++            const std::string dir = std::string(v & SDL_HAT_UP ? "up" : "") + (v & SDL_HAT_DOWN ? "down" : "") + (v & SDL_HAT_LEFT ? "left" : "") + (v & SDL_HAT_RIGHT ? "right" : "");
++            probe_line("%s hat %d %s", d->label.c_str(), e.jhat.hat, dir.empty() ? "centred" : dir.c_str());
++            if (!dir.empty()) probe_count(d->label + ": hat " + std::to_string(e.jhat.hat) + " " + dir);
++        }
++        break;
++    case SDL_JOYBALLMOTION:
++        if (ProbeDevice *d = probe_find(e.jball.which)) probe_count(d->label + ": ball " + std::to_string(e.jball.ball));
++        break;
++    case SDL_JOYAXISMOTION:
++        if (ProbeDevice *d = probe_find(e.jaxis.which)) {
++            const std::size_t a = e.jaxis.axis;
++            if (a >= d->last.size()) break;
++            Sint16 first = 0;
++            // SDL reports 0 until the device has spoken: the first value it gave is the better "rest"
++            if (d->rest[a] == 0 && d->last[a] == 0 && SDL_JoystickGetAxisInitialState(d->joystick, static_cast<int>(a), &first)) d->rest[a] = d->last[a] = first;
++            const int v = e.jaxis.value;
++            const std::string what = d->label + ": axis " + std::to_string(a);
++            bool seen = false;
++            for (auto &r : g_probe.ranges)
++                if (r.first == what) { r.second.first = std::min(r.second.first, v); r.second.second = std::max(r.second.second, v); seen = true; break; }
++            if (!seen) g_probe.ranges.push_back({what, {std::min(v, d->rest[a]), std::max(v, d->rest[a])}});
++            if (std::abs(v - d->last[a]) <= 6553) break;   // about 10 % of the range
++            d->last[a] = v;
++            probe_line("%s axis %zu = %d (rest %d)", d->label.c_str(), a, v, d->rest[a]);
++            probe_count(what);
++        }
++        break;
++    case SDL_CONTROLLERBUTTONDOWN: case SDL_CONTROLLERBUTTONUP: {
++        const char *b = SDL_GameControllerGetStringForButton(static_cast<SDL_GameControllerButton>(e.cbutton.button));
++        probe_line("joy %d as SDL gamepad: '%s' %s", static_cast<int>(e.cbutton.which), b ? b : "?", e.type == SDL_CONTROLLERBUTTONDOWN ? "down" : "up");
++        break;
++    }
++    default: break;
++    }
++}
++
++// once per pass of the window thread, after the events
++void probe_tick() {
++    if (!g_probe.on) return;
++    const bool front = probe_in_front();
++    if (front != g_probe.front) {
++        g_probe.front = front;
++        probe_line("the game window is %s", front ? "IN FRONT" : "NOT IN FRONT");
++    }
++    const int options = ps2::skyo_probe_options_open();
++    if (options >= 0 && options != g_probe.options) {
++        g_probe.options = options;
++        probe_line("PC OPTIONS %s", options ? "OPENED" : "CLOSED");
++    }
++    for (int state = 0; ps2::skyo_probe_xr_pop(state);) {
++        static const char *const kStates[] = {"unknown", "idle", "ready", "synchronized", "visible", "focused", "stopping", "loss pending", "exiting"};
++        probe_line("OpenXR session state %d (%s)", state, state >= 0 && state <= 8 ? kStates[state] : "?");
++    }
++    if (g_probe.devices_dirty) {
++        g_probe.devices_dirty = false;
++        probe_list("after a plug or unplug");
++    }
++    for (std::size_t i = 0; i < sizeof kProbeKeys / sizeof kProbeKeys[0]; ++i) {
++        const ProbeKey &k = kProbeKeys[i];
++        if (!k.background) continue;
++        const bool down = !front && probe_async_down(k.vk);
++        if (down == g_probe.back_key[i]) continue;
++        g_probe.back_key[i] = down;
++        if (front) continue;
++        probe_line("keyboard (GetAsyncKeyState, window not in front): %s %s", k.name, down ? "down" : "up");
++        if (down) probe_count(std::string("keyboard (not in front): ") + k.name);
++    }
++    ps2::SkyoPadProbe p;
++    while (ps2::skyo_probe_pad_pop(p)) {
++        static const char *const kNames[16] = {"select", "l3", "r3", "start", "up", "right", "down", "left", "l2", "r2", "l1", "r1", "triangle", "circle", "cross", "square"};
++        std::string names;
++        for (int i = 0; i < 16; ++i)
++            if (p.buttons & (1u << i)) names += std::string(" ") + kNames[i];
++        probe_line("game receives (at frame %llu) port %d: %04X%s, right stick %u %u, left stick %u %u", static_cast<unsigned long long>(p.frame), p.port + 1, p.buttons,
++                   names.empty() ? " nothing pressed" : names.c_str(), p.axes[0], p.axes[1], p.axes[2], p.axes[3]);
++    }
++    probe_test_run();
++}
++
++void probe_finish() {
++    if (!g_probe.on) return;
++    probe_tick();
++    probe_line("==== summary: presses (axes: moves of more than 10 %%) per control; front / back = game window in front or not; closed / OPEN = PC OPTIONS");
++    for (const auto &c : g_probe.counts)
++        probe_line("  %-60s front,closed %u  back,closed %u  front,OPEN %u  back,OPEN %u", c.first.c_str(), c.second.n[2], c.second.n[3], c.second.n[0], c.second.n[1]);
++    for (const auto &r : g_probe.ranges) if (r.second.first != r.second.second) probe_line("  %-60s lowest %d highest %d", r.first.c_str(), r.second.first, r.second.second);
++    if (g_probe.counts.empty()) probe_line("  no control was used");
++    probe_line("==== end");
++    for (ProbeDevice &d : g_probe.devices) SDL_JoystickClose(d.joystick);
++    g_probe.devices.clear();
++    if (g_probe.file) std::fclose(g_probe.file);
++    g_probe.file = nullptr;
++    g_probe.on = false;
++}
+diff --git a/host/window.cpp b/host/window.cpp
+index 203827f..e40bae0 100644
+--- a/host/window.cpp
++++ b/host/window.cpp
+@@ -36,6 +36,7 @@
+ #include <atomic>
+ #include <chrono>
+ #include <cctype>
++#include <cstdarg>
+ #include <cmath>
+ #include <filesystem>
+ #include <functional>
+@@ -1196,6 +1197,8 @@ void hotas_apply(std::uint16_t &pressed, std::uint8_t &lx, std::uint8_t &ly, std
+     }
+ }
+ 
++#include "skyo_input_probe.inc"   // B150: SKYO_INPUT_PROBE (log only, off by default)
++
+ void poll_port(int port) {
+     static bool plugged[2] = {};
+     SDL_GameController *pad = g_pads[port];
+@@ -1938,6 +1941,7 @@ void poll() {
+     while (timed_poll_event(e)) {
+         window_stage("handling a window event");
+         const EventTimer event_timer{e.type};
++        probe_event(e);   // B150 SKYO_INPUT_PROBE: log only
+         if (e.type == SDL_QUIT) {
+             ps2::flush_memory_card();  // right away: a save made a moment ago must not wait for the emulation to wind down
+             ps2::halt("window closed");
+@@ -1994,6 +1998,7 @@ void poll() {
+     const auto after_events = ps2::hitch::on() ? ps2::hitch::Clock::now() : ps2::hitch::Clock::time_point{};
+     poll_port(0);
+     poll_port(1);
++    probe_tick();   // B150 SKYO_INPUT_PROBE
+     show_notice();
+     if (g_menu_redraw) menu_show_again();
+     if (ps2::hitch::on() && ps2::hitch::ms_since(after_events) > ps2::hitch::threshold_ms() / 3)
+@@ -2521,6 +2526,7 @@ bool open_window(bool fullscreen) {
+     g_pad_log = !pad_log.empty() && pad_log != "0";
+     if (!script.empty()) SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+     hotas_init();   // SKYO_HOTAS (also sets the background-events hint)
++    probe_init();   // B150 SKYO_INPUT_PROBE (sets the hint too while it is on)
+     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMECONTROLLER) != 0) {
+         std::fprintf(stderr, "SDL: %s\n", SDL_GetError());
+         return false;
+@@ -2652,7 +2658,9 @@ bool open_window(bool fullscreen) {
+     }
+     for (int i = 0; i < SDL_NumJoysticks(); ++i)
+         if (SDL_IsGameController(i)) open_pad(i);
++    probe_test_attach();
+     hotas_scan();   // SKYO_HOTAS
++    probe_start();   // B150 SKYO_INPUT_PROBE
+     SDL_ShowCursor(SDL_DISABLE);  // no pointer over the game (the title bar and the window's edge still show it)
+     g_notice_text = kStartNotice;
+     std::fprintf(stderr, "[menu] the quick menu: F1%s on the keyboard, hold Select then press Start (or Guide) on a controller\n",
+@@ -2787,6 +2795,7 @@ int run_window(const std::function<int()> &emulate) {
+         ps2::g_options.keep_alive = [] { poll(); };
+         ps2::blk::mark_emulation_thread();
+         const int result = emulate();
++        probe_finish();   // B150
+         finish_audio();
+ #ifdef __APPLE__
+         destroy_metal_view();
+@@ -2866,6 +2875,7 @@ int run_window(const std::function<int()> &emulate) {
+     }
+     emulation.join();
+     ps2::flush_memory_card();
++    probe_finish();   // B150: the input probe's summary
+     finish_audio();
+ #ifdef __APPLE__
+     destroy_metal_view();
+diff --git a/runtime/include/ps2/system.hpp b/runtime/include/ps2/system.hpp
+index 94ec42d..a8526ca 100644
+--- a/runtime/include/ps2/system.hpp
++++ b/runtime/include/ps2/system.hpp
+@@ -183,6 +183,13 @@ std::uint64_t frames_run();
+ // SKYO_HOTAS: read-only peek at guest RAM (aligned 32-bit word; a benign race with the emulation thread) and the VR bridge's flight state (1 flight, 0 not, -1 unknown)
+ std::uint32_t read_guest_u32(std::uint32_t addr);
+ int skyo_flight_state();
++// B150 SKYO_INPUT_PROBE (host\skyo_input_probe.inc), read only: the pad as the game receives it (after the VR bridge's filters), queued on change once enabled;
++// the OpenXR session states the renderer saw; PC OPTIONS open (-1 = no VR renderer in this build).
++struct SkyoPadProbe { std::uint64_t frame; int port; std::uint16_t buttons; std::uint8_t axes[4]; };
++void skyo_probe_enable();
++bool skyo_probe_pad_pop(SkyoPadProbe &out);
++bool skyo_probe_xr_pop(int &state);
++int skyo_probe_options_open();
+ void skyo_request_recentre();   // B66: a HOTAS button mapped to 'recentre' (host\window.cpp): the VR view recentre, as F9 (src\vr\vr_bridge.cpp); nothing in builds without the VR renderer
+ void skyo_quick_hint(int button, int state, unsigned ms);   // B102: the HOTAS quick button (host\window.cpp) -> the VR bridge's HOLD TO LOAD message; nothing without the VR renderer
+ bool skyo_quicksave_fix();   // B101: SKYO_QUICKSAVE_FIX (default 1; 0 = quick save / load as before); host\window.cpp reads it for the HOTAS quick button
+diff --git a/runtime/src/system.cpp b/runtime/src/system.cpp
+index 1bd06a6..434fd5f 100644
+--- a/runtime/src/system.cpp
++++ b/runtime/src/system.cpp
+@@ -69,6 +69,8 @@ namespace ps2 { void skyo_camlog_vblank(std::uint64_t frame); }  // SKYO_CAMLOG
+ #ifdef SKYO_VR_BUILD
+ #include "vr_bridge.h"  // SKYO_VR slice step 2: skyo_vr_vblank (our head-steering words, Sky Odyssey repository src\vr)
+ extern "C" unsigned skyo_vr_pad_menu(std::uint16_t *buttons2, std::uint8_t *axes2) __attribute__((weak));   // B69: PC OPTIONS menu (src\vr\vr_options.h); weak: a bridge without the menu does not define it
++extern "C" int skyo_vr_probe_xr_pop() __attribute__((weak));        // B150 SKYO_INPUT_PROBE (src\vr\vr_probe.h)
++extern "C" int skyo_vr_probe_options_open() __attribute__((weak));
+ #endif
+ namespace ps2 {
+ 
+@@ -278,6 +280,21 @@ void pad_init() {
+     (void)once;
+ }
+ 
++// B150 SKYO_INPUT_PROBE: what the two ports were last given, queued for the host's log when it changes (buttons, or a stick by 24 or more)
++std::atomic<bool> g_probe_pads{false};
++std::mutex g_probe_lock;
++std::deque<SkyoPadProbe> g_probe_queue;
++void probe_pad(int port, std::uint16_t buttons, const std::uint8_t *axes) {
++    static SkyoPadProbe last[2] = {{0, 0, 0, {128, 128, 128, 128}}, {0, 1, 0, {128, 128, 128, 128}}};
++    SkyoPadProbe &l = last[port];
++    bool changed = l.buttons != buttons;
++    for (int a = 0; a < 4; ++a) changed = changed || std::abs(static_cast<int>(axes[a]) - l.axes[a]) >= 24 || (axes[a] == 128 && l.axes[a] != 128);
++    if (!changed) return;
++    l = {g_frames, port, buttons, {axes[0], axes[1], axes[2], axes[3]}};
++    std::lock_guard<std::mutex> hold(g_probe_lock);
++    if (g_probe_queue.size() < 4096) g_probe_queue.push_back(l);
++}
++
+ void latch_pads() {
+     PadSample pads[2];
+     unsigned apply;
+@@ -302,6 +319,7 @@ void latch_pads() {
+     for (int p = 0; p < 2; ++p) {
+         if (!(apply & (1u << p))) continue;
+         iop::sio2::set_buttons(p, pads[p].buttons);
++        if (g_probe_pads.load(std::memory_order_relaxed)) probe_pad(p, pads[p].buttons, pads[p].axes);   // B150
+         for (int a = 0; a < 4; ++a) iop::sio2::set_axis(p, a, pads[p].axes[a]);
+         iop::sio2::set_pressure(p, 8, pads[p].l2);
+         iop::sio2::set_pressure(p, 9, pads[p].r2);
+@@ -1490,9 +1508,7 @@ int run() {
+                      100.0 * static_cast<double>(skipped) / static_cast<double>(std::max<std::uint64_t>(now() - started_at, 1)));
+     std::fprintf(stderr, "[ee] stopped after %llu frames, %llu cycles: %s\n",
+                  static_cast<unsigned long long>(g_frames), static_cast<unsigned long long>(now()), g_halt_reason.c_str());
+-#ifdef SKYO_VR_BUILD
+     skyo_vr_halt(g_halt_reason.c_str());   // SKYO_VR: the window thread ends the process with _Exit (no atexit), so stop the VR threads here (src\vr\vr_bridge.cpp)
+-#endif
+     return 0;
+ }
+ 
+@@ -1713,6 +1729,27 @@ int skyo_flight_state() {
+     return -1;
+ #endif
+ }
++void skyo_probe_enable() { g_probe_pads.store(true); }
++bool skyo_probe_pad_pop(SkyoPadProbe &out) {
++    std::lock_guard<std::mutex> hold(g_probe_lock);
++    if (g_probe_queue.empty()) return false;
++    out = g_probe_queue.front();
++    g_probe_queue.pop_front();
++    return true;
++}
++bool skyo_probe_xr_pop(int &state) {
++#ifdef SKYO_VR_BUILD
++    if (skyo_vr_probe_xr_pop) { state = skyo_vr_probe_xr_pop(); return state >= 0; }
++#endif
++    (void)state;
++    return false;
++}
++int skyo_probe_options_open() {
++#ifdef SKYO_VR_BUILD
++    if (skyo_vr_probe_options_open) return skyo_vr_probe_options_open();
++#endif
++    return -1;
++}
+ bool skyo_quicksave_fix() { return skyo_qs::on(); }   // B101: SKYO_QUICKSAVE_FIX (host\window.cpp: the HOTAS quick button)
+ extern "C" void skyo_quick_request(int kind) { quick_request(kind == 1 ? QuickKey::load : QuickKey::save); }   // B101: the VR bridge's pad chord and key poll (src\vr\vr_bridge.cpp): 0 = quick save, 1 = quick load
+ void skyo_quick_hint(int button, int state, unsigned ms) {

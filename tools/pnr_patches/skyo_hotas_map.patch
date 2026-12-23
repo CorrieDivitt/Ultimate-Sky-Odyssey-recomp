@@ -1,0 +1,363 @@
+diff --git a/host/window.cpp b/host/window.cpp
+index 5337834..fff9d18 100644
+--- a/host/window.cpp
++++ b/host/window.cpp
+@@ -53,6 +53,7 @@
+ #include "ps2/hitch.hpp"
+ #include "ps2/blocklog.hpp"
+ #include "ps2/skyo_diag.hpp"  // B134
++#include "ps2/skyo_hotas.hpp"  // B152
+ #include "ps2/os.hpp"
+ #include "ps2/video.hpp"
+ #include "stretch.hpp"
+@@ -178,6 +179,7 @@ int g_stick_step[2] = {};  // the left stick moving the highlight: -1 up, 1 down
+ int g_pm_state = 0;
+ bool g_pm_quick_chord = true;   // Back + Start opens the quick menu (false: it has a button of its own)
+ std::uint32_t g_pm_host = 0;    // the host's own actions held on their buttons in this pass
++std::vector<SDL_JoystickID> g_treated;   // B152: game controllers the player uses as joysticks (PC OPTIONS > CONTROLS > HOTAS)
+ bool g_real_pads = true;        // PS2_REAL_PADS=0: no real controller or joystick is opened (tests; SDL's virtual ones still are)
+ // The inner resolution (PS2_SCALE): the one of this run, and the one keys.ini holds for the next start (the menu changes that one).
+ int g_scale_now = 1, g_scale_next = 1;
+@@ -369,16 +371,19 @@ void close_pad(SDL_JoystickID id) {
+ // Lines starting with # are comments. Controller input then counts while the window is in the background too, so a test
+ // does not depend on which window has the focus.
+ struct Step {
+-    enum Kind { kPlug, kUnplug, kButton, kAxis };
++    enum Kind { kPlug, kUnplug, kButton, kAxis, kPlugJoy, kJButton, kJAxis, kJHat };   // B152: the last four drive plain virtual joysticks
+     std::uint64_t frame = 0, frames = 0;
+     Kind kind = kPlug;
+     int pad = 0, control = 0, value = 0;
++    std::string name;          // B152 plugjoy
++    int axes = 0, buttons = 0, hats = 0;
+ };
+ 
+ struct Hold {
+     std::uint64_t until = 0;
+     int pad = 0, control = 0;
+     bool axis = false;
++    int kind = 0, restore = 0;   // B152: kind of a joystick hold and the value it goes back to
+ };
+ 
+ struct VirtualPad {
+@@ -389,7 +394,7 @@ struct VirtualPad {
+ std::vector<Step> g_script;
+ std::size_t g_next_step = 0;
+ std::vector<Hold> g_holds;
+-VirtualPad g_virtual[4];
++VirtualPad g_virtual[8];   // 4..7: plain joysticks (B152)
+ 
+ int SDLCALL virtual_rumble(void *user, Uint16 low, Uint16 high) {
+     const int n = static_cast<int>(reinterpret_cast<std::intptr_t>(user));
+@@ -428,7 +433,18 @@ void load_pad_script(const std::string &path) {
+         step.frame = frame;
+         step.pad = pad;
+         const std::string w = what;
+-        bool ok = fields >= 3 && pad >= 0 && pad < 4;
++        bool ok = fields >= 3 && pad >= 0 && pad < 8;
++        // B152: <frame> plugjoy <4..7> <axes> <buttons> <hats> <name_with_underscores> | jbutton <n> <b> <frames> | jaxis <n> <axis> <value> <frames> | jhat <n> <hat> <SDL_HAT value> <frames>
++        if (ok && (w == "plugjoy" || w == "jbutton" || w == "jaxis" || w == "jhat")) {
++            char nm[64] = {};
++            if (w == "plugjoy") { step.kind = Step::kPlugJoy; ok = std::sscanf(line, "%*u %*s %*d %d %d %d %63s", &step.axes, &step.buttons, &step.hats, nm) == 4; step.name = nm; std::replace(step.name.begin(), step.name.end(), '_', ' '); }
++            else if (w == "jbutton") { step.kind = Step::kJButton; ok = std::sscanf(line, "%*u %*s %*d %d %llu", &step.control, &frames) == 2; }
++            else { step.kind = w == "jaxis" ? Step::kJAxis : Step::kJHat; ok = std::sscanf(line, "%*u %*s %*d %d %d %llu", &step.control, &step.value, &frames) == 3; }
++            if (!ok || pad < 4) { std::fprintf(stderr, "[pad] %s line %d is not a step: %s", path.c_str(), number, line); continue; }
++            step.frames = frames;
++            g_script.push_back(step);
++            continue;
++        }
+         if (ok && (w == "plug" || w == "unplug")) step.kind = w == "plug" ? Step::kPlug : Step::kUnplug;
+         else if (ok && w == "button" && std::sscanf(line, "%*u %*s %*d %*s %llu", &frames) == 1) {
+             step.kind = Step::kButton;
+@@ -504,13 +520,31 @@ void play_pad_script() {
+             continue;
+         }
+         if (SDL_Joystick *j = g_virtual[h->pad].joystick) {
+-            if (h->axis) SDL_JoystickSetVirtualAxis(j, h->control, raw_axis(h->control, 0));
++            if (h->kind == Step::kJButton) SDL_JoystickSetVirtualButton(j, h->control, SDL_RELEASED);
++            else if (h->kind == Step::kJHat) SDL_JoystickSetVirtualHat(j, h->control, SDL_HAT_CENTERED);
++            else if (h->kind == Step::kJAxis) SDL_JoystickSetVirtualAxis(j, h->control, static_cast<Sint16>(h->restore));
++            else if (h->axis) SDL_JoystickSetVirtualAxis(j, h->control, raw_axis(h->control, 0));
+             else SDL_JoystickSetVirtualButton(j, h->control, SDL_RELEASED);
+         }
+         h = g_holds.erase(h);
+     }
+     for (; g_next_step < g_script.size() && g_script[g_next_step].frame <= now; ++g_next_step) {
+         const Step &s = g_script[g_next_step];
++        if (s.kind == Step::kPlugJoy) {
++            VirtualPad &v = g_virtual[s.pad];
++            if (!v.joystick) {
++                SDL_VirtualJoystickDesc desc;
++                SDL_zero(desc);
++                desc.version = SDL_VIRTUAL_JOYSTICK_DESC_VERSION;
++                desc.type = SDL_JOYSTICK_TYPE_FLIGHT_STICK;
++                desc.naxes = static_cast<Uint16>(s.axes), desc.nbuttons = static_cast<Uint16>(s.buttons), desc.nhats = static_cast<Uint16>(s.hats);
++                desc.name = s.name.c_str();
++                const int device = SDL_JoystickAttachVirtualEx(&desc);
++                v.joystick = device >= 0 ? SDL_JoystickOpen(device) : nullptr;
++                std::fprintf(stderr, "[pad] frame %llu virtual joystick %d plugged: %s (%s)\n", static_cast<unsigned long long>(now), s.pad, s.name.c_str(), v.joystick ? "ok" : SDL_GetError());
++            }
++            continue;
++        }
+         if (s.kind == Step::kPlug || s.kind == Step::kUnplug) {
+             plug_virtual(s.pad, s.kind == Step::kPlug);
+             continue;
+@@ -520,6 +554,23 @@ void play_pad_script() {
+             std::fprintf(stderr, "[pad] frame %llu: virtual controller %d is not plugged in\n", static_cast<unsigned long long>(now), s.pad);
+             continue;
+         }
++        if (s.kind == Step::kJButton || s.kind == Step::kJAxis || s.kind == Step::kJHat) {
++            Hold hold{now + s.frames, s.pad, s.control, false};
++            hold.kind = s.kind;
++            for (const Hold &o : g_holds)
++                if (o.pad == s.pad && o.control == s.control && o.kind == s.kind) hold.restore = o.restore;
++            if (s.kind == Step::kJButton) SDL_JoystickSetVirtualButton(j, s.control, SDL_PRESSED);
++            else if (s.kind == Step::kJHat) SDL_JoystickSetVirtualHat(j, s.control, static_cast<Uint8>(s.value));
++            else {
++                bool held = false;
++                for (const Hold &o : g_holds) held = held || (o.pad == s.pad && o.control == s.control && o.kind == s.kind);
++                if (!held) hold.restore = SDL_JoystickGetAxis(j, s.control);
++                SDL_JoystickSetVirtualAxis(j, s.control, static_cast<Sint16>(std::clamp(s.value, -32768, 32767)));
++            }
++            g_holds.erase(std::remove_if(g_holds.begin(), g_holds.end(), [&](const Hold &o) { return o.pad == s.pad && o.control == s.control && o.kind == s.kind; }), g_holds.end());
++            if (s.frames) g_holds.push_back(hold);   // 0 frames: stays
++            continue;
++        }
+         if (s.kind == Step::kAxis) SDL_JoystickSetVirtualAxis(j, s.control, raw_axis(s.control, s.value));
+         else SDL_JoystickSetVirtualButton(j, s.control, SDL_PRESSED);
+         g_holds.push_back(Hold{now + s.frames, s.pad, s.control, s.kind == Step::kAxis});
+@@ -1014,7 +1065,63 @@ void hotas_load(bool first) {
+                  c.rocker.idx, nb, nctx, c.lag);
+ }
+ 
++// B152 (SKYO_HOTAS_MAP): every joystick that is not a game controller is opened; the game controllers on the ports are listed too (they can be told to be joysticks)
++std::vector<SDL_Joystick *> g_joys;
++void joy_open(int device) {
++    if (!g_hotas_on || SDL_IsGameController(device) || g_joys.size() >= 8) return;
++    if (!g_real_pads && !SDL_JoystickIsVirtual(device)) { std::fprintf(stderr, "[hotas] %s not opened (PS2_REAL_PADS=0)\n", or_unknown(SDL_JoystickNameForIndex(device))); return; }
++    const SDL_JoystickID id = SDL_JoystickGetDeviceInstanceID(device);
++    for (SDL_Joystick *j : g_joys)
++        if (SDL_JoystickInstanceID(j) == id) return;
++    if (SDL_Joystick *j = SDL_JoystickOpen(device)) {
++        g_joys.push_back(j);
++        std::fprintf(stderr, "[hotas] OPENED \"%s\": %d axes, %d buttons, %d hats\n", or_unknown(SDL_JoystickName(j)), SDL_JoystickNumAxes(j), SDL_JoystickNumButtons(j), SDL_JoystickNumHats(j));
++    } else std::fprintf(stderr, "[hotas] cannot open \"%s\": %s\n", or_unknown(SDL_JoystickNameForIndex(device)), SDL_GetError());
++}
++void joy_close(SDL_JoystickID id) {
++    for (auto it = g_joys.begin(); it != g_joys.end(); ++it)
++        if (SDL_JoystickInstanceID(*it) == id) { std::fprintf(stderr, "[hotas] device removed: %s\n", or_unknown(SDL_JoystickName(*it))); SDL_JoystickClose(*it); g_joys.erase(it); return; }
++}
++void joy_read(SDL_Joystick *j, int controller, SkyoJoy &d) {
++    char guid[40] = "?";
++    SDL_JoystickGetGUIDString(SDL_JoystickGetGUID(j), guid, sizeof guid);
++    const char *serial = SDL_JoystickGetSerial(j);
++    std::snprintf(d.id, sizeof d.id, "%s%s%s", guid, serial && *serial ? ":" : "", serial && *serial ? serial : "");
++    std::snprintf(d.name, sizeof d.name, "%s", or_unknown(SDL_JoystickName(j)));
++    for (char &c : d.name)
++        if (c && (c < 32 || c > 126)) c = '?';
++    d.controller = controller;
++    d.naxes = std::min(16, SDL_JoystickNumAxes(j)), d.nbuttons = std::min(128, SDL_JoystickNumButtons(j)), d.nhats = std::min(4, SDL_JoystickNumHats(j));
++    for (int i = 0; i < d.naxes; ++i) d.axis[i] = SDL_JoystickGetAxis(j, i);
++    for (int i = 0; i < d.nbuttons; ++i) d.button[i] = SDL_JoystickGetButton(j, i);
++    for (int i = 0; i < d.nhats; ++i) d.hat[i] = SDL_JoystickGetHat(j, i);
++}
++// true = the new bindings are in charge and `o` holds what they send
++bool joy_step(Uint32 now, bool in_flight, SkyoHotasOut &o) {
++    if (!ps2::skyo_hotas_map_on()) return false;
++    static SkyoHotasIn in;
++    static std::string game_dir, override_ini;
++    static SDL_Joystick *joys[8];
++    static bool init = false;
++    if (!init) { init = true; game_dir = ps2::os::path(ps2::g_options.game_dir).string(); override_ini = ps2::os::env("SKYO_HOTAS_INI"); }
++    in = SkyoHotasIn{};
++    in.ms = now, in.in_flight = in_flight, in.quick_ok = ps2::skyo_quicksave_fix(), in.game_dir = game_dir.c_str(), in.ini_override = override_ini.c_str();
++    SDL_JoystickUpdate();
++    for (SDL_Joystick *j : g_joys)
++        if (in.n < 8 && SDL_JoystickGetAttached(j)) joys[in.n] = j, joy_read(j, 0, in.dev[in.n]), ++in.n;
++    for (SDL_GameController *p : g_pads) {
++        SDL_Joystick *j = p ? SDL_GameControllerGetJoystick(p) : nullptr;
++        if (g_hotas_on && j && in.n < 8) joys[in.n] = j, joy_read(j, 1, in.dev[in.n]), ++in.n;
++    }
++    if (!ps2::skyo_hotas_step(&in, &o)) return false;
++    g_treated.clear();
++    for (int i = 0; i < in.n; ++i)
++        if (o.treated & (1u << i)) g_treated.push_back(SDL_JoystickInstanceID(joys[i]));
++    return true;
++}
++
+ void hotas_open(int device) {
++    if (ps2::skyo_hotas_map_on()) { joy_open(device); return; }
+     if (!g_hotas_on || g_hjoy || SDL_IsGameController(device)) return;
+     if (!g_real_pads && !SDL_JoystickIsVirtual(device)) return;   // PS2_REAL_PADS=0
+     char g[40] = "?";
+@@ -1028,6 +1135,7 @@ void hotas_open(int device) {
+                  SDL_JoystickNumButtons(g_hjoy), SDL_JoystickNumHats(g_hjoy), SDL_JoystickNumBalls(g_hjoy));
+ }
+ void hotas_close(SDL_JoystickID id) {
++    joy_close(id);
+     if (g_hjoy && SDL_JoystickInstanceID(g_hjoy) == id) { SDL_JoystickClose(g_hjoy); g_hjoy = nullptr; std::fprintf(stderr, "[hotas] device removed\n"); }
+ }
+ void hotas_init() {
+@@ -1045,6 +1153,7 @@ void hotas_init() {
+ }
+ void hotas_scan() {
+     if (!g_hotas_on) return;
++    if (ps2::skyo_hotas_map_on()) { for (int i = 0; i < SDL_NumJoysticks(); ++i) joy_open(i); return; }   // B152: hotas.ini is only read to take it over
+     hotas_load(true);
+     for (int i = 0; i < SDL_NumJoysticks(); ++i) hotas_open(i);
+     if (!g_hjoy) std::fprintf(stderr, "[hotas] no matching device found (yet); hot-plug is watched\n");
+@@ -1067,9 +1176,12 @@ std::uint8_t h_stick_byte(float v) {
+ 
+ // Applied to port 0 after the pad / keyboard block: `pressed` holds what they pressed. Everything goes out through the normal set_pad_* calls.
+ void hotas_apply(std::uint16_t &pressed, std::uint8_t &lx, std::uint8_t &ly, std::uint8_t &rx, std::uint8_t &ry) {
+-    if (!g_hotas_on) return;
+     const Uint32 now = SDL_GetTicks();
+-    if (now - g_hotas_check >= 1000) {
++    const bool in_flight = ps2::skyo_flight_state() == 1;   // context buttons: flight -> btn, anything else (menu, pause, unknown) -> btn_menu
++    SkyoHotasOut nw{};
++    const bool mapped = joy_step(now, in_flight, nw);   // B152 (also with SKYO_HOTAS=0: the page's file is read, no device)
++    if (!g_hotas_on) return;
++    if (!mapped && now - g_hotas_check >= 1000) {
+         g_hotas_check = now;
+         std::error_code ec;
+         const auto t = std::filesystem::last_write_time(ps2::os::path(g_hotas_ini), ec);
+@@ -1082,8 +1194,16 @@ void hotas_apply(std::uint16_t &pressed, std::uint8_t &lx, std::uint8_t &ly, std
+     int hat = 0;
+     std::uint8_t hat_rx = 0x80, hat_ry = 0x80;
+     Uint32 raw_buttons = 0;
+-    const bool in_flight = ps2::skyo_flight_state() == 1;   // context buttons: flight -> btn, anything else (menu, pause, unknown) -> btn_menu
+-    if (g_hjoy) {
++    if (mapped) {   // B152: what the player's bindings send; the rest below (twist to rudder, sticks, throttle loop) is the same for both
++        add = nw.add, sxv = nw.sx, syv = nw.sy, thr_lever = nw.lever, hat_rx = nw.rx, hat_ry = nw.ry;
++        if (nw.events & 8u) ps2::skyo_quick_hint(nw.hint_button, 1, 0);
++        if (nw.events & 16u) ps2::skyo_quick_hint(nw.hint_button, 2, nw.hint_ms);
++        if (nw.events & 1u) ps2::quick_request(ps2::QuickKey::save);
++        if (nw.events & 2u) ps2::quick_request(ps2::QuickKey::load);
++        if (nw.events & 4u) { std::fprintf(stderr, "[hotas] recentre button pressed (frame %llu)\n", static_cast<unsigned long long>(ps2::frames_run())); ps2::skyo_request_recentre(); }
++        g_pm_host |= nw.host;
++    }
++    if (g_hjoy && !mapped) {
+         SDL_JoystickUpdate();
+         sxv = h_axis_value(c.sx), syv = h_axis_value(c.sy);
+         const int nb = std::min(32, SDL_JoystickNumButtons(g_hjoy));
+@@ -1144,9 +1264,9 @@ void hotas_apply(std::uint16_t &pressed, std::uint8_t &lx, std::uint8_t &ly, std
+     }
+     if (g_test_thr >= 0) thr_lever = g_test_thr / 100.0f;
+     // twist -> rudder, never L1 and R1 together except the airbrake button
+-    float tw = g_hjoy ? h_axis_value(c.twist) : 0.0f;
++    float tw = mapped ? nw.twist : g_hjoy ? h_axis_value(c.twist) : 0.0f;
+     std::uint16_t rud = 0;
+-    if (c.twist.idx >= 0 && std::fabs(tw) >= c.twist_thr) rud = tw > 0 ? kR1 : kL1;
++    if (mapped ? std::fabs(tw) >= nw.twist_thr && tw != 0.0f : c.twist.idx >= 0 && std::fabs(tw) >= c.twist_thr) rud = tw > 0 ? kR1 : kL1;
+     if (!((pad_pressed | add) & (kL1 | kR1))) add |= rud;
+     pressed |= add;
+     // sticks: the larger deflection wins
+@@ -1178,7 +1298,7 @@ void hotas_apply(std::uint16_t &pressed, std::uint8_t &lx, std::uint8_t &ly, std
+         const bool allowed = flight == 1 || (flight < 0 && (g_test_thr >= 0 || now - moved_at < 5000));   // unknown state: only while the lever was moved lately
+         if (target >= 0 && sane && allowed) {
+             float pred = game;   // presses already sent but not yet in the game's value
+-            for (int i = 0; i < c.lag && i < 8; ++i) pred += (hist[i] & kSquare) ? 0.5f : (hist[i] & kCross) ? -1.0f : 0.0f;
++            for (int i = 0; i < (mapped ? nw.lag : c.lag) && i < 8; ++i) pred += (hist[i] & kSquare) ? 0.5f : (hist[i] & kCross) ? -1.0f : 0.0f;
+             pred = std::max(0.0f, std::min(100.0f, pred));
+             if (target > pred + 0.75f) want = kSquare;
+             else if (target < pred - 1.0f) want = kCross;
+@@ -1219,6 +1339,7 @@ void poll_port(int port) {
+     if (port == 0) read_keyboard(pressed, lx, ly, rx, ry);
+     const std::uint16_t from_keys = pressed;
+     const bool mapped = g_pm_state == 1;   // B151: the bindings say what the pad sends; else the fixed table
++    if (pad && g_pm_state != 2 && !g_treated.empty() && std::find(g_treated.begin(), g_treated.end(), SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(pad))) != g_treated.end()) pad = nullptr;   // B152: used as a joystick (in PC OPTIONS it still works as a gamepad)
+     if (pad) {
+         for (const PadBinding &b : kPadButtons)
+             if (!mapped && b.button != SDL_CONTROLLER_BUTTON_BACK && SDL_GameControllerGetButton(pad, b.button))
+diff --git a/runtime/include/ps2/skyo_hotas.hpp b/runtime/include/ps2/skyo_hotas.hpp
+new file mode 100644
+index 0000000..be1b521
+--- /dev/null
++++ b/runtime/include/ps2/skyo_hotas.hpp
+@@ -0,0 +1,35 @@
++#pragma once
++// Sky Odyssey PC port (B152): what the window thread (host/window.cpp) hands the VR bridge about the USB joysticks, and what it gets back (PC OPTIONS > CONTROLS > HOTAS). Plain data only.
++#include <cstdint>
++
++struct SkyoJoy {
++    char id[64];               // SDL GUID, with ":serial" when the device reports one
++    char name[80];
++    int controller;            // 1 = SDL calls it a game controller (the gamepad page's, unless the player set "treat as joystick")
++    int naxes, nbuttons, nhats;
++    std::int16_t axis[16];
++    std::uint8_t button[128];
++    std::uint8_t hat[4];       // SDL_HAT_* bits
++};
++struct SkyoHotasIn {
++    int n;
++    std::uint32_t ms;
++    int in_flight;             // the game's flight loop runs
++    int quick_ok;              // SKYO_QUICKSAVE_FIX
++    const char *game_dir;      // where the old hotas.ini lives
++    const char *ini_override;  // SKYO_HOTAS_INI ("" = not set)
++    SkyoJoy dev[8];
++};
++struct SkyoHotasOut {
++    std::uint16_t add;         // pad bits held by buttons and hats
++    float sx, sy;              // roll, pitch: -1..1 after invert and dead zone
++    float lever;               // throttle 0..1, -1 = no throttle axis
++    float twist, twist_thr;
++    int lag;                   // throttle_lag
++    std::uint8_t rx, ry;       // camera stick bytes (0x80 = centred)
++    std::uint32_t events;      // 1 quick save, 2 quick load, 4 recentre, 8 quick hint "hold", 16 quick hint "let go"
++    int hint_button;
++    unsigned hint_ms;
++    std::uint32_t host;        // held: 1 quick menu, 2 report, 4 full screen, 8 picture look
++    std::uint32_t treated;     // bit i: dev[i] is a game controller used as a joystick
++};
+diff --git a/runtime/include/ps2/system.hpp b/runtime/include/ps2/system.hpp
+index 0b0f78a..d435794 100644
+--- a/runtime/include/ps2/system.hpp
++++ b/runtime/include/ps2/system.hpp
+@@ -193,6 +193,8 @@ int skyo_probe_options_open();
+ // B151 SKYO_PAD_MAP (src\vr\vr_padmap.h, the gamepad bindings of PC OPTIONS > CONTROLS > GAMEPAD); without the VR renderer: state 0 = the host's fixed table.
+ int skyo_padmap_state(std::uint32_t down, bool esc, std::uint32_t ms);   // once per pass of the window thread: 0 off, 1 map, 2 PC OPTIONS open (| 4: some button differs), 3 a button is being captured
+ void skyo_padmap_apply(int port, std::uint32_t phys, bool back_late, const int *axis, const int *trig, int *out);   // out[8]: word, l2, r2, LX LY RX RY (SDL units), held host actions
++int skyo_hotas_step(const void *in, void *out);   // B152 (ps2/skyo_hotas.hpp): every joystick in, what the game gets out; 0 = hotas.ini as before
++bool skyo_hotas_map_on();   // B152 SKYO_HOTAS_MAP
+ void skyo_padmap_other(std::uint32_t word);   // the pad bits the keyboard and the HOTAS send
+ bool skyo_padmap_quick_chord();               // Back + Start still opens the quick menu (false: the quick menu has a button of its own)
+ void skyo_request_recentre();   // B66: a HOTAS button mapped to 'recentre' (host\window.cpp): the VR view recentre, as F9 (src\vr\vr_bridge.cpp); nothing in builds without the VR renderer
+diff --git a/runtime/src/system.cpp b/runtime/src/system.cpp
+index b17f023..4c24273 100644
+--- a/runtime/src/system.cpp
++++ b/runtime/src/system.cpp
+@@ -1,3 +1,4 @@
++#include "ps2/skyo_hotas.hpp"
+ #include "dmac.hpp"
+ #include "ps2/skyo_diag.hpp"  // B134
+ #include "gs/gif.hpp"
+@@ -73,6 +74,7 @@ extern "C" int skyo_vr_probe_xr_pop() __attribute__((weak));        // B150 SKYO
+ extern "C" int skyo_vr_probe_options_open() __attribute__((weak));
+ extern "C" int skyo_vr_padmap_state(std::uint32_t down, int esc, std::uint32_t ms) __attribute__((weak));   // B151 (src\vr\vr_padmap.h)
+ extern "C" void skyo_vr_padmap_apply(int port, std::uint32_t phys, int back_late, const int *axis, const int *trig, int *out) __attribute__((weak));
++extern "C" int skyo_vr_hotas_step(const SkyoHotasIn *in, SkyoHotasOut *out) __attribute__((weak));
+ extern "C" void skyo_vr_padmap_other(std::uint32_t word) __attribute__((weak));
+ extern "C" int skyo_vr_padmap_quick_chord() __attribute__((weak));
+ #endif
+@@ -1768,6 +1770,21 @@ void skyo_padmap_apply(int port, std::uint32_t phys, bool back_late, const int *
+     (void)port; (void)phys; (void)back_late; (void)axis; (void)trig; (void)out;
+ #endif
+ }
++int skyo_hotas_step(const void *in, void *out) {   // B152
++#ifdef SKYO_VR_BUILD
++    if (skyo_vr_hotas_step) return skyo_vr_hotas_step(static_cast<const SkyoHotasIn *>(in), static_cast<SkyoHotasOut *>(out));
++#endif
++    (void)in; (void)out;
++    return 0;
++}
++bool skyo_hotas_map_on() {
++#ifdef SKYO_VR_BUILD
++    const char *e = std::getenv("SKYO_HOTAS_MAP");
++    return skyo_vr_hotas_step && !(e && e[0] == '0' && !e[1]);
++#else
++    return false;
++#endif
++}
+ void skyo_padmap_other(std::uint32_t word) {
+ #ifdef SKYO_VR_BUILD
+     if (skyo_vr_padmap_other) skyo_vr_padmap_other(word);

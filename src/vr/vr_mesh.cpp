@@ -1563,6 +1563,7 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
     std::uint32_t live_hud_n = 0;
     std::uint32_t main_fbp = 0, first_idx = ~0u, last_p1 = 0, p1n = 0;
     bool have_p1 = false;
+    std::size_t pz_flare_lead = 0;           // B152 (SKYO_PAUSE_SKIP_FLARE): flare prims at the front of that sequence (the pause rule compares from there)
     std::vector<std::uint64_t> pz_sig;       // B78: this field's 2D signature sequence (flight: the HUD; non-flight: the whole tail after the last PATH1 prim)
     std::vector<PauseRange> pz_rng;          // B78: the vertex range each tail prim took in `panel` (non-flight fields only)
     std::vector<PDesc> pz_desc;              // B84: the same sequence, decoded (SKYO_PAUSE_NOFIT_DIFF)
@@ -1702,11 +1703,13 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
                     PauseRange pr{r, pv0, static_cast<std::uint32_t>(out.verts.size()), pause_sig(rec), false};
                     std::uint8_t da = 0;
                     if (pause_dim_prim(rec, &da)) pr.dim = true, out.pause_dim_a = da;
+                    if (pz_flare_lead == pz_sig.size() && skyo::opt::pause_skip_flare() && is_flare_prim(rec)) ++pz_flare_lead;
                     pz_rng.push_back(pr), pz_sig.push_back(pr.sig);
                     if (pz_dec) pz_desc.push_back(pause_desc(rec));
                 }
                 continue;
             } else if (r != first_idx && (!have_p1 || r > last_p1) && !(lbq.on && lbq.hud_cut >= 0 && live_hud_n++ >= static_cast<std::uint32_t>(lbq.hud_cut))) {   // (B79: a live pause build keeps only the flight HUD's part of the 2D tail)
+                if (pause_try && have_p1 && pz_flare_lead == pz_sig.size() && skyo::opt::pause_skip_flare() && is_flare_prim(rec)) ++pz_flare_lead;
                 if (pause_try && have_p1) pz_sig.push_back(pause_sig(rec));   // B78: the flight HUD's structure, for the pause rule
                 if (pause_try && have_p1 && pz_dec) pz_desc.push_back(pause_desc(rec));
                 const bool fl = flare_world() && is_flare_prim(rec);
@@ -2426,39 +2429,45 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
             g_nofit_armed = true;   // B83: a flight field ends the pause entry
             g_fitlen_armed = true;
             if (have_p1) {
-                ps.flight.push_back(pz_sig); if (ps.flight.size() > 8) ps.flight.pop_front();
+                ps.flight.emplace_back(pz_sig.begin() + static_cast<std::ptrdiff_t>(pz_flare_lead), pz_sig.end()); if (ps.flight.size() > 8) ps.flight.pop_front();   // B152: without a leading flare run
                 if (pz_dec) {
                     pz_desc.resize(pz_sig.size());   // (always equal; a safety)
-                    ps.flightd.push_back(pz_desc); if (ps.flightd.size() > 8) ps.flightd.pop_front();
+                    ps.flightd.emplace_back(pz_desc.begin() + static_cast<std::ptrdiff_t>(pz_flare_lead), pz_desc.end()); if (ps.flightd.size() > 8) ps.flightd.pop_front();
                     ps.fmeta.field = out.field, ps.fmeta.last_p1 = last_p1, ps.fmeta.p1n = p1n, ps.fmeta.main_fbp = main_fbp, ps.fmeta.valid = true;
                 }
             }
         } else {
             const std::size_t n2d = pz_rng.size();
             out.pause_n2d = static_cast<std::uint32_t>(n2d);
+            const std::size_t lead = pz_flare_lead, rest = n2d - std::min(n2d, pz_flare_lead);   // B152: compared from here; `best` is a raw count again afterwards (pause_hud_n is the hud_cut of vr_bridge.cpp)
             std::size_t ui0 = n2d, dimi = n2d, best = n2d + 1;
             const char *how = "none";
             // the flight HUD's structure: the shortest of the last flight fields' sequences that is a prefix of this tail (a flight field that already carries the first prims of the overlay is longer)
             for (auto it = ps.flight.rbegin(); it != ps.flight.rend(); ++it) {
                 const std::vector<std::uint64_t> &f = *it;
-                if (f.empty() || f.size() >= n2d) continue;
+                if (f.empty() || f.size() >= rest) continue;
                 bool pre = true;
-                for (std::size_t i = 0; i < f.size() && pre; ++i) pre = f[i] == pz_sig[i];
+                for (std::size_t i = 0; i < f.size() && pre; ++i) pre = f[i] == pz_sig[lead + i];
                 if (pre && f.size() < best) best = f.size();
             }
             const char *fitlen_via = nullptr;
             std::size_t fitlen_hud = 0;
             if (best > n2d && skyo::opt::pause_fit_len() && !ps.flight.empty()) {   // B84 (SKYO_PAUSE_FIT_LEN): no prefix: the newest stored HUD length, if the rest of the tail is what the pause UI looked like before
                 std::size_t L = 0;
-                for (auto it = ps.flight.rbegin(); it != ps.flight.rend(); ++it) if (!it->empty() && it->size() < n2d) { L = it->size(); break; }
+                for (auto it = ps.flight.rbegin(); it != ps.flight.rend(); ++it) if (!it->empty() && it->size() < rest) { L = it->size(); break; }
                 if (L > 0) {
                     const std::vector<std::uint64_t> &last = ps.flight.back();
-                    bool m1 = last.size() > L && last.size() - L == n2d - L;
-                    for (std::size_t i = L; m1 && i < n2d; ++i) m1 = last[i] == pz_sig[i];
-                    bool m2 = !ps.ui_sigs.empty() && ps.ui_sigs.size() == n2d - L;
-                    for (std::size_t i = 0; m2 && i < ps.ui_sigs.size(); ++i) m2 = ps.ui_sigs[i] == pz_sig[L + i];
+                    bool m1 = last.size() > L && last.size() - L == rest - L;
+                    for (std::size_t i = L; m1 && i < rest; ++i) m1 = last[i] == pz_sig[lead + i];
+                    bool m2 = !ps.ui_sigs.empty() && ps.ui_sigs.size() == rest - L;
+                    for (std::size_t i = 0; m2 && i < ps.ui_sigs.size(); ++i) m2 = ps.ui_sigs[i] == pz_sig[lead + L + i];
                     if (m1 || m2) best = L, fitlen_via = m1 ? "n-1" : "ui_sigs", fitlen_hud = L;
                 }
+            }
+            if (best <= n2d) {
+                best += lead, fitlen_hud += fitlen_via ? lead : 0;
+                static std::uint64_t lead_log = 0;
+                if (lead && (!lead_log || out.field >= lead_log + 120)) { lead_log = out.field; std::fprintf(stderr, "[skyo-pause] field %llu: %zu flare prim(s) at the front of the pause tail left out of the comparison (SKYO_PAUSE_SKIP_FLARE); HUD %zu\n", static_cast<unsigned long long>(out.field), lead, best); }
             }
             const std::size_t from = best <= n2d ? best : 0;   // a dim sprite inside the HUD itself (a full-field black one is there in a mission HUD too) does not count
             for (std::size_t i = from; i < n2d; ++i) if (pz_rng[i].dim) { dimi = i; break; }
@@ -2501,7 +2510,7 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
                                  best <= n2d ? "" : "none/", best <= n2d ? best : static_cast<std::size_t>(0), n2d, how, dimi < n2d ? "" : "none/", dimi < n2d ? dimi : static_cast<std::size_t>(0), ui0, ui0 <= n2d ? n2d - ui0 : static_cast<std::size_t>(0), p1n, static_cast<unsigned long long>(nofit_n));
                     for (std::size_t i = 0; i < ps.flight.size(); ++i) std::fprintf(stderr, "%s%zu", i ? "," : "", ps.flight[i].size());
                     std::fprintf(stderr, "]\n");
-                    if (pz_dec && pz_desc.size() == n2d && ps.flightd.size() == ps.flight.size()) nofit_diff(out.field, ps, pz_sig, pz_desc, last_p1, p1n, main_fbp); } }
+                    if (pz_dec && pz_desc.size() == n2d && ps.flightd.size() == ps.flight.size()) nofit_diff(out.field, ps, std::vector<std::uint64_t>(pz_sig.begin() + static_cast<std::ptrdiff_t>(lead), pz_sig.end()), std::vector<PDesc>(pz_desc.begin() + static_cast<std::ptrdiff_t>(lead), pz_desc.end()), last_p1, p1n, main_fbp); } }
             }
             static std::uint64_t last_log = 0;
             static bool last_ok = false;

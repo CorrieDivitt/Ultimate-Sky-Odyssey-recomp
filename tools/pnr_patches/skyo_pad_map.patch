@@ -1,0 +1,275 @@
+diff --git a/host/skyo_input_probe.inc b/host/skyo_input_probe.inc
+index 19600f5..46731fa 100644
+--- a/host/skyo_input_probe.inc
++++ b/host/skyo_input_probe.inc
+@@ -168,6 +168,7 @@ ProbeDevice *probe_find(SDL_JoystickID id) {
+ void probe_open(int index) {
+     const SDL_JoystickID id = SDL_JoystickGetDeviceInstanceID(index);
+     if (id < 0 || probe_find(id)) return;
++    if (!g_real_pads && !SDL_JoystickIsVirtual(index)) return;   // B151: PS2_REAL_PADS=0
+     ProbeDevice d;
+     d.id = id;
+     const char *name = SDL_JoystickNameForIndex(index);
+diff --git a/host/window.cpp b/host/window.cpp
+index e40bae0..5337834 100644
+--- a/host/window.cpp
++++ b/host/window.cpp
+@@ -174,6 +174,11 @@ int g_menu_texture_w = 0, g_menu_texture_h = 0;
+ Uint32 g_menu_opened_ticks = 0;
+ bool g_block_input[2] = {};
+ int g_stick_step[2] = {};  // the left stick moving the highlight: -1 up, 1 down, 0 near the middle
++// B151 SKYO_PAD_MAP (docs\CONTROLS.md in the Sky Odyssey repository): 0 = the fixed table below; 1 = the player's gamepad bindings; 2 = PC OPTIONS is open (the fixed table); 3 = waiting for a button
++int g_pm_state = 0;
++bool g_pm_quick_chord = true;   // Back + Start opens the quick menu (false: it has a button of its own)
++std::uint32_t g_pm_host = 0;    // the host's own actions held on their buttons in this pass
++bool g_real_pads = true;        // PS2_REAL_PADS=0: no real controller or joystick is opened (tests; SDL's virtual ones still are)
+ // The inner resolution (PS2_SCALE): the one of this run, and the one keys.ini holds for the next start (the menu changes that one).
+ int g_scale_now = 1, g_scale_next = 1;
+ bool g_scale_locked = false;  // PS2_SCALE was set before the start: keys.ini does not count
+@@ -324,6 +329,7 @@ void open_pad(int device) {
+     const SDL_JoystickID id = SDL_JoystickGetDeviceInstanceID(device);
+     for (SDL_GameController *pad : g_pads)
+         if (pad && SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(pad)) == id) return;
++    if (!g_real_pads && !SDL_JoystickIsVirtual(device)) { std::fprintf(stderr, "[pad] %s not opened (PS2_REAL_PADS=0)\n", or_unknown(SDL_GameControllerNameForIndex(device))); return; }
+     for (int port = 0; port < 2; ++port)
+         if (!g_pads[port]) {
+             g_pads[port] = SDL_GameControllerOpen(device);
+@@ -467,7 +473,7 @@ void plug_virtual(int n, bool on) {
+     desc.version = SDL_VIRTUAL_JOYSTICK_DESC_VERSION;
+     desc.type = SDL_JOYSTICK_TYPE_GAMECONTROLLER;
+     desc.naxes = SDL_CONTROLLER_AXIS_MAX;
+-    desc.nbuttons = SDL_CONTROLLER_BUTTON_DPAD_RIGHT + 1;
++    desc.nbuttons = SDL_CONTROLLER_BUTTON_MAX;   // B151: with the Share button and the paddles
+     desc.name = kNames[n];
+     desc.userdata = reinterpret_cast<void *>(static_cast<std::intptr_t>(n));
+     desc.Rumble = virtual_rumble;
+@@ -1010,6 +1016,7 @@ void hotas_load(bool first) {
+ 
+ void hotas_open(int device) {
+     if (!g_hotas_on || g_hjoy || SDL_IsGameController(device)) return;
++    if (!g_real_pads && !SDL_JoystickIsVirtual(device)) return;   // PS2_REAL_PADS=0
+     char g[40] = "?";
+     SDL_JoystickGetGUIDString(SDL_JoystickGetDeviceGUID(device), g, sizeof g);
+     const std::string nm = or_unknown(SDL_JoystickNameForIndex(device));
+@@ -1210,9 +1217,12 @@ void poll_port(int port) {
+     std::uint8_t l2 = 0xFF, r2 = 0xFF;
+     std::uint8_t lx = 0x80, ly = 0x80, rx = 0x80, ry = 0x80;
+     if (port == 0) read_keyboard(pressed, lx, ly, rx, ry);
++    const std::uint16_t from_keys = pressed;
++    const bool mapped = g_pm_state == 1;   // B151: the bindings say what the pad sends; else the fixed table
+     if (pad) {
+         for (const PadBinding &b : kPadButtons)
+-            if (b.button != SDL_CONTROLLER_BUTTON_BACK && SDL_GameControllerGetButton(pad, b.button)) pressed |= b.mask;
++            if (!mapped && b.button != SDL_CONTROLLER_BUTTON_BACK && SDL_GameControllerGetButton(pad, b.button))
++                pressed |= g_pm_state == 2 && b.button == SDL_CONTROLLER_BUTTON_B ? static_cast<std::uint16_t>(kTriangle) : b.mask;   // in PC OPTIONS B is "back" too
+         // Select, then Start opens the quick menu, and the game must get neither. So the game gets this Select late: once it has been
+         // held for 300 ms without Start, or as a short press when it is let go without Start. (Start first and then Select would
+         // already have reached the game: the way is Select first.) A Select of the keyboard (Tab) is not held back.
+@@ -1223,28 +1233,65 @@ void poll_port(int port) {
+         bool select_to_game = false;
+         if (sel) {
+             if (!select_since[port]) select_since[port] = now ? now : 1;
+-            if (st) select_combo[port] = true;
++            if (st && g_pm_quick_chord) select_combo[port] = true;
+             select_to_game = !select_combo[port] && now - select_since[port] >= 300;
+         } else {
+             if (select_since[port] && !select_combo[port]) select_tap_until[port] = now + 80;
+             select_since[port] = 0;
+             select_combo[port] = false;
+         }
+-        if (select_to_game || static_cast<Sint32>(select_tap_until[port] - now) > 0) pressed |= kSelect;
+-        if (sel && st) pressed &= ~kStart;
++        const bool select_now = select_to_game || static_cast<Sint32>(select_tap_until[port] - now) > 0;
++        if (!mapped && select_now) pressed |= kSelect;
++        if (sel && st && g_pm_quick_chord) pressed &= ~kStart;
++        if (mapped) {
++            std::uint32_t phys = 0;
++            for (int b = 0; b <= SDL_CONTROLLER_BUTTON_TOUCHPAD; ++b)
++                if (SDL_GameControllerGetButton(pad, static_cast<SDL_GameControllerButton>(b))) phys |= 1u << b;
++            const int trig[2] = {SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_TRIGGERLEFT), SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_TRIGGERRIGHT)};
++            for (int t = 0; t < 2; ++t)
++                if (trig[t] > 2000) phys |= 1u << (21 + t);
++            const int axis[4] = {SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_LEFTX), SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_LEFTY),
++                                 SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_RIGHTX), SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_RIGHTY)};
++            int out[8] = {0, -1, -1, 0, 0, 0, 0, 0};
++            ps2::skyo_padmap_apply(port, phys, select_now, axis, trig, out);
++            if (out[1] >= 0 && !(pressed & kL2)) l2 = static_cast<std::uint8_t>(out[1]);
++            if (out[2] >= 0 && !(pressed & kR2)) r2 = static_cast<std::uint8_t>(out[2]);
++            pressed |= static_cast<std::uint16_t>(out[0]);
++            std::uint8_t px, py;
++            stick_map::to_bytes(out[3], out[4], px, py);
++            if (lx == 0x80) lx = px;
++            if (ly == 0x80) ly = py;
++            stick_map::to_bytes(out[5], out[6], px, py);
++            if (rx == 0x80) rx = px;
++            if (ry == 0x80) ry = py;
++            g_pm_host |= static_cast<std::uint32_t>(out[7]);
++        }
+         const auto trigger = [&](SDL_GameControllerAxis a, std::uint16_t bit, std::uint8_t &pressure) {
+             const int v = SDL_GameControllerGetAxis(pad, a);
+             if (v <= 2000 || (pressed & bit)) return;
+             pressed |= bit;
+             pressure = static_cast<std::uint8_t>(std::max(1, v * 255 / 32767));
+         };
+-        trigger(SDL_CONTROLLER_AXIS_TRIGGERLEFT, kL2, l2);
+-        trigger(SDL_CONTROLLER_AXIS_TRIGGERRIGHT, kR2, r2);
+-        stick(pad, SDL_CONTROLLER_AXIS_LEFTX, SDL_CONTROLLER_AXIS_LEFTY, lx, ly);
+-        stick(pad, SDL_CONTROLLER_AXIS_RIGHTX, SDL_CONTROLLER_AXIS_RIGHTY, rx, ry);
++        if (!mapped) {
++            trigger(SDL_CONTROLLER_AXIS_TRIGGERLEFT, kL2, l2);
++            trigger(SDL_CONTROLLER_AXIS_TRIGGERRIGHT, kR2, r2);
++            stick(pad, SDL_CONTROLLER_AXIS_LEFTX, SDL_CONTROLLER_AXIS_LEFTY, lx, ly);
++            stick(pad, SDL_CONTROLLER_AXIS_RIGHTX, SDL_CONTROLLER_AXIS_RIGHTY, rx, ry);
++        }
++    }
++    if (port == 0 && g_pm_state == 2) {   // B151: the arrows, Enter and Esc work PC OPTIONS whatever keys.ini says
++        const Uint8 *k = SDL_GetKeyboardState(nullptr);
++        if (k[SDL_SCANCODE_UP]) pressed |= kUp;
++        if (k[SDL_SCANCODE_DOWN]) pressed |= kDown;
++        if (k[SDL_SCANCODE_LEFT]) pressed |= kLeft;
++        if (k[SDL_SCANCODE_RIGHT]) pressed |= kRight;
++        if (k[SDL_SCANCODE_RETURN] || k[SDL_SCANCODE_KP_ENTER]) pressed |= kCross;
++        if (k[SDL_SCANCODE_ESCAPE]) pressed = static_cast<std::uint16_t>((pressed | kTriangle) & ~kStart);
+     }
++    const std::uint16_t before_hotas = pressed;
+     if (port == 0) hotas_apply(pressed, lx, ly, rx, ry);   // SKYO_HOTAS
+-    if (g_menu.is_open()) g_block_input[port] = true;
++    if (port == 0 && g_pm_state) ps2::skyo_padmap_other(from_keys | (pressed & ~before_hotas));
++    if (g_menu.is_open() || g_pm_state == 3) g_block_input[port] = true;
+     if (g_block_input[port]) {
+         if (!pressed) g_block_input[port] = false;  // all let go: from the next pass on the game gets this port again
+         pressed = 0;
+@@ -1691,7 +1738,7 @@ bool menu_pointer_select() {
+ bool menu_event(const SDL_Event &e) {
+     using quickmenu::Command;
+     if (!g_menu.is_open()) {
+-        if (e.type == SDL_KEYDOWN && !e.key.repeat && is_menu_key(e.key.keysym.scancode)) {
++        if (e.type == SDL_KEYDOWN && !e.key.repeat && g_pm_state != 3 && is_menu_key(e.key.keysym.scancode)) {
+             open_menu((std::string("key ") + SDL_GetScancodeName(e.key.keysym.scancode)).c_str());
+             return true;
+         }
+@@ -1708,7 +1755,8 @@ bool menu_event(const SDL_Event &e) {
+                              pad ? pad_kind(pad) : "?", guid, static_cast<int>(e.cbutton.which));
+                 return false;
+             }
+-            if (b == SDL_CONTROLLER_BUTTON_GUIDE || both) {
++            if (g_pm_state == 3) return false;   // B151: a button is being captured: nothing opens
++            if (b == SDL_CONTROLLER_BUTTON_GUIDE || (both && g_pm_quick_chord)) {
+                 open_menu(b == SDL_CONTROLLER_BUTTON_GUIDE ? "the controller's Guide button" : "Select + Start on the controller");
+                 return true;
+             }
+@@ -1996,8 +2044,34 @@ void poll() {
+     }
+     window_stage("reading the controllers");
+     const auto after_events = ps2::hitch::on() ? ps2::hitch::Clock::now() : ps2::hitch::Clock::time_point{};
++    {   // B151 SKYO_PAD_MAP
++        std::uint32_t down = 0;
++        for (SDL_GameController *p : g_pads) {
++            if (!p) continue;
++            for (int b = 0; b <= SDL_CONTROLLER_BUTTON_TOUCHPAD; ++b)
++                if (SDL_GameControllerGetButton(p, static_cast<SDL_GameControllerButton>(b))) down |= 1u << b;
++            if (SDL_GameControllerGetAxis(p, SDL_CONTROLLER_AXIS_TRIGGERLEFT) > 2000) down |= 1u << 21;
++            if (SDL_GameControllerGetAxis(p, SDL_CONTROLLER_AXIS_TRIGGERRIGHT) > 2000) down |= 1u << 22;
++        }
++        const int was = g_pm_state;
++        const int state = ps2::skyo_padmap_state(down, SDL_GetKeyboardState(nullptr)[SDL_SCANCODE_ESCAPE] != 0, SDL_GetTicks());
++        g_pm_state = state & 3;
++        g_pm_quick_chord = !g_pm_state || ps2::skyo_padmap_quick_chord();
++        // PC OPTIONS opened from a button of the player's own: that button means something else in the menu's fixed table, so it is let go first
++        if (was == 1 && g_pm_state == 2 && (state & 4)) g_block_input[0] = g_block_input[1] = true;
++        g_pm_host = 0;
++    }
+     poll_port(0);
+     poll_port(1);
++    {   // B151: the window's own actions on gamepad buttons
++        static std::uint32_t last = 0;
++        const std::uint32_t edge = g_pm_host & ~last;
++        last = g_pm_host;
++        if (edge & 1u) { if (g_menu.is_open()) close_menu("its gamepad button"); else open_menu("its gamepad button"); }
++        if (edge & 2u) ps2::quick_request(ps2::QuickKey::report);
++        if (edge & 4u) toggle_fullscreen("a gamepad button");
++        if (edge & 8u) cycle_look();
++    }
+     probe_tick();   // B150 SKYO_INPUT_PROBE
+     show_notice();
+     if (g_menu_redraw) menu_show_again();
+@@ -2524,7 +2598,8 @@ bool open_window(bool fullscreen) {
+                      rum == "1" ? "PS2_RUMBLE=1" : rum == "0" ? "PS2_RUMBLE=0" : helper_run ? "hidden run" : "default");
+     }
+     g_pad_log = !pad_log.empty() && pad_log != "0";
+-    if (!script.empty()) SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
++    SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");   // B151: always: the gamepad works with the window behind (VR)
++    g_real_pads = ps2::os::env("PS2_REAL_PADS") != "0";
+     hotas_init();   // SKYO_HOTAS (also sets the background-events hint)
+     probe_init();   // B150 SKYO_INPUT_PROBE (sets the hint too while it is on)
+     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMECONTROLLER) != 0) {
+diff --git a/runtime/include/ps2/system.hpp b/runtime/include/ps2/system.hpp
+index a8526ca..0b0f78a 100644
+--- a/runtime/include/ps2/system.hpp
++++ b/runtime/include/ps2/system.hpp
+@@ -190,6 +190,11 @@ void skyo_probe_enable();
+ bool skyo_probe_pad_pop(SkyoPadProbe &out);
+ bool skyo_probe_xr_pop(int &state);
+ int skyo_probe_options_open();
++// B151 SKYO_PAD_MAP (src\vr\vr_padmap.h, the gamepad bindings of PC OPTIONS > CONTROLS > GAMEPAD); without the VR renderer: state 0 = the host's fixed table.
++int skyo_padmap_state(std::uint32_t down, bool esc, std::uint32_t ms);   // once per pass of the window thread: 0 off, 1 map, 2 PC OPTIONS open (| 4: some button differs), 3 a button is being captured
++void skyo_padmap_apply(int port, std::uint32_t phys, bool back_late, const int *axis, const int *trig, int *out);   // out[8]: word, l2, r2, LX LY RX RY (SDL units), held host actions
++void skyo_padmap_other(std::uint32_t word);   // the pad bits the keyboard and the HOTAS send
++bool skyo_padmap_quick_chord();               // Back + Start still opens the quick menu (false: the quick menu has a button of its own)
+ void skyo_request_recentre();   // B66: a HOTAS button mapped to 'recentre' (host\window.cpp): the VR view recentre, as F9 (src\vr\vr_bridge.cpp); nothing in builds without the VR renderer
+ void skyo_quick_hint(int button, int state, unsigned ms);   // B102: the HOTAS quick button (host\window.cpp) -> the VR bridge's HOLD TO LOAD message; nothing without the VR renderer
+ bool skyo_quicksave_fix();   // B101: SKYO_QUICKSAVE_FIX (default 1; 0 = quick save / load as before); host\window.cpp reads it for the HOTAS quick button
+diff --git a/runtime/src/system.cpp b/runtime/src/system.cpp
+index 434fd5f..b17f023 100644
+--- a/runtime/src/system.cpp
++++ b/runtime/src/system.cpp
+@@ -71,6 +71,10 @@ namespace ps2 { void skyo_camlog_vblank(std::uint64_t frame); }  // SKYO_CAMLOG
+ extern "C" unsigned skyo_vr_pad_menu(std::uint16_t *buttons2, std::uint8_t *axes2) __attribute__((weak));   // B69: PC OPTIONS menu (src\vr\vr_options.h); weak: a bridge without the menu does not define it
+ extern "C" int skyo_vr_probe_xr_pop() __attribute__((weak));        // B150 SKYO_INPUT_PROBE (src\vr\vr_probe.h)
+ extern "C" int skyo_vr_probe_options_open() __attribute__((weak));
++extern "C" int skyo_vr_padmap_state(std::uint32_t down, int esc, std::uint32_t ms) __attribute__((weak));   // B151 (src\vr\vr_padmap.h)
++extern "C" void skyo_vr_padmap_apply(int port, std::uint32_t phys, int back_late, const int *axis, const int *trig, int *out) __attribute__((weak));
++extern "C" void skyo_vr_padmap_other(std::uint32_t word) __attribute__((weak));
++extern "C" int skyo_vr_padmap_quick_chord() __attribute__((weak));
+ #endif
+ namespace ps2 {
+ 
+@@ -1750,6 +1754,38 @@ int skyo_probe_options_open() {
+ #endif
+     return -1;
+ }
++int skyo_padmap_state(std::uint32_t down, bool esc, std::uint32_t ms) {   // B151
++#ifdef SKYO_VR_BUILD
++    if (skyo_vr_padmap_state) return skyo_vr_padmap_state(down, esc ? 1 : 0, ms);
++#endif
++    (void)down; (void)esc; (void)ms;
++    return 0;
++}
++void skyo_padmap_apply(int port, std::uint32_t phys, bool back_late, const int *axis, const int *trig, int *out) {
++#ifdef SKYO_VR_BUILD
++    if (skyo_vr_padmap_apply) skyo_vr_padmap_apply(port, phys, back_late ? 1 : 0, axis, trig, out);
++#else
++    (void)port; (void)phys; (void)back_late; (void)axis; (void)trig; (void)out;
++#endif
++}
++void skyo_padmap_other(std::uint32_t word) {
++#ifdef SKYO_VR_BUILD
++    if (skyo_vr_padmap_other) skyo_vr_padmap_other(word);
++#else
++    (void)word;
++#endif
++}
++bool skyo_padmap_quick_chord() {
++#ifdef SKYO_VR_BUILD
++    if (skyo_vr_padmap_quick_chord) return skyo_vr_padmap_quick_chord() != 0;
++#endif
++    return true;
++}
++// B151: the bridge asks whether the pad words it sees are a recording's (then every old chord keeps its meaning). SKYO_HOTAS_TEST_LIVE_FROM hands the pad back.
++extern "C" int skyo_replay_active() {
++    static const long long live_from = [] { const char *v = std::getenv("SKYO_HOTAS_TEST_LIVE_FROM"); return v && *v ? std::atoll(v) : -1ll; }();
++    return replay_active() && !(live_from >= 0 && static_cast<long long>(g_frames) >= live_from) ? 1 : 0;
++}
+ bool skyo_quicksave_fix() { return skyo_qs::on(); }   // B101: SKYO_QUICKSAVE_FIX (host\window.cpp: the HOTAS quick button)
+ extern "C" void skyo_quick_request(int kind) { quick_request(kind == 1 ? QuickKey::load : QuickKey::save); }   // B101: the VR bridge's pad chord and key poll (src\vr\vr_bridge.cpp): 0 = quick save, 1 = quick load
+ void skyo_quick_hint(int button, int state, unsigned ms) {

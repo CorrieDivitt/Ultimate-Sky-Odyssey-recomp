@@ -114,3 +114,15 @@ The HUD page's EDIT now shows the SPEEDRUN PANEL part (with a preview time when 
 
 ## B126: DRAW DISTANCE without SMART in Adventure
 At the pause screen of an Adventure mission (mode word 0x283F7C == 0) the DRAW DISTANCE row has no SMART step and shows MAX if SMART is saved; the saved setting is kept (see DRAW_DISTANCE.md). `SKYO_SMART_ADVENTURE=1` = as before. Free Flight and the other modes offer SMART.
+
+## B149: INTRO SKIP
+GAME page, after SAVE REPLAY QUESTION: INTRO SKIP = OFF / ON (key `SKYO_SKIP_INTRO` = 0 / 2, default ON, applies after a restart; docs\INTRO_SKIP.md). Not mirrored on the launcher's settings page.
+
+## B151: hint in mission briefings, CONTROLS page
+- The hint "SELECT: PC OPTIONS" is not drawn during a mission briefing (game word 0x282F10 not 0) nor for half a second after it. `SKYO_OPT_BRIEFING_HINT=1` shows it there again. Sky Canvas briefings use another game page and are not covered yet. Log: `mission briefing started / ended`.
+- CONTROLS > GAMEPAD: docs\CONTROLS.md. With `SKYO_PAD_MAP` on, SELECT closes PC OPTIONS when released (holding it 5 seconds resets the gamepad buttons).
+
+
+## B152: smaller text, CONTROLS > HOTAS
+- PC OPTIONS text is smaller than the original: option rows 46 -> 40 px nominal (B153), title, help box and bottom line 46 -> 44 px in proportion (B152). `SKYO_OPT_FONT_SMALL=0` = the original size, `1` = rows at the B152 size too. The hint, messages, HUD and other menus are unchanged.
+- CONTROLS > HOTAS: docs\CONTROLS.md.

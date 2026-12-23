@@ -1,6 +1,9 @@
 // Sky Odyssey VR: the runtime-facing side of the VR renderer (see vr_bridge.h). Cheap copies on the calling thread; a builder thread turns
 // a field's records into a mesh; the renderer thread (vr_render.cpp) draws the newest mesh at the headset's rate.
 #include "vr_bridge.h"
+#include "vr_probe.h"    // B150 SKYO_INPUT_PROBE
+#include "vr_padmap.h"   // B151 SKYO_PAD_MAP: the gamepad bindings
+#include "vr_hotasmap.h"  // B152 SKYO_HOTAS_MAP: the joystick bindings
 #include "vr_report.h"   // B146: the picture of an in-game report
 #include "ps2/system.hpp"
 #include "ps2/skyo_diag.hpp"   // B134: SKYO_THREAD_NAMES
@@ -2138,6 +2141,8 @@ extern "C" int skyo_vr_in_flight() { return skyovr::g_fl_state; }   // SKYO_HOTA
 extern "C" float skyo_vr_sports_size() { return skyo::sports::g_warp_size.load(); }   // B95
 extern "C" float skyo_vr_sports_glow() { return skyo::sports::g_warp_glow.load(); }   // B67
 extern "C" float skyo_vr_speed_cap() { return skyo::sports::g_speed_cap.load(); }   // B66
+extern "C" int skyo_vr_probe_xr_pop() { return skyo::probe::pop_xr(); }   // B150 SKYO_INPUT_PROBE (read only)
+extern "C" int skyo_vr_probe_options_open() { return skyo::opt::g_open.load() ? 1 : 0; }
 extern "C" void skyo_vr_request_recentre() { skyovr::g.recentre_req.store(1); std::fprintf(stderr, "[skyo-vr] recentre requested by a HOTAS button (same as F9)\n"); }   // B66
 
 // ---- SKYO_FLAT (docs\FLAT_MODE.md): the runtime's host code and GS thread talk to the flat renderer through these
@@ -2263,9 +2268,13 @@ extern "C" __declspec(dllimport) short __stdcall GetAsyncKeyState(int vKey);
 //   gamepad: hold L3 + D-pad LEFT = horizon lock, L3 + D-pad RIGHT = pitch lock (the D-pad is swallowed while L3 is held in first person; the game never sees L3 with hide parts on). HOTAS: hotas.ini names
 //   horizon_lock / pitch_lock send exactly those two buttons together. Keys F3 / F4 (GetAsyncKeyState, any window focus; SKYO_VR_HORIZON_LOCK_KEY / SKYO_VR_PITCH_LOCK_KEY = virtual-key code, 0 = none).
 //   Test: SKYO_VR_VIEW_LOCK_TEST=<field>:<h|p>[,...] toggles at those fields. The state is kept in the settings file (SKYO_VR_VIEW_LOCK_FILE, default skyo_vr_viewlock.ini in the working directory).
+extern "C" __attribute__((weak)) int skyo_replay_active() { return 0; }   // the runtime defines the real one (system.cpp)
 namespace skyovr {
 namespace {
+std::atomic<bool> g_lt_button{false};   // B151: the lightning switch from a gamepad button (taken at the next vblank)
 bool g_vl_combo = false;   // set while L3 + a lock direction is held: the hide-parts short-press must not fire
+// B151: an action that was given a button of its own no longer answers its old chord of the live gamepad (a replay's words and the keyboard / HOTAS keep it)
+bool pad_moved(int action, unsigned chord_bits) { return skyo::padmap::chord_moved(action, static_cast<std::uint16_t>(chord_bits), skyo_replay_active() != 0); }
 bool vl_first_person() { return g_vl_mode.load() == 2 && g_fl_state != 0; }
 void vl_toggle(int which, const char *how, std::uint64_t field) {   // 0 = horizon, 1 = pitch
     if (!vl_enabled()) return;
@@ -2308,12 +2317,13 @@ int vl_pad(std::uint16_t *buttons, std::uint64_t frame) {
     const bool l3 = (*buttons & 2u) != 0, left = (*buttons & 0x80u) != 0, right = (*buttons & 0x20u) != 0;
     const bool ch = l3 && left, cp = l3 && right;
     int swallowed = 0;
-    if (ch && !h_last) vl_toggle(0, "gamepad L3 + D-pad left / HOTAS horizon_lock", frame);
-    if (cp && !p_last) vl_toggle(1, "gamepad L3 + D-pad right / HOTAS pitch_lock", frame);
+    const bool ch_on = ch && !pad_moved(skyo::padmap::kHorizon, 0x82u), cp_on = cp && !pad_moved(skyo::padmap::kPitch, 0x22u);
+    if (ch_on && !h_last) vl_toggle(0, "gamepad L3 + D-pad left / HOTAS horizon_lock", frame);
+    if (cp_on && !p_last) vl_toggle(1, "gamepad L3 + D-pad right / HOTAS pitch_lock", frame);
     h_last = ch, p_last = cp;
     if ((ch || cp) && vl_first_person()) {
         g_vl_combo = true;
-        *buttons = static_cast<std::uint16_t>(*buttons & ~0xA0u), swallowed = 1;   // the game does not see LEFT / RIGHT while L3 is held in first person
+        if (ch_on || cp_on) *buttons = static_cast<std::uint16_t>(*buttons & ~0xA0u), swallowed = 1;   // the game does not see LEFT / RIGHT while L3 is held in first person
     }
     if (vk_h) { const bool k = (GetAsyncKeyState(vk_h) & 0x8000) != 0; if (k && !kh_last) vl_toggle(0, "the key F3", frame); kh_last = k; }
     if (vk_p) { const bool k = (GetAsyncKeyState(vk_p) & 0x8000) != 0; if (k && !kp_last) vl_toggle(1, "the key F4", frame); kp_last = k; }
@@ -2369,9 +2379,11 @@ int smooth_pad(std::uint16_t *buttons, std::uint64_t frame) {
         }
     }
     const bool chord = (*buttons & 2u) != 0 && (*buttons & 0x10u) != 0 && vl_first_person();
-    if (chord && !c_last) smooth_cycle("gamepad L3 + D-pad up", frame);
+    const bool chord_on = chord && !pad_moved(skyo::padmap::kSmooth, 0x12u);
+    if (chord_on && !c_last) smooth_cycle("gamepad L3 + D-pad up", frame);
     c_last = chord;
-    if (chord) { g_vl_combo = true; *buttons = static_cast<std::uint16_t>(*buttons & ~0x10u), swallowed = 1; }
+    if (chord) g_vl_combo = true;
+    if (chord_on) *buttons = static_cast<std::uint16_t>(*buttons & ~0x10u), swallowed = 1;
     if (vk) {
         const bool k = (GetAsyncKeyState(vk) & 0x8000) != 0;
         if (k && !k_last) {
@@ -2435,9 +2447,11 @@ int pic_pad(std::uint16_t *buttons, std::uint64_t frame) {
     }
     int swallowed = 0;
     const bool chord = (*buttons & 2u) != 0 && (*buttons & 0x40u) != 0 && g_fl_state == 1;
-    if (chord && !c_last) pic_all("gamepad L3 + D-pad down", frame);
+    const bool chord_on = chord && !pad_moved(skyo::padmap::kPicture, 0x42u);
+    if (chord_on && !c_last) pic_all("gamepad L3 + D-pad down", frame);
     c_last = chord;
-    if (chord) { g_vl_combo = true; *buttons = static_cast<std::uint16_t>(*buttons & ~0x40u), swallowed = 1; }
+    if (chord) g_vl_combo = true;
+    if (chord_on) *buttons = static_cast<std::uint16_t>(*buttons & ~0x40u), swallowed = 1;
     if (vk_all) { const bool k = (GetAsyncKeyState(vk_all) & 0x8000) != 0; if (k && !k_last) pic_all("the key Home", frame); k_last = k; }
     if (vk_sea) { const bool k = (GetAsyncKeyState(vk_sea) & 0x8000) != 0; if (k && !s_last) pic_sea("the key End", frame); s_last = k; }
     for (const auto &t : tests) if (frame == t.first) { if (t.second == 'a') pic_all("the scripted test press", frame); else pic_sea("the scripted test press", frame); }
@@ -2634,7 +2648,7 @@ struct ClockMenuHook { ClockMenuHook() { skyo::opt::g_clock_cmd = &clock_menu_cm
 }  // namespace skyovr
 
 // B69: port 2 neutral while the menu is open (a second pad reaches the game on port 2), and the ports the runtime must hand over this frame (bit 0 = port 1 even when the host changed nothing, bit 1 = port 2)
-extern "C" unsigned skyo_vr_pad_menu(uint16_t *buttons2, uint8_t *axes2) { return skyo::opt::pad2(buttons2, axes2); }
+extern "C" unsigned skyo_vr_pad_menu(uint16_t *buttons2, uint8_t *axes2) { return skyo::opt::pad2(buttons2, axes2) | skyo::sports::take_force_apply(); }   // B149: the cheat's Left reaches the game even when the host's pad did not change
 
 // B101 (SKYO_QUICKSAVE_FIX, default 1; 0 = off: no chords, no key poll, no hooks; docs\QUICKSAVE.md): quick save / quick load from the controller and, in VR, from the keyboard without the window in front.
 //   L3 + L1 = quick save (on the press). L3 + R1 held 0.5 s (30 fields) = quick load (once; let go and press again for another). While L3 is held with L1 or R1 the game never sees L1 / R1 (they are its rudder), and the
@@ -2686,7 +2700,8 @@ int quick_pad(std::uint16_t *buttons, std::uint64_t frame) {
         f5_last = f5, f8_last = f8;
     }
     const bool l3 = (*buttons & 2u) != 0, l1 = (*buttons & 0x400u) != 0, r1 = (*buttons & 0x800u) != 0;
-    const bool cs = l3 && l1 && !r1, cl = l3 && r1 && !l1;
+    const bool qs_moved = pad_moved(skyo::padmap::kQSave, 0x402u), ql_moved = pad_moved(skyo::padmap::kQLoad, 0x802u);
+    const bool cs = l3 && l1 && !r1 && !qs_moved, cl = l3 && r1 && !l1 && !ql_moved;
     if (cs && !save_last) { std::fprintf(stderr, "[skyo-quick] pad chord L3 + L1 (field %llu): quick save\n", static_cast<unsigned long long>(frame)); skyo_quick_request(0); }
     save_last = cs;
     if (cl && !load_last) {
@@ -2704,7 +2719,9 @@ int quick_pad(std::uint16_t *buttons, std::uint64_t frame) {
     load_last = cl;
     if (l3 && (l1 || r1)) {
         g_vl_combo = true;   // the short-L3 hide-parts toggle must not fire for this press
-        *buttons = static_cast<std::uint16_t>(*buttons & ~0xC00u);   // the game does not see L1 / R1 (its rudder) while the chord is held
+        const unsigned eat = (l1 && !qs_moved ? 0x400u : 0u) | (r1 && !ql_moved ? 0x800u : 0u);
+        if (!eat) return 0;
+        *buttons = static_cast<std::uint16_t>(*buttons & ~(qs_moved || ql_moved ? eat : 0xC00u));   // the game does not see L1 / R1 (its rudder) while the chord is held
         return 1;
     }
     return 0;
@@ -2712,10 +2729,102 @@ int quick_pad(std::uint16_t *buttons, std::uint64_t frame) {
 }  // namespace
 }  // namespace skyovr
 
+namespace skyovr {
+namespace {
+// B151: the extra actions on buttons of their own (PC OPTIONS > CONTROLS > GAMEPAD). The window thread says which are held (padmap), the presses are taken here, on the EE thread, once per game frame.
+void pad_actions(std::uint64_t frame) {
+    namespace pm = skyo::padmap;
+    static std::uint64_t last = 0, load_from = 0;
+    static bool load_fired = false;
+    const std::uint64_t now = pm::enabled() || skyo::hotasmap::enabled() ? pm::live().held_all.load() : 0ull, edge = now & ~last;
+    const auto held = [&](int a) { return ((now >> a) & 1u) != 0; };
+    const auto pressed = [&](int a) { return ((edge & (1ull << a)) != 0); };
+    const bool was_load = ((last >> pm::kQLoad) & 1u) != 0;
+    last = now;
+    if (held(pm::kQLoad) && qs_env_on()) {   // held 30 fields, as the chord
+        if (!was_load) { load_from = frame, load_fired = false; if (qs_hint_on()) skyo::opt::toast("HOLD TO LOAD...", 5, 700); }
+        else if (!load_fired && frame - load_from >= 30) { load_fired = true; std::fprintf(stderr, "[skyo-padmap] field %llu: quick load (its button, held 0.5 s)\n", static_cast<unsigned long long>(frame)); skyo_quick_request(1); }
+    } else if (was_load && !load_fired && qs_hint_on()) skyo::opt::toast_clear(5);
+    if (!edge) return;
+    for (int a = 0; a < pm::kActCount; ++a)
+        if (pressed(a)) std::fprintf(stderr, "[skyo-padmap] field %llu: %s pressed (its button)\n", static_cast<unsigned long long>(frame), pm::def(a).key);
+    if (pressed(pm::kHorizon)) vl_toggle(0, "its gamepad button", frame);
+    if (pressed(pm::kPitch)) vl_toggle(1, "its gamepad button", frame);
+    if (pressed(pm::kHideParts)) hp_toggle("its gamepad button", frame);
+    if (pressed(pm::kSmooth) && smooth::available()) smooth_cycle("its gamepad button", frame);
+    if (pressed(pm::kSmoothOut) && smooth::available()) { const int nv = smooth::outside_on() ? 0 : 1; smooth::outside_atomic().store(nv); std::fprintf(stderr, "[skyo-smooth] its gamepad button: outside views %s\n", nv ? "ON" : "OFF"); }
+    if (pressed(pm::kPicture) && pic().avail && g_fl_state == 1) pic_all("its gamepad button", frame);
+    if (pressed(pm::kSeaNew) && pic().avail) pic_sea("its gamepad button", frame);
+    if (pressed(pm::kQSave) && qs_env_on()) skyo_quick_request(0);
+    if (pressed(pm::kRecentre)) g.recentre_req.store(1);
+    if (ck_cfg()) for (int k = 0; k < 4; ++k) if (pressed(pm::kClockFast + k)) g_ck.ev.push_back(k + 1);   // as Page Up / Page Down / Insert / Delete
+    if (pressed(pm::kLightning)) g_lt_button.store(true);
+    if (skyo::spd::on()) {
+        if (pressed(pm::kSrStart)) skyo::spd::detail::do_start(skyo::spd::detail::eng(), frame, "gamepad button: reset and start");
+        if (pressed(pm::kSrReset)) skyo::spd::detail::do_reset(skyo::spd::detail::eng(), frame, "gamepad button: reset");
+    }
+}
+}  // namespace
+}  // namespace skyovr
+extern "C" int skyo_vr_padmap_state(uint32_t down, int esc, uint32_t ms) {   // B151, the window thread, once per pass: 0 off, 1 map, 2 PC OPTIONS open (| 4: some button differs from the defaults), 3 capture
+    namespace pm = skyo::padmap;
+    static bool init = false;
+    if (!init) {
+        init = true;
+        std::string path;
+        if (const char *e = std::getenv("SKYO_PAD_FILE")) path = e;
+        if (path.empty()) {
+            std::string at = skyo::opt::fd().path;
+            if (at.empty()) at = skyo::landing::cfg::memcard_dir();
+            const size_t sl = at.find_last_of("\\/");
+            if (!at.empty()) path = (sl == std::string::npos ? std::string() : at.substr(0, sl + 1)) + "skyo_gamepad.ini";
+        }
+        pm::load(path);
+    }
+    {   // B152: a capture of the HOTAS page (Esc or the gamepad's B held cancel it): the game and the menu get nothing
+        namespace hm = skyo::hotasmap;
+        if (hm::enabled() && hm::capture_step(esc != 0, (down & pm::cB) != 0, ms)) { pm::release_held(); return 3; }
+    }
+    if (!pm::enabled()) return 0;
+    if (pm::capture_step(down, esc != 0, ms)) { pm::release_held(); return 3; }
+    if (skyo::opt::g_open.load()) { pm::release_held(); return 2 | (pm::live().nonstock.load() ? 4 : 0); }
+    return 1;
+}
+// B152 SKYO_HOTAS_MAP, the window thread, once per pass: every joystick in, what the game gets out. 0 = the host reads hotas.ini as before.
+extern "C" int skyo_vr_hotas_step(const SkyoHotasIn *in, SkyoHotasOut *out) {
+    namespace hm = skyo::hotasmap;
+    if (!hm::enabled() || !in || !out) return 0;
+    static bool init = false;
+    if (!init) {
+        init = true;
+        std::string path;
+        if (const char *e = std::getenv("SKYO_HOTASMAP_FILE")) path = e;
+        if (path.empty()) {
+            std::string at = skyo::opt::fd().path;
+            if (at.empty()) at = skyo::landing::cfg::memcard_dir();
+            const size_t sl = at.find_last_of("\\/");
+            if (!at.empty()) path = (sl == std::string::npos ? std::string() : at.substr(0, sl + 1)) + "skyo_hotas.ini";
+        }
+        hm::load(path, in->game_dir ? in->game_dir : "", in->ini_override ? in->ini_override : "", in->quick_ok);
+    }
+    skyo::padmap::set_hotas_held(hm::eval(*in, *out, skyo::opt::g_open.load()));
+    return 1;
+}
+extern "C" void skyo_vr_padmap_apply(int port, uint32_t phys, int back_late, const int *axis, const int *trig, int *out) {
+    skyo::padmap::Out o;
+    skyo::padmap::apply(port, phys, back_late != 0, axis, trig, o);
+    out[0] = o.word, out[1] = o.l2, out[2] = o.r2;
+    for (int i = 0; i < 4; ++i) out[3 + i] = o.axis[i];
+    out[7] = static_cast<int>(o.host);
+}
+extern "C" void skyo_vr_padmap_other(uint32_t word) { skyo::padmap::live().other_word.store(word); }
+extern "C" int skyo_vr_padmap_quick_chord() { return !skyo::padmap::enabled() || skyo::padmap::snapshot().b[skyo::padmap::kQuickMenu] < 0 ? 1 : 0; }
+
 extern "C" int skyo_vr_pad_filter(uint16_t *buttons, uint8_t *axes, uint64_t frame) {
     using namespace skyovr;
     if (!skyo_vr_enabled() || !buttons || !axes) return 0;
     if (skyo::opt::pad(buttons, axes, frame)) return 1;   // B69: the PC OPTIONS menu is open (or was just closed and a button is still down): the game gets a neutral pad, none of the filters below run
+    pad_actions(frame);   // B151: the extra actions on their own gamepad buttons
     clock_pad(frame);   // SKYO_CLOCK_CTL (docs\GAME_CLOCK.md): key polling; the clock is written at the vblank
     int vl_sw = vl_pad(buttons, frame);   // B25: view lock presses (L3 + D-pad), first person only
     vl_sw |= smooth_pad(buttons, frame);   // SKYO_VR_SMOOTH: F6 / L3 + D-pad up
@@ -2736,7 +2845,7 @@ extern "C" int skyo_vr_pad_filter(uint16_t *buttons, uint8_t *axes, uint64_t fra
     const bool l3 = (*buttons & 2u) != 0;
     if (l3 && !l3_last) l3_from = frame, moved = false;
     if (l3 && (std::abs(static_cast<int>(axes[0]) - 128) > 24 || std::abs(static_cast<int>(axes[1]) - 128) > 24 || g_vl_combo)) moved = true;
-    if (!l3 && l3_last && !moved && frame - l3_from <= 42) hp_toggle("a short L3 press", frame);
+    if (!l3 && l3_last && !moved && frame - l3_from <= 42 && !pad_moved(skyo::padmap::kHideParts, 2u)) hp_toggle("a short L3 press", frame);
     l3_last = l3;
     if (key_vk) {
         const bool k = (GetAsyncKeyState(key_vk) & 0x8000) != 0;
@@ -3198,6 +3307,7 @@ void lt_init() {
 void lightning_vblank(std::uint64_t frame, std::uint8_t *ram) {
     if (!g_lt.init) lt_init();
     LtState &L = g_lt;
+    if (g_lt_button.exchange(false) && L.cfg_mode != 0) { L.mode = L.mode ? 0 : L.cfg_mode; L.cur_valid = false; std::fprintf(stderr, "[skyo-lightning] gamepad button: lightning light %s at vblank %llu\n", L.mode ? "ON" : "OFF", static_cast<unsigned long long>(frame)); }
     std::memset(L.out, 0, sizeof L.out);
     if (!L.log && L.cfg_mode == 0) return;
 #if defined(_WIN32)

@@ -23,6 +23,8 @@
 #include "vr_optfont.h"
 #include "vr_ghost_lib.h"   // B115 the ghost library (SPEEDRUN > GHOSTS)
 #include "vr_hudcfg.h"      // B116 the HUD page (SKYO_HUD_MENU)
+#include "vr_padmap.h"      // B151 CONTROLS > GAMEPAD (SKYO_PAD_MAP)
+#include "vr_hotasmap.h"    // B152 CONTROLS > HOTAS (SKYO_HOTAS_MAP)
 
 #ifdef _WIN32
 extern "C" __declspec(dllimport) short __stdcall GetAsyncKeyState(int vKey);
@@ -48,6 +50,8 @@ inline bool fog_row_on() { static const bool v = [] { const char *e = envs("SKYO
 inline bool fog_row_shown() { return !fog_model_on() || fog_row_on(); }   // without the fog model (B75 paths) the row stays as it was
 // B78: SKYO_PAUSE_OURS (default 1; 0 = the pause screen exactly as before): the game's pause is shown in our look (the held flight frame, full width) with only the pause's own 2D on top
 inline bool pause_ours_on() { static const bool v = !env_is0("SKYO_PAUSE_OURS") && enabled(); return v; }
+// B152 (I160): SKYO_PAUSE_SKIP_FLARE (default 1; 0 = as before): the run of sun flare prims at the FRONT of the 2D tail is left out of the pause rule's comparison (the game camera swings at pause and the flare's star rays come into the picture)
+inline bool pause_skip_flare() { static const bool v = !env_is0("SKYO_PAUSE_SKIP_FLARE"); return v; }
 inline bool pause_nofit_log() { static const bool v = !env_is0("SKYO_PAUSE_NOFIT_LOG"); return v; }   // B83: always-on, once per pause entry: the pause field the HUD-signature rule found no fit for (FAULT 40); 0 = silent
 inline long pause_nofit_dump_kb() { static const long v = [] { const char *e = envs("SKYO_PAUSE_NOFIT_DUMP_KB"); return e ? std::strtol(e, nullptr, 10) : 200L; }(); return v; }   // B126: cap of pause_nofit_dump.txt in KB (default 200; 0 = no cap)
 inline bool pause_nofit_diff() { static const bool v = !env_is0("SKYO_PAUSE_NOFIT_DIFF"); return v; }   // B84: on the first no-fit field of a pause entry, the decoded difference to the stored flight HUD sequences (+ pause_nofit_dump.txt); 0 = off
@@ -214,7 +218,7 @@ struct Item {
     bool needs_far = false;       // B88: the row is hidden while the far land file is missing (g_far_missing; the launcher's far-land tick was off)
     bool needs_step = false;      // B79: the row is decided by the game or the mesh build: shown at once only through the live pause mesh (g_live_ok), else on resume
 };
-struct Page { const char *name; std::vector<int> items; bool flat = true, vr = true, clk = false, view = false, sr = false, hud = false; };   // B114: sr = the SPEEDRUN page (hidden with SKYO_SPEEDRUN_MENU=0); B116: hud = the HUD page (hidden with SKYO_HUD_MENU=0)
+struct Page { const char *name; std::vector<int> items; bool flat = true, vr = true, clk = false, view = false, sr = false, hud = false, ctl = false; };   // B114: sr = the SPEEDRUN page (hidden with SKYO_SPEEDRUN_MENU=0); B116: hud = the HUD page (hidden with SKYO_HUD_MENU=0)
 
 struct Model {
     std::vector<Item> items;
@@ -247,6 +251,7 @@ struct Model {
         game.items = {
             C("SKYO_UNLOCK_PLANES", "common", "UNLOCK ALL PLANES", {{"0", "OFF"}, {"all", "ON"}}, "0", kLive, "Makes every aircraft selectable. Saved games keep them unlocked."),   // B125: default OFF; the vblank writer in vr_bridge.cpp reads the variable every 30 fields
             C("SKYO_SKIP_REPLAY_SAVE", "common", "SAVE REPLAY QUESTION", {{"1", "SKIP"}, {"0", "ASK"}}, "1", kLive, "After a flight: SKIP goes straight on, ASK shows the game's 'save the replay?' screen. The next flight end follows it."),
+            C("SKYO_SKIP_INTRO", "common", "INTRO SKIP", {{"0", "OFF"}, {"2", "ON"}}, "2", kAfterRestart, "ON: the game starts at its title menu, past the logos and the opening movie. Read when the game starts."),   // B149: the runtime reads SKYO_SKIP_INTRO once, at the first field
         };
         speed.items = {   // B114: both default OFF (not everyone speedruns); the keys are the launcher's switches (-Speedrun, -Ghost): the real environment gives the start value, the menu changes them live (vr_bridge.cpp opt_bridge_apply)
             C("SKYO_SPEEDRUN", "common", "TIMER", offon, "0", kLive, "Speedrun timer on screen. Starts at Begin Mission, stops when the mission ends."),
@@ -317,7 +322,9 @@ struct Model {
             tod.items.push_back(A("CLOCK_HOUR", "ONE HOUR LATER", "Moves the time of day on by one hour. Also Insert while flying."));
             tod.items.push_back(A("CLOCK_MISSION", "MISSION TIME", "Back to the mission's own time of day. Also Delete while flying."));
         }
-        pages = {aids, pic, hudp, dist, view, vrp, tod, game, speed};   // B105: GAME; B114: SPEEDRUN after it (before QUIT GAME); B116: HUD after PICTURE
+        Page ctl{"CONTROLS", {}};
+        ctl.ctl = true;   // B151: its rows are made by rows_of (GAMEPAD, reset, the actions)
+        pages = {aids, pic, hudp, dist, view, vrp, tod, ctl, game, speed};   // B105: GAME; B114: SPEEDRUN after it (before QUIT GAME); B116: HUD after PICTURE
         val.assign(items.size(), std::string());
         for (size_t i = 0; i < items.size(); ++i) {
             const char *e = items[i].kind >= kAction ? nullptr : envs(items[i].key);
@@ -345,6 +352,7 @@ struct Model {
                     if (!std::strcmp(it.key, "SKYO_LIGHTNING") && val[i] != "0") val[i] = "full";
                     else if (!std::strcmp(it.key, "SKYO_LANDING_GUIDE") && (val[i] == "1" || val[i] == "on" || val[i] == "anyplane")) val[i] = "any";
                     else if (!std::strcmp(it.key, "SKYO_UFO_LOOK") && val[i] != "0") val[i] = "2";
+                    else if (!std::strcmp(it.key, "SKYO_SKIP_INTRO")) val[i] = "2";   // B149: 1 (skip with the frame limiter on) shows as ON; only a changed row is written, so the file keeps its 1
                     else if (!std::strcmp(it.key, "SKYO_FLAT_HUD_SAFE")) val[i] = (val[i] == "16:9" || val[i] == "21:9") ? val[i] : "0";
                     else if (!std::strcmp(it.key, "SKYO_FAR")) { if (val[i] == "smart") val[i] = "max"; else if (val[i] != "max") { const double f = std::atof(val[i].c_str()); const char *best = "0"; double bd = 1e9; for (const Choice &c : it.ch) { if (!std::strcmp(c.val, "max")) continue; const double d = std::fabs(std::atof(c.val) - (f < 3000 ? 0 : f)); if (d < bd) bd = d, best = c.val; } val[i] = best; } }
                     else if (!std::strcmp(it.key, "SKYO_VR_FOG_SCALE")) { const double f = std::atof(val[i].c_str()); val[i] = f < 0.75 ? "0.5" : f < 1.5 ? "1" : f < 3 ? "2" : "4"; }
@@ -361,7 +369,7 @@ struct Model {
             }
         }
     }
-    bool page_visible(const Page &p) const { return (flat ? p.flat : p.vr) && (!p.clk || g_clk_on.load()) && (!p.view || view_on()) && (!p.sr || !env_is0("SKYO_SPEEDRUN_MENU")) && (!p.hud || hudcfg::menu_on()); }
+    bool page_visible(const Page &p) const { return (flat ? p.flat : p.vr) && (!p.clk || g_clk_on.load()) && (!p.view || view_on()) && (!p.sr || !env_is0("SKYO_SPEEDRUN_MENU")) && (!p.hud || hudcfg::menu_on()) && (!p.ctl || padmap::enabled() || hotasmap::enabled()); }
 };
 
 // ---- the live state ----------------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -394,9 +402,19 @@ struct State {
     std::string hmsg;
     glib::Snap gsnap;
     std::uint64_t gsnap_gen = 0;
+    // B151 CONTROLS: cv 0 = the page's own rows, 1 = GAMEPAD, 2 = HOTAS (B152); cap = the action waiting for a button (-1 none)
+    int cv = 0, cap = -1;
+    std::uint64_t cap_frame = 0, sel_from = 0;   // sel_from: the field SELECT went down with the menu open (closes on release; held 5 s = gamepad defaults)
+    bool reset_armed = false;
+    std::string cmsg;
+    int hrow = -2;   // B152: the HOTAS row under the cursor, so a device coming or going (rows added / removed above) does not move it
+    std::uint64_t hseen = 0;   // B152: what the HOTAS page showed last (devices, bindings, axis positions)
 };
 inline State &st() { static State s; return s; }
 inline bool hud_page(const State &s) { return s.page >= 0 && s.model.pages[static_cast<size_t>(s.page)].hud; }
+inline bool ctl_page(const State &s) { return s.page >= 0 && s.model.pages[static_cast<size_t>(s.page)].ctl; }
+// B151: the game's Controller Settings (read at the vblank): 0x2838F8 = 1 EASY CONTROL; 0x2838FC = 0 TYPE-A (stick / D-pad up = nose down), else TYPE-B (up = nose up)
+inline std::atomic<std::uint32_t> g_ctl_easy{0}, g_ctl_type{0};
 // the bridge (vr_bridge.cpp) applies the items that live there (open world, ceiling, lightning, landing guide, view lock ...) at once, from the pad filter's thread
 inline void (*g_bridge_apply)(const char *key, const char *val) = nullptr;
 inline std::atomic<bool> g_have_packs{false};            // the texture packs exist (set by the renderer): the menu shows the item only then
@@ -413,6 +431,21 @@ inline bool anymenu_on() { static const bool v = !env_is0("SKYO_OPT_ANYMENU"); r
 inline std::atomic<bool> g_menu_screen{false}, g_flat_menu_pic{false}, g_menu_pic_required{false};
 constexpr std::uint64_t kTitleTex[] = {0x58337e7229708f48ull /*the legal screen*/, 0x028342c4b37efee3ull, 0x3d816c5055e61e45ull, 0x788280b703ed179eull, 0xcd08cb472af4b3cfull /*Press START*/,
                                          0x195194b7029c6770ull, 0x62dd3f49f87deaabull, 0xd5e9fd3129555e4dull, 0xe1e353ec522b5327ull /*the sky title with Press START that comes back after a wait or a new game*/};
+// B150: the four boot logo screens (Activision, Cross, XAX, Future Creates): texture hashes observed in the panel draws (fingerprints, no game data). No "SELECT: PC OPTIONS" hint over them
+// (SKYO_OPT_LOGO_HINT=1 = shown as before). Only the hint: SELECT itself behaves as before. The opening movie never had the hint.
+constexpr std::uint64_t kLogoTex[] = {0x7cf6176f98b239ceull, 0x36b3c197184ab052ull, 0x500579dc60fc5528ull, 0x3f713984a29b2e89ull};
+inline bool logo_hint_on() { static const bool v = [] { const char *e = std::getenv("SKYO_OPT_LOGO_HINT"); return e && e[0] == '1'; }(); return v; }
+inline std::atomic<bool> g_logo_screen{false};
+// B150: a mission briefing is playing, from the game's own words (seen in runs, read at the vblank; 0x282EA4 is the mission's number, so it is not used):
+//   an item of the mission's menu (CHECKPOINT RINGS, ACROBATIC POINTS, the BACKGROUND texts): 0x282F68 == 2 (0 / 1 on the menu itself);
+//   the "Your mission: ..." briefing before take-off (B151, traced in I159): 0x282F10 != 0, the block the briefing page 0x11D390 allocates (0x11D410) and frees at its end (0x11D7F8). True from the first field, 0 on menus, flight
+//   and pause. The older test 0x282F14 != -1 (the text number, with 0x2835CC == 1 and the timer 0x283F00 == 0) is only set when the text box opens, about 110 fields later: kept for the Sky Canvas briefing (page 0x11EDF0), where no
+//   such block was found (the hint still shows for about the first 70 fields there).
+// The hint also stays off for kBriefingTail fields after a briefing ends (the fade to the next screen).
+// No hint over either (SKYO_OPT_BRIEFING_HINT=1 = shown as before). Only the hint: SELECT still opens PC OPTIONS there.
+inline bool briefing_hint_on() { static const bool v = [] { const char *e = std::getenv("SKYO_OPT_BRIEFING_HINT"); return e && e[0] == '1'; }(); return v; }
+inline std::atomic<bool> g_briefing_screen{false};
+constexpr int kBriefingTail = 30;   // B151: game fields (about half a second)
 constexpr std::uint64_t kTitleLogoTex = 0xaee8a0d8e79a7e90ull, kLoadingTexA = 0x4c4e972d1589478eull, kLoadingTexB = 0x8c2bf07c12517081ull;
 constexpr int kMenuDebounce = 12;   // game fields the menu screen must hold before SELECT is taken (the first fields after an unpause or a screen change are not a menu yet)
 inline std::atomic<bool> g_hint{false};                  // the hint "SELECT: PC OPTIONS" is wanted (closed menu, pause or Options page)
@@ -431,7 +464,12 @@ inline std::string where_text() {
     return b;
 }
 
-inline bool hint_wanted() { return enabled() && !g_open.load() && g_ctx.load() != kCtxNone; }
+// B150: the menu screens that do NOT show the "SELECT: PC OPTIONS" hint. To hide it on another screen, add one line here (the screen's signal, then its off switch).
+inline bool hint_hidden_on_screen() {
+    return (g_logo_screen.load() && !logo_hint_on())             // the four boot logo screens
+        || (g_briefing_screen.load() && !briefing_hint_on());    // a mission briefing item
+}
+inline bool hint_wanted() { return enabled() && !g_open.load() && g_ctx.load() != kCtxNone && !(g_ctx.load() == kCtxMenu && hint_hidden_on_screen()); }
 // B101 (SKYO_QUICKSAVE_FIX): a short message over the picture for about 2 s ("QUICK SAVE", "QUICK LOAD", "NO QUICK SAVE ..."): flat = a chip in the 4:3 board over the flight picture, VR = the same board on the HUD (seat-locked).
 // Only in flight (no menu / pause hint context: those pictures have their own place for the hint). Called from the emulation thread or the runtime's file worker; drawn by the renderer (mode 4 of the options bitmap).
 inline std::mutex g_toast_m;
@@ -454,7 +492,8 @@ inline void toast_clear(int kind) {   // B102: take the message away at once, on
 }
 inline bool toast_active() { return enabled() && g_toast_until.load() > steady_ms(); }
 constexpr int kToastReport = 6;   // B146: REPORT SAVED; unlike the quick save messages it also shows where the pause / menu hint is
-inline bool toast_over_hint() { if (!toast_active()) return false; std::lock_guard<std::mutex> l(g_toast_m); return g_toast_kind == kToastReport; }
+constexpr int kToastCheat = 7;    // B149: SPORTS MODEL (the Adventure cheat), shown on the Select Aircraft screen, where the menu hint is
+inline bool toast_over_hint() { if (!toast_active()) return false; std::lock_guard<std::mutex> l(g_toast_m); return g_toast_kind == kToastReport || g_toast_kind == kToastCheat; }
 inline bool wanted() { return enabled() && (g_open.load() || hint_wanted() || toast_active()); }
 
 // ---- writing the file ------------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -578,6 +617,25 @@ inline std::vector<int> visible_pages(const Model &m) {
     for (size_t i = 0; i < m.pages.size(); ++i) if (m.page_visible(m.pages[i])) r.push_back(static_cast<int>(i));
     return r;
 }
+// B152 CONTROLS > HOTAS rows: 8000 + i = device i, 8090 = none found, 8091 = HOTAS input off, 8100 + i = "treat as joystick" (a game controller),
+// 8200 + r = axis role r, 8210 + r its invert, 8220 + r its dead zone, 8230 throttle mode, 9000 + a = action a, 7003 reset, -3 back
+inline std::vector<int> hotas_rows(bool flat) {
+    namespace hm = hotasmap;
+    std::vector<int> r;
+    {
+        hm::Live &l = hm::live();
+        std::lock_guard<std::mutex> g(l.m);
+        if (!hm::input_on()) r.push_back(8091);
+        bool any = false;
+        for (size_t i = 0; i < l.dev.size(); ++i) if (l.dev[i].used) r.push_back(8000 + static_cast<int>(i)), any = true;
+        if (!any) r.push_back(8090);
+        for (size_t i = 0; i < l.dev.size(); ++i) if (l.dev[i].j.controller) r.push_back(8100 + static_cast<int>(i));
+    }
+    for (int k = 0; k < hm::kRoles; ++k) { r.push_back(8200 + k); r.push_back(8210 + k); if (k != hm::rThrottle) r.push_back(8220 + k); else r.push_back(8230); }
+    for (int a = 0; a < hm::kActCount; ++a) if (hm::shown(a, flat)) r.push_back(9000 + a);
+    r.push_back(7003), r.push_back(-3);
+    return r;
+}
 // the rows of the current list: top list = the pages and EXIT (-2 = EXIT); inside a page = its items and BACK (-3)
 inline void gv_refresh(State &s) { const std::uint64_t g = glib::g_gen.load(); if (g != s.gsnap_gen) { s.gsnap = glib::snap_copy(); s.gsnap_gen = g; } }
 inline const glib::Mission *gv_mission(State &s) {
@@ -605,6 +663,21 @@ inline std::vector<int> rows_of(State &s) {
         r.push_back(-6), r.push_back(-3);
         return r;
     }
+    if (ctl_page(s)) {   // B151: 7000 GAMEPAD, 7001 RESET, 6000 + i = action i, 6900..6903 the stick rows
+        if (s.cv == 0) {   // B152: 7002 HOTAS, 7003 its reset
+            if (padmap::enabled()) r.push_back(7000);
+            if (hotasmap::enabled()) r.push_back(7002);
+            if (padmap::enabled()) r.push_back(7001);
+            if (hotasmap::enabled()) r.push_back(7003);
+            r.push_back(-3);
+            return r;
+        }
+        if (s.cv == 2) return hotas_rows(s.model.flat);
+        for (int i = 0; i < padmap::kActCount; ++i) if (padmap::shown(i, s.model.flat)) r.push_back(6000 + i);
+        for (int i = 0; i < 4; ++i) r.push_back(6900 + i);
+        r.push_back(7001), r.push_back(-3);
+        return r;
+    }
     if (s.page < 0) { for (int p : visible_pages(s.model)) r.push_back(1000 + p); if (s.model.quit_row) r.push_back(-4); r.push_back(-2); }
     else { for (int i : s.model.pages[static_cast<size_t>(s.page)].items) if (!(s.model.items[static_cast<size_t>(i)].needs_pack && !g_have_packs.load()) && !(s.model.items[static_cast<size_t>(i)].needs_far && far_hidden())) r.push_back(i); r.push_back(-3); }
     return r;
@@ -615,7 +688,7 @@ inline void do_open(int ctx, std::uint64_t frame) {
     State &s = st();
     {
         std::lock_guard<std::mutex> l(s.m);
-        s.open = true, s.page = -1, s.cur = 0, s.top = 0, s.ctx_at_open = ctx, s.opened_frame = frame, s.gv = 0, s.gv_msg.clear(), s.hv = 0, s.hmsg.clear();
+        s.open = true, s.page = -1, s.cur = 0, s.top = 0, s.ctx_at_open = ctx, s.opened_frame = frame, s.gv = 0, s.gv_msg.clear(), s.hv = 0, s.hmsg.clear(), s.cv = 0, s.cap = -1, s.cmsg.clear(), s.sel_from = 0, s.reset_armed = false;
         s.model.apply_far_missing(far_hidden());
         s.model.normalise();
     }
@@ -633,6 +706,8 @@ inline void do_open(int ctx, std::uint64_t frame) {
 }
 inline void do_close(std::uint64_t frame) {
     State &s = st();
+    padmap::capture_abort();
+    hotasmap::capture_abort();
     bool dirty;
     {
         std::lock_guard<std::mutex> l(s.m);
@@ -650,7 +725,7 @@ inline void do_close(std::uint64_t frame) {
 }
 
 // ---- the pad (host bit layout: SELECT 1, L3 2, R3 4, START 8, UP 0x10, RIGHT 0x20, DOWN 0x40, LEFT 0x80, L2 0x100, R2 0x200, L1 0x400, R1 0x800, TRIANGLE 0x1000, CIRCLE 0x2000, CROSS 0x4000, SQUARE 0x8000)
-constexpr std::uint16_t kSelect = 0x1, kStart = 0x8, kUp = 0x10, kRight = 0x20, kDown = 0x40, kLeft = 0x80, kTri = 0x1000, kCircle = 0x2000, kCross = 0x4000;
+constexpr std::uint16_t kSelect = 0x1, kStart = 0x8, kUp = 0x10, kRight = 0x20, kDown = 0x40, kLeft = 0x80, kTri = 0x1000, kCircle = 0x2000, kCross = 0x4000, kSquare = 0x8000;
 struct PadMem { std::uint16_t prev = 0; bool block = false; int rep_t = 0; std::uint16_t rep_b = 0; };
 inline PadMem &padmem() { static PadMem p; return p; }
 // ---- B115 SPEEDRUN > GHOSTS (SKYO_GHOST_LIBRARY): the menu's moves (the picture is in compose) ---------------------------------------------------------------------------
@@ -807,6 +882,122 @@ inline void hud_act(State &s, int row, std::uint16_t act, int frame_ctx_pause) {
     }
 }
 
+// ---- B151 CONTROLS: the moves. The picture is in compose (ctl_draw) ---------------------------------------------------------------------------------------------------------------
+inline void ctl_cursor(State &s, int cur) { s.cur = cur, s.top = cur >= nrows(s.gv) ? cur - nrows(s.gv) + 1 : 0; }
+inline void ctl_back(State &s) {
+    if (s.cv) { const int from = s.cv; s.cv = 0, s.cmsg.clear(), s.reset_armed = false; ctl_cursor(s, from == 2 && padmap::enabled() ? 1 : 0); g_version.fetch_add(1); }
+}
+// B152: the outcome of a HOTAS capture (s.cap = 9000 + action or 8200 + axis role)
+inline void hotas_capture_done(State &s, int e) {
+    namespace hm = hotasmap;
+    if (e == hm::kEndTaken) {
+        std::string id;
+        hm::Ctl c1, c2;
+        int axis;
+        { hm::Live &l = hm::live(); std::lock_guard<std::mutex> g(l.m); id = l.res_id, c1 = l.res_c1, c2 = l.res_c2, axis = l.res_axis; }
+        if (s.cap >= 9000) s.cmsg = hm::set_binding(s.cap - 9000, id, c1, c2);
+        else hm::set_axis(s.cap - 8200, 0, id, axis, 0), s.cmsg = "AXIS " + std::to_string(axis + 1) + " SET. CHECK INVERT WITH THE BAR.";
+    } else s.cmsg = e == hm::kEndTimeout ? (s.cap >= 9000 ? "NOTHING PRESSED: NOT CHANGED." : "NO AXIS MOVED: NOT CHANGED.") : "CANCELLED: NOT CHANGED.";
+}
+// true while a capture runs: the menu takes nothing else
+inline bool ctl_capture(State &s, std::uint64_t frame) {
+    if (s.cap < 0) return false;
+    if (s.cap >= 8000) {   // B152 HOTAS
+        const int e = hotasmap::capture_take();
+        if (e == hotasmap::kEndNone) {
+            if (frame - s.cap_frame < 60 * 30) { if (frame % 6 == 0) g_version.fetch_add(1); return true; }
+            hotasmap::capture_abort(), s.cmsg = "NO ANSWER FROM THE DEVICE.";
+        } else hotas_capture_done(s, e);
+        s.cap = -1;
+        g_version.fetch_add(1);
+        return true;
+    }
+    std::uint32_t mask = 0;
+    int id = -1;
+    const int e = padmap::capture_take(mask, id);
+    if (e == padmap::kEndNone) {
+        if (frame - s.cap_frame < 60 * 30) { if (frame % 15 == 0) g_version.fetch_add(1); return true; }
+        padmap::capture_abort(), s.cmsg = "NO ANSWER FROM THE GAMEPAD.";
+    } else if (e == padmap::kEndTaken && id == s.cap) {
+        int n = 0;
+        for (int i = 0; i < padmap::kControls; ++i) n += (mask >> i) & 1u;
+        if (n > 1 && id < padmap::kNativeCount) s.cmsg = "NOT CHANGED: THE GAME'S OWN ACTIONS TAKE ONE BUTTON.";
+        else padmap::set_binding(id, mask, s.model.flat, s.cmsg);
+    } else s.cmsg = e == padmap::kEndTimeout ? "NOTHING PRESSED: NOT CHANGED." : "CANCELLED: NOT CHANGED.";
+    s.cap = -1;
+    g_version.fetch_add(1);
+    return true;
+}
+inline void ctl_act(State &s, int row, std::uint16_t act, std::uint64_t frame) {
+    if (s.reset_armed && ((row != 7001 && row != 7003) || (act & (kLeft | kRight | kUp | kDown | kSelect | kSquare | kTri)))) { s.reset_armed = false, s.cmsg.clear(); g_version.fetch_add(1); }
+    if ((act & (kUp | kDown)) && !s.cmsg.empty()) s.cmsg.clear(), g_version.fetch_add(1);
+    if (row == -3) { if (act & kCross) { if (s.cv) ctl_back(s); else { s.page = -1; const std::vector<int> vp = visible_pages(s.model); for (size_t i = 0; i < vp.size(); ++i) if (s.model.pages[static_cast<size_t>(vp[i])].ctl) ctl_cursor(s, static_cast<int>(i)); g_version.fetch_add(1); } } return; }
+    if (row == 7000) { if (act & (kCross | kRight)) { s.cv = 1, s.cmsg.clear(); ctl_cursor(s, 0); g_version.fetch_add(1); std::fprintf(stderr, "[skyo-options] CONTROLS > GAMEPAD opened\n"); } return; }
+    if (row == 7002) { if (act & (kCross | kRight)) { s.cv = 2, s.cmsg.clear(); ctl_cursor(s, 0); g_version.fetch_add(1); std::fprintf(stderr, "[skyo-options] CONTROLS > HOTAS opened\n"); } return; }
+    if (row == 7003) {
+        if (act & kCross) {
+            if (!s.reset_armed) s.reset_armed = true, s.cmsg = "PRESS CROSS AGAIN TO RESET. ANYTHING ELSE CANCELS.";
+            else s.reset_armed = false, hotasmap::reset_all(), s.cmsg = "THE HOTAS IS BACK TO THE DEFAULTS.";
+            g_version.fetch_add(1);
+        }
+        return;
+    }
+    if (row >= 8100 && row < 8108) {
+        if (act & (kCross | kLeft | kRight)) {
+            std::string id;
+            { hotasmap::Live &l = hotasmap::live(); std::lock_guard<std::mutex> g(l.m); const size_t i = static_cast<size_t>(row - 8100); if (i < l.dev.size()) id = l.dev[i].id; }
+            if (!id.empty()) hotasmap::toggle_as_joystick(id);
+            g_version.fetch_add(1);
+        }
+        return;
+    }
+    if (row >= 8200 && row < 8206) {
+        const int role = row - 8200;
+        if (act & kCross) { s.cap = row, s.cap_frame = frame, s.cmsg.clear(); hotasmap::capture_begin(true, role); g_version.fetch_add(1); }
+        else if (act & kSquare) { hotasmap::set_axis(role, 3, std::string(), -1, 0); s.cmsg = "CLEARED."; g_version.fetch_add(1); }
+        return;
+    }
+    if (row >= 8210 && row < 8216) { if (act & (kCross | kLeft | kRight)) { hotasmap::set_axis(row - 8210, 1, std::string(), 0, 0); g_version.fetch_add(1); } return; }
+    if (row >= 8220 && row < 8226) { if (act & (kLeft | kRight)) { hotasmap::set_axis(row - 8220, 2, std::string(), 0, (act & kLeft) ? -1 : 1); g_version.fetch_add(1); } return; }
+    if (row == 8230) { if (act & (kCross | kLeft | kRight)) { hotasmap::set_axis(hotasmap::rThrottle, 4, std::string(), 0, 0); g_version.fetch_add(1); } return; }
+    if (row >= 9000 && row < 9000 + hotasmap::kActCount) {
+        const int a = row - 9000;
+        bool any = false;
+        { hotasmap::Live &l = hotasmap::live(); std::lock_guard<std::mutex> g(l.m); for (const hotasmap::Dev &d : l.dev) any = any || d.used; }
+        if (act & (kCross | kSquare)) {
+            if (!any) s.cmsg = "NO USB DEVICE FOUND.";
+            else if (act & kCross) s.cap = row, s.cap_frame = frame, s.cmsg.clear(), hotasmap::capture_begin(false, a);
+            else s.cmsg = hotasmap::set_binding(a, std::string(), 0, 0);
+            g_version.fetch_add(1);
+        }
+        return;
+    }
+    if (row == 7001) {
+        if (act & kCross) {
+            if (!s.reset_armed) s.reset_armed = true, s.cmsg = "PRESS CROSS AGAIN TO RESET. ANYTHING ELSE CANCELS.";
+            else s.reset_armed = false, padmap::reset_all("the reset row"), s.cmsg = "THE GAMEPAD IS BACK TO THE DEFAULTS.";
+            g_version.fetch_add(1);
+        }
+        return;
+    }
+    if (row >= 6900 && row < 6904) {
+        const int w = row - 6900;
+        if (act & (kCross | kLeft | kRight)) { padmap::set_stick(w, (act & kLeft) ? -1 : 1); g_version.fetch_add(1); }
+        return;
+    }
+    if (row >= 6000 && row < 6000 + padmap::kActCount) {
+        const int id = row - 6000;
+        if (act & kCross) {
+            s.cap = id, s.cap_frame = frame, s.cmsg.clear();
+            padmap::capture_begin(id);
+            g_version.fetch_add(1);
+        } else if (act & kSquare) {
+            padmap::set_binding(id, 0u, s.model.flat, s.cmsg);
+            g_version.fetch_add(1);
+        }
+    }
+}
+
 // Returns true when the menu took the pad: the buttons are zero and the sticks centred for the game. Called first in skyo_vr_pad_filter, on the EE thread, once per game frame.
 inline bool pad(std::uint16_t *buttons, std::uint8_t *axes, std::uint64_t frame) {
     if (!enabled()) return false;
@@ -869,18 +1060,35 @@ inline bool pad(std::uint16_t *buttons, std::uint8_t *axes, std::uint64_t frame)
         if (opened_now) act = 0;
         const bool was_edit = s.hv == 2 && hud_page(s);   // B116: EDIT mode takes the pad (hud_edit_pad), the list does not move
         if (was_edit) { hud_edit_pad(s, b, edge); act = 0; }
+        const bool capturing = ctl_capture(s, frame);   // B151: the host sends a neutral pad meanwhile; this also covers the field the answer arrives
+        if (capturing) act = 0;
+        if (s.cv == 2 && ctl_page(s) && frame % 4 == 0) {   // B152: the live bars and the device list
+            hotasmap::Live &l = hotasmap::live();
+            std::uint64_t h;
+            {
+                std::lock_guard<std::mutex> g(l.m);
+                h = l.version * 1000003u;
+                for (int k = 0; k < hotasmap::kRoles; ++k) h = h * 131u + static_cast<std::uint64_t>(static_cast<int>(l.role_value[k] * 50.0f) + 64);
+            }
+            if (h != s.hseen) s.hseen = h, g_version.fetch_add(1);
+        }
         std::vector<int> rows = rows_of(s);
         const int n = static_cast<int>(rows.size());
         bool closing = false;
-        auto leave_page = [&]() { const int from = s.page; s.page = -1; s.cur = 0; s.top = 0; const std::vector<int> vp = visible_pages(s.model); for (size_t i = 0; i < vp.size(); ++i) if (vp[i] == from) s.cur = static_cast<int>(i); g_version.fetch_add(1); };   // back to the list with the cursor on the page just left
+        auto leave_page = [&]() { s.cv = 0, s.cmsg.clear(), s.reset_armed = false; const int from = s.page; s.page = -1; s.cur = 0; s.top = 0; const std::vector<int> vp = visible_pages(s.model); for (size_t i = 0; i < vp.size(); ++i) if (vp[i] == from) s.cur = static_cast<int>(i); g_version.fetch_add(1); };   // back to the list with the cursor on the page just left
+        if (s.cv == 2 && ctl_page(s) && s.hrow != -2 && (s.cur >= n || rows[static_cast<size_t>(s.cur)] != s.hrow)) {
+            for (int i = 0; i < n; ++i) if (rows[static_cast<size_t>(i)] == s.hrow) { s.cur = i; g_version.fetch_add(1); }
+        }
         if (act & kUp) { s.cur = (s.cur + n - 1) % n; g_version.fetch_add(1); }
         if (act & kDown) { s.cur = (s.cur + 1) % n; g_version.fetch_add(1); }
         if ((act & (kUp | kDown)) && !s.hmsg.empty()) s.hmsg.clear();   // B116
         if (s.cur < s.top) s.top = s.cur;
         if (s.cur >= s.top + nrows(s.gv)) s.top = s.cur - nrows(s.gv) + 1;
         if (n <= nrows(s.gv)) s.top = 0;
+        if (ctl_page(s) && s.cur >= n) ctl_cursor(s, n - 1);
         if (s.gv > 0 && s.cur >= n) { s.cur = n - 1; s.top = std::max(0, std::min(s.top, s.cur)); }   // B115: the list got shorter (a new scan)
         const int row = s.cur >= 0 && s.cur < n ? rows[static_cast<size_t>(s.cur)] : -2;
+        s.hrow = s.cv == 2 && ctl_page(s) ? row : -2;
         const bool on_quit = row == -4 && s.gv == 0;   // B107: the QUIT GAME row of the top list
         if (s.quit_armed && (!on_quit || (act & (kTri | kLeft | kRight | kUp | kDown | kSelect)))) {   // B106/B107: moving away, TRIANGLE (cancel only: only while the question is armed, the menu stays open), SELECT: the question is withdrawn
             s.quit_armed = false; g_version.fetch_add(1);
@@ -909,6 +1117,7 @@ inline bool pad(std::uint16_t *buttons, std::uint8_t *axes, std::uint64_t frame)
         const bool hudrow = s.gv == 0 && hud_page(s) && (row >= 5000 || row == -6 || (row == -3 && s.hv == 1));
         if (s.gv > 0) gv_act(s, row, act);
         else if (hudrow) hud_act(s, row, act, s.ctx_at_open == kCtxPause ? 1 : 0);
+        else if (s.gv == 0 && ctl_page(s)) ctl_act(s, row, act, frame);
         else if (on_quit) {
             if (act & kCross) {
                 if (!s.quit_armed) { s.quit_armed = true; g_version.fetch_add(1); std::fprintf(stderr, "[skyo-options] QUIT GAME asked: press CROSS again to quit\n"); }
@@ -939,8 +1148,14 @@ inline bool pad(std::uint16_t *buttons, std::uint8_t *axes, std::uint64_t frame)
         } else if (row == -3) {         // BACK
             if (act & kCross) leave_page();
         }
-        if (act & kTri) { if (s.gv > 0) gv_back(s); else if (s.hv == 1 && hud_page(s)) hud_back(s); else if (s.page >= 0) leave_page(); else closing = true; }
-        if (edge & kSelect && !opened_now && !was_edit) closing = true;
+        if (act & kTri) { if (s.gv > 0) gv_back(s); else if (s.hv == 1 && hud_page(s)) hud_back(s); else if (s.cv && ctl_page(s)) ctl_back(s); else if (s.page >= 0) leave_page(); else closing = true; }
+        if (!padmap::enabled() || was_edit) { if (edge & kSelect && !opened_now && !was_edit) closing = true; }
+        else if (!capturing) {   // B151: SELECT closes when it is let go; held for 5 s it puts the gamepad back to its defaults (the way out of any binding)
+            if ((edge & kSelect) && !opened_now) s.sel_from = frame;
+            if (s.sel_from && !(b & kSelect)) { s.sel_from = 0; closing = true; }
+            else if (s.sel_from && frame - s.sel_from >= 300) { s.sel_from = 0; padmap::reset_all("BACK held 5 s in PC OPTIONS"); s.cmsg = "THE GAMEPAD IS BACK TO THE DEFAULTS."; if (!(ctl_page(s) && s.cv == 1)) { s.page = -1; for (int pg : visible_pages(s.model)) if (s.model.pages[static_cast<size_t>(pg)].ctl) s.page = pg; s.cv = 1, s.gv = 0, s.hv = 0; ctl_cursor(s, 0); } g_version.fetch_add(1); }
+            else if (s.sel_from && (frame - s.sel_from) % 60 == 0) g_version.fetch_add(1);
+        }
         if (closing) { s.m.unlock(); do_close(frame); s.m.lock(); pm.block = true; }
     }
     pm.prev = b;
@@ -966,6 +1181,7 @@ inline unsigned pad2(std::uint16_t *buttons2, std::uint8_t *axes2) {
 inline void note_game(const std::uint8_t *ram, std::uint64_t frame) {
     g_field.store(frame);
     { std::uint32_t gm; std::memcpy(&gm, ram + 0x283F7C, 4); g_gmode.store(gm, std::memory_order_relaxed); }   // B125 (SKYO_SMART_ADVENTURE)
+    { std::uint32_t ez, ty; std::memcpy(&ez, ram + 0x2838F8, 4), std::memcpy(&ty, ram + 0x2838FC, 4); g_ctl_easy.store(ez, std::memory_order_relaxed), g_ctl_type.store(ty, std::memory_order_relaxed); }   // B151
     {   // B131: the clear / fail word and the crash word, with the field of the last change
         std::uint32_t cl, cr;
         std::memcpy(&cl, ram + 0x283FBC, 4), std::memcpy(&cr, ram + 0x3766D0, 4);
@@ -1004,6 +1220,17 @@ inline void note_game(const std::uint8_t *ram, std::uint64_t frame) {
         std::fprintf(stderr, "[skyo-options] game state at vblank %llu: 0x282E8C=%u 0x283F48=%u stage 0x282EA4=%u mode 0x283F7C=%u -> context %s\n", static_cast<unsigned long long>(frame), w8c, w48, scr, mode, c == kCtxPause ? "PAUSE" : c == kCtxOptions ? "OPTIONS PAGE" : c == kCtxMenu ? "MENU" : "none");
         last = c, l8c = w8c, l48 = w48, lsc = scr, lmo = mode;
     }
+    const bool in_briefing = rd(0x282F10) != 0 || rd(0x282F68) == 2 || (rd(0x282F14) != 0xFFFFFFFFu && rd(0x2835CC) == 1 && rd(0x283F00) == 0);   // B150 / B151 (see g_briefing_screen)
+    static int tail = 0;
+    static bool was_in = false;
+    if (in_briefing != was_in) {
+        was_in = in_briefing;
+        std::fprintf(stderr, "[skyo-options] vblank %llu: mission briefing %s\n", static_cast<unsigned long long>(frame), in_briefing ? (briefing_hint_on() ? "started (hint shown: SKYO_OPT_BRIEFING_HINT=1)" : "started (no PC OPTIONS hint)") : "ended (hint back after half a second)");
+    }
+    if (in_briefing) tail = kBriefingTail;
+    else if (tail > 0) --tail;
+    const bool briefing = in_briefing || tail > 0;
+    if (briefing != g_briefing_screen.load()) g_briefing_screen.store(briefing), g_version.fetch_add(1);
     if (c != g_ctx.load()) g_version.fetch_add(1);
     g_ctx.store(c);
 }
@@ -1040,8 +1267,13 @@ inline void sr_event(const char *what) {
 
 // ---- the picture: one RGBA bitmap (straight alpha) of the 4:3 box, composed on the CPU ----------------------------------------------------------------------------------
 constexpr int kW = 1280, kH = 960;
+// B152: PC OPTIONS text 2 points smaller (nominal 46 px -> 44 px). B153: the option rows (label, value, in-row note) are smaller again (46 px -> 40 px);
+// title, help box, bottom line and headings stay at the B152 size. SKYO_OPT_FONT_SMALL=0 = the sizes of B151, =1 = those of B152. Not the hint, the messages or the speedrun timer.
+inline float menu_font_scale() { static const float v = env_is0("SKYO_OPT_FONT_SMALL") ? 1.0f : 44.0f / 46.0f; return v; }
+inline float menu_row_scale() { static const float v = [] { const char *e = envs("SKYO_OPT_FONT_SMALL"); return !e ? 40.0f / 46.0f : std::strcmp(e, "1") ? menu_font_scale() : 44.0f / 46.0f; }(); return v; }
 struct Canvas {
     int w = kW, h = kH;
+    float fs = 1.0f;   // B152: scales the text only (size and advance), never a position
     std::vector<std::uint8_t> px;
     Canvas(int w_ = kW, int h_ = kH) : w(w_), h(h_), px(static_cast<size_t>(w_) * h_ * 4, 0) {}   // B112: a smaller canvas for the speedrun timer
     void clear() { std::fill(px.begin(), px.end(), static_cast<std::uint8_t>(0)); }
@@ -1066,6 +1298,7 @@ struct Canvas {
     // text: sx / sy scale the atlas bitmaps (bold 46 px, light 34 px); (x, base) = the pen's start on the baseline; returns the pen's end
     int text(const OptFont &f, const char *s, int x, int base, float sx, float sy, int r, int g, int b, float a, float track = 0.0f) {
         float pen = static_cast<float>(x);
+        sx *= fs, sy *= fs;
         for (const char *c = s; *c; ++c) {
             const int ci = static_cast<unsigned char>(*c) - 32;
             if (ci < 0 || ci >= 95) continue;
@@ -1088,6 +1321,7 @@ struct Canvas {
     }
     int width(const OptFont &f, const char *s, float sx, float track = 0.0f) const {
         float pen = 0;
+        sx *= fs;
         for (const char *c = s; *c; ++c) { const int ci = static_cast<unsigned char>(*c) - 32; if (ci >= 0 && ci < 95) pen += f.g[ci].adv * sx + track; }
         return static_cast<int>(pen);
     }
@@ -1140,6 +1374,7 @@ inline void gv_draw(Canvas &cv, State &s, const std::vector<int> &rows) {
         while (cv.width(kFontLight, l2.c_str(), k, 1.0f) > 960 && k > 0.5f) k -= 0.04f;
         cv.text(kFontLight, l2.c_str(), 226, 252, k, k, 150, 200, 190, 1.0f, 1.0f);
     }
+    cv.fs = menu_row_scale();   // B153: the rows only (compose sets the size back)
     for (int i = 0; i < std::min(n - s.top, nrows(s.gv)); ++i) {
         const int ri = s.top + i, row = rows[static_cast<size_t>(ri)];
         const bool sel = ri == s.cur;
@@ -1234,10 +1469,185 @@ inline void hud_edit_chip(Canvas &cv, State &s) {
     cv.text(kFontBold, l1, 640 - cv.width(kFontBold, l1, k) / 2, 910, k, k * 1.05f, 244, 224, 150, 1.0f);
     cv.text(kFontLight, l2, 640 - cv.width(kFontLight, l2, 0.7f, 0.6f) / 2, 939, 0.7f, 0.7f, 190, 205, 205, 1.0f, 0.6f);
 }
+// B151: what the D-pad rows are called depends on the game's control type; the other names are the game's own Controller Settings screen's and do not change
+inline std::string ctl_label(int id) {
+    if (id >= padmap::kDUp && id <= padmap::kDRight) {
+        const std::uint32_t ez = g_ctl_easy.load(), ty = g_ctl_type.load();
+        const bool b = ty != 0;
+        const char *what = id == padmap::kDUp ? (b ? "NOSE UP" : "NOSE DOWN") : id == padmap::kDDown ? (b ? "NOSE DOWN" : "NOSE UP") : id == padmap::kDLeft ? (ez == 1 ? "TURN LEFT" : "ROLL LEFT") : (ez == 1 ? "TURN RIGHT" : "ROLL RIGHT");
+        if (ez > 1 || (ty != 0 && ty != 2)) return padmap::def(id).label;
+        return std::string(what) + " (" + padmap::def(id).label + ")";
+    }
+    return padmap::def(id).label;
+}
+inline void hotas_draw(Canvas &cv, State &s, const std::vector<int> &rows);   // B152
+inline void hotas_help(State &s, int row, std::string &l1, std::string &l2);
+inline void ctl_draw(Canvas &cv, State &s, const std::vector<int> &rows) {
+    if (s.cv == 2) { hotas_draw(cv, s, rows); return; }
+    const int n = static_cast<int>(rows.size());
+    const padmap::Map m = padmap::snapshot();
+    for (int i = 0; i < std::min(n - s.top, nrows(s.gv)); ++i) {
+        const int ri = s.top + i, row = rows[static_cast<size_t>(ri)];
+        const bool sel = ri == s.cur;
+        const int base = row_base(s.gv, i);
+        const int cr = sel ? 244 : 104, cg = sel ? 244 : 104, cb = sel ? 244 : 108;
+        std::string label, val;
+        if (row == -3) label = "BACK";
+        else if (row == 7000) label = "GAMEPAD";
+        else if (row == 7002) label = "HOTAS";
+        else if (row == 7003) { label = "RESET HOTAS TO DEFAULTS"; val = s.reset_armed ? "(CROSS AGAIN)" : ""; }
+        else if (row == 7001) { label = "RESET GAMEPAD TO DEFAULTS"; val = s.reset_armed ? "(CROSS AGAIN)" : ""; }
+        else if (row >= 6900) {
+            const int w = row - 6900;
+            label = w == 0 ? "FLY WITH" : w == 1 ? "INVERT FLIGHT STICK X" : w == 2 ? "INVERT FLIGHT STICK Y" : "STICK DEAD ZONE";
+            val = w == 0 ? (m.swap_sticks ? "RIGHT STICK" : "LEFT STICK") : w == 1 ? (m.inv_x ? "ON" : "OFF") : w == 2 ? (m.inv_y ? "ON" : "OFF") : std::to_string(m.dead) + " %";
+        } else {
+            const int id = row - 6000;
+            label = ctl_label(id);
+            bool tap = false;
+            const std::uint32_t e = padmap::effective(m, id, &tap);
+            val = s.cap == id ? std::string("PRESS A BUTTON...") : padmap::mask_text(e, false) + (tap && e ? " (TAP)" : "");
+        }
+        auto fit = [&](const std::string &t, float k, int maxw) { while (k > 0.45f && cv.width(kFontBold, t.c_str(), k) > maxw) k -= 0.02f; return k; };
+        const float k = fit(label, 0.92f, 590);
+        cv.text(kFontBold, label.c_str(), 226, base + 2, k, 1.0f, 0, 0, 0, 0.6f);
+        cv.text(kFontBold, label.c_str(), 224, base, k, 1.0f, cr, cg, cb, 1.0f);
+        const bool asking = (s.cap >= 0 && row == 6000 + s.cap) || ((row == 7001 || row == 7003) && s.reset_armed);
+        const bool own = row >= 6000 && row < 6900 && m.b[row - 6000] >= 0;   // changed from the default: amber
+        cv.text(kFontBold, val.c_str(), 840, base, fit(val, 0.82f, 390), 0.9f, asking ? 255 : own ? 255 : sel ? 244 : 130, asking ? 120 : own ? 205 : sel ? 244 : 130, asking ? 110 : own ? 90 : sel ? 244 : 134, 1.0f);
+    }
+}
+// B152 CONTROLS > HOTAS
+inline void hotas_draw(Canvas &cv, State &s, const std::vector<int> &rows) {
+    namespace hm = hotasmap;
+    const int n = static_cast<int>(rows.size());
+    hm::Live &l = hm::live();
+    std::lock_guard<std::mutex> g(l.m);
+    for (int i = 0; i < std::min(n - s.top, nrows(s.gv)); ++i) {
+        const int ri = s.top + i, row = rows[static_cast<size_t>(ri)];
+        const bool sel = ri == s.cur;
+        const int base = row_base(s.gv, i);
+        const int cr = sel ? 244 : 104, cg = sel ? 244 : 104, cb = sel ? 244 : 108;
+        std::string label, val;
+        float bar = 2.0f;   // -1..1 = draw a bar
+        int tint = 0;       // 1 = asking, 2 = changed from the default
+        if (row == -3) label = "BACK";
+        else if (row == 7003) { label = "RESET HOTAS TO DEFAULTS"; val = s.reset_armed ? "(CROSS AGAIN)" : ""; tint = s.reset_armed ? 1 : 0; }
+        else if (row == 8090) label = "NO USB DEVICE FOUND";
+        else if (row == 8091) { label = "HOTAS INPUT IS OFF"; val = "(SKYO_HOTAS=0)"; }
+        else if (row >= 8000 && row < 8008) {
+            const size_t k = static_cast<size_t>(row - 8000);
+            if (k < l.dev.size()) {
+                const hm::Dev &d = l.dev[k];
+                label = (l.dev.size() > 1 ? "D" + std::to_string(k + 1) + "  " : std::string("DEVICE  ")) + d.j.name;
+                val = std::to_string(d.j.naxes) + " AXES  " + std::to_string(d.j.nbuttons) + " BTN  " + std::to_string(d.j.nhats) + " HAT";
+            }
+        } else if (row >= 8100 && row < 8108) {
+            const size_t k = static_cast<size_t>(row - 8100);
+            if (k < l.dev.size()) label = std::string("TREAT AS JOYSTICK: ") + l.dev[k].j.name, val = l.dev[k].used ? "ON" : "OFF";
+        } else if (row >= 8200 && row < 8206) {
+            const int role = row - 8200;
+            int di;
+            const hm::Axis a = hm::resolve(l.map, l.dev, role, di);
+            label = std::string(hm::role_label(role)) + " AXIS";
+            if (s.cap == row) val = "MOVE THE AXIS...", tint = 1;
+            else {
+                if (a.axis < 0) val = "NONE";
+                else if (di < 0) val = "AXIS " + std::to_string(a.axis + 1) + " (NOT CONNECTED)";
+                else val = hm::dev_tag(l.dev, l.dev[static_cast<size_t>(di)].id) + "AXIS " + std::to_string(a.axis + 1);
+                if (di >= 0 && a.axis >= 0) bar = l.role_value[role];
+                tint = l.map.ax[role].set ? 2 : 0;
+            }
+        } else if (row >= 8210 && row < 8216) {
+            int di;
+            const hm::Axis a = hm::resolve(l.map, l.dev, row - 8210, di);
+            label = std::string("   ") + hm::role_label(row - 8210) + ": INVERT";
+            val = a.inv ? "ON" : "OFF";
+        } else if (row >= 8220 && row < 8226) {
+            int di;
+            const hm::Axis a = hm::resolve(l.map, l.dev, row - 8220, di);
+            label = std::string("   ") + hm::role_label(row - 8220) + ": DEAD ZONE";
+            val = std::to_string(static_cast<int>(a.dz * 100.0f + 0.5f)) + " %";
+        } else if (row == 8230) { label = "   THROTTLE: TRAVEL"; val = l.map.thr_centred ? "CENTRED" : "FULL RANGE"; }
+        else if (row >= 9000) {
+            const int a = row - 9000;
+            label = a >= hm::hDUp && a <= hm::hDRight ? ctl_label(padmap::kDUp + (a - hm::hDUp)) : std::string(hm::def(a).label);
+            if (s.cap == row) val = "PRESS A BUTTON OR HAT...", tint = 1;
+            else {
+                val = hm::action_text_locked(l, l.map, a);
+                bool any = false;
+                for (const hm::Dev &d : l.dev) any = any || d.used;
+                if (!any) val = "-";
+                const hm::Map stock;
+                for (const hm::Dev &d : l.dev) if (d.used && hm::profile_of(l.map, d) && val != hm::action_text_locked(l, stock, a)) tint = 2;
+            }
+        }
+        auto fit = [&](const std::string &t, float k, int maxw) { while (k > 0.45f && cv.width(kFontBold, t.c_str(), k) > maxw) k -= 0.02f; return k; };
+        const bool info = row >= 8000 && row < 8100;
+        const int room = row >= 8100 && row < 8108 ? 700 : info && row < 8090 ? 540 : 590;
+        const float k = fit(label, info ? 0.72f : 0.92f, room);
+        for (size_t len = label.size(); len > 8 && cv.width(kFontBold, label.c_str(), k) > room;) label = label.substr(0, --len - 2) + "..";   // a very long device name is cut
+        cv.text(kFontBold, label.c_str(), 226, base + 2, k, info ? 0.82f : 1.0f, 0, 0, 0, 0.6f);
+        cv.text(kFontBold, label.c_str(), 224, base, k, info ? 0.82f : 1.0f, row == 8090 ? 255 : info ? (sel ? 220 : 150) : cr, row == 8090 ? 190 : info ? (sel ? 244 : 190) : cg, row == 8090 ? 120 : info ? (sel ? 230 : 180) : cb, 1.0f);
+        const bool barred = bar <= 1.0f;
+        const int vx = row >= 8100 && row < 8108 ? 960 : info ? 800 : 840;
+        cv.text(kFontBold, val.c_str(), vx, base, fit(val, info ? 0.66f : 0.82f, barred ? 250 : 1230 - vx), 0.9f, tint ? 255 : sel ? 244 : 130, tint == 1 ? 120 : tint == 2 ? 205 : sel ? 244 : 130, tint == 1 ? 110 : tint == 2 ? 90 : sel ? 244 : 134, 1.0f);
+        if (barred) {   // the present position: centre line, filled towards where the axis is
+            const int x0 = 1100, x1 = 1230, mid = (x0 + x1) / 2, to = mid + static_cast<int>(bar * (x1 - x0) / 2);
+            cv.rect(x0, base - 24, x1, base - 6, 60, 70, 80, 0.9f);
+            cv.rect(std::min(mid, to), base - 24, std::max(mid, to), base - 6, 120, 235, 140, 1.0f);
+            cv.rect(mid - 1, base - 28, mid + 1, base - 2, 230, 230, 230, 1.0f);
+        }
+    }
+}
+inline void hotas_help(State &s, int row, std::string &l1, std::string &l2) {
+    namespace hm = hotasmap;
+    if (row == 8090) l1 = "Plug in a joystick, throttle or pedals: it appears here by itself.", l2 = "What you set for it before is kept.";
+    else if (row >= 8000 && row < 8100) l1 = "A connected USB device. Two of the same model may change places when plugged in again.", l2 = "";
+    else if (row >= 8100 && row < 8108) l1 = "For a stick the PC wrongly takes for a game controller. Leave a real gamepad OFF.", l2 = "CROSS: on / off.";
+    else if (row >= 8200 && row < 8206) l1 = s.cap == row ? "Move the axis you want well away from where it rests." : "CROSS: move the axis. SQUARE: none. The bar shows where it is now.", l2 = s.cap == row ? "Cancel: Esc, hold B on a gamepad, or wait 5 seconds." : "TRIANGLE: back.";
+    else if (row >= 8210 && row < 8216) l1 = "Turns this axis round.", l2 = "LEFT / RIGHT or CROSS. Saved at once.";
+    else if (row >= 8220 && row < 8226) l1 = "How far this axis may rest off its middle and count as not moved.", l2 = "LEFT / RIGHT. Saved at once.";
+    else if (row == 8230) l1 = "FULL RANGE: the lever's position is the throttle. CENTRED: push for more, pull for less.", l2 = "LEFT / RIGHT or CROSS. Saved at once.";
+    else if (row >= 9000) {
+        const int a = row - 9000;
+        const int when = hm::def(a).when;
+        l1 = std::string(a < hm::kOurs ? "The game's own control" : "An extra of this port") + (when == 1 ? " (in flight)." : when == 2 ? " (in menus and at pause)." : ".");
+        l2 = "CROSS: change. SQUARE: clear. TRIANGLE: back.";
+        if (s.cap == row) l1 = a < hm::kOurs ? "Press a button or a hat direction on any USB device." : "Press a button or hat. Hold one and press a second on the same device for a combination.", l2 = "Cancel: Esc, hold B on a gamepad, or wait 5 seconds.";
+    } else if (row == 7003) l1 = "Every HOTAS binding and axis setting as it came (the T.Flight Hotas X layout).", l2 = "Press CROSS (you are asked once more).";
+    else l1 = "Back to CONTROLS.";
+}
+// the two help lines of the CONTROLS rows
+inline void ctl_help(State &s, int row, std::string &l1, std::string &l2) {
+    if (s.cv == 2) hotas_help(s, row, l1, l2);
+    else if (row == 7002) l1 = "USB joysticks, throttles and pedals: buttons, hats and axes. One set for flat and VR.", l2 = "Press CROSS.";
+    else if (row == 7003) l1 = "Every HOTAS binding and axis setting as it came.", l2 = "Press CROSS (you are asked once more).";
+    else if (row == 7000) l1 = "Give every action the button you want. One set of buttons for flat and VR.", l2 = "Press CROSS.";
+    else if (row == 7001) l1 = "Every button and stick setting of the gamepad as it came.", l2 = "Press CROSS (you are asked once more). Holding BACK for 5 s does the same.";
+    else if (row == 6900) l1 = "Which stick flies the aircraft. The other one moves the camera.", l2 = "LEFT / RIGHT or CROSS. Saved at once.";
+    else if (row == 6901 || row == 6902) l1 = "Turns this direction of the flight stick round. Camera invert: VIEW / VR page.", l2 = "LEFT / RIGHT or CROSS. Saved at once.";
+    else if (row == 6903) l1 = "How far a stick may rest off its middle and count as not pushed. 0 %: as before.", l2 = "LEFT / RIGHT. Saved at once.";
+    else if (row >= 6000 && row < 6900) {
+        const int id = row - 6000;
+        const padmap::ActDef &d = padmap::def(id);
+        l1 = id < padmap::kNativeCount ? "The game's own control." : d.only == 1 ? "An extra of this port (VR)." : d.only == 2 ? "An extra of this port (flat)." : "An extra of this port.";
+        if (id == padmap::kBrake) l1 = "The game's own: both rudder buttons together.";
+        if (id == padmap::kCamera) l1 = "The game's own. On menu screens SELECT also opens PC OPTIONS.";
+        if (id >= padmap::kHorizon && id <= padmap::kSmooth) l1 += " Works in first person flight.";
+        l2 = "CROSS: change. SQUARE: clear. TRIANGLE: back.";
+        if (s.cap == id) {
+            l1 = id < padmap::kNativeCount ? "Press a button, trigger, stick click or paddle." : "Press a button, trigger or paddle. Hold one and press a second for a combination.";
+            l2 = "Cancel: hold B for 1 second, press Esc, or wait 5 seconds.";
+        }
+    } else l1 = s.cv == 1 ? "Back to CONTROLS." : "Back to the list of pages.";
+    if (!s.cmsg.empty() && s.cap < 0) l2 = s.cmsg;
+}
 // Draws the menu (open) or the hint (closed). full = no flight picture behind: the whole box is black (the game's own Options page look). Returns the "have something" flag.
 inline bool compose(Canvas &cv, bool full) {
     State &s = st();
     cv.clear();
+    cv.fs = 1.0f;
     const int ctx = g_ctx.load();
     const bool open = g_open.load();
     if (!open) {
@@ -1269,6 +1679,7 @@ inline bool compose(Canvas &cv, bool full) {
         return true;
     }
     std::lock_guard<std::mutex> l(s.m);
+    cv.fs = menu_font_scale();   // B152
     if (s.hv == 2 && hud_page(s)) { hud_edit_chip(cv, s); return true; }   // B116: EDIT mode: no board, the HUD shows behind this chip
     const bool preview = !full;
     // the veil: black behind the list (a flight picture shows through on the right), whole box black without a preview
@@ -1293,6 +1704,7 @@ inline bool compose(Canvas &cv, bool full) {
     }
     std::string htitle;
     if (s.gv == 0 && hud_page(s) && s.hv == 1) { hudcfg::Table &t = hudcfg::tb(); std::lock_guard<std::mutex> lt(t.m); htitle = s.hpart >= 0 && s.hpart < t.n ? hudcfg::info(t.name[s.hpart])->label : "HUD"; }
+    if (s.gv == 0 && ctl_page(s) && s.cv) htitle = s.cv == 2 ? "HOTAS" : "GAMEPAD";
     const char *title = s.gv > 0 ? gtitle.c_str() : !htitle.empty() ? htitle.c_str() : s.page < 0 ? "PC OPTIONS" : s.model.pages[static_cast<size_t>(s.page)].name;
     {
         const float sx = 0.98f, sy = 1.05f;
@@ -1305,10 +1717,12 @@ inline bool compose(Canvas &cv, bool full) {
     std::vector<int> rows = rows_of(s);
     const int n = static_cast<int>(rows.size());
     const float lsx = 1.02f, lsy = 1.08f;
-    const bool hudp = s.gv == 0 && hud_page(s);
+    const bool hudp = s.gv == 0 && hud_page(s), ctlp = s.gv == 0 && ctl_page(s);
+    if (s.gv == 0) cv.fs = menu_row_scale();   // B153: the option rows
     if (s.gv > 0) gv_draw(cv, s, rows);
     else if (hudp) hud_draw(cv, s, rows);
-    for (int i = 0; i < (s.gv > 0 || hudp ? 0 : std::min(n - s.top, nrows(s.gv))); ++i) {
+    else if (ctlp) ctl_draw(cv, s, rows);
+    for (int i = 0; i < (s.gv > 0 || hudp || ctlp ? 0 : std::min(n - s.top, nrows(s.gv))); ++i) {
         const int ri = s.top + i;
         const int row = rows[static_cast<size_t>(ri)];
         const bool sel = ri == s.cur;
@@ -1331,7 +1745,9 @@ inline bool compose(Canvas &cv, bool full) {
             else if (it.kind == kChoice) {
                 int total = 0;
                 const bool nosmart = smart_hidden_for(it);   // B126
+                const float rfs = cv.fs; cv.fs = menu_font_scale();   // B153: list or < value > is decided at the B152 size, so no row changes its form
                 for (const Choice &c : it.ch) { if (nosmart && !std::strcmp(c.val, "smart")) continue; total += cv.width(kFontBold, c.label, vs * 1.02f) + 30; }
+                cv.fs = rfs;
                 if (total <= 360) {
                     int x = 860;
                     for (const Choice &c : it.ch) {
@@ -1363,6 +1779,7 @@ inline bool compose(Canvas &cv, bool full) {
             }
         }
     }
+    cv.fs = menu_font_scale();   // B153: everything below the rows as before
     if (s.top > 0) cv.text(kFontBold, "^", 150, row_base(s.gv, 0), 1.0f, 1.0f, 120, 120, 124, 1.0f);
     if (s.top + nrows(s.gv) < n) cv.text(kFontBold, "v", 150, row_base(s.gv, nrows(s.gv) - 1), 1.0f, 1.0f, 120, 120, 124, 1.0f);
     // the help bar: dark teal, rounded, centred light text; a second line says when the change takes effect
@@ -1401,7 +1818,8 @@ inline bool compose(Canvas &cv, bool full) {
             else if (row == 5102) l1 = "Put this part back as the game has it.", l2 = "Press CROSS.";
             else l1 = s.hv == 1 ? "Back to the list of parts." : "Back to the list of pages.";
             if (!s.hmsg.empty()) l2 = s.hmsg;
-        } else
+        } else if (ctlp) ctl_help(s, row, l1, l2);
+        else
         if (row >= 0 && row < 1000 && s.unlock_armed && !std::strcmp(s.model.items[static_cast<size_t>(row)].key, "SKYO_UNLOCK_PLANES")) { l1 = "Unlocks every aircraft. Once the game saves, they stay unlocked on this save."; l2 = "Press CROSS to confirm. Anything else cancels."; }
         else if (row >= 0 && row < 1000) { const Item &it = s.model.items[static_cast<size_t>(row)]; l1 = it.help; l2 = it.kind == kAction ? "Press CROSS." : when_text_for(it, s.ctx_at_open);
             if (it.kind == kClockSpeed || !std::strncmp(it.key, "CLOCK_", 6)) l2 = s.ctx_at_open != kCtxPause ? "Open this menu from the pause screen of a flight." : it.kind == kClockSpeed ? "Applies when you resume. LEFT / RIGHT changes it." : (live_on() && g_live_ok.load()) ? "Shown at once. Press CROSS." : "Shown when you resume. Press CROSS."; }
@@ -1409,6 +1827,7 @@ inline bool compose(Canvas &cv, bool full) {
         else if (row == -4) { if (s.quit_armed) { l1 = "Press CROSS again to quit. Progress since your last save is lost."; l2 = "TRIANGLE, UP or DOWN: cancel."; } else { l1 = "Ends the game now: the memory card file is written. Progress since your last save is lost."; l2 = "Press CROSS (you are asked once more)."; } }
         else if (row == -2) { l1 = "Save the settings and go back to the game."; l2 = "Press CROSS (or SELECT / TRIANGLE)."; }
         else { l1 = "Back to the list of pages."; l2 = ""; }
+        if (s.sel_from && g_field.load() - s.sel_from >= 60) l2 = "Keep holding BACK to reset the gamepad: " + std::to_string(5 - (g_field.load() - s.sel_from) / 60) + " s.";
         float k = 1.0f;
         while (cv.width(kFontLight, l1.c_str(), k, 1.0f) > 1100 && k > 0.55f) k -= 0.05f;
         cv.text(kFontLight, l1.c_str(), 640 - cv.width(kFontLight, l1.c_str(), k, 1.0f) / 2, 882, k, k, 226, 232, 232, 1.0f, 1.0f);

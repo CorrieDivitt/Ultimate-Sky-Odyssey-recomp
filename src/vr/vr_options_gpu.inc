@@ -95,6 +95,11 @@
         if (m.flight_known && m.flight) { skyo::opt::g_options_page = false; skyo::opt::g_menu_screen = false; skyo::opt::g_sr_screen = 1; return; }
         std::set<std::uint64_t> h;
         for (const Draw &d : m.panel) if (d.key.tme && d.key.tex) h.insert(d.key.tex);
+        {   // B150: a picture made of boot-logo textures only
+            std::size_t logos = 0;
+            for (std::uint64_t t : skyo::opt::kLogoTex) logos += h.count(t);
+            skyo::opt::g_logo_screen = !h.empty() && logos == h.size();
+        }
         skyo::opt::g_options_page = h.count(skyo::opt::kOptionsBannerTex) != 0;   // the game's Options page draws its OPTIONS banner texture (a fingerprint, found by the log below)
         // B108: a menu screen (SKYO_OPT_ANYMENU): not the title screens (the legal screen, Press START, the logo at full strength: the mode select shows the same logo only ghosted, vertex colour 0x10), not a loading screen,
         // not a movie, not a fade (no textured prim)

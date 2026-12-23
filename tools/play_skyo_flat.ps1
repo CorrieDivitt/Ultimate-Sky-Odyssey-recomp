@@ -12,6 +12,7 @@
 #                             (a -Width / -Height that does not fit the monitor's work area also starts in borderless full screen; F11 then gives a window of 75 % of the work area, the next F11 goes back to full screen)
 #       -Save <file>          another save card (default saves\skyo_owner.ps2: the same card as the VR build)
 #       -Pnr <folder>         the runtime folder (default external\ps2-native-recomp); -Data <folder> the project folder that holds saves\ and build\farland\ (default: this project)
+#       -InputProbe           B150: log-only input probe for this run (SKYO_INPUT_PROBE=1): input_probe.txt in the run's log folder
 #       -Pause                wait for Enter before closing the window on an error
 #       -Landing <mode>       the landing guide (25 pulsing yellow to red-orange plates in the air before a runway; docs\LANDING_GUIDE.md): any = on the approach to any runway (all stages, game modes and aircraft), trial = stage 4 and 7 with aircraft 0 to 2 (the trial's rules), off; needs a build that has it (skyo_flat_land, which starts with any)
 #       -NoLanding            skyo_flat_land only: start with the landing guide OFF (F12 turns it on in flight)
@@ -28,7 +29,7 @@
 #       skyo_flat8 = skyo_flat7 plus: calm shore foam (SKYO_VR_SEA_FOAM_STYLE), the minimap owner rule (SKYO_VR_MINIMAP_OWNER), F11 that always switches window / full screen (docs\FLAT_MODE.md fault 26)
 # Other settings are SKYO_FLAT_* variables (FOV, resolution scale, MSAA, vsync, limiter, HUD safe width): see docs\FLAT_MODE.md. This script clears every SKYO_*/PS2_* variable first.
 param([string]$Run = ("flat_" + (Get-Date -Format "yyyy-MM-dd_HH-mm")), [switch]$CheckOnly, [int]$Width = 0, [int]$Height = 0, [switch]$Windowed, [switch]$Fullscreen,
-      [string]$Save = "", [string]$Pnr = "", [string]$Data = "", [switch]$Pause, [string]$Build = "skyo_flat_beta", [string]$Landing = "", [switch]$NoLanding, [switch]$NoOpenWorld, [switch]$NoShadows, [switch]$NoLightning, [switch]$NoSharpMenus, [switch]$NoHighFlight, [switch]$NoUfoLook, [switch]$NoUfoGlow, [switch]$NoDensityHold, [switch]$NoSportsModel, [switch]$SrLog, [switch]$UnlockPlanes, [switch]$Speedrun, [switch]$LiveSplit, [switch]$Ghost, [ValidateSet("manual","run","mission")][string]$SpeedrunMode = "run")
+      [string]$Save = "", [string]$Pnr = "", [string]$Data = "", [switch]$Pause, [string]$Build = "skyo_flat_beta", [string]$Landing = "", [switch]$NoLanding, [switch]$NoOpenWorld, [switch]$NoShadows, [switch]$NoLightning, [switch]$NoSharpMenus, [switch]$NoHighFlight, [switch]$NoUfoLook, [switch]$NoUfoGlow, [switch]$NoDensityHold, [switch]$NoSportsModel, [switch]$SrLog, [switch]$UnlockPlanes, [switch]$Speedrun, [switch]$LiveSplit, [switch]$Ghost, [switch]$InputProbe, [ValidateSet("manual","run","mission")][string]$SpeedrunMode = "run")
 
 $root = Split-Path -Parent $PSScriptRoot
 if ($Data) { $data = $Data }
@@ -121,8 +122,10 @@ if ($Speedrun -or $LiveSplit) {   # B111 / B112 (docs\SPEEDRUN.md): the speedrun
 }
 if ($Ghost) { $settings["SKYO_GHOST"] = "1" }   # B113: the ghost prototype (records, saves, draws in the flat chase views); off without the switch
 if ($LiveSplit) { $settings["SKYO_LIVESPLIT"] = "1" }   # B111: also sends starttimer / split / reset to LiveSplit's pipe (LiveSplit running, its server started)
+if ($InputProbe) { $settings["SKYO_INPUT_PROBE"] = "1" }   # B150: log only
 foreach ($k in $settings.Keys) { Set-Item ("Env:" + $k) $settings[$k] }
 
+if ($Save -and -not [IO.Path]::IsPathRooted($Save)) { $Save = Join-Path $data $Save }   # B153: a short path means the project folder (the game starts in another folder)
 $savePath = if ($Save) { $Save } else { Join-Path $data "saves\skyo_owner.ps2" }
 $exeRel = $exeRelPath
 $files = @(

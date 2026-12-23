@@ -13,6 +13,7 @@
 #include <openxr/openxr_platform.h>
 
 #include "vr_bridge.h"
+#include "vr_probe.h"    // B150 SKYO_INPUT_PROBE
 #include "vr_report.h"   // B146: the picture of an in-game report
 #include "ps2/skyo_diag.hpp"   // B134: SKYO_PIPE_LOG (a line per Vulkan shader module / pipeline we build)
 #include "ps2/blocklog.hpp"   // SKYO_BLOCK_LOG / SKYO_ASYNC_LOG: the runtime's block timer and log writer (docs/HITCH.md)
@@ -5363,6 +5364,7 @@ private:
                 const auto &sc = *reinterpret_cast<XrEventDataSessionStateChanged *>(&ev);
                 std::fprintf(stderr, "[skyo-vr] session state %d\n", int(sc.state));
                 focused_ = sc.state == XR_SESSION_STATE_FOCUSED;
+                skyo::probe::note_xr(int(sc.state));   // B150 SKYO_INPUT_PROBE
                 if (focused_ && recenter_at_ == Clock::time_point{}) recenter_at_ = Clock::now() + std::chrono::milliseconds(1200);
                 if (sc.state == XR_SESSION_STATE_READY) {
                     XrSessionBeginInfo bi{XR_TYPE_SESSION_BEGIN_INFO};

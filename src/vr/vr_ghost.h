@@ -26,6 +26,7 @@
 #include "vr_ghost_lib.h"     // B115 the ghost library (one file per cleared flight, menu list, selection)
 #include "vr_ghost_state.h"
 #include "vr_speedrun.h"   // detail::ini_path() (the memory card folder)
+#include "vr_cheat.h"     // B149: no ghost while the Adventure Sports Model cheat is on
 
 namespace skyo {
 namespace ghost {
@@ -198,6 +199,13 @@ inline void poll(const std::uint8_t *ram, std::uint64_t frame) {
     const std::int32_t plane = static_cast<std::int32_t>(rd(0x283F24));
     Pose pub;
     pub.frame = frame;
+    if (cheat::g_sports.load()) {   // B149: a flight with the Adventure cheat is neither recorded nor raced
+        if (e.active) std::fprintf(stderr, "[skyo-ghost] field %llu: Sports Model cheat: recording stopped (%zu samples dropped), no ghost\n", static_cast<unsigned long long>(frame), e.rec.size());
+        e.active = false, e.rec.clear(), e.ghost = File(), e.last_tmr = tmr, e.last_clr = clr, e.have = true, e.resync = false;
+        g_info_loaded.store(false), g_info_fastest.store(0), g_info_other.store(false);
+        publish(pub);
+        return;
+    }
     const std::uint32_t ql = detail::g_ql.load();
     if (!was_on) {   // B114: switched on (start, or the menu): a flight that is already running is not recorded (it would be saved incomplete); the next flight start begins
         was_on = true;

@@ -32,6 +32,7 @@
 #include <vector>
 
 #include "vr_options.h"
+#include "vr_cheat.h"            // B149: no speedrun time while the Adventure Sports Model cheat is on
 #include "vr_ghost_state.h"      // B114: the loaded ghost's clear time (NEW RECORD)
 #include "vr_speedrun_state.h"   // B112: Clock, env_on / env_int, fmt_ms / fmt_il, State / state() (no OS declarations: vr_render.cpp includes it after windows.h)
 
@@ -702,6 +703,15 @@ inline void poll(const std::uint8_t *ram, std::uint64_t frame) {
             e.have = false, e.resync = false, e.pic_seen = detail::g_pic.load(), e.ql_seen = detail::g_ql.load(), e.paused_now = false, e.flight_paused = false;
             if (!first) std::fprintf(stderr, "[skyo-speedrun] TIMER switched ON (menu) at field %llu: a run starts at the next Begin Mission (autostart %d), or Numpad *\n", static_cast<unsigned long long>(frame), autostart_mode());
         }
+    }
+    if (cheat::g_sports.load()) {   // B149: a flight with the Adventure Sports Model cheat is not timed: a run is cleared, none starts
+        detail::Eng &e = detail::eng();
+        if (e.running || e.ended) detail::do_reset(e, frame, "Sports Model cheat");
+        std::uint32_t tm, cl;
+        std::memcpy(&tm, ram + 0x283F00, 4), std::memcpy(&cl, ram + 0x283FBC, 4);
+        e.last_tmr = tm, e.last_clr = cl, e.have = true, e.resync = false, e.il_armed = false, e.pic_pend = false, e.pic_seen = detail::g_pic.load(), e.early_pub = false;
+        { std::lock_guard<std::mutex> l(detail::st_m()); State &s = detail::st_ref(); s.early = false, s.in_flight = false; }
+        return;
     }
     detail::engine(ram, frame, [&](std::uint32_t a) { std::uint32_t v; std::memcpy(&v, ram + a, 4); return v; });
 }

@@ -38,6 +38,7 @@
 //   B95 (docs\SPORTS_MODEL.md "B95"): SKYO_SPORTS_WARP_SIZE=<k> (default 2.0, 1 = B94 size, max 6) the ring of light (radius and tube), its halos and the pool grow with the charge: 1 + (k-1) * h, h 0.4 at level 1 charged, 1.0 at MAX, 1.25 at the top of the MAX flare;
 //                            the glow at MAX is also raised (x1.5, x1.83 at the flare) while SKYO_SPORTS_WARP_GLOW > 1 and WARP_SIZE > 1; SKYO_SPORTS_WARP2_STEPS=<n> (default 60 = 1 s; 120 = B94; 20..240) steps of the level-2 rise;
 //                            SKYO_SPORTS_UPDOWN3X=<factor> (default 10; 3 = B94; 0 / off = off; 1 / on = the default) R2 + L2 factor, SKYO_SPORTS_UPDOWN_MULT=<factor> the same under a clearer name (wins when both are set)
+//   SKYO_SPORTS_CHEAT=0|1    (B149 default 1; 0 = the code is ignored) Adventure mode, Select Aircraft, gold UFO highlighted: D-pad up up down down up up down down = the Sports Model for that one mission
 //   SKYO_SPORTS_LOG=<n>      TEST: one log line every n game steps while it flies
 #ifndef SKYO_VR_SPORTS_H
 #define SKYO_VR_SPORTS_H
@@ -50,6 +51,8 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "vr_cheat.h"    // B149: the Adventure cheat's flag
+#include "vr_options.h"  // B149: the on-screen message (toast)
 #include "vr_smooth.h"   // B66: the cut distance while the Sports Model flies
 
 namespace skyo {
@@ -78,6 +81,7 @@ inline bool enabled() {
             std::fprintf(stderr, "[skyo-sports] SKYO_SPORTS_MODEL ON: list entry %s (SKYO_SPORTS_LIST), name %s (SKYO_SPORTS_NAME), R2 / L2 up / down %s (SKYO_SPORTS_UPDOWN), water floor %s (SKYO_SPORTS_WATER), comfort %s (SKYO_SPORTS_COMFORT), force %s (SKYO_SPORTS_FORCE)\n",
                          env_flag("SKYO_SPORTS_LIST", true) ? "on" : "off", env_flag("SKYO_SPORTS_NAME", true) ? "on" : "off", env_flag("SKYO_SPORTS_UPDOWN", true) ? "on" : "off", env_flag("SKYO_SPORTS_WATER", true) ? "on" : "off",
                          env_flag("SKYO_SPORTS_COMFORT", false) ? "on" : "off", env_flag("SKYO_SPORTS_FORCE", false) ? "on" : "off");
+        if (r) std::fprintf(stderr, "[skyo-sports] SKYO_SPORTS_CHEAT=%d: the Adventure cheat (gold UFO highlighted: up up down down up up down down) is %s\n", env_flag("SKYO_SPORTS_CHEAT", true) ? 1 : 0, env_flag("SKYO_SPORTS_CHEAT", true) ? "read" : "ignored");
         else std::fprintf(stderr, "[skyo-sports] SKYO_SPORTS_MODEL off: nothing is read, written or drawn\n");
         return r;
     }();
@@ -170,6 +174,32 @@ inline void st32(std::uint8_t *r, std::uint32_t a, std::uint32_t v) { std::memcp
 inline float ldf(const std::uint8_t *r, std::uint32_t a) { float v; std::memcpy(&v, r + a, 4); return v; }
 inline void stf(std::uint8_t *r, std::uint32_t a, float v) { std::memcpy(r + a, &v, 4); }
 inline std::int64_t ld64(const std::uint8_t *r, std::uint32_t a) { std::int64_t v; std::memcpy(&v, r + a, 8); return v; }
+
+// ---- B149 SKYO_SPORTS_CHEAT: the Sports Model in Adventure (game mode word 0), one mission. The mode word is never written. All of it runs on the emulated EE thread (pad filter, vblank, camera build).
+inline bool cheat_on_switch() { static const bool v = env_flag("SKYO_SPORTS_CHEAT", true); return v; }
+inline bool cheat() { return cheat::g_sports.load(std::memory_order_relaxed); }
+inline bool mode_ok(std::uint32_t mode) { return mode == 4 || (mode == 0 && cheat()); }   // where the Sports Model may be on
+constexpr std::uint32_t kStage = 0x282EA4, kEndWord = 0x283FBC, kDemo = 0x283F80, kSavedChoice = 0x3825D8;
+struct Cheat {
+    bool flown = false, was_up = false;
+    std::uint32_t stage = 0, last_end = 0;
+    std::uint64_t restore_at = 0;   // give the gold UFO back as the choice at this field (0 = nothing to do)
+    int seq = 0;                    // presses of the code so far
+    std::uint64_t seq_frame = 0;
+    int left_frames = 0;            // the Left the game gets after the last press (10 -> 9)
+    bool eat_down = false;          // the last Down stays hidden until it is let go
+    std::atomic<int> force{0};      // pad latches that must reach the game even when the host's pad did not change
+};
+inline Cheat CH;
+inline unsigned take_force_apply() { int v = CH.force.load(); if (v <= 0) return 0u; CH.force.store(v - 1); return 1u; }   // bit 0 = port 1 (skyo_vr_pad_menu)
+inline void cheat_end(const char *why, std::uint64_t frame, bool give_back) {
+    if (!cheat::g_sports.exchange(false)) return;
+    g_flag = false, g_pend_until = 0;
+    CH.left_frames = 0;
+    skyo::opt::toast_clear(skyo::opt::kToastCheat);
+    CH.restore_at = give_back ? frame + 90 : 0;
+    std::fprintf(stderr, "[skyo-sports] field %llu: CHEAT ended (%s)%s\n", static_cast<unsigned long long>(frame), why, give_back ? "; the gold UFO is made the choice again in 1.5 s" : "");
+}
 
 // ---- the model's state
 struct Model {
@@ -269,8 +299,8 @@ inline void flight_step(std::uint8_t *ram, std::uint64_t frame, TerrainFn terrai
     if (!enabled() || !ram) return;
     const Cfg &c = cfg();
     const std::uint32_t mode = ld32(ram, kMode), plane = ld32(ram, kPlane), step = ld32(ram, kStep);
-    const bool want = g_flag.load() && mode == 4 && plane == 9;
-    if (!want) { release(ram, mode != 4 ? "not Free Flight" : plane != 9 ? "another aircraft" : "Sports Model off", frame); return; }
+    const bool want = g_flag.load() && mode_ok(mode) && plane == 9;
+    if (!want) { release(ram, !mode_ok(mode) ? "not Free Flight" : plane != 9 ? "another aircraft" : "Sports Model off", frame); return; }
     if (ld32(ram, kCrash) != 0) { if (M.act) release(ram, "crashed: the game's own crash takes over", frame); return; }
     if (ld32(ram, kAuto) != 0) { if (M.act) release(ram, "edge autopilot: the game flies", frame); return; }
     if (M.act && step < M.last_step) { std::fprintf(stderr, "[skyo-sports] step counter went back (%u -> %u): a new flight; starting again\n", M.last_step, step); M.act = false, M.inited = false; }
@@ -291,9 +321,13 @@ inline void flight_step(std::uint8_t *ram, std::uint64_t frame, TerrainFn terrai
         M.spd = std::max(0.0, std::min(c.vmax, static_cast<double>(v[0]) * f[0] + v[1] * f[1] + v[2] * f[2])), M.vz = 0.0, M.yaw_rate = M.pitch_rate = 0.0;
         M.act = true, M.steps = 0, M.real_max = 0.0, M.miss_max = 0, M.miss_sum = 0;
         g_fly = true;
+        if (cheat() && mode == 0) {
+            CH.flown = true, CH.stage = ld32(ram, kStage);
+            std::fprintf(stderr, "[skyo-sports] step %u (frame %llu): CHEAT takes hold in the mission (game mode 0, stage word 0x%X): look, speed, warp and controls as in Free Flight; High Flight, density hold and open world stay as the mission has them\n", step, static_cast<unsigned long long>(frame), CH.stage);
+        }
         if (env_flag("SKYO_SPORTS_SPEEDCAP", true)) { g_speed_cap = static_cast<float>(std::max(600.0, c.vmax * 1.3)); std::fprintf(stderr, "[skyo-sports] body-velocity clamp answer (system call 0xE3 of the speed_cave) raised from 600.0 to %.0f m/s while the Sports Model flies\n", static_cast<double>(g_speed_cap.load())); }
         if (c.jump_m > 0.0) { skyovr::smooth::jump_extra() = c.jump_m; std::fprintf(stderr, "[skyo-sports] VR smoothing cut distance raised to %.1f m per field while the Sports Model flies (default 8; top speed %.0f m/s = %.1f m per field)\n", c.jump_m, c.vmax, c.vmax / 60.0); }
-        std::fprintf(stderr, "[skyo-sports] step %u (frame %llu): Free Flight, silver UFO, Sports flag on: taking hold (orig mass %.4g weight %.4g gains %.4g %.4g %.4g; heading %.1f pitch %.1f roll %.1f, speed %.1f m/s)\n", step, static_cast<unsigned long long>(frame),
+        std::fprintf(stderr, "[skyo-sports] step %u (frame %llu): silver UFO, Sports flag on: taking hold (orig mass %.4g weight %.4g gains %.4g %.4g %.4g; heading %.1f pitch %.1f roll %.1f, speed %.1f m/s)\n", step, static_cast<unsigned long long>(frame),
                      static_cast<double>(M.orig_mass), static_cast<double>(M.orig_weight), static_cast<double>(M.orig_gain[0]), static_cast<double>(M.orig_gain[1]), static_cast<double>(M.orig_gain[2]), M.yaw, M.pitch, M.roll, M.spd);
     }
     ++M.steps;
@@ -595,11 +629,33 @@ inline void vblank(std::uint8_t *ram, std::uint64_t frame) {
     }
     if (c.force_flag) g_flag = (plane == 9);
     else if (plane != 9 && g_flag.load() && frame >= g_pend_until.load()) { g_flag = false; std::fprintf(stderr, "[skyo-sports] vblank %llu: the choice is %u: Sports flag off\n", static_cast<unsigned long long>(frame), plane); }
-    if (freeflight_only() && mode != 4 && g_flag.load()) { g_flag = false; std::fprintf(stderr, "[skyo-sports] vblank %llu: the Sports flag was on in game mode %u (not Free Flight): cleared\n", static_cast<unsigned long long>(frame), mode); }   // B125
-    const bool look = g_flag.load() && mode == 4 && plane == 9;
+    // B149: the cheat lasts for one mission, retries included
+    if (cheat()) {
+        const std::uint32_t end = ld32(ram, kEndWord), stage = ld32(ram, kStage), fresh = end & ~CH.last_end;
+        if (mode != 0) cheat_end("another game mode", frame, !CH.flown);
+        else if (up && !CH.was_up) cheat_end("Select Aircraft opened again", frame, false);
+        else if (CH.flown && stage != CH.stage) cheat_end("another stage", frame, false);
+        else if (CH.flown) {
+            if (fresh & 0x40000000u) cheat_end("EXIT chosen", frame, true);
+            else if (end == 0 && CH.last_end != 0 && !(CH.last_end & 0x04000000u)) cheat_end("the mission is over: a new load without RETRY", frame, true);
+            else if (ld32(ram, kDemo) != 0) cheat_end("replay / demo", frame, true);
+        }
+        CH.last_end = end;
+    }
+    CH.was_up = up;
+    if (CH.restore_at && frame >= CH.restore_at) {
+        CH.restore_at = 0;
+        if (!up && ld32(ram, kPlane) == 9u && (ram[kOwnGold] & 0x80) != 0) {
+            st32(ram, kPlane, 10u);
+            if (ld32(ram, kSavedChoice) == 9u) st32(ram, kSavedChoice, 10u);
+            std::fprintf(stderr, "[skyo-sports] field %llu: CHEAT: the choice is the gold UFO again (aircraft word 9 -> 10)\n", static_cast<unsigned long long>(frame));
+        }
+    }
+    if (freeflight_only() && !mode_ok(mode) && g_flag.load()) { g_flag = false; std::fprintf(stderr, "[skyo-sports] vblank %llu: the Sports flag was on in game mode %u (not Free Flight): cleared\n", static_cast<unsigned long long>(frame), mode); }   // B125
+    const bool look = g_flag.load() && mode_ok(mode) && plane == 9;
     g_look = look;
     // restore as early as possible when the flight is left (the earliest vblank that sees it): mass and weight must never stay at 1e30 outside Free Flight (I64 r1)
-    if (M.act && !(look && ld32(ram, kCrash) == 0 && ld32(ram, kAuto) == 0)) release(ram, mode != 4 ? "left Free Flight (vblank)" : plane != 9 ? "another aircraft (vblank)" : !g_flag.load() ? "flag off (vblank)" : "crash or autopilot (vblank)", frame);
+    if (M.act && !(look && ld32(ram, kCrash) == 0 && ld32(ram, kAuto) == 0)) release(ram, !mode_ok(mode) ? "left Free Flight (vblank)" : plane != 9 ? "another aircraft (vblank)" : !g_flag.load() ? "flag off (vblank)" : "crash or autopilot (vblank)", frame);
     if (up && env_flag("SKYO_SPORTS_SELDIAG", false)) {   // TEST: what the select screen holds (the place of the name strings)
         static std::uint32_t last_choice = 0xFFFFFFFFu;
         static int scans = 0;
@@ -649,11 +705,47 @@ inline int pad(std::uint16_t *buttons, std::uint8_t *axes, std::uint64_t frame) 
         if (ml) { nb = static_cast<std::uint16_t>(nb & ~0x80u); if (ml == 2) nb = static_cast<std::uint16_t>(nb | 0x20u); }
         if (nb != *buttons) *buttons = nb, changed = 1;
     }
+    // B149: what the code's last press turns into (kept up even if the screen changes)
+    if (CH.left_frames > 0) { --CH.left_frames; *buttons = static_cast<std::uint16_t>((*buttons & ~0x40u) | 0x80u), changed = 1; }
+    else if (CH.eat_down) { if (!(b & 0x40)) CH.eat_down = false; else *buttons = static_cast<std::uint16_t>(*buttons & ~0x40u), changed = 1; }
+    if (cheat_on_switch() && c.list && g_sel_up.load() && g_ram && !c.force_flag && ld32(g_ram, kMode) == 0) {   // B149: Adventure, Select Aircraft
+        static const std::uint16_t kCode[8] = {0x10, 0x10, 0x40, 0x40, 0x10, 0x10, 0x40, 0x40};   // up up down down up up down down
+        static std::uint32_t seq_ch = 0xFFFFFFFFu;
+        std::uint8_t *ram = g_ram;
+        const std::uint32_t ch = ld32(ram, kPlane);
+        const std::uint16_t dirs = static_cast<std::uint16_t>(b & 0xF0u), edge = static_cast<std::uint16_t>(dirs & ~prev);
+        if (ch != seq_ch) seq_ch = ch, CH.seq = 0;
+        if (cheat()) {
+            if (edge & 0xA0u) cheat_end("the player moved to another aircraft", frame, false);
+            else if ((b & 0x1000u) && !(prev & 0x1000u)) cheat_end("backed out of Select Aircraft", frame, true);
+        } else if (edge && ch == 10u) {
+            if (CH.seq && frame - CH.seq_frame > 90) CH.seq = 0;   // each press within 1.5 s of the last
+            if (edge == kCode[CH.seq] && dirs == edge) ++CH.seq;
+            else CH.seq = (edge == 0x10 && dirs == edge) ? 1 : 0;
+            CH.seq_frame = frame;
+            if (CH.seq == 8) {
+                CH.seq = 0;
+                if (!(ram[kOwnSilver] & 0x80)) {
+                    std::fprintf(stderr, "[skyo-sports] frame %llu: CHEAT code entered, but the card does not own the silver UFO (the aircraft the Sports Model is built on): nothing is changed\n", static_cast<unsigned long long>(frame));
+                    skyo::opt::toast("SPORTS MODEL NEEDS THE SILVER UFO", skyo::opt::kToastCheat, 3000);
+                } else {
+                    cheat::g_sports = true, g_flag = true, g_name_off = false;
+                    g_pend_until = frame + 60;
+                    CH.flown = false, CH.was_up = true, CH.stage = 0, CH.last_end = ld32(ram, kEndWord), CH.restore_at = 0;
+                    CH.left_frames = 3, CH.eat_down = true, CH.force = 10;   // the game moves 10 -> 9 itself (silver's preview model): this Down reaches it as a Left
+                    *buttons = static_cast<std::uint16_t>((*buttons & ~0x40u) | 0x80u), changed = 1;
+                    std::fprintf(stderr, "[skyo-sports] frame %llu: CHEAT code entered on the gold UFO: Sports Model for this mission (the game gets a Left: 10 -> 9)\n", static_cast<unsigned long long>(frame));
+                    skyo::opt::toast("SPORTS MODEL", skyo::opt::kToastCheat, 3000);
+                }
+            }
+        }
+        if ((b & 0x5000u) & ~prev) g_name_off = true, skyo::opt::toast_clear(skyo::opt::kToastCheat);   // Cross (confirm) / Triangle (cancel): the screen is being left (the message goes with it)
+    } else CH.seq = 0;
     if (c.updown && g_fly.load() && (b & 0x300)) { *buttons = static_cast<std::uint16_t>(*buttons & ~0x300u), changed = 1; }   // the game never sees L2 / R2 while the Sports Model flies (they are its HUD buttons)
     if (c.list && g_sel_up.load() && g_ram && !c.force_flag && freeflight_only() && ld32(g_ram, kMode) != 4) {   // B125: not Free Flight: no extra entry, the game gets the pad as it is
         static std::uint64_t last_note = 0;
         if (frame - last_note > 600) { last_note = frame; std::fprintf(stderr, "[skyo-sports] frame %llu: Select Aircraft in game mode %u (not Free Flight): no Sports Model entry, the list ends at the last UFO\n", static_cast<unsigned long long>(frame), ld32(g_ram, kMode)); }
-        if (g_flag.load()) g_flag = false;
+        if (g_flag.load() && !cheat()) g_flag = false;
     } else if (c.list && g_sel_up.load() && g_ram && !c.force_flag) {
         std::uint8_t *ram = g_ram;
         const bool silver = (ram[kOwnSilver] & 0x80) != 0, gold = (ram[kOwnGold] & 0x80) != 0;
