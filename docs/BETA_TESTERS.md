@@ -30,7 +30,7 @@ You make it on your own PC from your own disc, once. The launcher does this for 
    - **Remove build tools after install** (off by default): deletes the compiler, CMake and Git of the install (about 0.9 GB). Installing again or updating downloads them again when a step needs them.
    At the end the launcher starts the program once without a window as a self-test (a few seconds).
    When the install has finished it also deletes its unpacked disc files (`extracted`), its downloads and the build leftovers; they are made again if a later step needs them.
-5. **Settings** (tab 2, saved in `saves\skyo_settings.ini`): VR or flat to play; flat: window or full screen and the resolution; VR: SteamVR or the system's default OpenXR runtime; HOTAS on or off; and the **Graphics** choices below.
+5. **Settings** (tab 2, saved in `saves\skyo_settings.ini`): VR or flat to play; flat: window or full screen and the resolution; VR: SteamVR or the system's default OpenXR runtime; HOTAS on or off; and the **Graphics** choices below. The buttons themselves are set in the game: PC OPTIONS (Select) > CONTROLS > GAMEPAD or HOTAS (`docs\CONTROLS.md`).
    The in-game PC OPTIONS menu (SELECT in the pause screen) changes the same file. The last change wins: what you change in the menu is not undone by the launcher, and the launcher re-reads the file whenever its window comes to the front.
 6. Press **Play**. The first start is slow while the game builds its caches; the first minute can stutter.
 

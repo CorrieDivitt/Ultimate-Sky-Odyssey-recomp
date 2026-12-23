@@ -53,7 +53,7 @@ function Test-BetaSwitch([string]$name) { [Environment]::GetEnvironmentVariable(
 # Where "Open GitHub issue page" goes. IssueTemplate: leave '' while the issue form is not on GitHub (the link carries title + body);
 # set it to 'bug_report.yml' once .github\ISSUE_TEMPLATE\bug_report.yml is on the default branch (the link then fills the form's fields).
 $BetaIssueUrl = 'https://github.com/CorrieDivitt/Ultimate-Sky-Odyssey-recomp/issues/new'
-$BetaIssueTemplate = ''
+$BetaIssueTemplate = 'bug_report.yml'
 
 function Get-BetaRoot {
     # the install folder: the parent of tools\

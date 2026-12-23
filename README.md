@@ -19,11 +19,12 @@ This is work in progress. Please consider it experimental for the time being.
 
 **Controls and VR cockpit**
 - A seat, gauges and controls for each plane in VR, plus horizon lock and pitch lock.
-- Right-stick camera, gamepad, keyboard, and HOTAS (Thrustmaster T.Flight Hotas X). See [Controls](#controls).
+- Right-stick camera, gamepad, keyboard, and HOTAS. See [Controls](#controls).
+- **Your own buttons** *(new in 0.3.3)*: PC OPTIONS > CONTROLS has a page for the gamepad and one for a HOTAS or any other USB joystick, throttle or pedals ([docs/CONTROLS.md](docs/CONTROLS.md)).
 - **The Sports Model:** a new aircraft added by this port, a third UFO for Free Flight. It is the extra entry after the last UFO on the Select Aircraft screen (offered in Free Flight only; in Adventure the list ends at the last UFO). It hovers at zero throttle, never stalls, flies straight up and down, has a warp drive to very high altitude, and lands softly ([controls](#controls)).
 
 **Menus and settings**
-- **PC OPTIONS:** the port's own settings menu, in the game's style. Press Select (Tab on the keyboard) in the pause screen, on the game's Options page or on most of the game's menu screens. Pages for flight aids, picture, draw distance, view, time of day, game, speedrun and the HUD. It fits without scrolling, shows most changes at once and saves them ([docs/PC_OPTIONS.md](docs/PC_OPTIONS.md)).
+- **PC OPTIONS:** the port's own settings menu, in the game's style. Press Select (Tab on the keyboard) in the pause screen, on the game's Options page or on most of the game's menu screens. Pages for flight aids, picture, draw distance, view, time of day, game, controls, speedrun and the HUD. It fits without scrolling, shows most changes at once and saves them ([docs/PC_OPTIONS.md](docs/PC_OPTIONS.md)).
 - **HUD menu:** show, hide, move and resize each part of the HUD ([docs/HUD_LAYOUT.md](docs/HUD_LAYOUT.md)).
 - **Quick save and quick load** from anywhere in a level, flat and VR ([docs/QOL.md](docs/QOL.md); keys in [Controls](#controls)).
 - **Small conveniences** ([docs/QOL.md](docs/QOL.md)): an EXIT item on the title menu, QUIT GAME in PC OPTIONS, and an option (on by default) that skips the "save the replay?" question after a flight.
@@ -116,7 +117,7 @@ Notes:
 
 ### Gamepad
 
-The game's own buttons are unchanged. The port adds the following.
+The game's own buttons are unchanged until you change them in PC OPTIONS > CONTROLS > GAMEPAD, for flat and VR together ([docs/CONTROLS.md](docs/CONTROLS.md)). The tables below show the defaults. The port adds the following.
 
 | Button | What it does | Where |
 | --- | --- | --- |
@@ -197,7 +198,7 @@ Needs a rebuilt `build\farland\farobj.bin` (`tools\farland\build_farobj.py`; the
 
 ### HOTAS (Thrustmaster T.Flight Hotas X)
 
-On by default; set `SKYO_HOTAS=0` to turn it off. The default mapping is `config\hotas.ini`; the build copies it to the game's folder (`external\ps2-native-recomp\games\skyo_beta\hotas.ini` for VR, `...\games\skyo_flat_beta\hotas.ini` for flat), and that copy is the one the game reads and re-reads about once a second, so you can edit it while the game runs (button numbers are the Windows ones, as in `joy.cpl`: 1 to 12).
+On by default; set `SKYO_HOTAS=0` to turn it off. Change the axes and buttons in PC OPTIONS > CONTROLS > HOTAS, for flat and VR together. Any USB joystick, throttle or pedals can be used, several at once; the T.Flight Hotas X layout below is the default. Only the T.Flight Hotas X has been tested with real hardware. Your changes are kept in `saves\skyo_hotas.ini`; an edited `hotas.ini` from an earlier version is taken over once by the set-up. Details: [docs/CONTROLS.md](docs/CONTROLS.md).
 
 | Control | What it does |
 | --- | --- |
