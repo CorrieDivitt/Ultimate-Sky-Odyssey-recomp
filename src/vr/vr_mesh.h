@@ -46,6 +46,7 @@ bool hud_clip();                                        // HUD2 (docs\HUD_MISSIO
 bool hud_mission();                                     // HUD2: SKYO_VR_HUD_MISSION (1 = the 'mission' / 'checkpoint' / 'other' tiles and the pop-up grouping; default off, on in skyo_next2)
 int hud_panel_scale();                                  // HUD2: SKYO_VR_HUD_PANEL_SCALE (1 = 1280 x 896 panel image, 2 / 3 = x2 / x3 in both directions; default 1, 2 in skyo_next2)
 constexpr int kGaugeMission = 11, kGaugeCheckpoint = 12, kGaugeOther = 13;   // HUD2: indices of the new tiles in the sphere gauge list (vr_render.cpp default_gauges), after thrbar (10)
+bool banner_whole();                                    // B154: SKYO_BANNER_WHOLE (default 1; 0 = B153: the banner is cut at the warning tile's rectangle)
 bool banner_tile();                                     // B16: SKYO_VR_BANNER_TILE (default 1; 0 = the banner stays among the gauge prims and bleeds into every tile it overlaps)
 bool farsea_wash();                                      // B14: SKYO_VR_FARSEA_WASH (default 1; 0 = the B13 state: the game's glitter wash only inside its own rectangle)
 bool farsea_tex();                                        // B13: SKYO_VR_FARSEA_TEX (default 1; 0 = the far sea stays one flat colour)
@@ -188,6 +189,7 @@ struct Mesh {
     std::uint32_t land_at = 0;     // world.size() when the first land prim came: the game's land goes between world[0..land_at) and world[land_at..)
     std::vector<Draw> wash_game;   // B16: the game's own glitter-wash prims (planar TBP 0x1A40), apart from `world` (SKYO_VR_WASH_FULL=0: in `world` as before)
     std::vector<Draw> banner;  // B16: the level-start text banner ("Take Off", wide textured strips of the HUD atlas, up to 866 field px wide while it wipes in): its own draw list on the panel; the sphere layout clips it to its tile (SKYO_VR_BANNER_TILE=0: in `panel` as before)
+    std::vector<Draw> banner_wide;   // B154 (SKYO_BANNER_WHOLE): `banner` again with x remapped from field x -320..960 to 0..640, for the banner's own double-width picture; empty = the old path
     std::vector<Draw> popup;   // B18: 2D pop-ups of the flight HUD that lie in no gauge tile (SKYO_VR_POPUP_TILE=0: in `panel` as before); drawn into the panel image like `panel`, shown by the sphere layout as one extra tile
     bool cp_seen = false, trick_group = false;   // HUD2 (build state / result): the "Checkpoint!" strips were seen in this field; the trick letters of this field were gathered into the pop-up group
     std::uint32_t owner_mask = 0;   // HUD2: bit i = a panel prim of this field is owned by gauge tile i (the new tiles are shown only when their bit is set)

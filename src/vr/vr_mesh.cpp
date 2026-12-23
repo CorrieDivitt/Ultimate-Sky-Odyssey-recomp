@@ -182,6 +182,10 @@ bool tile_owner() {
     static const bool on = [] { const char *v = std::getenv("SKYO_VR_TILE_OWNER"); return !(v && v[0] == '0' && v[1] == 0); }();
     return on;
 }
+bool banner_whole() {   // B154: SKYO_BANNER_WHOLE (default 1; 0 = B153). The banner gets its own picture, field x -320..960, so it is not cut at the warning tile while it zooms.
+    static const bool on = [] { const char *v = std::getenv("SKYO_BANNER_WHOLE"); return !(v && v[0] == '0' && v[1] == 0); }();
+    return on;
+}
 bool banner_tile() {
     static const bool on = [] { const char *v = std::getenv("SKYO_VR_BANNER_TILE"); return !(v && v[0] == '0' && v[1] == 0); }();
     return on;
@@ -1484,6 +1488,7 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
     out.sky.clear();
     out.flare.clear(); out.stars.clear(); out.sun_valid = false;
     out.banner.clear();
+    out.banner_wide.clear();
     out.popup.clear();
     out.wash_game.clear();
     out.land_game.clear(); out.land_at = 0;
@@ -2422,6 +2427,19 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
     }
     if (hud && flight && !out.trick_group) settle_popup(out);
     if (hud && flight) add_fade_draws(out);
+    if (hud && flight && banner_whole() && banner_tile() && tile_owner() && out.st.fullscreen_prims == 0) {   // B154: the copies for the banner's own picture (x' = (x + 320) / 2); no depth test: the picture has no HUD depth masks
+        for (const Draw &d : out.banner) {
+            Draw w = d;
+            w.first = static_cast<std::uint32_t>(out.verts.size());
+            w.key.depth_test = w.key.depth_write = 0;
+            for (std::uint32_t i = 0; i < d.count; ++i) {
+                Vertex v = out.verts[d.first + i];
+                v.x = (v.x + 320.0f) * 0.5f;
+                out.verts.push_back(v);
+            }
+            out.banner_wide.push_back(w);
+        }
+    }
     if (pause_try) {   // B78: the pause rule
         PauseSigs &ps = pause_sigs();
         std::lock_guard<std::mutex> lk(ps.m);

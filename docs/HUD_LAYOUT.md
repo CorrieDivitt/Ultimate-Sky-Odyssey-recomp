@@ -180,3 +180,11 @@ Total about 450 lines in `vr_render.cpp` / `vr_bridge.cpp`, plus 1 shader flag. 
 
 ## B116: per-part on / move / resize from the menu (docs\PC_OPTIONS.md "B116")
 - `skyo_vr_hud.ini` keys per part: `on`, VR `yaw pitch scale` (as before), flat `fx fy fscale` (offset in 960 x 672 picture px, size factor about the tile's centre; `flat::place_tile` extra arguments, defaults 0 0 1 = the old look). Section `[speedrun]` = the speedrun panel. PC OPTIONS page HUD edits them live and writes the file. SKYO_HUD_MENU=0: no page and no flat transforms.
+
+## B154: the level-start banner shown whole (SKYO_BANNER_WHOLE)
+- Fault: the banner ("Take Off") starts about three picture-widths wide and zooms in; the warning tile (235,170)-(730,310) cut it while it moved (the B16 clip). The game shows it whole up to the edge of its picture.
+- Fix (default on): the banner has its own picture, twice the width of a tile (field x -320..960, the same texels per field px), placed as an extension of the warning tile (same position, size, on/off, also with a user scale). It is not a gauge: no HUD menu or ini entry. The banner is left out of the warning tile's picture. Flat and VR.
+- Side effects: the banner may overlap gauges for a moment, as in the original.
+- Not used in full-screen layers (results, map-piece scene), the panel layout, SKYO_VR_TILE_OWNER=0, SKYO_VR_BANNER_TILE=0.
+- `SKYO_BANNER_WHOLE=0` = as before. Log lines: `SKYO_BANNER_WHOLE=1: ON` at start, `BANNER_WHOLE: field N: first banner drawn` at the first banner.
+- Memory at panel scale 2: the picture 5120x1792 with mips and its depth buffer, about 82 MB of video memory, only with the switch on.

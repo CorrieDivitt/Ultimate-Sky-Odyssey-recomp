@@ -437,6 +437,15 @@
             flat_quad_vp(static_cast<float>(t.cx), static_cast<float>(t.cy), static_cast<float>(t.w), static_cast<float>(t.h), pc.vp);
             vkCmdPushConstants(cmd_, layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
             vkCmdDraw(cmd_, 6, 1, 9 + 6 * static_cast<std::uint32_t>(i), 0);
+            if (banner_valid_ && !std::strcmp(gm.name, "warning")) {   // B154: the banner's own picture: the warning tile's px-per-picture-px (hud scale and the user's size about the tile's centre included), extended
+                const double kx = t.w / (gm.x1 - gm.x0 + gm.ml + gm.mr), ky = t.h / (gm.y1 - gm.y0 + gm.mt + gm.mb);
+                const double rcx = (gm.x0 - gm.ml + gm.x1 + gm.mr) * 0.5, rcy = (gm.y0 - gm.mt + gm.y1 + gm.mb) * 0.5;
+                flat_quad_vp(static_cast<float>(t.cx + ((kBannerPic[0] + kBannerPic[2]) * 0.5 - rcx) * kx), static_cast<float>(t.cy + ((kBannerPic[1] + kBannerPic[3]) * 0.5 - rcy) * ky),
+                             static_cast<float>((kBannerPic[2] - kBannerPic[0]) * kx), static_cast<float>((kBannerPic[3] - kBannerPic[1]) * ky), pc.vp);
+                vkCmdPushConstants(cmd_, layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
+                vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, 1, &banner_set_, 0, nullptr);
+                vkCmdDraw(cmd_, 6, 1, 3, 0);
+            }
         }
         flat_remainder(pc);
     }

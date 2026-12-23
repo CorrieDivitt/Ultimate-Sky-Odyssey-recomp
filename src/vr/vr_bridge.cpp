@@ -443,6 +443,7 @@ bool early_hud_swap(Mesh &m, const Mesh &prev) {
     };
     take(prev.panel, m.panel);
     take(prev.banner, m.banner);
+    take(prev.banner_wide, m.banner_wide);
     m.popup.clear(), std::memset(m.popup_rect, 0, sizeof m.popup_rect);
     m.owner_mask = prev.owner_mask, m.cp_seen = prev.cp_seen, m.trick_group = prev.trick_group;
     m.st.hud_prims = prev.st.hud_prims, m.st.hud_unsupported = prev.st.hud_unsupported, m.st.hud_zonly = prev.st.hud_zonly, m.st.hud_other_fb = prev.st.hud_other_fb, m.st.hud_never = prev.st.hud_never, m.st.hud_points = prev.st.hud_points;
