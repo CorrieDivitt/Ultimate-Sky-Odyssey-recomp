@@ -218,7 +218,7 @@ __attribute__((constructor(101))) void apply_default_env() {
             line += std::string(" ") + d.name + "=" + (set ? cur : d.value) + (set ? skyo::opt::src_tag(d.name) : "(default)");
         }
         line += skyo::opt::file_summary();
-        std::fprintf(stderr, "%s\n", line.c_str());   // no OpenXR in the flat build: XR_RUNTIME_JSON is left alone
+        skyo::opt::start_line("%s\n", line.c_str());   // no OpenXR in the flat build: XR_RUNTIME_JSON is left alone
         return;
     }
     std::string xr;
@@ -229,7 +229,7 @@ __attribute__((constructor(101))) void apply_default_env() {
         line += std::string(" SKYO_VR_FARLAND_FILE=") + (ff && *ff ? ff : "(search: <project>\\build\\farland\\farland.bin)") + (ff && *ff ? "(env)" : "(default)");
     }
     line += skyo::opt::file_summary();
-    std::fprintf(stderr, "%s\n", line.c_str());
+    skyo::opt::start_line("%s\n", line.c_str());
 }
 }   // namespace
 

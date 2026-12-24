@@ -23,7 +23,7 @@ $Beta = @{
     PnrUrl    = 'https://github.com/exoteric33/ps2-native-recomp.git'
     PnrBase   = 'b33a00b495a58476b037090f9ff30070fd18a61c'
     Patches   = @('skyo_trial_and_tap', 'skyo_flat', 'skyo_hitch', 'skyo_f9', 'skyo_flat6', 'skyo_own_range', 'skyo_flat8', 'skyo_land_tag',
-                  'skyo_minimap_clamp', 'skyo_speed_cap', 'skyo_hotas_recentre', 'skyo_halt_guard', 'skyo_pad_menu', 'skyo_pause_step', 'skyo_exfat', 'skyo_quicksave', 'skyo_qol', 'skyo_speedrun_search', 'skyo_rumble', 'skyo_diag', 'skyo_report', 'skyo_input_probe', 'skyo_pad_map', 'skyo_hotas_map')
+                  'skyo_minimap_clamp', 'skyo_speed_cap', 'skyo_hotas_recentre', 'skyo_halt_guard', 'skyo_pad_menu', 'skyo_pause_step', 'skyo_exfat', 'skyo_quicksave', 'skyo_qol', 'skyo_speedrun_search', 'skyo_rumble', 'skyo_diag', 'skyo_report', 'skyo_input_probe', 'skyo_pad_map', 'skyo_hotas_map', 'skyo_listen', 'skyo_borderless')
     VkTag     = 'v1.4.363'
     VkUrl     = 'https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/v1.4.363.zip'
     VkSha256  = '112c94f35e6ff2f85d4b92b50d0611883a6467dab202a2547312defb87351c16'
@@ -123,8 +123,10 @@ function Get-BetaOptions {
         @{ Id = 'flatscale'; Key = 'SKYO_FLAT_SCALE';        Sec = 'flat';   Low = '1.00';   Built = '1.00' },
         @{ Id = 'flataniso'; Key = 'SKYO_FLAT_ANISO';        Sec = 'flat';   Low = '4';      Built = '16' },
         @{ Id = 'skipreplay'; Key = 'SKYO_SKIP_REPLAY_SAVE'; Sec = 'common'; Low = '1'; Built = '1' },
+        @{ Id = 'skipintro'; Key = 'SKYO_SKIP_INTRO';       Sec = 'common'; Low = '2';      Built = '2' },   # off = 0, on = 2 (docs\INTRO_SKIP.md; on is the game's default)
         @{ Id = 'resw';      Key = 'SKYO_FLAT_W';            Sec = 'flat';   Low = '';       Built = '1600' },
-        @{ Id = 'resh';      Key = 'SKYO_FLAT_H';            Sec = 'flat';   Low = '';       Built = '900' }
+        @{ Id = 'resh';      Key = 'SKYO_FLAT_H';            Sec = 'flat';   Low = '';       Built = '900' },
+        @{ Id = 'borderless'; Key = 'SKYO_FLAT_BORDERLESS';  Sec = 'flat';   Low = '0';      Built = '0' }   # B162: Window without title bar and frame, up to the whole monitor
     )
 }
 
@@ -152,16 +154,19 @@ function Get-LauncherLogDir([string]$root) {
 
 # B91: the size the flat game's WINDOW gets. The game (host/window.cpp, window_size_fits_work_area) turns a "window" into borderless full screen when its client
 # size plus the frame (16 x 47 px) does not fit the primary monitor's WORK AREA (the desktop minus the task bar); the launcher's first start wrote the monitor's own
-# pixels (e.g. 3440x1440 with a 3440x1400 work area), so Window was always full screen (B90 fault). A requested size that fits is kept; otherwise 80 % of the
-# work area. SKYO_BETA_WINDOW_FIT=0 = off (the requested size goes through as before). Returns @{ W; H; Fits; Work } .
-function Get-FlatWindowSize([int]$w, [int]$h) {
+# pixels (e.g. 3440x1440 with a 3440x1400 work area), so Window was always full screen (B90 fault). A requested size that fits is kept; otherwise (B162) the
+# largest one of the same shape that fits. $borderless: no frame, so everything up to the whole monitor fits. SKYO_BETA_WINDOW_FIT=0 = off (the requested size goes through as before). Returns @{ W; H; Fits; Work } .
+function Get-FlatWindowSize([int]$w, [int]$h, [bool]$borderless = $false) {
     $wa = $null
-    try { Add-Type -AssemblyName System.Windows.Forms; $r = [Windows.Forms.Screen]::PrimaryScreen.WorkingArea; if ($r.Width -ge 640 -and $r.Height -ge 480) { $wa = $r } } catch { }
+    try { Add-Type -AssemblyName System.Windows.Forms; $sc = [Windows.Forms.Screen]::PrimaryScreen; $r = $(if ($borderless) { $sc.Bounds } else { $sc.WorkingArea }); if ($r.Width -ge 640 -and $r.Height -ge 480) { $wa = $r } } catch { }
     if ($w -lt 320 -or $h -lt 240) { $w = 1600; $h = 900 }
     if (-not $wa) { return @{ W = $w; H = $h; Fits = $true; Work = 'unknown' } }
     $work = "$($wa.Width)x$($wa.Height)"
-    if (($w + 16) -le $wa.Width -and ($h + 47) -le $wa.Height) { return @{ W = $w; H = $h; Fits = $true; Work = $work } }
-    @{ W = [int]([math]::Floor($wa.Width * 0.8 / 2) * 2); H = [int]([math]::Floor($wa.Height * 0.8 / 2) * 2); Fits = $false; Work = $work }
+    $fw = 16; $fh = 47; if ($borderless) { $fw = 0; $fh = 0 }
+    if (($w + $fw) -le $wa.Width -and ($h + $fh) -le $wa.Height) { return @{ W = $w; H = $h; Fits = $true; Work = $work } }
+    $room = $(if ($borderless) { 0 } else { 24 })   # a little air, so the centred window does not touch the task bar
+    $k = [math]::Min(($wa.Width - $fw) / $w, ($wa.Height - $fh - $room) / $h)
+    @{ W = [int]([math]::Floor($w * $k / 2) * 2); H = [int]([math]::Floor($h * $k / 2) * 2); Fits = $false; Work = $work }
 }
 
 # The settings of a NEW file (no settings file exists yet): the non-speed settings of the beta plus the LOW-END value of every speed option (B90).
@@ -357,6 +362,23 @@ function Get-InstallState([string]$root) {
     $s
 }
 
+# ---------------------------------------------------------------- the Play tab's Swordfish, drawn from the player's own disc (render_plane.ps1)
+$BetaPlaneVersion = '1'   # raise it when SkyoPlane.cs draws differently: the old picture is replaced
+function Get-PlanePath([string]$root) { Join-Path $root "build\beta\plane\swordfish_v$BetaPlaneVersion.png" }
+function Get-PlaneDiscs([string]$root) {
+    $all = @((Join-Path $root ('gamefiles\' + $Beta.IsoName))) + @(foreach ($g in @($Beta.VrGame, $Beta.FlatGame)) { Join-Path $root "external\ps2-native-recomp\games\$g\disc.iso" })
+    @($all | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf })
+}
+# starts the drawing as a hidden process of its own; returns it (one short line on its standard output when it ends)
+function Start-PlaneRender([string]$root, [string]$iso = '') {
+    $psi = New-Object Diagnostics.ProcessStartInfo
+    $psi.FileName = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
+    $psi.Arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$PSScriptRoot\render_plane.ps1`" -Root `"$root`""
+    if ($iso) { $psi.Arguments += " -Iso `"$iso`"" }
+    $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+    [Diagnostics.Process]::Start($psi)
+}
+
 # ---------------------------------------------------------------- starting the game
 # Builds what Play needs: exe, arguments, working directory, the per-process environment. $Mode = 'vr' | 'flat'.
 # $Cfg keys: Fullscreen (bool), SteamVr (bool: VR with SteamVR, else the system default runtime), OutDir, Card, SelfTest (bool), Frames (int).
@@ -400,9 +422,10 @@ function New-GameLaunch([string]$root, [string]$mode, $cfg) {
         $ini2 = Read-SettingsIni $env_['SKYO_SETTINGS_FILE']
         $rw = 0; $rh = 0
         [void][int]::TryParse([string]$ini2['flat']['SKYO_FLAT_W'], [ref]$rw); [void][int]::TryParse([string]$ini2['flat']['SKYO_FLAT_H'], [ref]$rh)
-        $fit = Get-FlatWindowSize $rw $rh
+        $noFrame = ([string]$ini2['flat']['SKYO_FLAT_BORDERLESS'] -eq '1')
+        $fit = Get-FlatWindowSize $rw $rh $noFrame
         $env_['SKYO_FLAT_W'] = [string]$fit.W; $env_['SKYO_FLAT_H'] = [string]$fit.H   # (the shell's own SKYO_* variables are cleared before the start, so this is the only source)
-        $notes.Add(("Window mode: asked {0}x{1}, work area {2}, the game gets {3}x{4}{5}" -f $rw, $rh, $fit.Work, $fit.W, $fit.H, $(if ($fit.Fits) { ' (as asked)' } else { ' (80 % of the work area: the asked size does not fit, which would make the game start in full screen)' })))
+        $notes.Add(("Window mode{6}: asked {0}x{1}, room {2}, the game gets {3}x{4}{5}" -f $rw, $rh, $fit.Work, $fit.W, $fit.H, $(if ($fit.Fits) { ' (as asked)' } else { ' (the largest of this shape that fits)' }), $(if ($noFrame) { ' (borderless)' } else { '' })))
     }
     $win = if ($mode -eq 'flat' -and $cfg.Fullscreen) { '--fullscreen' } else { '--window' }
     $argl = "games/$game/patched/SLUS_201.34 --disc games/$game/disc.iso $win --game-dir games/$game --memcard `"$card`" --patches games/$game/patches.txt"

@@ -57,7 +57,7 @@ try {
             if ($got -ge 0x8006 -and [Text.Encoding]::ASCII.GetString($buf, 0x8001, 5) -eq 'CD001') { $problems.Add("disc image (CD001 at 0x8001): $rel") }
         }
     }
-    foreach ($need in @('VERSION.txt', 'tools/beta/build_beta.ps1', 'tools/beta/SkyOdysseyBeta.ps1', 'tools/beta/vendor/portable.ps1', 'LICENSE', 'THIRD_PARTY_NOTICES.md')) {
+    foreach ($need in @('VERSION.txt', 'tools/beta/build_beta.ps1', 'tools/beta/SkyOdysseyBeta.ps1', 'tools/beta/launcher_core.ps1', 'tools/beta/beta_common.ps1', 'tools/beta/launcher_wpf.ps1', 'tools/beta/launcher_window.xaml', 'tools/beta/launcher_controls.ps1', 'tools/beta/launcher_dialogs.ps1', 'tools/beta/render_plane.ps1', 'tools/beta/SkyoPlane.cs', 'tools/beta/vendor/portable.ps1', 'LICENSE', 'THIRD_PARTY_NOTICES.md')) {
         if (-not ($za.Entries | Where-Object { $_.FullName -eq "SkyOdysseyBeta/$need" })) { $problems.Add("missing from the zip: $need") }
     }
     if (-not $withEntries -and ($za.Entries | Where-Object { $_.FullName -like '*vu_aot_entries*' })) { $problems.Add('vu_aot_entries.txt is in the zip but was not asked for') }

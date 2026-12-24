@@ -1,0 +1,57 @@
+diff --git a/host/window.cpp b/host/window.cpp
+index 9550b51..939e2ba 100644
+--- a/host/window.cpp
++++ b/host/window.cpp
+@@ -1509,6 +1509,9 @@ bool g_full_by_hand = false;      // the borderless window was made by hand (SDL
+ bool g_saved_ok = false;          // a window rectangle (client area) of the normal window was kept when full screen began
+ int g_saved_x = 0, g_saved_y = 0, g_saved_w = 0, g_saved_h = 0;
+ 
++// SKYO_FLAT_BORDERLESS=1 (flat build, B162): the normal window has no title bar or frame and may be as big as the monitor; unset or 0 = a window with a title bar, as before
++bool window_borderless() { static const bool on = ps2::skyo_flat_on() && ps2::os::env("SKYO_FLAT_BORDERLESS") == "1"; return on; }
++
+ bool window_is_full() { return g_full_by_hand || (SDL_GetWindowFlags(g_window) & SDL_WINDOW_FULLSCREEN) != 0; }
+ 
+ void log_window_state(const char *what) {
+@@ -1523,13 +1526,14 @@ void log_window_state(const char *what) {
+     const int have_borders = SDL_GetWindowBordersSize(g_window, &bt, &bl, &bb, &br);
+     const Uint32 fl = SDL_GetWindowFlags(g_window);
+     std::fprintf(stderr, "[window] %s: monitor %dx%d at %d,%d; work area %dx%d at %d,%d; window %dx%d (%dx%d pixels) at %d,%d, borders top %d left %d bottom %d right %d%s; mode: %s%s%s\n", what, mon.w, mon.h, mon.x, mon.y, wa.w, wa.h, wa.x, wa.y, w, h, pw, ph, x, y,
+-                 bt, bl, bb, br, have_borders == 0 ? "" : " (unknown)", window_is_full() ? "BORDERLESS FULL SCREEN" : "window with title bar", g_full_by_hand ? " (made by hand)" : (fl & SDL_WINDOW_FULLSCREEN) ? " (SDL desktop full screen)" : "",
++                 bt, bl, bb, br, have_borders == 0 ? "" : " (unknown)", window_is_full() ? "BORDERLESS FULL SCREEN" : window_borderless() ? "borderless window" : "window with title bar", g_full_by_hand ? " (made by hand)" : (fl & SDL_WINDOW_FULLSCREEN) ? " (SDL desktop full screen)" : "",
+                  (fl & SDL_WINDOW_SHOWN) ? ", shown" : ", hidden");
+ }
+ 
+ // does a window of this client size (plus a title bar and frame, about 47 x 16 pixels) fit the work area of the display the window starts on?
+ bool window_size_fits_work_area(int cw, int ch) {
+     SDL_Rect wa{0, 0, 0, 0};
++    if (window_borderless()) return SDL_GetDisplayBounds(0, &wa) != 0 || wa.w <= 0 || wa.h <= 0 || (cw <= wa.w && ch <= wa.h);   // no frame: the whole monitor counts
+     if (SDL_GetDisplayUsableBounds(0, &wa) != 0 || wa.w <= 0 || wa.h <= 0) return true;
+     return cw + 16 <= wa.w && ch + 47 <= wa.h;
+ }
+@@ -1575,7 +1579,7 @@ void toggle_fullscreen(const char *why = "F11") {
+     } else {
+         if (g_full_by_hand) {
+             SDL_SetWindowAlwaysOnTop(g_window, SDL_FALSE);
+-            SDL_SetWindowBordered(g_window, SDL_TRUE);
++            SDL_SetWindowBordered(g_window, window_borderless() ? SDL_FALSE : SDL_TRUE);
+             g_full_by_hand = false;
+         } else {
+             SDL_SetWindowFullscreen(g_window, 0);
+@@ -1585,7 +1589,7 @@ void toggle_fullscreen(const char *why = "F11") {
+         SDL_GetDisplayUsableBounds(std::max(0, SDL_GetWindowDisplayIndex(g_window)), &wa);
+         int bt = 31, bl = 8, bb = 8, br = 8;
+         SDL_GetWindowBordersSize(g_window, &bt, &bl, &bb, &br);
+-        const bool saved_fits = g_saved_ok && g_saved_w + bl + br <= wa.w && g_saved_h + bt + bb <= wa.h && g_saved_x - bl >= wa.x && g_saved_y - bt >= wa.y && g_saved_x + g_saved_w + br <= wa.x + wa.w && g_saved_y + g_saved_h + bb <= wa.y + wa.h;
++        const bool saved_fits = g_saved_ok && window_borderless() ? true : g_saved_ok && g_saved_w + bl + br <= wa.w && g_saved_h + bt + bb <= wa.h && g_saved_x - bl >= wa.x && g_saved_y - bt >= wa.y && g_saved_x + g_saved_w + br <= wa.x + wa.w && g_saved_y + g_saved_h + bb <= wa.y + wa.h;
+         if (saved_fits) {
+             SDL_SetWindowSize(g_window, g_saved_w, g_saved_h);
+             SDL_SetWindowPosition(g_window, g_saved_x, g_saved_y);
+@@ -2792,7 +2796,7 @@ bool open_window(bool fullscreen) {
+     if (ps2::skyo_flat_on()) ps2::skyo_flat_start_size(start_w, start_h);   // SKYO_FLAT: the flat build's window size (SKYO_FLAT_W / SKYO_FLAT_H, default 1600 x 900)
+     const bool start_too_big = ps2::skyo_flat_on() && !fullscreen && !window_size_fits_work_area(start_w, start_h);   // a "window" as big as the monitor: start borderless full screen (docs\FLAT_MODE.md fault 26)
+     if (start_too_big) std::fprintf(stderr, "[window] the requested window %dx%d does not fit the work area: starting in borderless full screen (the first F11 gives a window of 75 %% of the work area)\n", start_w, start_h);
+-    Uint32 flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI | (fullscreen || start_too_big ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0u);
++    Uint32 flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI | (fullscreen || start_too_big ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0u) | (window_borderless() ? SDL_WINDOW_BORDERLESS : 0u);
+ #ifdef __APPLE__
+     if (!std::getenv("PS2_SDL_RENDERER")) flags |= SDL_WINDOW_METAL;
+ #endif

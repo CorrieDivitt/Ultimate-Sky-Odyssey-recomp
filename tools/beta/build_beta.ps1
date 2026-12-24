@@ -45,6 +45,7 @@ $ProgressPreference = 'SilentlyContinue'
 if (-not $Root) { $Root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot) }
 $Root = [IO.Path]::GetFullPath($Root).TrimEnd('\')
 . (Join-Path $PSScriptRoot 'beta_common.ps1')
+$PlaneOn = Test-BetaSwitch 'SKYO_BETA_PLANE'   # read before the environment is cleaned
 
 $BetaDir = Join-Path $Root 'build\beta'
 $LogDir = Join-Path $BetaDir 'logs'
@@ -624,6 +625,17 @@ Add-Step 'stamp' 'Write the version stamp' { "always|$(Get-Date)" } { $false } {
     $t += "`r`nbuilt: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') on $([Environment]::OSVersion.VersionString), build option $Build"
     [IO.File]::WriteAllText((Join-Path $BetaDir 'version.txt'), $t)
     Say ($t -split "`r`n" | ForEach-Object { "  $_" } | Out-String).TrimEnd()
+}
+
+# 14. the launcher's picture (never fails the install: the launcher has its own drawing, and tries again by itself)
+Add-Step 'plane' 'Draw the Swordfish for the launcher, from your disc' { "plane|$BetaPlaneVersion" } { Test-Path -LiteralPath (Get-PlanePath $Root) } {
+    if (-not $PlaneOn) { Say '  off (SKYO_BETA_PLANE=0)'; return }
+    try {
+        $p = Start-PlaneRender $Root
+        if (-not $p.WaitForExit(120000)) { $p.Kill(); Say '  the picture was not made (it took over two minutes); the launcher shows its own drawing' }
+        else { $said = ([string]$p.StandardOutput.ReadToEnd()).Trim(); Say "  $said"; if ($said -notlike 'PLANE OK*') { Say '  (not a fault of the install: the launcher shows its own drawing)' } }
+    }
+    catch { Say "  the picture was not made ($($_.Exception.Message)); the launcher shows its own drawing" }
 }
 
 # ------------------------------------------------------------------ run

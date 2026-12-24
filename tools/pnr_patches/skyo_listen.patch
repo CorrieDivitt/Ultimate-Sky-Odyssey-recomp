@@ -1,0 +1,637 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index c400189..34145be 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -834,6 +834,11 @@ if(PS2_GENERATED)
+     find_package(SDL2 QUIET)
+     if(SDL2_FOUND AND NOT EMSCRIPTEN)
+         target_sources(ps2run PRIVATE host/window.cpp host/keymap.cpp host/quickmenu.cpp host/stretch.cpp)
++        # the launcher's CONTROLS tab (host/skyo_listen.inc): only with our src/vr, whose binding code it uses
++        if(SKYO_VR_DIR AND EXISTS "${SKYO_VR_DIR}/vr_hotasmap.h")
++            target_include_directories(ps2run PRIVATE "${SKYO_VR_DIR}")
++            target_compile_definitions(ps2run PRIVATE SKYO_LISTEN)
++        endif()
+         target_compile_definitions(ps2run PRIVATE PS2_WINDOW)
+         if(WIN32 AND PS2_WIN_STATIC AND TARGET SDL2::SDL2-static)
+             target_link_libraries(ps2run PRIVATE SDL2::SDL2-static)
+diff --git a/host/main.cpp b/host/main.cpp
+index 67bf700..73ce6c3 100644
+--- a/host/main.cpp
++++ b/host/main.cpp
+@@ -14,6 +14,9 @@
+ #include "big_stack_thread.hpp"
+ #ifdef PS2_WINDOW
+ #include "window.hpp"
++#ifdef SKYO_LISTEN
++int input_listen(const std::string &saves, const std::string &game_dir, bool list, bool video);   // window.cpp (skyo_listen.inc)
++#endif
+ #endif
+ #ifdef PS2_PROFILE
+ #include "profile.hpp"
+@@ -764,6 +767,22 @@ int main(int argc, char **argv) {
+         argc = wide_argc;
+         argv = utf8_argv.data();
+     }
++#endif
++#ifdef SKYO_LISTEN
++    // the launcher's CONTROLS tab: controllers and binding files only, before the disc, the log, the switch file, the card and the window
++    if (argc >= 2 && (std::string_view(argv[1]) == "--input-listen" || std::string_view(argv[1]) == "--input-list")) {
++        std::string saves = ".", game_dir;
++        bool video = true;
++        for (int i = 2; i < argc; ++i) {
++            const std::string_view a = argv[i];
++            if (a == "--saves" && i + 1 < argc) saves = argv[++i];
++            else if (a == "--game-dir" && i + 1 < argc) game_dir = argv[++i];
++            else if (a == "--no-video") video = false;
++        }
++        const int rc = input_listen(saves, game_dir, std::string_view(argv[1]) == "--input-list", video);
++        std::fflush(nullptr);
++        std::_Exit(rc);
++    }
+ #endif
+     // A game packed into this very file (tools/ps2_disc_toolkit bundle) starts with no program: the disc comes from
+     // the file itself and the saves go beside it. Any option after the name still works (--frames, --window, ...).
+diff --git a/host/skyo_listen.inc b/host/skyo_listen.inc
+new file mode 100644
+index 0000000..9e38859
+--- /dev/null
++++ b/host/skyo_listen.inc
+@@ -0,0 +1,488 @@
++// The launcher's CONTROLS tab: ps2run --input-listen --saves <folder> [--game-dir <folder>] [--no-video], or --input-list (names only, opens nothing).
++// Included by window.cpp inside its anonymous namespace, only when SKYO_LISTEN is defined (a build with src\vr). No window, no sound, no graphics, no memory card, no disc, no game.
++// Lines go out on stdout (fields separated by tabs), commands come in on stdin; the end of stdin (the launcher went away) or "quit" ends it.
++// Devices, captures, assigning and saving are the host's and the game's own code, so the files are exactly what the in-game pages write.
++
++void ls_out(std::initializer_list<std::string> fields) {
++    std::string s;
++    for (const std::string &f : fields) {
++        if (!s.empty()) s += '\t';
++        for (char c : f) s += c == '\t' || c == '\n' || c == '\r' ? ' ' : c;
++    }
++    s += '\n';
++    std::fputs(s.c_str(), stdout);
++    std::fflush(stdout);
++}
++std::string ls_num(long long v) { return std::to_string(v); }
++std::string ls_real(double v) { char b[32]; std::snprintf(b, sizeof b, "%.3f", v); return b; }
++
++std::string ls_read(const std::string &path, bool &there) {
++    std::string text;
++    there = false;
++    if (std::FILE *f = ps2::os::open(path, "rb")) {
++        there = true;
++        char buf[4096];
++        std::size_t n;
++        while ((n = std::fread(buf, 1, sizeof buf, f)) > 0 && text.size() < 65536) text.append(buf, n);
++        std::fclose(f);
++    }
++    return text;
++}
++
++// --- keys.ini: read as the game reads it, written through keymap's own assign code (other lines stay) ---
++keymap::Config ls_keys(const std::string &path, std::string &text, std::vector<std::string> *problems) {
++    bool there = false;
++    text = ls_read(path, there);
++    if (!there) text = keymap::default_file_text();
++    keymap::Config c = keymap::defaults();
++    std::vector<std::string> p;
++    keymap::parse(text, c, p);
++    if (problems) *problems = p;
++    return c;
++}
++bool ls_keys_save(const std::string &path, const std::string &text) {
++    std::FILE *f = ps2::os::open(path, "wb");
++    if (!f) return false;
++    const bool ok = std::fwrite(text.data(), 1, text.size(), f) == text.size();
++    return std::fclose(f) == 0 && ok;
++}
++// the line "name = value" replaced (name compared as keymap does: letters and digits only), or added at the end
++std::string ls_line(const std::string &text, const std::string &name, const std::string &value) {
++    const auto squash = [](const std::string &s) { std::string o; for (unsigned char c : s) if (std::isalnum(c)) o += static_cast<char>(std::tolower(c)); return o; };
++    const std::string nl = text.find("\r\n") != std::string::npos ? "\r\n" : "\n", line = name + " = " + value, want = squash(name);
++    std::size_t pos = 0, found = std::string::npos, found_len = 0;
++    while (pos < text.size()) {
++        std::size_t e = text.find('\n', pos);
++        if (e == std::string::npos) e = text.size();
++        std::size_t len = e - pos;
++        if (len && text[pos + len - 1] == '\r') --len;
++        const std::string row = text.substr(pos, len);
++        const std::size_t first = row.find_first_not_of(" \t"), eq = row.find('=');
++        if (first != std::string::npos && row[first] != '#' && row[first] != ';' && eq != std::string::npos && squash(row.substr(0, eq)) == want) found = pos, found_len = len;
++        pos = e + 1;
++    }
++    std::string out = text;
++    if (found != std::string::npos) return out.replace(found, found_len, line);
++    if (!out.empty() && out.back() != '\n') out += nl;
++    return out + line + nl;
++}
++
++std::uint32_t ls_pad_down() {   // as in poll()
++    std::uint32_t down = 0;
++    for (SDL_GameController *p : g_pads) {
++        if (!p) continue;
++        for (int b = 0; b <= SDL_CONTROLLER_BUTTON_TOUCHPAD; ++b)
++            if (SDL_GameControllerGetButton(p, static_cast<SDL_GameControllerButton>(b))) down |= 1u << b;
++        if (SDL_GameControllerGetAxis(p, SDL_CONTROLLER_AXIS_TRIGGERLEFT) > 2000) down |= 1u << 21;
++        if (SDL_GameControllerGetAxis(p, SDL_CONTROLLER_AXIS_TRIGGERRIGHT) > 2000) down |= 1u << 22;
++    }
++    return down;
++}
++
++// SDL for the listener: the same hints and the same button layouts as the game
++bool ls_sdl(bool video) {
++    g_listen = true, g_hotas_on = true, g_rumble_real = false;
++    g_real_pads = ps2::os::env("PS2_REAL_PADS") != "0";
++    SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
++    if (SDL_Init((video ? SDL_INIT_VIDEO : 0u) | SDL_INIT_GAMECONTROLLER) != 0) return false;
++    if (video) SDL_EnableScreenSaver();
++    if (char *base = SDL_GetBasePath()) {
++        const std::string db = std::string(base) + "gamecontrollerdb.txt";
++        SDL_free(base);
++        if (SDL_RWops *f = SDL_RWFromFile(db.c_str(), "rb")) SDL_GameControllerAddMappingsFromRW(f, 1);
++    }
++    const std::string script = ps2::os::env("PS2_PAD_SCRIPT");
++    if (!script.empty()) load_pad_script(script);
++    return true;
++}
++
++// --input-list: the names of what is plugged in, and nothing else (no device is opened, no file is read or written)
++int input_list_run() {
++    if (!ls_sdl(false)) { ls_out({"error", "sdl", SDL_GetError()}); return 3; }
++    if (!g_script.empty()) play_pad_script();
++    SDL_PumpEvents();
++    ls_out({"skyo-list", "1"});
++    for (int i = 0; i < SDL_NumJoysticks(); ++i) {
++        if (!g_real_pads && !SDL_JoystickIsVirtual(i)) continue;
++        const bool pad = SDL_IsGameController(i);
++        ls_out({"dev", pad ? "gamepad" : "joystick", or_unknown(pad ? SDL_GameControllerNameForIndex(i) : SDL_JoystickNameForIndex(i))});
++    }
++    ls_out({"end"});
++    SDL_Quit();
++    return 0;
++}
++
++int input_listen_run(const std::string &saves, const std::string &game_dir, bool video) {
++    namespace pm = skyo::padmap;
++    namespace hm = skyo::hotasmap;
++    if (!ls_sdl(video)) { ls_out({"error", "sdl", SDL_GetError()}); return 3; }
++    const bool flat = ps2::skyo_flat_on();
++    // the two binding files sit beside the settings file, the path read with getenv exactly as vr_bridge.cpp reads it (its fopen takes that code page); keys.ini is the host's (UTF-8)
++    std::string beside = saves + "/";
++    if (const char *e = std::getenv("SKYO_SETTINGS_FILE")) {
++        const std::string at = e;
++        const std::size_t sl = at.find_last_of("\\/");
++        if (at != "none" && sl != std::string::npos) beside = at.substr(0, sl + 1);
++    }
++    const auto file = [&](const char *env, const char *name) { const char *e = std::getenv(env); return e && *e ? std::string(e) : beside + name; };
++    const std::string pad_path = file("SKYO_PAD_FILE", "skyo_gamepad.ini"), hot_path = file("SKYO_HOTASMAP_FILE", "skyo_hotas.ini"),
++                      key_path = ps2::os::env("PS2_KEYS").empty() ? saves + "/keys.ini" : ps2::os::env("PS2_KEYS");
++
++    ls_out({"skyo-listen", "1", flat ? "flat" : "vr", pm::enabled() ? "1" : "0", hm::enabled() ? "1" : "0"});
++    // the lists: every action of the two in-game pages this build shows, with the group the launcher puts it in
++    for (int i = 0; i < pm::kActCount; ++i) {
++        if (!pm::shown(i, flat)) continue;
++        const bool view = i == pm::kViewReset || i == pm::kHideParts || i == pm::kHorizon || i == pm::kPitch || i == pm::kSmooth || i == pm::kPicture || i == pm::kSmoothOut || i == pm::kRecentre || i == pm::kFullScreen || i == pm::kLook;
++        ls_out({"act", "pad", pm::def(i).key, ls_num(i <= pm::kModifier ? 0 : view ? 1 : 2), ls_num(pm::def(i).only), pm::def(i).label});
++    }
++    for (int i = 0; i < hm::kActCount; ++i) {
++        if (!hm::shown(i, flat)) continue;
++        const int p = hm::pad_act(i);
++        ls_out({"act", "hotas", hm::def(i).key, ls_num(i < hm::hOk ? 0 : i < hm::kOurs ? 1 : 2), ls_num(p < 0 ? 0 : pm::def(p).only), hm::def(i).label});
++    }
++    for (int a = 0; a < keymap::kChangeableCount; ++a) {
++        const int group = a <= keymap::DpadRight ? 1 : a >= keymap::L3 && a <= keymap::R3 ? 2 : a == keymap::Roll || a == keymap::Rage ? 2 : 0;
++        ls_out({"act", "key", keymap::action_name(a), ls_num(group), "0", keymap::action_label(a)});
++    }
++    for (int r = 0; r < hm::kRoles; ++r) ls_out({"role", hm::role_key(r), hm::role_label(r)});
++
++    // a damaged file means defaults, in the game too: say so
++    {
++        bool there = false;
++        std::string text = hm::read_file(pad_path, there), why;
++        pm::Map m;
++        if (there && !pm::parse_text(text, m, why)) ls_out({"warn", "pad", why});
++        text = hm::read_file(hot_path, there);
++        hm::Map h;
++        if (there && !hm::parse_text(text, h, why)) ls_out({"warn", "hotas", why});
++        std::vector<std::string> problems;
++        ls_keys(key_path, text, &problems);
++        for (const std::string &p : problems) ls_out({"warn", "keys", p});
++    }
++    pm::load(pad_path);
++    hm::load(hot_path, game_dir, ps2::os::env("SKYO_HOTAS_INI"), ps2::skyo_quicksave_fix());
++    for (int i = 0; i < SDL_NumJoysticks(); ++i)
++        if (SDL_IsGameController(i)) open_pad(i);
++    hotas_scan();
++
++    std::mutex qm;
++    std::vector<std::string> q;
++    std::atomic<bool> eof{false};
++    std::thread([&] {
++        std::string s;
++        int c;
++        while ((c = std::getchar()) != EOF) {
++            if (c == '\n') { std::lock_guard<std::mutex> g(qm); q.push_back(s); s.clear(); }
++            else if (c != '\r' && s.size() < 512) s += static_cast<char>(c);
++        }
++        eof.store(true);
++    }).detach();
++
++    // the bindings as the game would use them now
++    const auto state = [&] {
++        ls_out({"state", "begin"});
++        const pm::Map m = pm::snapshot();
++        for (int i = 0; i < pm::kActCount; ++i)
++            if (pm::shown(i, flat)) ls_out({"pad", pm::def(i).key, pm::mask_text(pm::effective(m, i), true), m.b[i] >= 0 ? "1" : "0"});
++        ls_out({"sticks", ls_num(m.swap_sticks), ls_num(m.inv_x), ls_num(m.inv_y), ls_num(m.dead)});
++        {
++            hm::Live &l = hm::live();
++            std::lock_guard<std::mutex> g(l.m);
++            for (int i = 0; i < hm::kActCount; ++i)
++                if (hm::shown(i, flat)) ls_out({"hotas", hm::def(i).key, hm::action_text_locked(l, l.map, i)});
++            for (int r = 0; r < hm::kRoles; ++r) {
++                int di;
++                const hm::Axis a = hm::resolve(l.map, l.dev, r, di);
++                ls_out({"axis", hm::role_key(r), ls_num(di + 1), ls_num(a.axis + 1), a.inv ? "1" : "0", ls_real(a.dz)});
++            }
++            ls_out({"throttle", l.map.thr_centred ? "centred" : "full"});
++        }
++        std::string text;
++        const keymap::Config k = ls_keys(key_path, text, nullptr);
++        for (int a = 0; a < keymap::kChangeableCount; ++a) {
++            std::string codes;
++            for (int in : k.inputs[a]) codes += (codes.empty() ? "" : ",") + ls_num(in);
++            ls_out({"key", keymap::action_name(a), codes, keymap::keys_text(k, a)});
++        }
++        static const char *const stick[3] = {"off", "left", "right"}, *const inv[4] = {"off", "x", "y", "both"};
++        ls_out({"mouse", stick[std::max(0, std::min(2, k.mouse_stick))], ls_real(k.mouse_speed), inv[k.mouse_invert & 3], ls_num(static_cast<long long>(k.mouse_deadzone * 100.0 + 0.5))});
++        ls_out({"state", "end"});
++    };
++
++    // what is plugged in: every joystick SDL shows; "n" is its number in the HOTAS list (0 = not in it), "port" the gamepad port (0 = none)
++    const auto devices = [&](const std::vector<hm::Dev> &dev) {
++        ls_out({"devs", "begin"});
++        for (std::size_t i = 0; i < dev.size(); ++i)
++            ls_out({"dev", ls_num(static_cast<long long>(i + 1)), dev[i].id, dev[i].j.controller ? "gamepad" : "joystick", dev[i].used ? "1" : "0",
++                    ls_num(dev[i].j.naxes), ls_num(dev[i].j.nbuttons), ls_num(dev[i].j.nhats), dev[i].j.name});
++        for (int port = 0; port < 2; ++port)
++            if (g_pads[port]) ls_out({"port", ls_num(port + 1), or_unknown(SDL_GameControllerName(g_pads[port]))});
++        ls_out({"devs", "end"});
++    };
++
++    std::vector<hm::Dev> last;
++    std::string last_ports;
++    std::uint32_t last_pad = 0;
++    int last_stick[6] = {};
++    float last_role[hm::kRoles] = {};
++    Uint32 axis_at = 0;
++    bool first = true;
++    int cap_kind = 0;   // 1 pad, 2 hotas button, 3 axis
++    static SkyoHotasIn in;
++    SkyoHotasOut o;
++    for (;;) {
++        play_pad_script();
++        SDL_Event e;
++        while (SDL_PollEvent(&e)) {
++            if (e.type == SDL_CONTROLLERDEVICEADDED) open_pad(e.cdevice.which);
++            if (e.type == SDL_CONTROLLERDEVICEREMOVED) close_pad(e.cdevice.which);
++            if (e.type == SDL_JOYDEVICEADDED) hotas_open(e.jdevice.which);
++            if (e.type == SDL_JOYDEVICEREMOVED) hotas_close(e.jdevice.which);
++        }
++        const Uint32 now = SDL_GetTicks();
++        in = SkyoHotasIn{};
++        in.ms = now, in.in_flight = 1, in.quick_ok = ps2::skyo_quicksave_fix(), in.game_dir = game_dir.c_str(), in.ini_override = "";
++        for (SDL_Joystick *j : g_joys)
++            if (in.n < 8 && SDL_JoystickGetAttached(j)) joy_read(j, 0, in.dev[in.n++]);
++        for (SDL_GameController *p : g_pads)
++            if (SDL_Joystick *j = p ? SDL_GameControllerGetJoystick(p) : nullptr)
++                if (in.n < 8) joy_read(j, 1, in.dev[in.n++]);
++        const std::uint32_t down = ls_pad_down();
++        // the order of poll(): a HOTAS capture first, then a gamepad capture, then the HOTAS step
++        (void)(hm::capture_step(false, (down & pm::cB) != 0, now) || pm::capture_step(down, false, now));
++        hm::eval(in, o, false);
++        std::vector<hm::Dev> dev;
++        {
++            std::lock_guard<std::mutex> g(hm::live().m);
++            dev = hm::live().dev;
++        }
++        std::string ports;
++        for (int port = 0; port < 2; ++port) ports += g_pads[port] ? ls_num(SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(g_pads[port]))) + " " : "- ";
++        bool same = !first && dev.size() == last.size() && ports == last_ports;
++        for (std::size_t i = 0; same && i < dev.size(); ++i) same = dev[i].id == last[i].id && dev[i].used == last[i].used;
++        if (!same) {
++            devices(dev);
++            state();
++            if (first) ls_out({"ready"});
++            last = dev, last_ports = ports, first = false;
++        }
++        // live view, about 30 times a second
++        if (now - axis_at >= 33) {
++            axis_at = now;
++            for (std::size_t i = 0; i < dev.size(); ++i) {
++                SkyoJoy &a = last[i].j;
++                const SkyoJoy &b = dev[i].j;
++                for (int k = 0; k < b.naxes; ++k)
++                    if (std::abs(a.axis[k] - b.axis[k]) > 300 || (a.axis[k] != b.axis[k] && (b.axis[k] == 0 || std::abs(b.axis[k]) >= 32767)))
++                        ls_out({"jax", ls_num(static_cast<long long>(i + 1)), ls_num(k + 1), ls_num(b.axis[k])}), a.axis[k] = b.axis[k];
++            }
++            int stick[6] = {};
++            for (SDL_GameController *p : g_pads)
++                for (int a = 0; p && a < 6; ++a) {
++                    const int v = SDL_GameControllerGetAxis(p, static_cast<SDL_GameControllerAxis>(a));
++                    if (std::abs(v) > std::abs(stick[a])) stick[a] = v;
++                }
++            bool moved = false;
++            for (int a = 0; a < 6; ++a) moved |= std::abs(stick[a] - last_stick[a]) > 600 || (stick[a] != last_stick[a] && std::abs(stick[a]) < 600);
++            if (moved) {
++                std::copy(stick, stick + 6, last_stick);
++                ls_out({"stick", ls_num(stick[0]), ls_num(stick[1]), ls_num(stick[2]), ls_num(stick[3]), ls_num(stick[4]), ls_num(stick[5])});
++            }
++            float role[hm::kRoles] = {};
++            {
++                hm::Live &l = hm::live();
++                std::lock_guard<std::mutex> g(l.m);
++                for (int r = 0; r < hm::kRoles; ++r) {
++                    int di;
++                    const hm::Axis a = hm::resolve(l.map, l.dev, r, di);
++                    if (di >= 0 && a.axis >= 0) role[r] = hm::value(l.dev[static_cast<std::size_t>(di)], a.axis, a.inv, a.dz);
++                }
++            }
++            moved = false;
++            for (int r = 0; r < hm::kRoles; ++r) moved |= std::fabs(role[r] - last_role[r]) > 0.01f;
++            if (moved) {
++                std::copy(role, role + hm::kRoles, last_role);
++                ls_out({"roles", ls_real(role[0]), ls_real(role[1]), ls_real(role[2]), ls_real(role[3]), ls_real(role[4]), ls_real(role[5])});
++            }
++        }
++        for (std::size_t i = 0; i < dev.size(); ++i) {
++            SkyoJoy &a = last[i].j;
++            const SkyoJoy &b = dev[i].j;
++            for (int k = 0; k < b.nbuttons && k < 128; ++k)
++                if (!a.button[k] != !b.button[k]) ls_out({"jbtn", ls_num(static_cast<long long>(i + 1)), hm::ctl_name(hm::btn(k + 1)), b.button[k] ? "1" : "0"}), a.button[k] = b.button[k];
++            for (int h = 0; h < b.nhats && h < 4; ++h) {
++                for (int d = 0; d < 4; ++d)
++                    if ((a.hat[h] ^ b.hat[h]) & (1 << d)) ls_out({"jbtn", ls_num(static_cast<long long>(i + 1)), hm::ctl_name(hm::hat(h, d)), (b.hat[h] >> d) & 1 ? "1" : "0"});
++                a.hat[h] = b.hat[h];
++            }
++        }
++        if (down != last_pad) {
++            ls_out({"padst", down ? pm::mask_text(down, true) : std::string("none")});
++            last_pad = down;
++        }
++        // captures: the bindings are changed here exactly as the in-game pages change them
++        std::uint32_t mask = 0;
++        int id = 0;
++        if (cap_kind == 1) {
++            if (const int r = pm::capture_take(mask, id)) {
++                std::string msg;
++                const char *code = r == pm::kEndTimeout ? "timeout" : "cancel";
++                if (r == pm::kEndTaken) {
++                    const pm::Result res = pm::set_binding(id, mask, flat, msg);
++                    code = res == pm::kRefused ? "refused" : res == pm::kSwapped ? "swapped" : "taken";
++                    state();
++                }
++                ls_out({"result", "pad", pm::def(id).key, code, r == pm::kEndTaken ? pm::mask_text(mask, true) : std::string()});
++                cap_kind = 0;
++            }
++        } else if (cap_kind) {
++            if (const int r = hm::capture_take()) {
++                int what;
++                std::string got, dev_id;
++                hm::Ctl c1, c2;
++                int axis;
++                {
++                    hm::Live &l = hm::live();
++                    std::lock_guard<std::mutex> g(l.m);
++                    what = l.cap_what, dev_id = l.res_id, c1 = l.res_c1, c2 = l.res_c2, axis = l.res_axis;
++                }
++                const char *code = r == hm::kEndTimeout ? "timeout" : "cancel";
++                if (r == hm::kEndTaken && cap_kind == 2) {
++                    const std::string msg = hm::set_binding(what, dev_id, c1, c2);
++                    code = !msg.compare(0, 4, "NOT ") || !msg.compare(0, 5, "THAT ") ? "refused" : !msg.compare(0, 7, "SWAPPED") || !msg.compare(0, 5, "TAKEN") ? "swapped" : "taken";
++                    got = hm::ctl_name(c1) + (c2 ? " + " + hm::ctl_name(c2) : std::string());
++                    state();
++                } else if (r == hm::kEndTaken) {
++                    hm::set_axis(what, 0, dev_id, axis, 0);
++                    code = "taken", got = "Axis " + ls_num(axis + 1);
++                    state();
++                }
++                ls_out({"result", cap_kind == 2 ? "hotas" : "axis", cap_kind == 2 ? hm::def(what).key : hm::role_key(what), code, got});
++                cap_kind = 0;
++            }
++        }
++        // commands: words separated by blanks
++        std::vector<std::string> cmds;
++        {
++            std::lock_guard<std::mutex> g(qm);
++            cmds.swap(q);
++        }
++        for (const std::string &c : cmds) {
++            char w0[32] = {}, w1[32] = {}, w2[96] = {}, w3[32] = {};
++            const int n = std::sscanf(c.c_str(), "%31s %31s %95s %31s", w0, w1, w2, w3);
++            const std::string op = w0, kind = w1, key = w2, val = w3;
++            int pad = -1, hot = -1, role = -1, act = -1;
++            for (int i = 0; i < pm::kActCount; ++i) if (key == pm::def(i).key && pm::shown(i, flat)) pad = i;
++            for (int i = 0; i < hm::kActCount; ++i) if (key == hm::def(i).key && hm::shown(i, flat)) hot = i;
++            for (int i = 0; i < hm::kRoles; ++i) if (key == hm::role_key(i)) role = i;
++            for (int i = 0; i < keymap::kChangeableCount; ++i) if (key == keymap::action_name(i)) act = i;
++            const auto done = [&](const char *code, const std::string &detail) { ls_out({"done", op, kind, key, code, detail}); };
++            const auto bad = [&] { ls_out({"error", "command", c}); };
++            if (n < 1) continue;
++            if (op == "quit") { ls_out({"bye", "quit"}); return 0; }
++            else if (op == "state") state();
++            else if (op == "cancel") pm::capture_abort(), hm::capture_abort();
++            else if (op == "capture") {
++                if (cap_kind || (kind == "pad" ? pad < 0 || !pm::enabled() : kind == "hotas" ? hot < 0 || !hm::enabled() : kind != "axis" || role < 0 || !hm::enabled())) bad();
++                else {
++                    cap_kind = kind == "pad" ? 1 : kind == "hotas" ? 2 : 3;
++                    if (cap_kind == 1) pm::capture_begin(pad);
++                    else hm::capture_begin(cap_kind == 3, cap_kind == 3 ? role : hot);
++                    ls_out({"waiting", kind, key});
++                }
++            } else if (op == "clear") {
++                std::string msg;
++                if (kind == "pad" && pad >= 0) { const pm::Result r = pm::set_binding(pad, 0, flat, msg); state(); done(r == pm::kRefused ? "refused" : "cleared", ""); }
++                else if (kind == "hotas" && hot >= 0) { hm::set_binding(hot, "", 0, 0); state(); done("cleared", ""); }
++                else if (kind == "axis" && role >= 0) { hm::set_axis(role, 3, "", 0, 0); state(); done("cleared", ""); }
++                else bad();
++            } else if (op == "stick" && n >= 3) {
++                const int which = kind == "swap" ? 0 : kind == "invx" ? 1 : kind == "invy" ? 2 : kind == "dead" ? 3 : -1;
++                const int want = std::atoi(key.c_str());
++                if (which < 0) bad();
++                else {
++                    const auto now_v = [&] { const pm::Map m = pm::snapshot(); return which == 0 ? m.swap_sticks : which == 1 ? m.inv_x : which == 2 ? m.inv_y : m.dead; };
++                    if (which < 3) { if (now_v() != (want != 0)) pm::set_stick(which, 1); }
++                    else for (int k = 0, t = std::max(0, std::min(30, (want + 2) / 5 * 5)); k < 8 && now_v() != t; ++k) pm::set_stick(3, now_v() < t ? 1 : -1);
++                    state();
++                    done("set", "");
++                }
++            } else if (op == "axis" && n >= 4 && role >= 0 && (kind == "invert" || kind == "dz")) {
++                const auto now_axis = [&] { hm::Live &l = hm::live(); std::lock_guard<std::mutex> g(l.m); int di; return hm::resolve(l.map, l.dev, role, di); };
++                if (kind == "invert") { if (now_axis().inv != (std::atoi(val.c_str()) != 0)) hm::set_axis(role, 1, "", 0, 0); }
++                else {
++                    const int t = std::max(0, std::min(25, (std::atoi(val.c_str()) + 1) / 2));   // percent, in the page's steps of 2
++                    for (int k = 0; k < 60; ++k) {
++                        const int have = static_cast<int>(now_axis().dz * 50.0f + 0.5f);
++                        if (have == t) break;
++                        hm::set_axis(role, 2, "", 0, have < t ? 1 : -1);
++                        if (have > 25 && static_cast<int>(now_axis().dz * 50.0f + 0.5f) == 25 && t == 25) break;
++                    }
++                }
++                state();
++                done("set", "");
++            } else if (op == "throttle" && (kind == "full" || kind == "centred")) {
++                bool centred;
++                { std::lock_guard<std::mutex> g(hm::live().m); centred = hm::live().map.thr_centred != 0; }
++                if (centred != (kind == "centred")) hm::set_axis(hm::rThrottle, 4, "", 0, 0);
++                state();
++                done("set", "");
++            } else if (op == "treat" && c.size() > 6) {
++                const std::string dev_id = c.substr(6);
++                bool known = false;
++                for (const hm::Dev &d : dev) known |= d.id == dev_id && d.j.controller;
++                if (!known) bad();
++                else { hm::toggle_as_joystick(dev_id); ls_out({"done", "treat", dev_id, "", "set", ""}); }
++            } else if (op == "reset") {
++                if (kind == "pad") { pm::reset_all("launcher"); state(); done("reset", ""); }
++                else if (kind == "hotas") { hm::reset_all(); state(); done("reset", ""); }
++                else if (kind == "keys") {
++                    std::string text;
++                    keymap::Config k = ls_keys(key_path, text, nullptr);
++                    std::vector<int> changed;
++                    keymap::restore_default_inputs(k, changed);
++                    for (int a : changed) text = keymap::with_inputs(text, a, k.inputs[a]);
++                    const bool ok = changed.empty() || ls_keys_save(key_path, text);
++                    state();
++                    done(ok ? "reset" : "error", "");
++                } else bad();
++            } else if (op == "key" && act >= 0 && (kind == "assign" || kind == "none")) {
++                std::string text, msg;
++                keymap::Config k = ls_keys(key_path, text, nullptr);
++                std::vector<int> changed;
++                bool ok = true;
++                if (kind == "assign") {
++                    const int code = std::atoi(val.c_str());
++                    if (!(code > 0 && code < 512) && !(code >= keymap::kMouseLeft && code <= keymap::kMouseX2) && code != keymap::kWheelUp && code != keymap::kWheelDown) { bad(); continue; }
++                    ok = keymap::assign_input(k, act, code, changed, msg);
++                } else if (!k.inputs[act].empty()) k.inputs[act].clear(), changed.push_back(act);
++                if (ok) {
++                    for (int a : changed) if (a < keymap::ActionCount) text = keymap::with_inputs(text, a, k.inputs[a]);
++                    const bool saved = changed.empty() || ls_keys_save(key_path, text);
++                    std::fprintf(stderr, "[keys] launcher: %s %s: %s\n", kind.c_str(), keymap::action_name(act), saved ? "saved" : "could NOT be saved");
++                    state();
++                    done(!saved ? "error" : kind == "none" ? "cleared" : changed.size() > 1 ? "swapped" : "taken", msg);
++                } else done("refused", msg);
++            } else if (op == "mouse" && n >= 3) {
++                const std::string &v = key;
++                const char *name = nullptr;
++                if (kind == "stick" && (v == "off" || v == "left" || v == "right")) name = "mouse_stick";
++                if (kind == "invert" && (v == "off" || v == "x" || v == "y" || v == "both")) name = "mouse_invert";
++                char *end = nullptr;
++                const double num = std::strtod(v.c_str(), &end);
++                if (kind == "speed" && !*end && num >= 0.1 && num <= 10) name = "mouse_speed";
++                if (kind == "deadzone" && !*end && num >= 0 && num <= 90) name = "mouse_deadzone";
++                if (!name) bad();
++                else {
++                    std::string text;
++                    ls_keys(key_path, text, nullptr);
++                    const bool saved = ls_keys_save(key_path, ls_line(text, name, v));
++                    state();
++                    done(saved ? "set" : "error", "");
++                }
++            } else bad();
++        }
++        if (eof.load()) { ls_out({"bye", "eof"}); return 0; }
++        SDL_Delay(8);
++    }
++}
+diff --git a/host/window.cpp b/host/window.cpp
+index fff9d18..9550b51 100644
+--- a/host/window.cpp
++++ b/host/window.cpp
+@@ -1,4 +1,10 @@
+ #include "window.hpp"
++#ifdef SKYO_LISTEN
++#include "vr_padmap.h"      // the launcher's CONTROLS tab (skyo_listen.inc)
++#include "vr_hotasmap.h"
++#include <initializer_list>
++#include <mutex>
++#endif
+ #include "big_stack_thread.hpp"
+ #include "stick_map.hpp"
+ 
+@@ -180,6 +186,7 @@ int g_pm_state = 0;
+ bool g_pm_quick_chord = true;   // Back + Start opens the quick menu (false: it has a button of its own)
+ std::uint32_t g_pm_host = 0;    // the host's own actions held on their buttons in this pass
+ std::vector<SDL_JoystickID> g_treated;   // B152: game controllers the player uses as joysticks (PC OPTIONS > CONTROLS > HOTAS)
++bool g_listen = false;   // --input-listen: no game is running, the pad script counts in ms
+ bool g_real_pads = true;        // PS2_REAL_PADS=0: no real controller or joystick is opened (tests; SDL's virtual ones still are)
+ // The inner resolution (PS2_SCALE): the one of this run, and the one keys.ini holds for the next start (the menu changes that one).
+ int g_scale_now = 1, g_scale_next = 1;
+@@ -513,7 +520,7 @@ void play_pad_script() {
+         menu_ms %= 17;
+     }
+     last_ticks = ticks;
+-    const std::uint64_t now = ps2::frames_run() + g_script_extra;
++    const std::uint64_t now = g_listen ? SDL_GetTicks() / 16 : ps2::frames_run() + g_script_extra;
+     for (auto h = g_holds.begin(); h != g_holds.end();) {
+         if (now < h->until) {
+             ++h;
+@@ -1326,6 +1333,17 @@ void hotas_apply(std::uint16_t &pressed, std::uint8_t &lx, std::uint8_t &ly, std
+ 
+ #include "skyo_input_probe.inc"   // B150: SKYO_INPUT_PROBE (log only, off by default)
+ 
++// SKYO_GAMEPAD=0 (the launcher's CONTROLS tab, [common] in skyo_settings.ini): the gamepad does not reach the game; keyboard and HOTAS stay, PC OPTIONS still takes it,
++// and a controller treated as a joystick (HOTAS page) still works as one. Default 1.
++bool gamepad_off() {
++    static const bool off = [] {
++        const std::string v = ps2::os::env("SKYO_GAMEPAD");
++        if (v == "0") std::fprintf(stderr, "[skyo-pad] SKYO_GAMEPAD=0: the gamepad is off (PC OPTIONS still takes it); keyboard and HOTAS as before\n");
++        return v == "0";
++    }();
++    return off;
++}
++
+ void poll_port(int port) {
+     static bool plugged[2] = {};
+     SDL_GameController *pad = g_pads[port];
+@@ -1340,6 +1358,7 @@ void poll_port(int port) {
+     const std::uint16_t from_keys = pressed;
+     const bool mapped = g_pm_state == 1;   // B151: the bindings say what the pad sends; else the fixed table
+     if (pad && g_pm_state != 2 && !g_treated.empty() && std::find(g_treated.begin(), g_treated.end(), SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(pad))) != g_treated.end()) pad = nullptr;   // B152: used as a joystick (in PC OPTIONS it still works as a gamepad)
++    if (pad && gamepad_off() && g_pm_state != 2) pad = nullptr;
+     if (pad) {
+         for (const PadBinding &b : kPadButtons)
+             if (!mapped && b.button != SDL_CONTROLLER_BUTTON_BACK && SDL_GameControllerGetButton(pad, b.button))
+@@ -1419,7 +1438,7 @@ void poll_port(int port) {
+         lx = ly = rx = ry = 0x80;
+         l2 = r2 = 0xFF;
+     } else {
+-        rumble(port);  // while the game waits its rumble is not sent again, so it stops after 200 ms
++        if (!gamepad_off()) rumble(port);  // while the game waits its rumble is not sent again, so it stops after 200 ms
+     }
+     static std::uint64_t last[2] = {~0ull, ~0ull};
+     const std::uint64_t state = pressed | (static_cast<std::uint64_t>(rx) << 16) | (static_cast<std::uint64_t>(ry) << 24) | (static_cast<std::uint64_t>(lx) << 32) |
+@@ -1863,7 +1882,7 @@ bool menu_event(const SDL_Event &e) {
+             open_menu((std::string("key ") + SDL_GetScancodeName(e.key.keysym.scancode)).c_str());
+             return true;
+         }
+-        if (e.type == SDL_CONTROLLERBUTTONDOWN) {
++        if (e.type == SDL_CONTROLLERBUTTONDOWN && !gamepad_off()) {
+             SDL_GameController *pad = SDL_GameControllerFromInstanceID(e.cbutton.which);
+             const int b = e.cbutton.button;
+             const bool both = pad && ((b == SDL_CONTROLLER_BUTTON_START && SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_BACK)) ||
+@@ -2684,7 +2703,13 @@ void finish_audio() {
+     }
+ }
+ 
++#ifdef SKYO_LISTEN
++#include "skyo_listen.inc"
++#endif
+ }
++#ifdef SKYO_LISTEN
++int input_listen(const std::string &saves, const std::string &game_dir, bool list, bool video) { return list ? input_list_run() : input_listen_run(saves, game_dir, video); }
++#endif
+ 
+ void poll_input() { poll(); }
+ 

@@ -39,6 +39,7 @@ if defined FALLBACK echo %date% %time% cmd: FALLBACK: the install's logs folder 
 if not "%T1%"=="%HERE%" goto :unzipfirst
 if not exist "!HERE!SkyOdysseyBeta.ps1" goto :nofiles
 if not exist "!HERE!beta_common.ps1" goto :nofiles
+if not exist "!HERE!launcher_core.ps1" goto :nofiles
 if not "%T2%"=="%HERE%" echo WARNING: this looks like a temporary folder. Unzip the whole zip into a folder of its own, for example C:\SkyOdyssey.
 
 rem ---- B92 diagnostics (written to the log before the launcher starts)
@@ -69,11 +70,11 @@ rem the launcher script is passed in an environment variable (no quoting problem
 set "SKYO_BETA_PS1=!HERE!SkyOdysseyBeta.ps1"
 set "GUARD=$ErrorActionPreference='Stop'; try { & $env:SKYO_BETA_PS1; exit $LASTEXITCODE } catch { $o=New-Object Collections.ArrayList; [void]$o.Add('LAUNCHER START FAILED (guard in SkyOdysseyBeta.cmd)'); [void]$o.Add(($_ | Out-String)); [void]$o.Add('ScriptStackTrace: ' + $_.ScriptStackTrace); $q=New-Object Collections.Queue; $q.Enqueue($_.Exception); $n=0; while ($q.Count -gt 0 -and $n -lt 50) { $n++; $x=$q.Dequeue(); [void]$o.Add('EXCEPTION ' + $x.GetType().FullName + ' HResult=0x' + $x.HResult.ToString('X8') + ': ' + $x.Message); [void]$o.Add('  stack: ' + $x.StackTrace); if ($x -is [AggregateException]) { foreach ($y in $x.InnerExceptions) { $q.Enqueue($y) } } elseif ($x.InnerException) { $q.Enqueue($x.InnerException) } }; [Console]::Error.WriteLine(($o -join [Environment]::NewLine)); exit 9 }"
 echo %date% %time% cmd: starting the launcher with the try/catch guard (-Command) >> "!LOGF!" 2>nul
-"!PSEXE!" -NoProfile -ExecutionPolicy Bypass -Command "!GUARD!" 2> "!ERRF!"
+"!PSEXE!" -NoProfile -STA -ExecutionPolicy Bypass -Command "!GUARD!" 2> "!ERRF!"
 goto :started
 :startold
 echo %date% %time% cmd: starting the launcher the old way (-File; SKYO_BETA_START_OLD=1) >> "!LOGF!" 2>nul
-"!PSEXE!" -NoProfile -ExecutionPolicy Bypass -File "!HERE!SkyOdysseyBeta.ps1" 2> "!ERRF!"
+"!PSEXE!" -NoProfile -STA -ExecutionPolicy Bypass -File "!HERE!SkyOdysseyBeta.ps1" 2> "!ERRF!"
 :started
 set "RC=!ERRORLEVEL!"
 if "!RC!"=="0" exit /b 0
@@ -124,7 +125,7 @@ exit /b 4
 
 :nofiles
 echo.
-echo The launcher files are not complete: SkyOdysseyBeta.ps1 or beta_common.ps1 is missing in !HERE!
+echo The launcher files are not complete: SkyOdysseyBeta.ps1, launcher_core.ps1 or beta_common.ps1 is missing in !HERE!
 echo Unzip the whole zip into a folder of its own (for example C:\SkyOdyssey) and start "Start Sky Odyssey Beta.cmd" from there.
 echo %date% %time% cmd: launcher files missing in !HERE! >> "!LOGF!" 2>nul
 echo.

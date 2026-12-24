@@ -22,21 +22,25 @@ You make it on your own PC from your own disc, once. The launcher does this for 
 2. Double-click **`Start Sky Odyssey Beta.cmd`**. The launcher window opens. (If Windows shows a blue "protected your PC" box, press More info, then Run anyway: the file is a plain text script, you can read it.)
    A black console window opens first and goes to the task bar when the launcher window is up; leave it there, it shows any error.
    Open the zip with Extract All first: starting the file from inside the zip does not work (the launcher says "unzip first").
-3. **Disc**: press Browse and choose your `.iso`. The launcher checks it and says so in green or red.
-4. **Install**: choose VR and flat, VR only, or Flat only, then press **Install**. A progress bar and a text box show the steps. You can close the window or stop (Cancel) at any time; pressing Install again continues where it stopped.
+   The launcher has five tabs: **Install**, **Play**, **Controls**, **Graphics** and **Help**. It opens on Install the first time, and on Play once the game is installed.
+3. **Disc** (Install tab): press Browse and choose your `.iso`. The launcher checks it and says so in green or red.
+4. **Install**: choose VR and flat, VR only, or Flat only, then press **Install**. A progress bar shows the steps (**Show details** gives the full text). You can close the window or stop (Cancel) at any time; pressing Install again continues where it stopped.
    Two ticks belong to the install:
    - **Far land (recommended, about 0.7 GB, a few minutes)**, ticked by default: the far terrain, the far scenery, the sea-level cliffs and the mist map of the SMART step. Untick it to save the space and about 4 minutes. The game then runs without it: the land is drawn only as far as the game draws it, and the PC OPTIONS menu hides SHADOWS (sun shadows of the land), CLIFF FACES and the SMART step of DRAW DISTANCE (they need the far land). The landing guide still checks the terrain (its heights are always made).
      You can add the far land later: the **Build far land** button appears under the install box while it is missing (pressing Install with the tick set does the same).
    - **Remove build tools after install** (off by default): deletes the compiler, CMake and Git of the install (about 0.9 GB). Installing again or updating downloads them again when a step needs them.
    At the end the launcher starts the program once without a window as a self-test (a few seconds).
    When the install has finished it also deletes its unpacked disc files (`extracted`), its downloads and the build leftovers; they are made again if a later step needs them.
-5. **Settings** (tab 2, saved in `saves\skyo_settings.ini`): VR or flat to play; flat: window or full screen and the resolution; VR: SteamVR or the system's default OpenXR runtime; HOTAS on or off; and the **Graphics** choices below. The buttons themselves are set in the game: PC OPTIONS (Select) > CONTROLS > GAMEPAD or HOTAS (`docs\CONTROLS.md`).
+5. **Settings** (saved in `saves\skyo_settings.ini`):
+   - **Play** tab: flat screen or VR headset. Flat: full screen, or a window with its size and a **Borderless** switch. VR: SteamVR or the system's default OpenXR runtime. Below: Skip the intro, and Skip replay save screen.
+   - **Controls** tab: your gamepad, HOTAS / joystick, keyboard and mouse. Click the box next to an action, then press the button or key you want. **Restore defaults** puts one device back. The tab works once the game is installed and is locked while the game runs. The gamepad and HOTAS settings are the same ones as in the game under PC OPTIONS (Select) > CONTROLS (`docs\CONTROLS.md`).
+   - **Graphics** tab: the choices below, or a quick choice: Runs on most PCs, Balanced or Best picture.
    The in-game PC OPTIONS menu (SELECT in the pause screen) changes the same file. The last change wins: what you change in the menu is not undone by the launcher, and the launcher re-reads the file whenever its window comes to the front.
 6. Press **Play**. The first start is slow while the game builds its caches; the first minute can stutter.
 
 ## The settings and their defaults (B90)
 
-A **new** settings file starts on the low-end choices, so the beta runs on a modest PC. Raise them one at a time. A settings file that already exists keeps your choices (the launcher only writes what you change; **Reset to low-end defaults** sets all the speed choices to the values below).
+A **new** settings file starts on the low-end choices, so the beta runs on a modest PC. Raise them one at a time. A settings file that already exists keeps your choices (the launcher only writes what you change; the quick choice **Runs on most PCs** sets all the speed choices to the values below).
 
 | Choice | Default | Other choices |
 |---|---|---|
@@ -51,7 +55,7 @@ A **new** settings file starts on the low-end choices, so the beta runs on a mod
 | VR sharpness (`SKYO_VR_RES`) | 1.0 | 1.2, 1.4, 1.6 |
 | VR edge smoothing (`SKYO_VR_MSAA`) | 2x | Off, 4x, 8x |
 | VR texture detail (`SKYO_VR_ANISO`) | 4x | Off, 8x, 16x |
-| Flat: window / full screen | full screen (borderless) at your desktop's size | Window: a normal movable window; its size is the Resolution box if that fits the desktop minus the task bar, otherwise 80 % of it (the box then says `window: WxH`). Full screen ignores the box. |
+| Flat: window / full screen | full screen (borderless) at your desktop's size | Window: a movable window of the size you choose. If it does not fit with its title bar, you get the largest window of that shape that fits, and the launcher shows the size. **Borderless** (`SKYO_FLAT_BORDERLESS`): no title bar, any size up to the whole screen; such a window cannot be dragged. F11 switches to full screen and back. |
 | Flat: edge smoothing (`SKYO_FLAT_MSAA`) | 2x | Off, 4x, 8x |
 | Flat: render scale (`SKYO_FLAT_SCALE`) | 1.00 | 0.50 to 2.00 |
 | Flat: texture detail (`SKYO_FLAT_ANISO`) | 4x | Off, 8x, 16x |
@@ -73,12 +77,13 @@ The launcher keeps a log in the **`logs` folder next to `Start Sky Odyssey Beta.
 - A window "Something went wrong" appears: the same text is in the log. The launcher window stays open.
 - The console window now says in plain words what failed and lists the files to send. Please send **all of** `launcher.log`, `launcher_stderr.txt` and `launcher_probe.txt` from the `logs` folder, and a screenshot or photo of the console window. `launcher.log` starts with a block of lines beginning `cmd:` (launcher version, Windows version, code page, folder, and a one-line PowerShell test) that is written before the launcher starts. If the window says "PowerShell itself fails to start on this PC", Windows PowerShell is broken or blocked on this PC and the launcher cannot run; send the files anyway. `launcher_stderr.txt` holds the full error with every nested error (code 9 = the launcher could not even start; code 1 = it stopped with a message).
 - If you cannot explain what the black window says, set `SKYO_BETA_START_OLD=1` (a Windows environment variable) to start the launcher the way version 0.2.0 did.
-- Please send `launcher.log` (and `launcher_stderr.txt` from the same `logs` folder if it exists) to the tester contact. Inside the launcher the **Copy log** button puts the launcher log, the last install log, the last game start log and your settings on the clipboard (paste it into a message); **Open log folder** opens the folder.
+- Please send `launcher.log` (and `launcher_stderr.txt` from the same `logs` folder if it exists) to the tester contact. In the launcher's **Help** tab the **Copy log** button puts the launcher log, the last install log, the last game start log and your settings on the clipboard (paste it into a message); **Open log folder** opens the folder.
+- If the new launcher window gives you trouble: **Help > Use the old window** brings back the earlier one (a button there returns to the new one). After two failed starts of the new window the old one opens by itself. `SKYO_BETA_OLDUI=1` (a Windows environment variable) forces the old one.
 
 ## Reporting a problem
 
 0. For a quick report press **Copy log** and paste it into your message.
-1. Press **Make bug report**. A small window asks what happened, what you expected, how often, flat or VR, and lets you add up to 5 pictures (.png or .jpg, 20 MB together). Every answer is optional; Cancel makes nothing. It also lists your last 10 starts of the game with a **CRASHED** mark; the newest crashed one is preselected if it is among the last 3, otherwise the newest. After the game crashes the launcher asks by itself whether to make a report about that run (once).
+1. In the **Help** tab press **Make bug report**. A small window asks what happened, what you expected, how often, flat or VR, and lets you add up to 5 pictures (.png or .jpg, 20 MB together). Every answer is optional; Cancel makes nothing. It also lists your last 10 starts of the game with a **CRASHED** mark; the newest crashed one is preselected if it is among the last 3, otherwise the newest. After the game crashes the launcher asks by itself whether to make a report about that run (once).
 2. **Make report** writes a zip into the `reports` folder of the install and opens that folder. **Nothing is sent anywhere; the launcher never uploads anything.** A message then offers **Open GitHub issue page**: your browser opens a new issue with your text, the version, flat/VR and your graphics card filled in. **Issues are public.** You must drag the zip into the page yourself and press the submit button yourself (GitHub accepts at most 25 MB per file). Or send the zip to whoever gave you the beta.
    The zip holds: your answers (`description.txt`) and pictures, the launcher log (`logs` folder), the text logs of the chosen start and of the newest one (a long log keeps its first 1000 lines and its end), the last install logs, `saves\skyo_settings.ini`, the version stamp (which version and which patches), a list of your Windows version, graphics card, driver and OpenXR runtimes, `launcher_stderr.txt` and `launcher_probe.txt`, and the in-game report you picked (see below; its text files at most 6 MB, the picture at most 20 MB more). A file that cannot be read is listed in `info.txt` and the report is made anyway.
    Only `.txt`, `.log`, `.ini`, `.png`, `.jpg` and text `.inputs` (the recording of your controller) files ever go in. Save states, memory cards, disc images and all other files stay on your PC; `info.txt` names what was left out.

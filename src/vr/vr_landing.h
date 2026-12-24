@@ -91,7 +91,7 @@ struct Init {
             else if (!std::strcmp(v, "0") || !std::strcmp(v, "off")) locked_off = true, on = 0, why = " (environment: nothing at all, no key)";
             else { std::fprintf(stderr, "[skyo-landing] SKYO_LANDING_GUIDE=\"%s\" not understood (use any, trial or 0): OFF\n", v); locked_off = true; }
         } else if (read_saved()) on = 1, why = " (remembered from the last run)";
-        std::fprintf(stderr, "[skyo-landing] SKYO_LANDING_GUIDE %s%s%s; key %s; settings file %s\n", on ? (kind == Mode::Trial ? "ON, mode trial (stage 4 and 7, aircraft index 0 to 2)" : "ON, any runway (all stages, game modes and aircraft)") : "OFF", why,
+        skyo::opt::start_line("[skyo-landing] SKYO_LANDING_GUIDE %s%s%s; key %s; settings file %s\n", on ? (kind == Mode::Trial ? "ON, mode trial (stage 4 and 7, aircraft index 0 to 2)" : "ON, any runway (all stages, game modes and aircraft)") : "OFF", why,
                      on ? "" : (locked_off ? "" : " (the key turns it on in flight)"), locked_off || !key_vk ? "none" : (key_vk == 0x7B ? "F12" : "custom"), ini.empty() ? "none (no --memcard on the command line)" : ini.c_str());
     }
 };

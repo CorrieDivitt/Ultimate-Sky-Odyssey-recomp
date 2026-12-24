@@ -40,6 +40,7 @@ Smooth motion is not part of skyo_flat2 (`SKYO_VR_SMOOTH` stays 0); it is in sky
 |---|---|---|
 | `SKYO_FLAT` | off | 1 = flat mode |
 | `SKYO_FLAT_W`, `_H` | 1600, 900 | window size at start (resizable live, F11 = borderless, any aspect) |
+| `SKYO_FLAT_BORDERLESS` | 0 | 1 = the window has no title bar or frame and may be as big as the monitor (B162) |
 | `SKYO_FLAT_FOV` | 1.0 | multiplier of the view's half-angle tangents |
 | `SKYO_FLAT_SCALE` | 1.0 | render size / window size |
 | `SKYO_FLAT_MSAA` | 8 | 1, 2, 4, 8 (device's best not above it) |

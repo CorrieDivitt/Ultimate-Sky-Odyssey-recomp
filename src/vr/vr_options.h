@@ -34,6 +34,17 @@ namespace skyo {
 namespace opt {
 
 inline const char *envs(const char *n) { const char *v = std::getenv(n); return v && *v ? v : nullptr; }
+// B161: a line written before the log copy thread runs. fprintf to a redirected stderr writes one character at a time: the 4500 characters of the
+// "effective settings" line were 4500 disk writes (1.5 s at every start, up to 48 s with a busy drive). This makes the line first and writes it once.
+// SKYO_LOG_ONE_WRITE=0 = the old way.
+template <class... A> inline void start_line(const char *fmt, A... a) {
+    const char *off = envs("SKYO_LOG_ONE_WRITE");
+    const int n = off && off[0] == '0' && !off[1] ? -1 : std::snprintf(nullptr, 0, fmt, a...);
+    if (n < 0) { std::fprintf(stderr, fmt, a...); return; }
+    std::string s(static_cast<std::size_t>(n) + 1, '\0');
+    std::snprintf(&s[0], s.size(), fmt, a...);
+    std::fwrite(s.data(), 1, static_cast<std::size_t>(n), stderr);
+}
 inline bool env_is0(const char *n) { const char *v = envs(n); return v && v[0] == '0' && !v[1]; }
 inline bool enabled() { static const bool v = !env_is0("SKYO_PC_OPTIONS"); return v; }   // SKYO_PC_OPTIONS=0: nothing of this file does anything
 inline bool log_on() { static const bool v = envs("SKYO_PC_OPTIONS_LOG") != nullptr; return v; }
@@ -167,7 +178,7 @@ inline int load_settings(const std::string &memcard_dir, bool flat) {
     if (!enabled()) return 0;
     d.path = settings_path(memcard_dir);
     if (d.path.empty()) return 0;
-    if (!parse_file(d.path, d)) { std::fprintf(stderr, "[skyo-settings] settings file %s: not there yet (made when the PC OPTIONS menu is closed)\n", d.path.c_str()); return 0; }
+    if (!parse_file(d.path, d)) { start_line("[skyo-settings] settings file %s: not there yet (made when the PC OPTIONS menu is closed)\n", d.path.c_str()); return 0; }
     d.loaded = true;
     const char *mode = flat ? "flat" : "vr";
     for (int pass = 0; pass < 2; ++pass)   // [common] first, then the mode's own section (it wins)
@@ -181,7 +192,7 @@ inline int load_settings(const std::string &memcard_dir, bool flat) {
             if (!d.from_file.count(k)) ++d.applied;
             d.from_file.insert(k);
         }
-    std::fprintf(stderr, "[skyo-settings] settings file %s: %d value(s) applied (section [common] and [%s]; a variable set in the environment wins over the file)\n", d.path.c_str(), d.applied, mode);
+    start_line("[skyo-settings] settings file %s: %d value(s) applied (section [common] and [%s]; a variable set in the environment wins over the file)\n", d.path.c_str(), d.applied, mode);
     return d.applied;
 }
 inline bool fd_from_file_cliff() { return fd().from_file.count("SKYO_FAR_SKIRT_SEA") > 0; }
