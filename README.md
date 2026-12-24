@@ -20,7 +20,7 @@ This is work in progress. Please consider it experimental for the time being.
 **Controls and VR cockpit**
 - A seat, gauges and controls for each plane in VR, plus horizon lock and pitch lock.
 - Right-stick camera, gamepad, keyboard, and HOTAS. See [Controls](#controls).
-- **Your own buttons:** set them in the launcher's **Controls** tab *(new in 0.3.4: gamepad, HOTAS, keyboard and mouse)*, or in the game under PC OPTIONS > CONTROLS, which has a page for the gamepad and one for a HOTAS or any other USB joystick, throttle or pedals ([docs/CONTROLS.md](docs/CONTROLS.md)).
+- **Your own buttons:** set them in the launcher's **Controls** tab *(new in 0.4.0: gamepad, HOTAS, keyboard and mouse)*, or in the game under PC OPTIONS > CONTROLS, which has a page for the gamepad and one for a HOTAS or any other USB joystick, throttle or pedals ([docs/CONTROLS.md](docs/CONTROLS.md)).
 - **The Sports Model:** a new aircraft added by this port, a third UFO for Free Flight. It is the extra entry after the last UFO on the Select Aircraft screen (offered in Free Flight only; in Adventure the list ends at the last UFO). It hovers at zero throttle, never stalls, flies straight up and down, has a warp drive to very high altitude, and lands softly ([controls](#controls)).
 
 **Menus and settings**
@@ -34,7 +34,7 @@ This is work in progress. Please consider it experimental for the time being.
 - Ghost racing against your saved flights, with a ghost library and a GHOSTS menu, in flat and VR. The ANY% New Game auto-start is not built yet, and LiveSplit output is untested.
 
 **Install**
-- A launcher that builds the game from your own disc, with a new look in 0.3.4: tabs for Install, Play, Controls, Graphics and Help, low-end defaults for new installs and a bug-report button ([docs/BETA_TESTERS.md](docs/BETA_TESTERS.md)).
+- A launcher that builds the game from your own disc, with a new look in 0.4.0: tabs for Install, Play, Controls, Graphics and Help, low-end defaults for new installs and a bug-report button ([docs/BETA_TESTERS.md](docs/BETA_TESTERS.md)).
 
 Known faults and what comes next: [docs/STATUS.md](docs/STATUS.md).
 
