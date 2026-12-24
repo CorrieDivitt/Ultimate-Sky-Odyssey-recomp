@@ -25,6 +25,9 @@
 #include "vr_hudcfg.h"      // B116 the HUD page (SKYO_HUD_MENU)
 #include "vr_padmap.h"      // B151 CONTROLS > GAMEPAD (SKYO_PAD_MAP)
 #include "vr_hotasmap.h"    // B152 CONTROLS > HOTAS (SKYO_HOTAS_MAP)
+#ifdef SKYO_RA_BUILD
+#include "../ra/skyo_ra_game.h"   // B169 the ACHIEVEMENTS page
+#endif
 
 #ifdef _WIN32
 extern "C" __declspec(dllimport) short __stdcall GetAsyncKeyState(int vKey);
@@ -229,7 +232,9 @@ struct Item {
     bool needs_far = false;       // B88: the row is hidden while the far land file is missing (g_far_missing; the launcher's far-land tick was off)
     bool needs_step = false;      // B79: the row is decided by the game or the mesh build: shown at once only through the live pause mesh (g_live_ok), else on resume
 };
-struct Page { const char *name; std::vector<int> items; bool flat = true, vr = true, clk = false, view = false, sr = false, hud = false, ctl = false; };   // B114: sr = the SPEEDRUN page (hidden with SKYO_SPEEDRUN_MENU=0); B116: hud = the HUD page (hidden with SKYO_HUD_MENU=0)
+// B169 the ACHIEVEMENTS page (information only; builds with SKYO_RA_BUILD): SKYO_RA_MENU=0 = no page, the menu as before
+inline bool ra_menu_on() { static const bool v = !env_is0("SKYO_RA_MENU"); return v; }
+struct Page { const char *name; std::vector<int> items; bool flat = true, vr = true, clk = false, view = false, sr = false, hud = false, ctl = false, ra = false; };   // B114: sr = the SPEEDRUN page (hidden with SKYO_SPEEDRUN_MENU=0); B116: hud = the HUD page (hidden with SKYO_HUD_MENU=0)
 
 struct Model {
     std::vector<Item> items;
@@ -336,6 +341,9 @@ struct Model {
         Page ctl{"CONTROLS", {}};
         ctl.ctl = true;   // B151: its rows are made by rows_of (GAMEPAD, reset, the actions)
         pages = {aids, pic, hudp, dist, view, vrp, tod, ctl, game, speed};   // B105: GAME; B114: SPEEDRUN after it (before QUIT GAME); B116: HUD after PICTURE
+#ifdef SKYO_RA_BUILD
+        { Page ach{"ACHIEVEMENTS", {}}; ach.ra = true; pages.push_back(ach); }   // B169: its rows are made by rows_of
+#endif
         val.assign(items.size(), std::string());
         for (size_t i = 0; i < items.size(); ++i) {
             const char *e = items[i].kind >= kAction ? nullptr : envs(items[i].key);
@@ -380,7 +388,7 @@ struct Model {
             }
         }
     }
-    bool page_visible(const Page &p) const { return (flat ? p.flat : p.vr) && (!p.clk || g_clk_on.load()) && (!p.view || view_on()) && (!p.sr || !env_is0("SKYO_SPEEDRUN_MENU")) && (!p.hud || hudcfg::menu_on()) && (!p.ctl || padmap::enabled() || hotasmap::enabled()); }
+    bool page_visible(const Page &p) const { return (flat ? p.flat : p.vr) && (!p.clk || g_clk_on.load()) && (!p.view || view_on()) && (!p.sr || !env_is0("SKYO_SPEEDRUN_MENU")) && (!p.hud || hudcfg::menu_on()) && (!p.ctl || padmap::enabled() || hotasmap::enabled()) && (!p.ra || ra_menu_on()); }
 };
 
 // ---- the live state ----------------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -420,10 +428,28 @@ struct State {
     std::string cmsg;
     int hrow = -2;   // B152: the HOTAS row under the cursor, so a device coming or going (rows added / removed above) does not move it
     std::uint64_t hseen = 0;   // B152: what the HOTAS page showed last (devices, bindings, axis positions)
+#ifdef SKYO_RA_BUILD
+    skyo_ra_menu ra{};     // B169: the ACHIEVEMENTS page's own copy
+    unsigned ra_gen = 0;   // its version (0 = copy again)
+#endif
 };
 inline State &st() { static State s; return s; }
 inline bool hud_page(const State &s) { return s.page >= 0 && s.model.pages[static_cast<size_t>(s.page)].hud; }
 inline bool ctl_page(const State &s) { return s.page >= 0 && s.model.pages[static_cast<size_t>(s.page)].ctl; }
+inline bool ra_page(const State &s) { return s.page >= 0 && s.model.pages[static_cast<size_t>(s.page)].ra; }
+// B169: takes a new copy when the achievements module has one; true = it changed. s.m is held.
+inline bool ra_refresh(State &s) {
+#ifdef SKYO_RA_BUILD
+    if (skyo_ra_game_menu_version() == s.ra_gen) return false;
+    s.ra_gen = skyo_ra_game_menu_copy(&s.ra);
+    if (s.ra.loaded) std::fprintf(stderr, "[skyo-options] ACHIEVEMENTS page: %u of %u earned, %u of %u points, paused: %s\n", s.ra.earned, s.ra.count, s.ra.points_earned, s.ra.points_total, s.ra.paused[0] ? s.ra.paused : "no");
+    else std::fprintf(stderr, "[skyo-options] ACHIEVEMENTS page: no list: %s%s%s\n", s.ra.message, s.ra.hint[0] ? " | " : "", s.ra.hint);
+    return true;
+#else
+    (void)s;
+    return false;
+#endif
+}
 // B151: the game's Controller Settings (read at the vblank): 0x2838F8 = 1 EASY CONTROL; 0x2838FC = 0 TYPE-A (stick / D-pad up = nose down), else TYPE-B (up = nose up)
 inline std::atomic<std::uint32_t> g_ctl_easy{0}, g_ctl_type{0};
 // the bridge (vr_bridge.cpp) applies the items that live there (open world, ceiling, lightning, landing guide, view lock ...) at once, from the pad filter's thread
@@ -504,7 +530,9 @@ inline void toast_clear(int kind) {   // B102: take the message away at once, on
 inline bool toast_active() { return enabled() && g_toast_until.load() > steady_ms(); }
 constexpr int kToastReport = 6;   // B146: REPORT SAVED; unlike the quick save messages it also shows where the pause / menu hint is
 constexpr int kToastCheat = 7;    // B149: SPORTS MODEL (the Adventure cheat), shown on the Select Aircraft screen, where the menu hint is
-inline bool toast_over_hint() { if (!toast_active()) return false; std::lock_guard<std::mutex> l(g_toast_m); return g_toast_kind == kToastReport || g_toast_kind == kToastCheat; }
+constexpr int kToastRa = 8;       // B166: a RetroAchievements message, two lines ("\n"), shown wherever the player is (menus, results)
+inline int toast_kind() { std::lock_guard<std::mutex> l(g_toast_m); return g_toast_kind; }
+inline bool toast_over_hint() { if (!toast_active()) return false; std::lock_guard<std::mutex> l(g_toast_m); return g_toast_kind == kToastReport || g_toast_kind == kToastCheat || g_toast_kind == kToastRa; }
 inline bool wanted() { return enabled() && (g_open.load() || hint_wanted() || toast_active()); }
 
 // ---- writing the file ------------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -579,6 +607,15 @@ inline void note_change(State &s, int idx) {
 // B126 (SKYO_SMART_ADVENTURE=0, default): while the menu was opened at the pause screen of an Adventure mission (game mode word 0x283F7C == 0 and a flight is running: the pause context proves it, the title
 // and menu screens also read 0), the DRAW DISTANCE row does not offer SMART: LEFT / RIGHT skip it, a saved SMART shows as MAX (and the game uses MAX, smart_adventure_block). The saved value is NOT overwritten.
 inline std::atomic<bool> g_smart_row_hidden{false};
+// B171: DRAW DISTANCE's help line speaks of the chosen step only (owner: short and simple); empty = the item's own help text. The fog-row and old fog builds keep their long text.
+inline std::string distance_tip(const Item &it, const std::string &v) {
+    if (std::strcmp(it.key, "SKYO_FAR") || !fog_model_on() || fog_row_shown()) return "";
+    if (v == "0") return "As far as the original game.";
+    if (v == "smart" && !g_smart_row_hidden.load(std::memory_order_relaxed)) return "Renders everything, with fog over the map edges.";
+    if (v == "smart" || v == "max") return far_hidden() ? "Renders the game's own land. Far land is not installed (see the launcher)." : "Renders everything.";
+    for (const Choice &c : it.ch) if (v == c.val) return std::string("Renders everything up to ") + c.label + " away.";
+    return "";
+}
 inline bool smart_hidden_for(const Item &it) { return g_smart_row_hidden.load(std::memory_order_relaxed) && !std::strcmp(it.key, "SKYO_FAR"); }
 inline void change_value(State &s, int idx, int dir) {   // dir -1 / +1
     Item &it = s.model.items[static_cast<size_t>(idx)];
@@ -621,8 +658,18 @@ constexpr int kRows = 8;   // rows that fit between the banner and the help bar 
 // The GHOSTS pages with lines above the rows (gv 2, 3, 4) keep the B117 layout (332, 68, 8 rows); they scroll when longer.
 inline bool compact_on() { static const bool v = !env_is0("SKYO_OPT_COMPACT"); return v; }
 inline bool compact_gv(int gv) { return compact_on() && (gv == 0 || gv == 1); }
-inline int nrows(int gv) { return compact_gv(gv) ? 11 : kRows; }
-inline int row_base(int gv, int i) { return compact_gv(gv) ? 218 + i * 58 : 332 + i * 68; }
+// B170 SKYO_OPT_TOP (default 1; 0 = exactly the B169 layout): the banner sits near the top of the board instead of at the game's 98, the veil, the title and every
+// heading and row under it move up by the same top_up(), and the lists take the freed rows. The help bar and the key line at the bottom stay.
+inline bool top_on() { static const bool v = !env_is0("SKYO_OPT_TOP"); return v; }
+constexpr int kBannerY = 98;   // the game's own page: 10 % down
+inline int top_up() { return top_on() ? kBannerY - 16 : 0; }
+inline int nrows(int gv) { return compact_gv(gv) ? (top_on() ? 12 : 11) : top_on() && compact_on() ? kRows + 1 : kRows; }
+inline int row_base(int gv, int i) { return compact_gv(gv) ? 218 - top_up() + i * (top_on() ? 60 : 58) : 332 - top_up() + i * 68; }
+// the rows on screen and where they sit: as nrows / row_base, but the ACHIEVEMENTS page has its own (header above, taller help bar below),
+// and, only with SKYO_OPT_TOP=0, a top list one row longer than the compact layout holds (B169) is set closer so that it does not scroll (with B170 it holds 12)
+inline bool tight_top(const State &s, int n) { return !top_on() && compact_on() && s.gv == 0 && s.page < 0 && n == 12; }
+inline int list_rows(const State &s, int n) { return ra_page(s) ? (top_on() ? 9 : 8) : tight_top(s, n) ? 12 : nrows(s.gv); }
+inline int list_base(const State &s, int n, int i) { return ra_page(s) ? 316 - top_up() + i * 60 : tight_top(s, n) ? 218 + i * 53 : row_base(s.gv, i); }
 inline std::vector<int> visible_pages(const Model &m) {
     std::vector<int> r;
     for (size_t i = 0; i < m.pages.size(); ++i) if (m.page_visible(m.pages[i])) r.push_back(static_cast<int>(i));
@@ -661,6 +708,14 @@ inline std::vector<int> rows_of(State &s) {
         if (s.gv == 1) { r = {2000, 2001, 2002}; }
         else if (s.gv == 2) { for (size_t i = 0; i < s.gsnap.m.size(); ++i) r.push_back(3000 + static_cast<int>(i)); }
         else if (s.gv == 3) { r.push_back(-5); if (const glib::Mission *m = gv_mission(s)) for (size_t i = 0; i < m->ents.size(); ++i) r.push_back(4000 + static_cast<int>(i)); }
+        r.push_back(-3);
+        return r;
+    }
+    if (ra_page(s)) {   // B169: 10000 + i = achievement i
+#ifdef SKYO_RA_BUILD
+        ra_refresh(s);
+        if (s.ra.loaded) for (unsigned i = 0; i < s.ra.count; ++i) r.push_back(10000 + static_cast<int>(i));
+#endif
         r.push_back(-3);
         return r;
     }
@@ -1083,6 +1138,7 @@ inline bool pad(std::uint16_t *buttons, std::uint8_t *axes, std::uint64_t frame)
             }
             if (h != s.hseen) s.hseen = h, g_version.fetch_add(1);
         }
+        if (ra_page(s) && ra_refresh(s)) g_version.fetch_add(1);   // B169: an unlock or a pause change while the page is up
         std::vector<int> rows = rows_of(s);
         const int n = static_cast<int>(rows.size());
         bool closing = false;
@@ -1094,8 +1150,9 @@ inline bool pad(std::uint16_t *buttons, std::uint8_t *axes, std::uint64_t frame)
         if (act & kDown) { s.cur = (s.cur + 1) % n; g_version.fetch_add(1); }
         if ((act & (kUp | kDown)) && !s.hmsg.empty()) s.hmsg.clear();   // B116
         if (s.cur < s.top) s.top = s.cur;
-        if (s.cur >= s.top + nrows(s.gv)) s.top = s.cur - nrows(s.gv) + 1;
-        if (n <= nrows(s.gv)) s.top = 0;
+        if (ra_page(s) && s.cur >= n) s.cur = n - 1, s.top = std::max(0, std::min(s.top, s.cur));   // B169: the list went away
+        if (s.cur >= s.top + list_rows(s, n)) s.top = s.cur - list_rows(s, n) + 1;
+        if (n <= list_rows(s, n)) s.top = 0;
         if (ctl_page(s) && s.cur >= n) ctl_cursor(s, n - 1);
         if (s.gv > 0 && s.cur >= n) { s.cur = n - 1; s.top = std::max(0, std::min(s.top, s.cur)); }   // B115: the list got shorter (a new scan)
         const int row = s.cur >= 0 && s.cur < n ? rows[static_cast<size_t>(s.cur)] : -2;
@@ -1129,6 +1186,7 @@ inline bool pad(std::uint16_t *buttons, std::uint8_t *axes, std::uint64_t frame)
         if (s.gv > 0) gv_act(s, row, act);
         else if (hudrow) hud_act(s, row, act, s.ctx_at_open == kCtxPause ? 1 : 0);
         else if (s.gv == 0 && ctl_page(s)) ctl_act(s, row, act, frame);
+        else if (ra_page(s) && row >= 10000) {}   // B169: information only
         else if (on_quit) {
             if (act & kCross) {
                 if (!s.quit_armed) { s.quit_armed = true; g_version.fetch_add(1); std::fprintf(stderr, "[skyo-options] QUIT GAME asked: press CROSS again to quit\n"); }
@@ -1153,7 +1211,11 @@ inline bool pad(std::uint16_t *buttons, std::uint8_t *axes, std::uint64_t frame)
                 if (act & (kRight | kCross)) change_value(s, row, +1);
             }
         } else if (row >= 1000) {       // a page of the top list
-            if (act & (kCross | kRight)) { s.page = row - 1000; s.cur = 0; s.top = 0; g_version.fetch_add(1); std::fprintf(stderr, "[skyo-options] page %s entered (field %llu)\n", s.model.pages[static_cast<size_t>(s.page)].name, static_cast<unsigned long long>(frame)); }
+            if (act & (kCross | kRight)) { s.page = row - 1000; s.cur = 0; s.top = 0; g_version.fetch_add(1);
+#ifdef SKYO_RA_BUILD
+                s.ra_gen = 0;   // B169: copied (and logged) afresh on entry
+#endif
+ std::fprintf(stderr, "[skyo-options] page %s entered (field %llu)\n", s.model.pages[static_cast<size_t>(s.page)].name, static_cast<unsigned long long>(frame)); }
         } else if (row == -2) {         // EXIT
             if (act & kCross) closing = true;
         } else if (row == -3) {         // BACK
@@ -1221,6 +1283,10 @@ inline void note_game(const std::uint8_t *ram, std::uint64_t frame) {
     else if (g_options_page.load() && w48 == 0 && w8c == 0) c = kCtxOptions;
     static int menu_run = 0;
     static bool any_logged = false;
+#ifdef SKYO_RA_BUILD
+    if (!any_logged) std::fprintf(stderr, "[skyo-options] SKYO_RA_MENU %s (ACHIEVEMENTS page in PC OPTIONS; 0 = no page)\n", ra_menu_on() ? "ON" : "off");
+#endif
+    if (!any_logged) std::fprintf(stderr, "[skyo-options] SKYO_OPT_TOP %s (PC OPTIONS banner at the top of the board, more rows; 0 = as B169, banner at %d)\n", top_on() ? "ON" : "off", kBannerY);
     if (!any_logged) { any_logged = true; std::fprintf(stderr, "[skyo-options] SKYO_OPT_COMPACT %s (PC OPTIONS lists start under the banner and show %d rows; 0 = as B117, %d rows)\n", compact_on() ? "ON" : "off", nrows(0), kRows); std::fprintf(stderr, "[skyo-options] SKYO_OPT_ANYMENU %s (SELECT opens PC OPTIONS on the game's menu screens too; 0 = pause and Options page only, as B107)\n", anymenu_on() ? "ON" : "off"); }
     if (c == kCtxNone && anymenu_on() && g_menu_screen.load() && (!g_menu_pic_required.load() || g_flat_menu_pic.load())) { if (++menu_run >= kMenuDebounce) c = kCtxMenu; }
     else menu_run = 0;
@@ -1358,24 +1424,25 @@ inline void gv_draw(Canvas &cv, State &s, const std::vector<int> &rows) {
     const int n = static_cast<int>(rows.size());
     auto fit = [&](const std::string &t, float k, int maxw) { while (cv.width(kFontBold, t.c_str(), k) > maxw && k > 0.4f) k -= 0.04f; return k; };
     const glib::Mission *gm = s.gv == 3 ? gv_mission(s) : nullptr;
+    const int up = top_up();   // B170
     if (s.gv == 2 && !s.gsnap.m.empty()) {
         const int c = 140;
-        cv.text(kFontLight, "MISSION", 226, 252, 0.7f, 0.7f, c, c + 10, c + 10, 1.0f, 1.0f);
-        cv.text(kFontLight, "AIRCRAFT", 700, 252, 0.7f, 0.7f, c, c + 10, c + 10, 1.0f, 1.0f);
-        cv.text(kFontLight, "BEST", 935, 252, 0.7f, 0.7f, c, c + 10, c + 10, 1.0f, 1.0f);
-        cv.text(kFontLight, "GHOSTS", 1085, 252, 0.7f, 0.7f, c, c + 10, c + 10, 1.0f, 1.0f);
+        cv.text(kFontLight, "MISSION", 226, 252 - up, 0.7f, 0.7f, c, c + 10, c + 10, 1.0f, 1.0f);
+        cv.text(kFontLight, "AIRCRAFT", 700, 252 - up, 0.7f, 0.7f, c, c + 10, c + 10, 1.0f, 1.0f);
+        cv.text(kFontLight, "BEST", 935, 252 - up, 0.7f, 0.7f, c, c + 10, c + 10, 1.0f, 1.0f);
+        cv.text(kFontLight, "GHOSTS", 1085, 252 - up, 0.7f, 0.7f, c, c + 10, c + 10, 1.0f, 1.0f);
     } else if (s.gv == 2) {
-        cv.text(kFontBold, s.gsnap.gen == 0 && !s.gsnap.done ? "READING THE GHOST FOLDER..." : "NO GHOSTS YET", 226, 262, 0.8f, 0.86f, 200, 200, 204, 1.0f);
-        cv.text(kFontLight, "Switch GHOST on (SPEEDRUN page) and clear a mission: every clear is saved.", 226, 300, 0.72f, 0.72f, 150, 200, 190, 1.0f, 1.0f);
+        cv.text(kFontBold, s.gsnap.gen == 0 && !s.gsnap.done ? "READING THE GHOST FOLDER..." : "NO GHOSTS YET", 226, 262 - up, 0.8f, 0.86f, 200, 200, 204, 1.0f);
+        cv.text(kFontLight, "Switch GHOST on (SPEEDRUN page) and clear a mission: every clear is saved.", 226, 300 - up, 0.72f, 0.72f, 150, 200, 190, 1.0f, 1.0f);
     } else if (s.gv == 4) {
-        cv.text(kFontBold, "COMING LATER: FULL-RUN GHOSTS", 226, 262, 0.8f, 0.86f, 255, 200, 110, 1.0f);
-        cv.text(kFontLight, s.gv_cat == 1 ? "NG+ runs will keep a ghost of the whole run, as LEVELS does for one mission." : "ANY% runs will keep a ghost of the whole run, as LEVELS does for one mission.", 226, 300, 0.72f, 0.72f, 150, 200, 190, 1.0f, 1.0f);
+        cv.text(kFontBold, "COMING LATER: FULL-RUN GHOSTS", 226, 262 - up, 0.8f, 0.86f, 255, 200, 110, 1.0f);
+        cv.text(kFontLight, s.gv_cat == 1 ? "NG+ runs will keep a ghost of the whole run, as LEVELS does for one mission." : "ANY% runs will keep a ghost of the whole run, as LEVELS does for one mission.", 226, 300 - up, 0.72f, 0.72f, 150, 200, 190, 1.0f, 1.0f);
     } else if (s.gv == 3 && gm) {
         std::string l1 = glib::plane_text(gm->plane) + "     BEST IL TIME ";
         const auto b = s.gsnap.best_il.find(static_cast<int>(gm->stage));
         l1 += (gm->mode == 0 && b != s.gsnap.best_il.end()) ? spd::fmt_il(b->second) : std::string("--");
         l1 += "     " + std::to_string(gm->ents.size()) + " GHOST" + (gm->ents.size() == 1 ? "" : "S");
-        cv.text(kFontLight, l1.c_str(), 226, 214, 0.78f, 0.78f, 196, 214, 214, 1.0f, 1.0f);
+        cv.text(kFontLight, l1.c_str(), 226, 214 - up, 0.78f, 0.78f, 196, 214, 214, 1.0f, 1.0f);
         std::string l2 = "LAST CLEARS ";
         std::vector<const glib::Entry *> byd;
         for (const glib::Entry &e : gm->ents) byd.push_back(&e);
@@ -1383,7 +1450,7 @@ inline void gv_draw(Canvas &cv, State &s, const std::vector<int> &rows) {
         for (size_t i = 0; i < byd.size() && i < 5; ++i) l2 += (i ? "   " : "") + spd::fmt_il(byd[i]->clear);
         float k = 0.78f;
         while (cv.width(kFontLight, l2.c_str(), k, 1.0f) > 960 && k > 0.5f) k -= 0.04f;
-        cv.text(kFontLight, l2.c_str(), 226, 252, k, k, 150, 200, 190, 1.0f, 1.0f);
+        cv.text(kFontLight, l2.c_str(), 226, 252 - up, k, k, 150, 200, 190, 1.0f, 1.0f);
     }
     cv.fs = menu_row_scale();   // B153: the rows only (compose sets the size back)
     for (int i = 0; i < std::min(n - s.top, nrows(s.gv)); ++i) {
@@ -1654,6 +1721,94 @@ inline void ctl_help(State &s, int row, std::string &l1, std::string &l2) {
     } else l1 = s.cv == 1 ? "Back to CONTROLS." : "Back to the list of pages.";
     if (!s.cmsg.empty() && s.cap < 0) l2 = s.cmsg;
 }
+#ifdef SKYO_RA_BUILD
+// ---- B169 the ACHIEVEMENTS page -------------------------------------------------------------------------------------------------------------------------------------------
+inline std::string ra_fit(const Canvas &cv, const OptFont &f, std::string t, float &k, float least, int maxw) {   // shrink, then cut with "..."
+    while (cv.width(f, t.c_str(), k) > maxw && k > least) k -= 0.04f;
+    if (cv.width(f, t.c_str(), k) <= maxw) return t;
+    while (!t.empty() && cv.width(f, (t + "...").c_str(), k) > maxw) t.pop_back();
+    return t + "...";
+}
+inline std::vector<std::string> ra_wrap(const Canvas &cv, const std::string &t, float k, int maxw) {
+    std::vector<std::string> out;
+    std::string line;
+    for (size_t a = 0; a < t.size();) {
+        size_t b = t.find(' ', a);
+        if (b == std::string::npos) b = t.size();
+        const std::string word = t.substr(a, b - a);
+        a = b + 1;
+        if (word.empty()) continue;
+        const std::string both = line.empty() ? word : line + " " + word;
+        if (!line.empty() && cv.width(kFontLight, both.c_str(), k, 1.0f) > maxw) out.push_back(line), line = word;
+        else line = both;
+    }
+    if (!line.empty()) out.push_back(line);
+    return out;
+}
+// the header above the rows, and the rows
+inline void ra_draw(Canvas &cv, State &s, const std::vector<int> &rows) {
+    const int n = static_cast<int>(rows.size());
+    cv.fs = menu_font_scale();
+    const int y1 = 214 - top_up(), y2 = 260 - top_up();   // B170
+    if (s.ra.loaded) {
+        const std::string a = std::to_string(s.ra.earned) + " OF " + std::to_string(s.ra.count) + " EARNED (CASUAL)", b = std::to_string(s.ra.points_earned) + " / " + std::to_string(s.ra.points_total) + " POINTS";
+        cv.text(kFontBold, a.c_str(), 224, y1, 0.86f, 0.92f, 244, 244, 244, 1.0f);
+        cv.text(kFontBold, b.c_str(), 1150 - cv.width(kFontBold, b.c_str(), 0.86f), y1, 0.86f, 0.92f, 255, 208, 96, 1.0f);
+        if (s.ra.paused[0]) {
+            float k = 0.74f;
+            const std::string p = ra_fit(cv, kFontBold, std::string("ACHIEVEMENTS PAUSED: ") + s.ra.paused, k, 0.5f, 930);
+            cv.text(kFontBold, p.c_str(), 224, y2, k, k * 1.06f, 255, 140, 100, 1.0f);
+        }
+    } else {
+        float k = 0.86f;
+        const std::string a = ra_fit(cv, kFontBold, s.ra.message, k, 0.5f, 930);
+        cv.text(kFontBold, a.c_str(), 224, y1, k, 0.92f, 255, 200, 110, 1.0f);
+        float kh = 0.78f;
+        const std::string b = ra_fit(cv, kFontBold, s.ra.hint, kh, 0.5f, 930);
+        cv.text(kFontBold, b.c_str(), 224, y2, kh, 0.84f, 200, 200, 204, 1.0f);
+    }
+    cv.fs = menu_row_scale();
+    for (int i = 0; i < std::min(n - s.top, list_rows(s, n)); ++i) {
+        const int ri = s.top + i, row = rows[static_cast<size_t>(ri)];
+        const bool sel = ri == s.cur;
+        const int base = list_base(s, n, i);
+        std::string label = "BACK", pts;
+        int r = sel ? 244 : 104, g = sel ? 244 : 104, b = sel ? 244 : 108;
+        if (row >= 10000 && static_cast<unsigned>(row - 10000) < s.ra.count) {
+            const skyo_ra_menu_item &m = s.ra.item[row - 10000];
+            label = m.title, pts = std::to_string(m.points) + " PTS";
+            if (m.earned) r = 255, g = sel ? 232 : 186, b = sel ? 150 : 48;   // earned: gold
+            else r = g = sel ? 214 : 92, b = sel ? 218 : 96;                  // not yet: grey
+        }
+        float k = 1.0f;
+        label = ra_fit(cv, kFontBold, label, k, 0.7f, 730);
+        if (sel) cv.text(kFontBold, ">", 184, base, 1.0f, 1.06f, 244, 244, 244, 1.0f);
+        cv.text(kFontBold, label.c_str(), 226, base + 2, k, 1.06f, 0, 0, 0, 0.6f);
+        cv.text(kFontBold, label.c_str(), 224, base, k, 1.06f, r, g, b, 1.0f);
+        if (!pts.empty()) cv.text(kFontBold, pts.c_str(), 1150 - cv.width(kFontBold, pts.c_str(), 0.78f), base, 0.78f, 0.84f, r, g, b, 1.0f);
+    }
+}
+// the help bar, taller: the description (up to 3 lines) and the earned line
+inline void ra_help(Canvas &cv, State &s, int row) {
+    cv.fs = menu_font_scale();
+    cv.rrect(69, 768, 1211, 925, 12, 16, 48, 48, 0.94f);
+    cv.rrect(71, 770, 1209, 923, 10, 22, 60, 60, 0.35f);
+    if (row < 10000 || static_cast<unsigned>(row - 10000) >= s.ra.count) {
+        const char *t = "Back to the list of pages.";
+        cv.text(kFontLight, t, 640 - cv.width(kFontLight, t, 1.0f, 1.0f) / 2, 852, 1.0f, 1.0f, 226, 232, 232, 1.0f, 1.0f);
+        return;
+    }
+    const skyo_ra_menu_item &m = s.ra.item[row - 10000];
+    float k = 0.86f;
+    std::vector<std::string> l = ra_wrap(cv, m.desc, k, 1090);
+    while (l.size() > 3 && k > 0.5f) k -= 0.04f, l = ra_wrap(cv, m.desc, k, 1090);
+    if (l.size() > 3) l.resize(3), l[2] += "...";
+    const int first = 804 + (3 - static_cast<int>(l.size())) * 16;
+    for (size_t i = 0; i < l.size(); ++i) cv.text(kFontLight, l[i].c_str(), 640 - cv.width(kFontLight, l[i].c_str(), k, 1.0f) / 2, first + static_cast<int>(i) * 32, k, k, 226, 232, 232, 1.0f, 1.0f);
+    const std::string e = std::string(m.earned ? "EARNED" : "NOT EARNED YET") + " - " + std::to_string(m.points) + (m.points == 1 ? " POINT" : " POINTS");
+    cv.text(kFontBold, e.c_str(), 640 - cv.width(kFontBold, e.c_str(), 0.68f) / 2, 909, 0.68f, 0.72f, m.earned ? 255 : 150, m.earned ? 208 : 200, m.earned ? 96 : 190, 1.0f);
+}
+#endif
 // Draws the menu (open) or the hint (closed). full = no flight picture behind: the whole box is black (the game's own Options page look). Returns the "have something" flag.
 inline bool compose(Canvas &cv, bool full) {
     State &s = st();
@@ -1668,6 +1823,23 @@ inline bool compose(Canvas &cv, bool full) {
             int kind;
             { std::lock_guard<std::mutex> l(g_toast_m); t = g_toast_text, kind = g_toast_kind; }
             const float sc = 0.62f * 1.25f;
+            if (kind == kToastRa) {   // B166: a gold bar, a small head line and a larger second line
+                const std::size_t cut = t.find('\n');
+                const std::string head = t.substr(0, cut), body = cut == std::string::npos ? std::string() : t.substr(cut + 1);
+                const float hs = sc * 0.85f, bs = sc * 1.05f;
+                const int w = std::max(cv.width(kFontBold, head.c_str(), hs), body.empty() ? 0 : cv.width(kFontBold, body.c_str(), bs));
+                // Flat: the bottom centre (the game's gauges and labels sit left and right, its banners higher). VR: the top of the board.
+                const int cx = kW / 2, h = body.empty() ? 56 : 88, y0 = flat_mode() ? kH - h - 4 : 24;
+                cv.rrect(cx - w / 2 - 36, y0, cx + w / 2 + 36, y0 + h, 14, 0, 0, 0, 0.78f);
+                cv.rect(cx - w / 2 - 22, y0 + 5, cx + w / 2 + 22, y0 + 8, 255, 196, 64, 1.0f);
+                const int hw = cv.width(kFontBold, head.c_str(), hs);
+                cv.text(kFontBold, head.c_str(), cx - hw / 2, y0 + 39, hs, sc * 0.9f, 255, 208, 96, 1.0f);
+                if (!body.empty()) {
+                    const int bw = cv.width(kFontBold, body.c_str(), bs);
+                    cv.text(kFontBold, body.c_str(), cx - bw / 2, y0 + 76, bs, sc * 1.1f, 245, 245, 245, 1.0f);
+                }
+                return true;
+            }
             const int tw = cv.width(kFontBold, t.c_str(), sc * 1.05f);
             const int cx = kW / 2, y0 = 150;
             const int r = kind == 4 ? 255 : 235, g = kind == 4 ? 190 : 235, b = kind == 4 ? 120 : 235;
@@ -1695,9 +1867,9 @@ inline bool compose(Canvas &cv, bool full) {
     const bool preview = !full;
     // the veil: black behind the list (a flight picture shows through on the right), whole box black without a preview
     if (full) cv.rect(0, 0, kW, kH, 0, 0, 0, 1.0f);
-    else { cv.rect(0, 98, kW, 835, 0, 0, 0, 0.62f); }
+    else { cv.rect(0, kBannerY - top_up(), kW, 835, 0, 0, 0, 0.62f); }
     // banner: a steel bar, darker to the right, as the game's OPTIONS banner
-    const int by = 98;   // the banner sits at 10 % of the page's height, as the game's
+    const int by = kBannerY - top_up();   // at 10 % of the page's height as the game's (SKYO_OPT_TOP=0), else near the top (B170)
     for (int x = 0; x < kW; ++x) {
         const float t = static_cast<float>(x) / kW;
         const int r = static_cast<int>(143 + (77 - 143) * t), g = static_cast<int>(164 + (90 - 164) * t), b = static_cast<int>(179 + (107 - 179) * t);
@@ -1728,16 +1900,19 @@ inline bool compose(Canvas &cv, bool full) {
     std::vector<int> rows = rows_of(s);
     const int n = static_cast<int>(rows.size());
     const float lsx = 1.02f, lsy = 1.08f;
-    const bool hudp = s.gv == 0 && hud_page(s), ctlp = s.gv == 0 && ctl_page(s);
+    const bool hudp = s.gv == 0 && hud_page(s), ctlp = s.gv == 0 && ctl_page(s), rap = ra_page(s);
     if (s.gv == 0) cv.fs = menu_row_scale();   // B153: the option rows
     if (s.gv > 0) gv_draw(cv, s, rows);
     else if (hudp) hud_draw(cv, s, rows);
     else if (ctlp) ctl_draw(cv, s, rows);
-    for (int i = 0; i < (s.gv > 0 || hudp || ctlp ? 0 : std::min(n - s.top, nrows(s.gv))); ++i) {
+#ifdef SKYO_RA_BUILD
+    else if (rap) ra_draw(cv, s, rows);
+#endif
+    for (int i = 0; i < (s.gv > 0 || hudp || ctlp || rap ? 0 : std::min(n - s.top, list_rows(s, n))); ++i) {
         const int ri = s.top + i;
         const int row = rows[static_cast<size_t>(ri)];
         const bool sel = ri == s.cur;
-        const int base = row_base(s.gv, i);
+        const int base = list_base(s, n, i);
         const int cr = sel ? 244 : 104, cg = sel ? 244 : 104, cb = sel ? 244 : 108;
         const char *label = row >= 1000 ? s.model.pages[static_cast<size_t>(row - 1000)].name : row == -2 ? "EXIT" : row == -3 ? "BACK" : row == -4 ? "QUIT GAME" : s.model.items[static_cast<size_t>(row)].label;
         cv.text(kFontBold, label, 226, base + 2, lsx, lsy, 0, 0, 0, 0.6f);
@@ -1791,12 +1966,17 @@ inline bool compose(Canvas &cv, bool full) {
         }
     }
     cv.fs = menu_font_scale();   // B153: everything below the rows as before
-    if (s.top > 0) cv.text(kFontBold, "^", 150, row_base(s.gv, 0), 1.0f, 1.0f, 120, 120, 124, 1.0f);
-    if (s.top + nrows(s.gv) < n) cv.text(kFontBold, "v", 150, row_base(s.gv, nrows(s.gv) - 1), 1.0f, 1.0f, 120, 120, 124, 1.0f);
+    if (s.top > 0) cv.text(kFontBold, "^", 150, list_base(s, n, 0), 1.0f, 1.0f, 120, 120, 124, 1.0f);
+    if (s.top + list_rows(s, n) < n) cv.text(kFontBold, "v", 150, list_base(s, n, list_rows(s, n) - 1), 1.0f, 1.0f, 120, 120, 124, 1.0f);
     // the help bar: dark teal, rounded, centred light text; a second line says when the change takes effect
+#ifdef SKYO_RA_BUILD
+    if (rap) ra_help(cv, s, s.cur >= 0 && s.cur < n ? rows[static_cast<size_t>(s.cur)] : -2);
+#endif
+    if (!rap) {
     cv.rrect(69, 845, 1211, 925, 12, 16, 48, 48, 0.94f);
     cv.rrect(71, 847, 1209, 923, 10, 22, 60, 60, 0.35f);
-    {
+    }
+    if (!rap) {
         std::string l1, l2;
         const int row = s.cur >= 0 && s.cur < n ? rows[static_cast<size_t>(s.cur)] : -2;
         if (s.gv > 0) {
@@ -1832,7 +2012,7 @@ inline bool compose(Canvas &cv, bool full) {
         } else if (ctlp) ctl_help(s, row, l1, l2);
         else
         if (row >= 0 && row < 1000 && s.unlock_armed && !std::strcmp(s.model.items[static_cast<size_t>(row)].key, "SKYO_UNLOCK_PLANES")) { l1 = "Unlocks every aircraft. Once the game saves, they stay unlocked on this save."; l2 = "Press CROSS to confirm. Anything else cancels."; }
-        else if (row >= 0 && row < 1000) { const Item &it = s.model.items[static_cast<size_t>(row)]; l1 = it.help; l2 = it.kind == kAction ? "Press CROSS." : when_text_for(it, s.ctx_at_open);
+        else if (row >= 0 && row < 1000) { const Item &it = s.model.items[static_cast<size_t>(row)]; l1 = it.help; { const std::string tip = distance_tip(it, s.model.val[static_cast<size_t>(row)]); if (!tip.empty()) l1 = tip; } l2 = it.kind == kAction ? "Press CROSS." : when_text_for(it, s.ctx_at_open);
             if (it.kind == kClockSpeed || !std::strncmp(it.key, "CLOCK_", 6)) l2 = s.ctx_at_open != kCtxPause ? "Open this menu from the pause screen of a flight." : it.kind == kClockSpeed ? "Applies when you resume. LEFT / RIGHT changes it." : (live_on() && g_live_ok.load()) ? "Shown at once. Press CROSS." : "Shown when you resume. Press CROSS."; }
         else if (row >= 1000) { l1 = std::string("Settings: ") + s.model.pages[static_cast<size_t>(row - 1000)].name + "."; l2 = "Press CROSS."; }
         else if (row == -4) { if (s.quit_armed) { l1 = "Press CROSS again to quit. Progress since your last save is lost."; l2 = "TRIANGLE, UP or DOWN: cancel."; } else { l1 = "Ends the game now: the memory card file is written. Progress since your last save is lost."; l2 = "Press CROSS (you are asked once more)."; } }
@@ -1845,7 +2025,7 @@ inline bool compose(Canvas &cv, bool full) {
         if (!l2.empty()) cv.text(kFontLight, l2.c_str(), 640 - cv.width(kFontLight, l2.c_str(), 0.8f, 1.0f) / 2, 912, 0.8f, 0.8f, 150, 200, 190, 1.0f, 1.0f);
     }
     {
-        const char *g = s.gv > 0 ? "UP / DOWN: choose    CROSS: select    TRIANGLE: back    SELECT: save and close" : "UP / DOWN: choose    LEFT / RIGHT: change    CROSS: enter    TRIANGLE: back    SELECT: save and close";
+        const char *g = s.gv > 0 || rap ? "UP / DOWN: choose    CROSS: select    TRIANGLE: back    SELECT: save and close" : "UP / DOWN: choose    LEFT / RIGHT: change    CROSS: enter    TRIANGLE: back    SELECT: save and close";
         cv.text(kFontLight, g, 640 - cv.width(kFontLight, g, 0.62f, 0.6f) / 2, 952, 0.62f, 0.62f, 128, 132, 136, 1.0f, 0.6f);
     }
     (void)preview;

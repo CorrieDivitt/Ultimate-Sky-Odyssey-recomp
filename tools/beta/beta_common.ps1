@@ -23,7 +23,7 @@ $Beta = @{
     PnrUrl    = 'https://github.com/exoteric33/ps2-native-recomp.git'
     PnrBase   = 'b33a00b495a58476b037090f9ff30070fd18a61c'
     Patches   = @('skyo_trial_and_tap', 'skyo_flat', 'skyo_hitch', 'skyo_f9', 'skyo_flat6', 'skyo_own_range', 'skyo_flat8', 'skyo_land_tag',
-                  'skyo_minimap_clamp', 'skyo_speed_cap', 'skyo_hotas_recentre', 'skyo_halt_guard', 'skyo_pad_menu', 'skyo_pause_step', 'skyo_exfat', 'skyo_quicksave', 'skyo_qol', 'skyo_speedrun_search', 'skyo_rumble', 'skyo_diag', 'skyo_report', 'skyo_input_probe', 'skyo_pad_map', 'skyo_hotas_map', 'skyo_listen', 'skyo_borderless')
+                  'skyo_minimap_clamp', 'skyo_speed_cap', 'skyo_hotas_recentre', 'skyo_halt_guard', 'skyo_pad_menu', 'skyo_pause_step', 'skyo_exfat', 'skyo_quicksave', 'skyo_qol', 'skyo_speedrun_search', 'skyo_rumble', 'skyo_diag', 'skyo_report', 'skyo_input_probe', 'skyo_pad_map', 'skyo_hotas_map', 'skyo_listen', 'skyo_borderless', 'skyo_ra_game')
     VkTag     = 'v1.4.363'
     VkUrl     = 'https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/v1.4.363.zip'
     VkSha256  = '112c94f35e6ff2f85d4b92b50d0611883a6467dab202a2547312defb87351c16'
@@ -33,6 +33,9 @@ $Beta = @{
     NumpyUrl  = 'https://files.pythonhosted.org/packages/45/74/bb9161943fb65caf24e4bb04c788f5c7815e6cb78ac595e7f46781033c82/numpy-2.5.5-cp313-cp313-win_amd64.whl'
     NumpySha256 = 'e0608d1585557b68dcb6a70a41654f7536567960afad79d91752d2863b242b68'
     NumpyFile = 'numpy-2.5.5-cp313-cp313-win_amd64.whl'
+    RaTag     = 'v12.5.0'   # rcheevos (MIT), for the launcher's RetroAchievements helper
+    RaUrl     = 'https://github.com/RetroAchievements/rcheevos/archive/refs/tags/v12.5.0.zip'
+    RaSha256  = 'c2f619e3f113631e1f780361f7ffdbb8c65dc85ff846438b6f2d396b0b830c27'
     VrGame    = 'skyo_beta'
     FlatGame  = 'skyo_flat_beta'
 }
@@ -335,6 +338,17 @@ function Get-PendingUpdate([string]$root) {
     @{ Old = $old; New = $new.Describe }
 }
 
+# B164: the launcher's RetroAchievements helper (skyo_ra.exe, built by build_beta.ps1; its data is in <install>\ra, never in a report)
+function Get-RaExe([string]$root) { Join-Path $root 'build\beta\ra\skyo_ra.exe' }
+function Get-RaVersionNumber([string]$root) { if ((Get-VersionInfo $root).Describe -match '(\d+\.\d+\.\d+)') { $Matches[1] } else { '0.0.0' } }
+# B166: the install writes this beside each program it builds: 'yes' (achievements built in), 'no-source' (rcheevos could not be fetched) or
+# 'compile-failed'. $pnr = the recompiler source folder.
+function Get-RaMarker([string]$pnr, [string]$game) { Join-Path $pnr "games\$game\skyo_ra.txt" }
+function Test-RaInGame([string]$pnr, [string]$game) {
+    $f = Get-RaMarker $pnr $game
+    (Test-Path -LiteralPath $f) -and ([string](Get-Content -LiteralPath $f -TotalCount 1) -eq 'yes')
+}
+
 function Get-PatchList([string]$root) {
     $out = New-Object 'Collections.Generic.List[string]'
     foreach ($p in $Beta.Patches) {
@@ -401,7 +415,7 @@ function Start-PlaneRender([string]$root, [string]$iso = '') {
 # settings come from saves\skyo_settings.ini. A game built before the settings file existed cannot read it: then (and only then) the file's lines are
 # handed over as environment variables for this one process, and the launch says so.
 function New-GameLaunch([string]$root, [string]$mode, $cfg) {
-    foreach ($d in @(@('Fullscreen', $false), @('SteamVr', $false), @('OutDir', ''), @('Card', ''), @('Ini', ''), @('SelfTest', $false), @('Frames', 0))) { if (-not $cfg.ContainsKey($d[0])) { $cfg[$d[0]] = $d[1] } }
+    foreach ($d in @(@('Fullscreen', $false), @('SteamVr', $false), @('OutDir', ''), @('Card', ''), @('Ini', ''), @('SelfTest', $false), @('Frames', 0), @('RaAward', $false))) { if (-not $cfg.ContainsKey($d[0])) { $cfg[$d[0]] = $d[1] } }
     $st = Get-InstallState $root
     $game = if ($mode -eq 'vr') { $Beta.VrGame } else { $Beta.FlatGame }
     $exe  = if ($mode -eq 'vr') { $st.VrExe } else { $st.FlatExe }
@@ -422,6 +436,15 @@ function New-GameLaunch([string]$root, [string]$mode, $cfg) {
         if ($cfg.SteamVr -and $rt.SteamVr) { $env_['XR_RUNTIME_JSON'] = $rt.SteamVr; $notes.Add("VR runtime: SteamVR ($($rt.SteamVr)), this process only") }
         elseif ($cfg.SteamVr) { $notes.Add('VR runtime: SteamVR was asked for but is not installed; the system default runtime is used') }
         else { $notes.Add('VR runtime: the system default OpenXR runtime') }
+    }
+    # B166: the Achievements tab's "Earn achievements while playing" (off by default). Only the switch, the folder and the version are handed
+    # over; the game reads the saved (encrypted) login itself. Never in a self-test.
+    if ($cfg.RaAward -and -not $cfg.SelfTest) {
+        if (Test-RaInGame $st.Pnr $game) {
+            $env_['SKYO_RA'] = '1'; $env_['SKYO_RA_DIR'] = Join-Path $root 'ra'; $env_['SKYO_RA_VERSION'] = Get-RaVersionNumber $root
+            $notes.Add('achievements: ON (casual mode)')
+        }
+        else { $notes.Add('achievements: the switch is on, but the installed game was built without them (press UPDATE on the Install tab)') }
     }
     if ($cfg.SelfTest) {
         $env_['PS2_MUTE'] = '1'; $env_['PS2_WINDOW_HIDDEN'] = '1'; $env_['SKYO_SKIP_INTRO'] = '1'

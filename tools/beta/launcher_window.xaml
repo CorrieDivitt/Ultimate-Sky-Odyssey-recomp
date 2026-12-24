@@ -244,6 +244,7 @@
         <RadioButton x:Name="nPlay" Style="{StaticResource Nav}" GroupName="n" Content="Play" IsChecked="True"/>
         <RadioButton x:Name="nCtl" Style="{StaticResource Nav}" GroupName="n" Content="Controls"/>
         <RadioButton x:Name="nGfx" Style="{StaticResource Nav}" GroupName="n" Content="Graphics"/>
+        <RadioButton x:Name="nAch" Style="{StaticResource Nav}" GroupName="n" Content="Achievements"/>
         <RadioButton x:Name="nHelp" Style="{StaticResource Nav}" GroupName="n" Content="Help"/>
       </StackPanel>
       <TextBlock x:Name="tVersion" HorizontalAlignment="Right" VerticalAlignment="Center" Foreground="White" FontSize="14" FontWeight="SemiBold"/>
@@ -568,6 +569,66 @@
     </Grid>
 
     <!-- ============================== Help ============================== -->
+    <!-- ============================== Achievements (launcher_ra.ps1) ============================== -->
+    <DockPanel x:Name="pgAch" Grid.Row="1" Margin="36,8,36,8" Visibility="Collapsed">
+      <Border DockPanel.Dock="Top" Style="{StaticResource Band}"><DockPanel>
+        <StackPanel x:Name="pAchLogin" DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+          <TextBlock Text="User name" FontSize="12" Foreground="White" VerticalAlignment="Center" Margin="0,0,6,0"/>
+          <TextBox x:Name="txtAchUser" Width="140" Height="28" FontSize="13" Padding="4,3" BorderThickness="0" Foreground="#0E2A47" VerticalContentAlignment="Center" AutomationProperties.Name="RetroAchievements user name"/>
+          <TextBlock Text="Password" FontSize="12" Foreground="White" VerticalAlignment="Center" Margin="12,0,6,0"/>
+          <PasswordBox x:Name="pwAch" Width="140" Height="28" FontSize="13" Padding="4,3" BorderThickness="0" Foreground="#0E2A47" VerticalContentAlignment="Center" AutomationProperties.Name="RetroAchievements password"/>
+          <Button x:Name="btnAchLogin" Style="{StaticResource Plain}" Content="Log in" FontSize="12" Height="34" VerticalAlignment="Center" Margin="10,0,0,0"/>
+        </StackPanel>
+        <StackPanel x:Name="pAchUser" DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Visibility="Collapsed">
+          <TextBlock x:Name="tAchUser" FontSize="14" FontWeight="SemiBold" Foreground="White" VerticalAlignment="Center" Margin="0,0,10,0" MaxWidth="260" TextWrapping="NoWrap" TextTrimming="CharacterEllipsis"/>
+          <Button x:Name="btnAchRefresh" Style="{StaticResource Plain}" Content="Refresh" FontSize="12" Height="34" VerticalAlignment="Center" Margin="0,0,8,0"/>
+          <Button x:Name="btnAchLogout" Style="{StaticResource Plain}" Content="Log out" FontSize="12" Height="34" VerticalAlignment="Center"/>
+        </StackPanel>
+        <TextBlock Style="{StaticResource H}" Text="RetroAchievements" VerticalAlignment="Center"/>
+      </DockPanel></Border>
+      <Border Background="#F6FBFF" CornerRadius="0,0,10,10" Padding="20,12,14,12">
+        <DockPanel>
+          <TextBlock x:Name="tAchMsg" DockPanel.Dock="Top" FontSize="14" FontWeight="SemiBold" Margin="0,0,0,8"/>
+          <Grid>
+            <StackPanel x:Name="pAchOut" MaxWidth="640" HorizontalAlignment="Left" VerticalAlignment="Top" Margin="0,10,0,0">
+              <TextBlock Text="See your Sky Odyssey achievements" FontSize="20" FontWeight="Bold" Margin="0,0,0,10"/>
+              <TextBlock FontSize="14" Margin="0,0,0,10" Text="Log in above with your RetroAchievements account to see the achievements for this game and start earning achievements yourself. An account is free at retroachievements.org."/>
+              <TextBlock Style="{StaticResource S}" Margin="0,0,0,8" Text="Your password is sent to retroachievements.org only and is not saved. This PC keeps a sign-in token, encrypted for your Windows account; Log out deletes it."/>
+              <TextBlock Style="{StaticResource S}" Margin="0,0,0,14" Text="The list and its icons are downloaded to this PC, into the install folder. The launcher contacts retroachievements.org only when you press Log in or Refresh."/>
+              <TextBlock FontSize="14"><Hyperlink x:Name="lnkAchWeb" Foreground="#1470C8">See the Sky Odyssey achievements on the RetroAchievements website</Hyperlink></TextBlock>
+              <TextBlock Style="{StaticResource S}" Text="Opens in your web browser; no log-in in the launcher is needed for that."/>
+            </StackPanel>
+            <DockPanel x:Name="pAchIn" Visibility="Collapsed">
+              <StackPanel DockPanel.Dock="Top" Margin="0,0,0,8">
+                <DockPanel Margin="0,0,0,4"><CheckBox x:Name="swAchEarn" Style="{StaticResource Switch}" DockPanel.Dock="Left" AutomationProperties.Name="Earn achievements while playing"/><TextBlock Style="{StaticResource L}" Text="Earn achievements while playing" VerticalAlignment="Center" Margin="10,0,0,0"/></DockPanel>
+                <TextBlock x:Name="tAchGame" FontSize="13" FontWeight="SemiBold" Foreground="#A8321C" TextWrapping="Wrap" Margin="0,0,0,4" Visibility="Collapsed"/>
+                <TextBlock Style="{StaticResource S}" Text="Casual mode. Paused by UNLOCK ALL PLANES and some game-changing options." TextTrimming="CharacterEllipsis"/>
+                <TextBlock Style="{StaticResource S}" Text="While on, playing contacts retroachievements.org." TextTrimming="CharacterEllipsis"/>
+                <Expander x:Name="xpAchMore" Header="Details" FontSize="13" Foreground="#1470C8" HorizontalAlignment="Stretch" Margin="0,2,0,0">
+                  <ScrollViewer MaxHeight="120" VerticalScrollBarVisibility="Auto" Focusable="False">
+                    <StackPanel Margin="4,2,0,0">
+                      <TextBlock Style="{StaticResource S}" TextWrapping="Wrap" Text="Casual mode only: nothing counts as hardcore and there are no leaderboards."/>
+                      <TextBlock Style="{StaticResource S}" TextWrapping="Wrap" Margin="0,3,0,0" Text="Paused: after UNLOCK ALL PLANES has been on (until you close the game), while some game-changing options are in use (until that mission ends), after loading a quick save that has no achievement record (until the next flight), and in demos and replays."/>
+                      <TextBlock Style="{StaticResource S}" TextWrapping="Wrap" Margin="0,3,0,0" Text="The aircraft achievements need a career that did not start with all aircraft already given."/>
+                      <TextBlock Style="{StaticResource S}" TextWrapping="Wrap" Margin="0,3,0,0" Text="Sent to retroachievements.org while you play: your sign-in, a fingerprint of your disc, that you are playing (and where in the game), and what you unlock."/>
+                      <TextBlock Style="{StaticResource S}" TextWrapping="Wrap" Margin="0,3,0,0" Text="A problem with achievements in this PC version? Report it to us on the Help tab, not to RetroAchievements."/>
+                    </StackPanel>
+                  </ScrollViewer>
+                </Expander>
+              </StackPanel>
+              <DockPanel DockPanel.Dock="Top" Margin="0,0,0,8">
+                <TextBlock x:Name="tAchCount" DockPanel.Dock="Left" FontSize="18" FontWeight="Bold" VerticalAlignment="Bottom" Margin="0,0,16,0"/>
+                <TextBlock x:Name="tAchWhen" Style="{StaticResource S}" VerticalAlignment="Bottom" Margin="0,0,0,2"/>
+              </DockPanel>
+              <ScrollViewer x:Name="svAch" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Focusable="False">
+                <StackPanel x:Name="spAch"/>
+              </ScrollViewer>
+            </DockPanel>
+          </Grid>
+        </DockPanel>
+      </Border>
+    </DockPanel>
+
     <StackPanel x:Name="pgHelp" Grid.Row="1" Margin="36,8,36,0" Visibility="Collapsed">
       <TextBlock Style="{StaticResource H}" FontSize="30" Text="Something wrong?" Margin="4,0,0,12"/>
       <Border Background="#F6FBFF" CornerRadius="12" Padding="20,13" Margin="0,0,0,10"><DockPanel>

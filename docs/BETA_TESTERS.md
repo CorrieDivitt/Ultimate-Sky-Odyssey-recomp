@@ -11,7 +11,7 @@ You make it on your own PC from your own disc, once. The launcher does this for 
 - Windows 10 or 11, 64-bit. No administrator rights are needed, and nothing is installed into Windows.
 - A graphics card and driver with Vulkan (NVIDIA, AMD or Intel; a driver from the last few years is fine). If the build says "Vulkan is not installed", update the graphics driver.
 - About **6 GB** free disk space in the folder you unpack into while installing (measured on a test run: 3.1 GB at the peak, 2.1 GB stay; see "Disk use" below).
-- An internet connection for the first install: it downloads about 0.3 GB of build tools and two small libraries (from GitHub and PyPI; the files are checked against fixed checksums).
+- An internet connection for the first install: it downloads about 0.3 GB of build tools and a few small libraries (from GitHub and PyPI; the files are checked against fixed checksums).
 - For VR: SteamVR (the headset connected as usual). Not needed for the flat-screen version.
 - Time: the first install took about 8 minutes on a fast PC (7 min 48 s with VR, flat and the far land; about 3 min without the far land); allow 30 to 60 minutes on a slower one.
 
@@ -22,7 +22,7 @@ You make it on your own PC from your own disc, once. The launcher does this for 
 2. Double-click **`Start Sky Odyssey Beta.cmd`**. The launcher window opens. (If Windows shows a blue "protected your PC" box, press More info, then Run anyway: the file is a plain text script, you can read it.)
    A black console window opens first and goes to the task bar when the launcher window is up; leave it there, it shows any error.
    Open the zip with Extract All first: starting the file from inside the zip does not work (the launcher says "unzip first").
-   The launcher has five tabs: **Install**, **Play**, **Controls**, **Graphics** and **Help**. It opens on Install the first time, and on Play once the game is installed.
+   The launcher has six tabs: **Install**, **Play**, **Controls**, **Graphics**, **Achievements** and **Help**. It opens on Install the first time, and on Play once the game is installed.
 3. **Disc** (Install tab): press Browse and choose your `.iso`. The launcher checks it and says so in green or red.
 4. **Install**: choose VR and flat, VR only, or Flat only, then press **Install**. A progress bar shows the steps (**Show details** gives the full text). You can close the window or stop (Cancel) at any time; pressing Install again continues where it stopped.
    Two ticks belong to the install:
@@ -73,6 +73,28 @@ The far land is still ticked by default at install (it only costs disk space and
 
 Your save card is `saves\skyo_card.ps2` inside the install folder; the launcher makes an empty one if it is missing. Keep a copy of it if you care about your progress, because this is a beta.
 The launcher never changes the system's OpenXR runtime or any Windows setting; the SteamVR choice only applies to the game process it starts.
+
+## Achievements (RetroAchievements)
+
+New in 0.5.0. It is optional and **off** until you switch it on.
+
+**To switch it on**
+1. Make a free account at [retroachievements.org](https://retroachievements.org) if you do not have one.
+2. Open the launcher's **Achievements** tab and log in. This also fetches the list.
+3. Switch **Earn achievements while playing** on, then press Play. It works in flat and VR.
+
+When you earn one, a message pops up in the game. The list is in the Achievements tab, and as text only in the game under PC OPTIONS > ACHIEVEMENTS. The PC OPTIONS menu now shows more rows.
+
+**What to know**
+- Casual mode only: nothing counts as hardcore and there are no leaderboards.
+- Earning pauses once you switch **UNLOCK ALL PLANES** on, until you close the game and start it again.
+- Earning pauses after you load an older quick save (one made before 0.5.0, or while earning was off), until your next flight.
+- If an unlock cannot be sent before you close the game (for example the internet is down), it is lost. Earn it again later.
+- **Shinden** and **Shinden-Kai** cannot unlock on a save card that already has every aircraft. A new career fixes that.
+- The launcher contacts retroachievements.org only when you press **Log in** or **Refresh**. The game contacts it only while earning is on.
+- Your password is not saved. This PC keeps a sign-in token, encrypted for your Windows account. **Log out** deletes it.
+
+**Problems with achievements in this PC version: report them to us, not to RetroAchievements.** Use **Make bug report** in the Help tab and say: flat or VR, the name of the achievement, what you did, whether you saw a pop-up, whether it shows on the website, and whether you had loaded a quick save. Never send your password.
 
 ## What the beta does not have yet
 

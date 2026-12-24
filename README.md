@@ -29,12 +29,17 @@ This is work in progress. Please consider it experimental for the time being.
 - **Quick save and quick load** from anywhere in a level, flat and VR ([docs/QOL.md](docs/QOL.md); keys in [Controls](#controls)).
 - **Small conveniences** ([docs/QOL.md](docs/QOL.md)): an EXIT item on the title menu, QUIT GAME in PC OPTIONS, and an option (on by default) that skips the "save the replay?" question after a flight.
 
+**Achievements** ([RetroAchievements](https://retroachievements.org)) *(new in 0.5.0, optional, off by default)*
+- Log in with a free RetroAchievements account in the launcher's **Achievements** tab and switch **Earn achievements while playing** on. It works in flat and VR, with a pop-up when you earn one.
+- Casual mode only: no hardcore and no leaderboards.
+- Your list is in the launcher, and as text in the game under PC OPTIONS > ACHIEVEMENTS. How it works and what to report: [docs/BETA_TESTERS.md](docs/BETA_TESTERS.md#achievements-retroachievements).
+
 **Speedrun timer and ghosts** ([docs/SPEEDRUN.md](docs/SPEEDRUN.md)) *(new in 0.3.0, still in testing, off by default; turn them on in PC OPTIONS > SPEEDRUN)*
 - A timer panel with three categories (LEVELS, NG+ and ANY%), splits for each mission and NEW RECORD. LEVELS times a mission from when the level loads.
 - Ghost racing against your saved flights, with a ghost library and a GHOSTS menu, in flat and VR. The ANY% New Game auto-start is not built yet, and LiveSplit output is untested.
 
 **Install**
-- A launcher that builds the game from your own disc, with a new look in 0.4.0: tabs for Install, Play, Controls, Graphics and Help, low-end defaults for new installs and a bug-report button ([docs/BETA_TESTERS.md](docs/BETA_TESTERS.md)).
+- A launcher that builds the game from your own disc, with a new look in 0.4.0: tabs for Install, Play, Controls, Graphics, Achievements *(0.5.0)* and Help, low-end defaults for new installs and a bug-report button ([docs/BETA_TESTERS.md](docs/BETA_TESTERS.md)).
 
 Known faults and what comes next: [docs/STATUS.md](docs/STATUS.md).
 

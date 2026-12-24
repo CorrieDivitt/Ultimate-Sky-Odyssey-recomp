@@ -25,3 +25,5 @@ src/vr/vr_build_flags.h
 /logs/
 # bug reports (testers' files, private quick saves): never committed
 /reports/
+# B164: the launcher's RetroAchievements data of a player (login token, list, icons, address list)
+/ra/

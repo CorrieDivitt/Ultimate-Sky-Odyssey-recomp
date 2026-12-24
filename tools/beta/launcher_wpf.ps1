@@ -13,9 +13,11 @@ $script:WCombos = @{ far = 'cmbFar'; lightning = 'cmbLightning'; vrres = 'cmbVrr
 $script:WSwitches = @{ smooth = 'swSmooth'; ufo = 'swUfo'; shadows = 'swShadows'; cliff = 'swCliff'; texpack = 'swTexpack'; discram = 'swDiscram' }   # two-value options
 $script:WFlags = @{ hotas = 'swHotas'; skipreplay = 'swSkipreplay'; skipintro = 'swSkipintro'; borderless = 'swBorder' }   # anything but '0' = on
 $script:WFlagOn = @{ skipintro = '2' }   # what "on" is written as when it is not '1' (a 1 in the file stays until the switch is changed)
-$script:WPages = [ordered]@{ nIns = 'pgIns'; nPlay = 'pgPlay'; nCtl = 'pgCtl'; nGfx = 'pgGfx'; nHelp = 'pgHelp' }   # the order of the tabs
+$script:WPages = [ordered]@{ nIns = 'pgIns'; nPlay = 'pgPlay'; nCtl = 'pgCtl'; nGfx = 'pgGfx'; nAch = 'pgAch'; nHelp = 'pgHelp' }   # the order of the tabs
 . (Join-Path $PSScriptRoot 'launcher_controls.ps1')
 . (Join-Path $PSScriptRoot 'launcher_dialogs.ps1')
+. (Join-Path $PSScriptRoot 'launcher_ra.ps1')
+$script:WRa = $null
 $script:WCtl = $null
 
 # ------------------------------------------------------------------ small helpers
@@ -33,6 +35,7 @@ function Show-WPage([string]$nav) {
     foreach ($k in $script:WPages.Keys) { $script:W.E[$script:WPages[$k]].Visibility = Show-WWhen ($k -eq $nav) }
     if (-not $script:W.E[$nav].IsChecked) { $script:W.E[$nav].IsChecked = $true }
     if ($nav -eq 'nCtl') { Open-WControls } else { Stop-WListener }
+    if ($nav -eq 'nAch') { Open-WAch }
     if ($nav -eq 'nPlay' -and $script:W.Rendered) { Start-WDevList }
 }
 function Get-WPage { foreach ($k in $script:WPages.Keys) { if ($script:W.E[$k].IsChecked) { return $k } }; 'nPlay' }
@@ -277,6 +280,7 @@ function Receive-WInstall($ev) {
                 Set-WBar 1; Set-WMap 3; $e.tStep.Text = 'Done.'
                 Update-WView; Sync-WFromFile
                 [void](Show-WPlaneImage $false)   # the install's last step drew it
+                if ($script:WRa) { $script:WRa.Started = $false; Update-WRaView }
                 Show-WPage 'nPlay'
                 Set-WStatus 'Installed. Choose your settings on Graphics, then press PLAY.'
             }
@@ -296,6 +300,7 @@ function Start-WInstall([bool]$farOverride) {
     if ($block) { Set-WStatus $block; return }
     if (-not (Test-WIso)) { Set-WStatus 'The disc file was not accepted (see next to the disc box).'; return }
     Stop-WListener   # it is the installed program: the install may replace it
+    Stop-WRa; if ($script:WRa) { $script:WRa.Started = $false }   # the install may replace the achievements helper too
     if ($farOverride) { $e.swFar.IsChecked = $true }
     $e.txtLog.Clear(); Set-WMap 0; Set-WBar 0; $e.tStep.Text = 'Starting...'
     $status = Start-LauncherInstall (Get-WBuild) ([bool]$e.swFar.IsChecked) ([bool]$e.swTools.IsChecked)
@@ -383,6 +388,7 @@ function Invoke-WTick {
         Update-LauncherInstall ${function:Receive-WInstall}
         Update-WDevList
         Update-WPlane
+        Update-WRa
         $ended = Update-LauncherGame
         if ($ended) {
             Update-WView
@@ -471,6 +477,8 @@ function New-LauncherWindow {
     $script:W.FarOk = (Get-LauncherView (Get-WMode)).FarLandOk
     Write-LStage 'install state read'
     Initialize-WControls
+    $script:WRa = New-WRaState
+    if (Test-WRaOn) { Update-WRaView } else { $e.nAch.Visibility = Show-WWhen $false }
     Sync-WFromFile
     Clear-Dirty
     Write-LStage 'settings and controls filled in'
@@ -507,6 +515,13 @@ function New-LauncherWindow {
     $e.qBal.Add_Click({ Invoke-Handler 'Quick choice' { Set-WPreset 'balanced' } })
     $e.qBest.Add_Click({ Invoke-Handler 'Quick choice' { Set-WPreset 'best' } })
 
+    $e.btnAchLogin.Add_Click({ Invoke-Handler 'Achievements log in' { Start-WRaLogin } })
+    $e.pwAch.Add_KeyDown({ param($s, $a) if ($a.Key -eq 'Return') { $a.Handled = $true; Invoke-Handler 'Achievements log in' { Start-WRaLogin } } })
+    $e.btnAchLogout.Add_Click({ Invoke-Handler 'Achievements log out' { Start-WRaLogout } })
+    $e.btnAchRefresh.Add_Click({ Invoke-Handler 'Achievements refresh' { Start-WRaList } })
+    $e.swAchEarn.Add_Click({ Invoke-Handler 'Achievements switch' { Set-WRaAward ([bool]$script:W.E.swAchEarn.IsChecked) } })
+    $e.lnkAchWeb.Add_Click({ Invoke-Handler 'Achievements website' { Open-WAchWeb } })
+
     $e.btnPlay.Add_Click({ Invoke-Handler 'Play' { Start-WPlay } })
     $e.btnBrowse.Add_Click({ Invoke-Handler 'Browse' {
         $d = New-Object Windows.Forms.OpenFileDialog
@@ -541,6 +556,7 @@ function New-LauncherWindow {
                 Stop-Child $script:Child; $script:Child = $null
             }
             Stop-WListener
+            Stop-WRa
             if ($script:W.Timer) { $script:W.Timer.Stop() }
             if ($script:W.Owner) { $script:W.Owner.ReleaseHandle(); $script:W.Owner = $null }
             Write-LLog 'launcher window closed'
@@ -563,6 +579,10 @@ function Write-WGuiTest {
     Write-Host ("GUITEST: form '{0}' built (new window); Play enabled={1}; Install enabled={2}; iso box='{3}'; runtime choices={4}; status='{5}'" -f $script:W.Win.Title, $e.btnPlay.IsEnabled, $e.btnInstall.IsEnabled, $e.txtIso.Text, $e.cmbRt.Items.Count, $e.tStatus.Text)
     Write-Host ("GUITEST: far land box={0} remove-tools box={1} Build-far-land button visible={2} shadows enabled={3}" -f $e.swFar.IsChecked, $e.swTools.IsChecked, (& $vis $e.btnFar), $e.swShadows.IsEnabled)
     Write-Host ("GUITEST: settings: play={0} fullscreen={1} runtime='{2}' resolution='{3}' hotas={4}" -f (Get-WMode), $e.rbFull.IsChecked, $e.cmbRt.SelectedItem, $e.cmbRes.Text, $e.swHotas.IsChecked); Write-Host ('GUITEST: resolution label: ' + $e.tDesk.Text)
+    Write-Host ("GUITEST: tabs: " + ((@($script:WPages.Keys) | Where-Object { & $vis $e[$_] } | ForEach-Object { $e[$_].Content }) -join ', '))
+    foreach ($k in @($script:WPages.Keys)) { if ($k -ne 'nCtl' -and (& $vis $e[$k])) { Show-WPage $k; Write-Host ("GUITEST: page {0} opens: {1}" -f $k, (Get-WPage)) } }
+    Write-Host ("GUITEST: achievements helper={0} message='{1}'" -f (Test-Path -LiteralPath (Get-RaExe $Root)), $e.tAchMsg.Text)
+    Stop-WListener; Stop-WRa; Show-WPage $(if ((Get-StartupTexts).AnyBuilt) { 'nPlay' } else { 'nIns' })
     Write-Host ("GUITEST: update: page={0} button={1} play line='{2}' installed='{3}' map='{4}'" -f (Get-WPage), $e.btnInstall.Content, $e.tState.Text, $e.tInstalled.Text, $e.tStep.Text)
     Write-Host ("GUITEST: window sizes: " + (@($e.cmbRes.Items) -join ' '))
     Write-Host ("GUITEST: play switches: skipintro={0} skipreplay={1}" -f (Get-WOption 'skipintro'), (Get-WOption 'skipreplay'))
@@ -654,6 +674,7 @@ function Show-NewWindow([bool]$test) {
     finally {
         Close-Splash
         Stop-WListener
+        Stop-WRa
         if ($script:W.Timer) { $script:W.Timer.Stop() }
         $script:Choices = $choices
     }

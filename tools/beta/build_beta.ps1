@@ -582,7 +582,41 @@ Add-Step 'farobj' 'Far scenery file is up to date (farobj.bin)' {
 }
 
 # 11/12. the programs ---------------------------------------------------------------
-function Get-BuildKey { Get-FilesHash @((Join-Path $Root 'src\vr'), (Join-Path $Root 'tools\build_skyo_vr.sh'), (Join-Path $Root 'tools\build_skyo_flat.sh'), (Join-Path $Root 'tools\pnr_patches'), (Join-Path $Root 'config')) }
+function Get-BuildKey { "$(Get-FilesHash @((Join-Path $Root 'src\vr'), (Join-Path $Root 'tools\build_skyo_vr.sh'), (Join-Path $Root 'tools\build_skyo_flat.sh'), (Join-Path $Root 'tools\pnr_patches'), (Join-Path $Root 'config'), (Join-Path $Root 'src\ra\skyo_ra_game.c'), (Join-Path $Root 'src\ra\skyo_ra_game.h')))|$($Beta.RaSha256)" }
+# B166: rcheevos (pinned), for achievements in the game and the launcher's helper. '' = it could not be had: everything else goes on.
+function Get-RaSources {
+    try {
+        $zip = Join-Path $Dl 'rcheevos.zip'
+        $x = Join-Path $Dl 'rcheevos-src'
+        if (-not ((Test-Path -LiteralPath $zip) -and (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant() -eq $Beta.RaSha256)) { Get-Download $Beta.RaUrl $zip $Beta.RaSha256 }
+        Expand-ZipTo $zip $x
+        (Get-ChildItem -LiteralPath $x -Directory | Select-Object -First 1).FullName
+    }
+    catch {
+        Say "  rcheevos (for achievements) could not be fetched: $($_.Exception.Message)"
+        ''
+    }
+}
+# Builds one program. With rcheevos at hand it has achievements; if that build fails, it is built again without them.
+function Build-Game([string]$game, [hashtable]$vars, [string]$script) {
+    $src = Get-RaSources
+    $ra = 'no-source'
+    Reset-GameDir $game
+    $e = $vars.Clone(); $e['SKYO_RA_SOURCES'] = ''; $e['SKYO_RA_TEST_BUILD'] = '0'
+    if ($src) {
+        $with = $e.Clone(); $with['SKYO_RA_SOURCES'] = (ConvertTo-Fwd $src); $with['CC'] = 'x86_64-w64-mingw32-clang.exe'
+        Use-Env $with { $script:raRc = Invoke-Tool "$Tools\mingit\usr\bin\bash.exe" @($script) $Root -Quiet }
+        if ($script:raRc -eq 0) { $ra = 'yes' }
+        else {
+            Say "  building $game with achievements failed (exit code $($script:raRc)); building it without them (the log has the reason)"
+            $ra = 'compile-failed'
+            Reset-GameDir $game
+        }
+    }
+    if ($ra -ne 'yes') { Use-Env $e { Invoke-ToolOk "Building $game" "$Tools\mingit\usr\bin\bash.exe" @($script) $Root -Quiet } }
+    [IO.File]::WriteAllText((Get-RaMarker $Pnr $game), "$ra`r`n")
+    if ($ra -ne 'yes') { Say "  $game is built WITHOUT achievements; everything else is as usual" }
+}
 # The build scripts copy the vector program set into games\<game> only when that folder is new, so a rebuild (changed inputs, an update, an interrupted
 # build) starts from scratch: the game folder, its generated code and its build folder are removed first (about 40 s to build again).
 function Reset-GameDir([string]$game) {
@@ -596,22 +630,49 @@ if ($Build -ne 'flat') {
     Add-Step 'build-vr' "Build the VR program ($($Beta.VrGame))" {
         (Get-BuildKey) + '|' + (Get-FilesHash @((Join-Path $Pnr 'games\skyo_aot\vu1')))
     } {
-        (Test-Path -LiteralPath (Join-Path $Pnr "build\native-$($Beta.VrGame)\ps2run.exe")) -and (Test-Path -LiteralPath (Join-Path $Pnr "games\$($Beta.VrGame)\patches.txt"))
+        (Test-Path -LiteralPath (Join-Path $Pnr "build\native-$($Beta.VrGame)\ps2run.exe")) -and (Test-Path -LiteralPath (Join-Path $Pnr "games\$($Beta.VrGame)\patches.txt")) -and ([string](Get-Content -LiteralPath (Get-RaMarker $Pnr $Beta.VrGame) -TotalCount 1 -ErrorAction SilentlyContinue) -notin 'no-source', 'compile-failed')
     } {
-        Reset-GameDir $Beta.VrGame
         $e = $buildEnv.Clone(); $e['SKYO_VR_GAME'] = $Beta.VrGame; $e['SKYO_VR_PNR_DIR'] = (ConvertTo-Fwd $Pnr)
-        Use-Env $e { Invoke-ToolOk "Building $($Beta.VrGame)" "$Tools\mingit\usr\bin\bash.exe" @('tools/build_skyo_vr.sh') $Root -Quiet }
+        Build-Game $Beta.VrGame $e 'tools/build_skyo_vr.sh'
     }
 }
 if ($Build -ne 'vr') {
     Add-Step 'build-flat' "Build the flat-screen program ($($Beta.FlatGame))" {
         (Get-BuildKey) + '|' + (Get-FilesHash @((Join-Path $Pnr 'games\skyo_aot\vu1')))
     } {
-        (Test-Path -LiteralPath (Join-Path $Pnr "build\native-$($Beta.FlatGame)\ps2run.exe")) -and (Test-Path -LiteralPath (Join-Path $Pnr "games\$($Beta.FlatGame)\patches.txt"))
+        (Test-Path -LiteralPath (Join-Path $Pnr "build\native-$($Beta.FlatGame)\ps2run.exe")) -and (Test-Path -LiteralPath (Join-Path $Pnr "games\$($Beta.FlatGame)\patches.txt")) -and ([string](Get-Content -LiteralPath (Get-RaMarker $Pnr $Beta.FlatGame) -TotalCount 1 -ErrorAction SilentlyContinue) -notin 'no-source', 'compile-failed')
     } {
-        Reset-GameDir $Beta.FlatGame
         $e = $buildEnv.Clone(); $e['SKYO_FLAT_GAME'] = $Beta.FlatGame; $e['SKYO_FLAT_PNR'] = (ConvertTo-Fwd $Pnr); $e['SKYO_FLAT_SEED'] = (ConvertTo-Fwd (Join-Path $Pnr 'games\skyo_aot'))
-        Use-Env $e { Invoke-ToolOk "Building $($Beta.FlatGame)" "$Tools\mingit\usr\bin\bash.exe" @('tools/build_skyo_flat.sh') $Root -Quiet }
+        Build-Game $Beta.FlatGame $e 'tools/build_skyo_flat.sh'
+    }
+}
+
+# B164: the launcher's RetroAchievements helper. Optional: whatever goes wrong here, the install goes on.
+$RaExe = Get-RaExe $Root
+# The helper's stamp (beside it) holds the key it was built from and is written only on success: an old helper never hides a failed rebuild.
+function Get-RaHelperKey { "$($Beta.RaTag)|$($Beta.RaSha256)|$(Get-RaVersionNumber $Root)|" + (Get-FilesHash @((Join-Path $Root 'src\ra'), (Join-Path $PSScriptRoot 'build_ra.ps1'))) }
+function Test-RaHelperBuilt { (Test-Path -LiteralPath $RaExe) -and (Test-Path -LiteralPath "$RaExe.key") -and ([string](Get-Content -LiteralPath "$RaExe.key" -TotalCount 1) -eq (Get-RaHelperKey)) }
+Add-Step 'ra' 'The achievements helper for the launcher (rcheevos; optional)' { Get-RaHelperKey } { Test-RaHelperBuilt } {
+    try {
+        $clang = Join-Path $Tools 'llvm-mingw\bin\x86_64-w64-mingw32-clang.exe'
+        if (-not (Test-Path -LiteralPath $clang)) {   # removed after an earlier install (-RemoveTools)
+            Invoke-ToolOk 'The tool download' "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $PSScriptRoot 'vendor\portable.ps1'), '-Dir', $Tools)
+            Remove-Item -LiteralPath $ToolsGoneFlag -ErrorAction SilentlyContinue
+            Set-ToolPath
+        }
+        $src = Get-RaSources
+        if (-not $src) { Fail 'rcheevos is not available' }
+        $x = Join-Path $Dl 'rcheevos-src'
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $RaExe) | Out-Null
+        Invoke-ToolOk 'Building the achievements helper' "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $PSScriptRoot 'build_ra.ps1'), '-Clang', $clang, '-Sources', $src, '-Out', $RaExe, '-Version', (Get-RaVersionNumber $Root)) $Root -Quiet
+        Copy-Item -LiteralPath (Join-Path $src 'LICENSE') -Destination (Join-Path (Split-Path -Parent $RaExe) 'LICENSE-rcheevos.txt') -Force
+        Remove-Item -LiteralPath $x, (Join-Path (Split-Path -Parent $RaExe) 'gen') -Recurse -Force -ErrorAction SilentlyContinue
+        [IO.File]::WriteAllText("$RaExe.key", "$(Get-RaHelperKey)`r`n")
+        Say "  built $RaExe"
+    }
+    catch {
+        Say "  the achievements helper was not built: $($_.Exception.Message)"
+        Say '  This does not affect the game. The launcher''s Achievements tab says so; pressing Install / update again tries once more.'
     }
 }
 

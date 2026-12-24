@@ -20,6 +20,10 @@
 #include "vr_options.h"   // B69 the PC OPTIONS menu and the settings file (docs\PC_OPTIONS.md)
 #include "vr_ghost.h"   // B113 SKYO_GHOST (docs\SPEEDRUN.md "Ghost replays")
 #include "vr_speedrun.h"   // B111 SKYO_SPEEDRUN / SKYO_LIVESPLIT (docs\SPEEDRUN.md)
+#ifdef SKYO_RA_BUILD   // B166: RetroAchievements (src/ra); only with tools/pnr_patches/skyo_ra_game.patch and SKYO_RA_SOURCES set at build time
+#include "ps2/memory.hpp"
+#include "../ra/skyo_ra_game.h"
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -3554,12 +3558,58 @@ extern "C" void skyo_vr_get_dash(SkyoVrDash *out) {
     *out = g_dash;
 }
 
+#ifdef SKYO_RA_BUILD
+namespace skyo {
+namespace {
+// B166: what the achievements module cannot see for itself (pause reasons), and its messages on the screen, one after the other
+void ra_messages() {
+    static char l1[64], l2[64];
+    static int ms = 0;
+    static bool have = false, shown = false;
+    static std::int64_t until = 0;
+    if (!have) {
+        if (!skyo_ra_game_popup(l1, l2, sizeof l1, &ms)) return;
+        have = true, shown = false;
+    }
+    if (!opt::enabled()) { have = false; return; }   // SKYO_PC_OPTIONS=0: no picture to write on (the log has every message)
+    const bool menu = opt::g_open.load();
+    if (shown) {
+        if (opt::steady_ms() >= until) have = false;
+        else if (menu || opt::toast_kind() != opt::kToastRa) shown = false;   // another message or the menu took its place: it is shown again
+        return;
+    }
+    if (menu || opt::toast_active()) return;
+    opt::toast(std::string(l1) + "\n" + l2, opt::kToastRa, ms);
+    until = opt::steady_ms() + ms, shown = true;
+}
+void ra_vblank(std::uint8_t *ram, std::uint64_t frame) {
+    static const bool on = [] { const char *v = std::getenv("SKYO_RA"); return v && v[0] == '1' && !v[1]; }();
+    if (!on) return;
+    std::uint32_t mode = 0;
+    std::memcpy(&mode, ram + 0x283F7C, 4);
+    unsigned f = 0;
+    if (sports::cheat() || sports::g_fly.load() || (sports::g_flag.load() && sports::mode_ok(mode))) f |= SKYO_RA_F_SPECIAL;
+    if (const char *v = std::getenv("SKYO_UNLOCK_PLANES"); v && *v && std::strcmp(v, "0") != 0) f |= SKYO_RA_F_UNLOCK;
+    if (skyovr::g_ck.active) f |= SKYO_RA_F_CLOCK;
+    if (landing::mode() != landing::Mode::Off) f |= SKYO_RA_F_GUIDE;
+    if (const char *v = std::getenv("SKYO_MARKER_DIST"); v && std::atof(v) > 0.0) f |= SKYO_RA_F_MARKERS;
+    if (!ps2::g_options.replay_path.empty() || !ps2::g_options.presses.empty() || !ps2::g_options.axis_presses.empty()) f |= SKYO_RA_F_HARNESS;
+    skyo_ra_game_vblank(ram, ps2::g_spr, ps2::g_options.disc_path.c_str(), frame, f);
+    ra_messages();
+}
+}   // namespace
+}   // namespace skyo
+#endif
+
 extern "C" void skyo_vr_vblank(uint64_t frame, uint8_t *ram) {
     using namespace skyovr;
     skyo::ghost::poll(ram, frame);   // B113 SKYO_GHOST (default off): record / save / play back the player's plane pose per mission frame
     skyo::spd::poll(ram, frame);   // B111 SKYO_SPEEDRUN (default off): the timer engine; under SKYO_SR_LOG the career hash / stage-time entry / timer edge lines
     skyo::opt::sr_poll(ram, frame);   // B110 SKYO_SR_LOG (test aid, default off): log the game's state words when they change; flat and VR
     if (ram) unlock_planes_vblank(frame, ram);   // SKYO_UNLOCK_PLANES: independent of SKYO_VR
+#ifdef SKYO_RA_BUILD
+    if (ram) skyo::ra_vblank(ram, frame);   // B166 SKYO_RA (default off): once per field, after the patches, before the SKYO_VR return
+#endif
     if (!skyo_vr_enabled() || !ram) return;
     g_frame = frame;
     skyo::opt::note_game(ram, frame);   // B69: pause / Options page, for the PC OPTIONS menu and its hint

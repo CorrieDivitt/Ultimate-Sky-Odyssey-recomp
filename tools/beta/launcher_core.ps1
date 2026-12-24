@@ -18,13 +18,14 @@ function Start-LauncherSession {
     $script:Dirty = @{}            # option id -> $true: changed in this window and not written yet
     $script:CrashOffered = @{}     # run folder -> offered already (at most once per run)
     $script:PendingCrashRun = ''
+    $script:RaUnsentNote = ''        # B166: unlocks the last game run could not send
     $script:FarAll = @($script:Choices['far'])
 }
 
 # the launcher's own little memory (disc path, last choices)
 function Read-State {
     # a first start (no state file) chooses full screen (borderless, at the desktop's size); a launcher memory that exists keeps its own choice
-    $s = @{ iso = ''; play = 'flat'; fullscreen = $(if (Test-Path -LiteralPath $StateFile) { '0' } else { '1' }); build = 'both'; far = '1'; rmtools = '0'; ui = 'new'; uifails = '0' }
+    $s = @{ iso = ''; play = 'flat'; fullscreen = $(if (Test-Path -LiteralPath $StateFile) { '0' } else { '1' }); build = 'both'; far = '1'; rmtools = '0'; ui = 'new'; uifails = '0'; raaward = '0' }
     if (Test-Path -LiteralPath $StateFile) {
         foreach ($l in (Get-Content -LiteralPath $StateFile)) { $i = $l.IndexOf('='); if ($i -gt 0) { $s[$l.Substring(0, $i)] = $l.Substring($i + 1) } }
     }
@@ -189,7 +190,7 @@ function Get-PresetName($values, [bool]$farOk) {
 # Where a build_beta.ps1 step sits between the four stops: 0 = your disc, 1 = tools ready, 2 = game built, 3 = ready to fly
 function Get-RoutePosition([string]$id) {
     $at = @{ 'iso' = 0; 'portable' = 0.1; 'extract' = 0.35; 'pnr' = 0.5; 'vulkan' = 0.65; 'openxr' = 0.75; 'numpy' = 0.85; 'setup' = 0.9
-             'aot' = 1.0; 'synth' = 1.3; 'farland' = 1.4; 'smartmist' = 1.55; 'heights' = 1.55; 'farobj' = 1.6; 'build-vr' = 1.65; 'build-flat' = 1.85; 'stamp' = 2.0; 'plane' = 2.15; 'selftest' = 2.3 }
+             'aot' = 1.0; 'synth' = 1.3; 'farland' = 1.4; 'smartmist' = 1.55; 'heights' = 1.55; 'farobj' = 1.6; 'build-vr' = 1.65; 'build-flat' = 1.85; 'ra' = 1.95; 'stamp' = 2.0; 'plane' = 2.15; 'selftest' = 2.3 }
     if ($at.ContainsKey($id)) { [double]$at[$id] } else { -1.0 }
 }
 
@@ -279,7 +280,7 @@ function Start-Play($changed, [string]$mode, [bool]$fullscreen, [bool]$hidden, [
     foreach ($n in (Invoke-RunsMaintenance $Root)) { Write-LLog "log clean-up: $n" }; foreach ($n in (Invoke-EngineLogThinning $Root)) { Write-LLog "log clean-up: $n" }   # B126: old runs deleted, finished runs thinned
     $created = Ensure-Card $CardFile
     $out = Join-Path $Root ('runs\' + (Get-Date -Format 'yyyy-MM-dd_HH-mm-ss') + '_' + $mode)
-    $cfg = @{ OutDir = $out; Fullscreen = $fullscreen; SteamVr = ($now.steamvr -ne '0'); Ini = $IniFile; Card = $CardFile; SelfTest = $hidden; Frames = $(if ($hidden) { $frames } else { 0 }) }
+    $cfg = @{ OutDir = $out; Fullscreen = $fullscreen; SteamVr = ($now.steamvr -ne '0'); Ini = $IniFile; Card = $CardFile; SelfTest = $hidden; Frames = $(if ($hidden) { $frames } else { 0 }); RaAward = ([string]$State.raaward -eq '1') }
     $launch = New-GameLaunch $Root $mode $cfg
     foreach ($n in $launch.Notes) { Write-LLog "launch note: $n" }
     New-Item -ItemType Directory -Force -Path $out | Out-Null
@@ -310,8 +311,24 @@ function Update-LauncherGame {
     if (Invoke-CrashCheck $script:Game $code) { $script:PendingCrashRun = $script:Game.Out }   # B145
     foreach ($n in (Invoke-RunLogCompaction $script:Game.Out)) { Write-LLog "log clean-up: $n" }; foreach ($n in (Invoke-EngineLogThinning $Root)) { Write-LLog "log clean-up: $n" }   # B126: SKYO_FRAMES_LOG / SKYO_LOG_QUIET
     $r = @{ Code = $code; Out = $script:Game.Out; Status = "The game closed (exit code $code). Logs: $($script:Game.Out)" }
+    $unsent = Read-RaUnsent $Root   # B166: unlocks the game could not send before it closed
+    $script:RaUnsentNote = ''
+    if ($unsent) {
+        $script:RaUnsentNote = "$unsent achievement unlock(s) could not be sent to RetroAchievements before the game closed. They are not kept: earn them again in a later session."
+        Write-LLog "achievements: $unsent unlock(s) were not sent"
+        $r.Status = "$($script:RaUnsentNote)`r`n$($r.Status)"
+    }
     $script:Game = $null
     $r
+}
+# B166: the count the game left in ra\unsent.txt (a number only); read once
+function Read-RaUnsent([string]$root) {
+    $f = Join-Path $root 'ra\unsent.txt'
+    if (-not (Test-Path -LiteralPath $f)) { return 0 }
+    $n = 0
+    [void][int]::TryParse(([string](Get-Content -LiteralPath $f -TotalCount 1)).Trim(), [ref]$n)
+    Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue
+    $n
 }
 # Called once when the game has closed ($game = what Start-Play returned): $true = offer a bug report
 function Invoke-CrashCheck($game, [int]$code) {

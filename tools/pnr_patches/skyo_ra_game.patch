@@ -1,0 +1,146 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 34145be..3a4f357 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -163,6 +163,30 @@ if(WIN32 AND NOT PS2_PREBUILT AND NOT EMSCRIPTEN)
+         target_sources(ps2runtime PRIVATE "${SKYO_VR_DIR}/vr_bridge.cpp" "${SKYO_VR_DIR}/vr_mesh.cpp" "${SKYO_VR_DIR}/vr_render.cpp")
+         target_include_directories(ps2runtime PRIVATE "${SKYO_VR_DIR}" "${SKYO_OPENXR_DIR}/include" "${SKYO_VULKAN_SDK}/Include")
+         target_compile_definitions(ps2runtime PRIVATE SKYO_VR_BUILD)
++        # B166, RetroAchievements (casual mode): only when SKYO_RA_SOURCES names an unpacked rcheevos 12.5.0; without it nothing changes.
++        # At run time it does nothing unless SKYO_RA=1 (the launcher's setting, default off). SKYO_RA_TEST_BUILD=1 (developer) makes
++        # the build that can only talk to a pretend server on 127.0.0.1. See src/ra/skyo_ra_game.c.
++        set(_skyo_ra "$ENV{SKYO_RA_SOURCES}")
++        if(_skyo_ra)
++            file(TO_CMAKE_PATH "${_skyo_ra}" _skyo_ra)
++            if(NOT EXISTS "${_skyo_ra}/src/rc_client.c")
++                message(FATAL_ERROR "SKYO_RA_SOURCES is set but ${_skyo_ra}/src/rc_client.c is missing")
++            endif()
++            enable_language(C)
++            file(GLOB _skyo_ra_files "${_skyo_ra}/src/rapi/*.c" "${_skyo_ra}/src/rcheevos/*.c" "${_skyo_ra}/src/rhash/*.c")
++            add_library(skyo_ra STATIC "${SKYO_VR_DIR}/../ra/skyo_ra_game.c" "${_skyo_ra}/src/rc_client.c" "${_skyo_ra}/src/rc_compat.c"
++                        "${_skyo_ra}/src/rc_util.c" "${_skyo_ra}/src/rc_version.c" ${_skyo_ra_files})
++            target_include_directories(skyo_ra PRIVATE "${_skyo_ra}/include" "${_skyo_ra}/src" "${_skyo_ra}/src/rcheevos")
++            target_compile_definitions(skyo_ra PRIVATE RC_CLIENT_SUPPORTS_HASH RC_DISABLE_LUA _CRT_SECURE_NO_WARNINGS _WIN32_WINNT=0x0A00)
++            if("$ENV{SKYO_RA_TEST_BUILD}" STREQUAL "1")
++                target_compile_definitions(skyo_ra PRIVATE SKYO_RA_TEST)
++                message(STATUS "SKYO_RA: TEST BUILD (talks to 127.0.0.1 only; never ship it)")
++            endif()
++            target_compile_options(skyo_ra PRIVATE -O2 -Wno-deprecated-declarations)
++            target_compile_definitions(ps2runtime PRIVATE SKYO_RA_BUILD)
++            target_link_libraries(ps2runtime ${PS2_API} skyo_ra winhttp crypt32)
++            message(STATUS "SKYO_RA: RetroAchievements built in (rcheevos from ${_skyo_ra})")
++        endif()
+         target_link_libraries(ps2runtime ${PS2_API} "${SKYO_OPENXR_DIR}/lib/libopenxr_loader.a" "${SKYO_VULKAN_SDK}/Lib/vulkan-1.lib"
+                               advapi32 shlwapi pathcch ole32 oleaut32 bcrypt user32 gdi32)
+     endif()
+diff --git a/runtime/src/quick_keys.inc b/runtime/src/quick_keys.inc
+index 8e55b7e..2c7c889 100644
+--- a/runtime/src/quick_keys.inc
++++ b/runtime/src/quick_keys.inc
+@@ -568,6 +568,9 @@ void prune() {
+         fs::remove(all[i], error);
+         fs::remove(with_suffix(all[i], ".ps2"), error);
+         fs::remove(with_suffix(all[i], ".skyo"), error);
++#ifdef SKYO_RA_BUILD
++        fs::remove(with_suffix(all[i], ".ra"), error);   // the achievements note goes with its quick save
++#endif
+         fs::remove(with_suffix(all[i], ".inputs"), error);
+         fs::remove(with_suffix(all[i], ".prev.inputs"), error);
+         fs::remove(with_suffix(all[i], ".inputs.ps2"), error);
+@@ -642,13 +645,23 @@ void save() {
+     // B101: the id of this build beside the state (<state>.skyo), written first, so a state that is there always has it; the next quick load checks it
+     const std::string build_text = skyo_qs::on() ? "skyo-quick 1\nbuild " + skyo_qs::build_id() + "\n" : std::string();
+     if (!build_text.empty()) std::fprintf(stderr, "[skyo-quick] quick save: build id %s\n", build_text.substr(build_text.find("build ") + 6, build_text.size() - build_text.find("build ") - 7).c_str());
+-    worker().post([file, bytes = std::move(w.out), card = std::move(card), has_card, build_text]() {
++#ifdef SKYO_RA_BUILD
++    const int ra_note = skyo_ra_game_save_note();   // taken here, on the emulation thread; -1 = achievements off
++#else
++    const int ra_note = -1;
++#endif
++    worker().post([file, bytes = std::move(w.out), card = std::move(card), has_card, build_text, ra_note]() {
+         std::string why;
+         if (!build_text.empty() && !write_whole(with_suffix(file, ".skyo"), build_text.data(), build_text.size(), why)) std::fprintf(stderr, "[keys] the build id file was not written: %s\n", why.c_str());
+         if (!write_whole(file, bytes.data(), bytes.size(), why)) {
+             notice(4, "Could not save (F5): " + why);
+             return;
+         }
++#ifdef SKYO_RA_BUILD
++        skyo_ra_game_write_note(os::utf8(file).c_str(), bytes.data(), bytes.size(), ra_note);
++#else
++        (void)ra_note;
++#endif
+         if (has_card && !write_whole(with_suffix(file, ".ps2"), card.data(), card.size(), why)) std::fprintf(stderr, "[keys] the card copy was not written: %s\n", why.c_str());
+         prune();
+         std::fprintf(stderr, "[state] quick save %s (%s)\n", os::utf8(file).c_str(), megabytes(bytes.size()).c_str());
+@@ -716,6 +729,10 @@ void load() {
+         apply_patches(false);
+     }
+     g_resumed = true;
++#ifdef SKYO_RA_BUILD
++    skyo_ra_game_state_loaded();   // memory was restored: hit counts start afresh
++    skyo_ra_game_read_note(os::utf8(file).c_str(), data.data(), data.size());
++#endif
+     if (qs) {
+         skyo_qs::loaded("quick load");
+         skyo_qs::card_guard();
+diff --git a/runtime/src/system.cpp b/runtime/src/system.cpp
+index 2ac3cac..18dbd22 100644
+--- a/runtime/src/system.cpp
++++ b/runtime/src/system.cpp
+@@ -69,6 +69,9 @@ namespace ps2::gs::skyo_tap { extern const bool g_on; void vblank(std::uint64_t
+ namespace ps2 { void skyo_camlog_vblank(std::uint64_t frame); }  // SKYO_CAMLOG / SKYO_CAME_YAW (memory.cpp)
+ #ifdef SKYO_VR_BUILD
+ #include "vr_bridge.h"  // SKYO_VR slice step 2: skyo_vr_vblank (our head-steering words, Sky Odyssey repository src\vr)
++#ifdef SKYO_RA_BUILD
++#include "../ra/skyo_ra_game.h"  // B166: RetroAchievements (src/ra)
++#endif
+ extern "C" unsigned skyo_vr_pad_menu(std::uint16_t *buttons2, std::uint8_t *axes2) __attribute__((weak));   // B69: PC OPTIONS menu (src\vr\vr_options.h); weak: a bridge without the menu does not define it
+ extern "C" int skyo_vr_probe_xr_pop() __attribute__((weak));        // B150 SKYO_INPUT_PROBE (src\vr\vr_probe.h)
+ extern "C" int skyo_vr_probe_options_open() __attribute__((weak));
+@@ -878,6 +881,9 @@ bool save_state(const std::string &path) {
+         // temp file + rename: a crash, a kill or a full disk during the write keeps the state that was there before
+         std::string why;
+         if (!os::replace_file(path, w.out.data(), w.out.size(), &why)) throw std::runtime_error(why);
++#ifdef SKYO_RA_BUILD
++        skyo_ra_game_write_note(path.c_str(), w.out.data(), w.out.size(), skyo_ra_game_save_note());   // why achievements were paused, beside the state
++#endif
+         std::fprintf(stderr, "[state] saved frame %llu to %s (%zu KB)\n", static_cast<unsigned long long>(g_frames), path.c_str(), w.out.size() >> 10);
+         return true;
+     } catch (const std::exception &e) {
+@@ -895,10 +901,16 @@ bool load_state(const std::uint8_t *data, std::size_t size) {
+         // every frame back now, before the first frame runs, not at its end.
+         apply_patches(false);
+         g_resumed = true;
++#ifdef SKYO_RA_BUILD
++        skyo_ra_game_state_loaded();   // memory was restored: hit counts start afresh
++#endif
+         if (skyo_qs::on()) skyo_qs::loaded("load_state");
+         std::fprintf(stderr, "[state] loaded frame %llu\n", static_cast<unsigned long long>(g_frames));
+         return true;
+     } catch (const std::exception &e) {
++#ifdef SKYO_RA_BUILD
++        skyo_ra_game_state_loaded();   // memory may be partly replaced
++#endif
+         std::fprintf(stderr, "[state] cannot load: %s\n", e.what());
+         return false;
+     }
+@@ -912,6 +924,9 @@ bool load_state(const std::string &path) {
+     }
+     const std::vector<std::uint8_t> data{std::istreambuf_iterator<char>(in), {}};
+     if (!load_state(data.data(), data.size())) return false;
++#ifdef SKYO_RA_BUILD
++    skyo_ra_game_read_note(path.c_str(), data.data(), data.size());
++#endif
+     quick::card_note(os::path(path));  // a state made by a quick key has a copy of its memory card beside it; says so if the card differs
+     return true;
+ }
+@@ -1514,6 +1529,9 @@ int run() {
+                      100.0 * static_cast<double>(skipped) / static_cast<double>(std::max<std::uint64_t>(now() - started_at, 1)));
+     std::fprintf(stderr, "[ee] stopped after %llu frames, %llu cycles: %s\n",
+                  static_cast<unsigned long long>(g_frames), static_cast<unsigned long long>(now()), g_halt_reason.c_str());
++#ifdef SKYO_RA_BUILD
++    skyo_ra_game_exit();   // B166: unlocks not sent yet get about 3 more seconds (the window thread goes on polling)
++#endif
+ #ifdef SKYO_VR_BUILD
+     skyo_vr_halt(g_halt_reason.c_str());   // SKYO_VR: the window thread ends the process with _Exit (no atexit), so stop the VR threads here (src\vr\vr_bridge.cpp)
+ #endif
