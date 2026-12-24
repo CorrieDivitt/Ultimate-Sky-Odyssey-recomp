@@ -320,6 +320,21 @@ function Get-VersionInfo([string]$root) {
     $v
 }
 
+# B163: the zip was unzipped over an older install and the game was not rebuilt yet. Returns the versions, or $null when there is nothing to update
+# (nothing stamped, no VERSION.txt, the same version). SKYO_BETA_UPDATE_NOTICE=0 = never say so.
+function Get-PendingUpdate([string]$root) {
+    if ($env:SKYO_BETA_UPDATE_NOTICE -eq '0') { return $null }
+    $stamp = Join-Path $root 'build\beta\version.txt'
+    if (-not (Test-Path -LiteralPath $stamp)) { return $null }
+    $new = Get-VersionInfo $root
+    if ($new.Source -ne 'VERSION.txt') { return $null }
+    $first = [string](Get-Content -LiteralPath $stamp -TotalCount 1)
+    if ($first -notmatch 'version: (.+) \(from ') { return $null }
+    $old = $Matches[1]
+    if ($old -eq $new.Describe) { return $null }
+    @{ Old = $old; New = $new.Describe }
+}
+
 function Get-PatchList([string]$root) {
     $out = New-Object 'Collections.Generic.List[string]'
     foreach ($p in $Beta.Patches) {

@@ -47,6 +47,8 @@ The easiest way is the launcher in the [latest release](https://github.com/Corri
 3. In the **Install** tab press **Browse** and pick your own USA disc image (one `.iso` file). Choose VR, flat or both, and press **Install**. The launcher makes the program from your disc on your PC; the first install takes about 8 minutes on a fast PC (longer on slower ones), needs about 6 GB free while it builds and keeps about 2.1 GB. Far land is optional (tick box), and new installs start on low-end settings you can raise in the launcher.
 4. The **Play** tab starts the game; **Controls** and **Graphics** hold the settings. Press **Play**.
 
+**Updating:** unzip the new version over your old folder (replace the files), start the launcher and press **UPDATE**. Your saves, settings and buttons stay. *(The launcher shows this from 0.4.0 on.)*
+
 The release holds only our launcher and scripts, never the game. Full steps, requirements and how to report a problem: [docs/BETA_TESTERS.md](docs/BETA_TESTERS.md).
 
 | You want to | Read |

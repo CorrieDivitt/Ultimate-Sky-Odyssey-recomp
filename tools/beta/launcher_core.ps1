@@ -37,7 +37,7 @@ function Save-State($s) {
 # what the window starts with: @{ Iso; FarLand; RemoveTools; Build; Play; Fullscreen }
 function Get-InitialChoices {
     $iso = $State.iso
-    if (-not $iso -and (Test-Path -LiteralPath (Join-Path $Root ('gamefiles\' + $Beta.IsoName)))) { $iso = Join-Path $Root ('gamefiles\' + $Beta.IsoName) }   # an installed copy
+    if ((-not $iso -or -not (Test-Path -LiteralPath $iso)) -and (Test-Path -LiteralPath (Join-Path $Root ('gamefiles\' + $Beta.IsoName)))) { $iso = Join-Path $Root ('gamefiles\' + $Beta.IsoName) }   # an installed copy
     $st = Get-InstallState $Root
     $play = $(if ($State.play -eq 'vr' -or (-not $st.FlatBuilt -and $st.VrBuilt)) { 'vr' } else { 'flat' })
     @{ Iso = $iso; FarLand = ($State.far -ne '0'); RemoveTools = ($State.rmtools -eq '1'); Build = $State.build; Play = $play; Fullscreen = ($State.fullscreen -eq '1') }
@@ -239,8 +239,10 @@ function Get-LauncherView([string]$mode) {
     $st = Get-InstallState $Root
     $busy = (Test-Installing) -or (Test-GameRunning)
     $any = $st.VrBuilt -or $st.FlatBuilt
+    $upd = $(if ($any) { Get-PendingUpdate $Root } else { $null })
     @{
-        BuiltText        = ("Installed:  VR {0},  flat {1},  far land {2}.   Version stamp: build\beta\version.txt" -f $(if ($st.VrBuilt) { 'yes' } else { 'no' }), $(if ($st.FlatBuilt) { 'yes' } else { 'no' }), $(if ($st.FarBuilt) { 'yes' } else { 'no (the game runs without it)' }))
+        Update           = $upd   # B163: $null, or @{ Old; New }
+        BuiltText        = $(if ($upd) { "UPDATE READY: press Install. (Play starts the older $($upd.Old).)  " } else { '' }) + ("Installed:  VR {0},  flat {1},  far land {2}.   Version stamp: build\beta\version.txt" -f $(if ($st.VrBuilt) { 'yes' } else { 'no' }), $(if ($st.FlatBuilt) { 'yes' } else { 'no' }), $(if ($st.FarBuilt) { 'yes' } else { 'no (the game runs without it)' }))
         VrBuilt          = $st.VrBuilt
         FlatBuilt        = $st.FlatBuilt
         AnyBuilt         = $any
@@ -256,8 +258,9 @@ function Get-StartupTexts {
     $v = Get-LauncherView 'flat'
     @{
         AnyBuilt = [bool]$v.AnyBuilt
-        Status   = $(if ($v.AnyBuilt) { 'Ready. Choose your settings and press Play.' } else { 'First time here: choose your disc image, then press Install.' })
-        Log      = ("window built; installed: VR {0}, flat {1}, far land {2}; settings file {3}" -f $v.VrBuilt, $v.FlatBuilt, (Get-InstallState $Root).FarBuilt, $(if (Test-Path -LiteralPath $IniFile) { 'exists' } else { 'not there yet' }))
+        Update   = $v.Update
+        Status   = $(if ($v.Update) { "Update ready: $($v.Update.New). The installed game is still $($v.Update.Old). Your saves, settings and buttons stay." } elseif ($v.AnyBuilt) { 'Ready. Choose your settings and press Play.' } else { 'First time here: choose your disc image, then press Install.' })
+        Log      = $(if ($v.Update) { "update ready: installed $($v.Update.Old), this launcher $($v.Update.New); " } else { '' }) + ("window built; installed: VR {0}, flat {1}, far land {2}; settings file {3}" -f $v.VrBuilt, $v.FlatBuilt, (Get-InstallState $Root).FarBuilt, $(if (Test-Path -LiteralPath $IniFile) { 'exists' } else { 'not there yet' }))
     }
 }
 

@@ -38,6 +38,15 @@ You make it on your own PC from your own disc, once. The launcher does this for 
    The in-game PC OPTIONS menu (SELECT in the pause screen) changes the same file. The last change wins: what you change in the menu is not undone by the launcher, and the launcher re-reads the file whenever its window comes to the front.
 6. Press **Play**. The first start is slow while the game builds its caches; the first minute can stutter.
 
+## Updating to a new version
+
+You can update in the same folder. Your saves, settings and buttons stay where they are.
+1. Close the game and the launcher.
+2. Unzip into the place where your `SkyOdysseyBeta` folder is, so the new `SkyOdysseyBeta` folder goes over the old one, and choose **Replace the files**. If Windows never asks about replacing files, it went into a different folder (Extract All suggests a new one: change the path it shows).
+3. Start the launcher. From 0.4.0 on it notices that the installed game is older, opens the Install tab with **Update ready**, and the button says **UPDATE**. Press it. Only the parts that changed are made again, so it is usually quicker than a first install. Until then Play still starts the older version.
+
+It is wise to keep a copy of your `saves` folder first. If an update goes wrong, unzip into a new folder, copy `saves` into it and press Install. `SKYO_BETA_UPDATE_NOTICE=0` (a Windows environment variable) turns the notice off.
+
 ## The settings and their defaults (B90)
 
 A **new** settings file starts on the low-end choices, so the beta runs on a modest PC. Raise them one at a time. A settings file that already exists keeps your choices (the launcher only writes what you change; the quick choice **Runs on most PCs** sets all the speed choices to the values below).

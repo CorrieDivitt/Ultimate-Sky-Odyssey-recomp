@@ -181,14 +181,16 @@ function Update-WView {
     $e.tFlatSub.Text = $(if ($v.FlatBuilt) { 'Play on your monitor' } else { 'Not installed. See Install.' })
     $e.tVrSub.Text = $(if ($v.VrBuilt) { 'Play through your headset' } else { 'Not installed. See Install.' })
     $e.btnPlay.IsEnabled = $v.PlayEnabled
-    $e.tState.Text = $(if ($installing) { 'Installing...' } elseif ($running) { 'The game is running' } elseif ($v.PlayEnabled) { 'Installed and ready' } else { 'Not installed yet. See Install.' })
-    $e.dState.Fill = Get-WBrush $(if ($v.PlayEnabled) { '#2FA84F' } else { '#9DB4C8' })
+    $e.tState.Text = $(if ($installing) { 'Installing...' } elseif ($running) { 'The game is running' } elseif ($v.PlayEnabled -and $v.Update) { 'Update ready. See Install.' } elseif ($v.PlayEnabled) { 'Installed and ready' } else { 'Not installed yet. See Install.' })
+    $e.dState.Fill = Get-WBrush $(if ($v.PlayEnabled -and $v.Update) { '#E0A100' } elseif ($v.PlayEnabled) { '#2FA84F' } else { '#9DB4C8' })
+    $e.btnPlay.ToolTip = $(if ($v.Update) { "Starts the older version ($($v.Update.Old)). Update it in the Install tab first." } else { $null })
     $e.btnInstall.IsEnabled = $v.InstallEnabled
+    $e.btnInstall.Content = $(if ($v.Update) { 'UPDATE' } else { 'INSTALL' })
     $e.btnCancel.Visibility = Show-WWhen $installing
     $e.btnFar.Visibility = Show-WWhen $v.FarButtonVisible
     $e.btnFar.IsEnabled = $v.FarButtonEnabled
     $yn = { param($b) if ($b) { 'yes' } else { 'no' } }
-    $e.tInstalled.Text = $(if ($v.AnyBuilt) { "Flat screen: $(& $yn $v.FlatBuilt).  VR: $(& $yn $v.VrBuilt).  Far land: $(if ($v.FarButtonVisible) { 'no (the game runs without it)' } else { 'yes' })." } else { 'Nothing yet. The first install takes 10 to 60 minutes.' })
+    $e.tInstalled.Text = $(if ($v.Update) { "Version $($v.Update.Old). Press UPDATE for $($v.Update.New). Your saves, settings and buttons stay." } elseif ($v.AnyBuilt) { "Flat screen: $(& $yn $v.FlatBuilt).  VR: $(& $yn $v.VrBuilt).  Far land: $(if ($v.FarButtonVisible) { 'no (the game runs without it)' } else { 'yes' })." } else { 'Nothing yet. The first install takes 10 to 60 minutes.' })
     $script:W.FarOk = $v.FarLandOk
     $e.swShadows.IsEnabled = $v.FarLandOk
     $e.swCliff.IsEnabled = $v.FarLandOk
@@ -244,8 +246,8 @@ function Set-WBar([double]$part) {   # 0..1
 }
 function Set-WIdleMap {
     $v = Get-LauncherView 'flat'
-    Set-WMap $(if ($v.AnyBuilt) { 3 } else { 0 })
-    $script:W.E.tStep.Text = $(if ($v.AnyBuilt) { 'Installed. Ready to fly.' } elseif ($script:W.DiscOk) { 'Ready to install.' } else { 'Choose your disc, then press INSTALL.' })
+    Set-WMap $(if ($v.AnyBuilt -and -not $v.Update) { 3 } else { 0 })
+    $script:W.E.tStep.Text = $(if ($v.Update) { 'Update ready. Press UPDATE.' } elseif ($v.AnyBuilt) { 'Installed. Ready to fly.' } elseif ($script:W.DiscOk) { 'Ready to install.' } else { 'Choose your disc, then press INSTALL.' })
     $script:W.E.tPct.Text = ''
     $script:W.E.barFill.Width = 0
     $script:W.E.tHint.Text = ''
@@ -547,7 +549,7 @@ function New-LauncherWindow {
     Update-WView
     $st = Get-StartupTexts
     Set-WIdleMap
-    Show-WPage $(if ($st.AnyBuilt) { 'nPlay' } else { 'nIns' })
+    Show-WPage $(if ($st.AnyBuilt -and -not $st.Update) { 'nPlay' } else { 'nIns' })
     Set-WStatus $st.Status
     Write-LLog $st.Log
     Write-LStage 'window filled in'
@@ -561,6 +563,7 @@ function Write-WGuiTest {
     Write-Host ("GUITEST: form '{0}' built (new window); Play enabled={1}; Install enabled={2}; iso box='{3}'; runtime choices={4}; status='{5}'" -f $script:W.Win.Title, $e.btnPlay.IsEnabled, $e.btnInstall.IsEnabled, $e.txtIso.Text, $e.cmbRt.Items.Count, $e.tStatus.Text)
     Write-Host ("GUITEST: far land box={0} remove-tools box={1} Build-far-land button visible={2} shadows enabled={3}" -f $e.swFar.IsChecked, $e.swTools.IsChecked, (& $vis $e.btnFar), $e.swShadows.IsEnabled)
     Write-Host ("GUITEST: settings: play={0} fullscreen={1} runtime='{2}' resolution='{3}' hotas={4}" -f (Get-WMode), $e.rbFull.IsChecked, $e.cmbRt.SelectedItem, $e.cmbRes.Text, $e.swHotas.IsChecked); Write-Host ('GUITEST: resolution label: ' + $e.tDesk.Text)
+    Write-Host ("GUITEST: update: page={0} button={1} play line='{2}' installed='{3}' map='{4}'" -f (Get-WPage), $e.btnInstall.Content, $e.tState.Text, $e.tInstalled.Text, $e.tStep.Text)
     Write-Host ("GUITEST: window sizes: " + (@($e.cmbRes.Items) -join ' '))
     Write-Host ("GUITEST: play switches: skipintro={0} skipreplay={1}" -f (Get-WOption 'skipintro'), (Get-WOption 'skipreplay'))
     Write-Host ("GUITEST: graphics: " + ((@('far', 'lightning', 'smooth', 'ufo', 'shadows', 'cliff', 'texpack', 'discram', 'vrres', 'vrmsaa', 'vraniso', 'flatmsaa', 'flatscale', 'flataniso') | ForEach-Object { "$_=" + (Get-WOption $_) }) -join ' '))
