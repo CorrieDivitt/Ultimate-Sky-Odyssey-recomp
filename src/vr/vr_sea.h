@@ -147,6 +147,49 @@ struct BedMap {
         w = static_cast<int>(std::ceil(xw / cell)), h = static_cast<int>(std::ceil(zw / cell));
         px.assign(static_cast<std::size_t>(w) * h, 255);
     }
+    // B190 (SKYO_VR_SEA_ROOF): per cell the lowest surface above the sea (y down: the largest y <= sea_y), whether it faces up (ground; a surface that faces down is a roof), and the highest ground below the sea. Empty = not tracked.
+    std::vector<float> low_y;
+    std::vector<std::uint8_t> low_up, bed_under;
+    void track_roofs() {
+        low_y.assign(px.size(), -1e30f), low_up.assign(px.size(), 0), bed_under.assign(px.size(), 255);
+    }
+    // A roof (cave, arch, overhang) is not land: the cell gets the ground below the sea (255 if none). Then, so that no foam follows the 40 m steps of a cave wall, the value spreads two cells into land that stands
+    // higher than wall_h over the sea (not beaches), only from roof cells with at least two roof neighbours. Returns the number of roof cells, `spread` the number of wall cells.
+    std::size_t apply_roofs(float sea_y, float wall_h, std::size_t &spread) {
+        spread = 0;
+        std::vector<std::uint8_t> roof(px.size(), 0);
+        std::size_t n = 0;
+        for (std::size_t k = 0; k < px.size(); ++k)
+            if (px[k] == 0 && low_y[k] > -1e29f && !low_up[k]) roof[k] = 1, px[k] = bed_under[k], ++n;
+        auto around = [&](std::size_t k, auto &&f) {
+            const int i = static_cast<int>(k % w), j = static_cast<int>(k / w);
+            for (int dj = -1; dj <= 1; ++dj)
+                for (int di = -1; di <= 1; ++di)
+                    if ((di || dj) && i + di >= 0 && i + di < w && j + dj >= 0 && j + dj < h) f(static_cast<std::size_t>(j + dj) * w + (i + di));
+        };
+        std::vector<std::size_t> src, next;
+        for (std::size_t k = 0; k < px.size(); ++k) {
+            if (!roof[k]) continue;
+            int c = 0;
+            around(k, [&](std::size_t q) { c += roof[q]; });
+            if (c >= 2) src.push_back(k);
+        }
+        std::vector<std::uint8_t> val(px.size(), 0);   // a roof value is never 0
+        for (int pass = 0; pass < 2; ++pass) {
+            next.clear();
+            for (std::size_t k : src)
+                around(k, [&](std::size_t q) {
+                    if (px[q] != 0 || roof[q] || !(sea_y - low_y[q] > wall_h) || low_y[q] <= -1e29f) return;
+                    if (!val[q]) next.push_back(q);
+                    val[q] = std::max(val[q], px[k]);
+                });
+            for (std::size_t q : next) px[q] = val[q];
+            spread += next.size();
+            src.swap(next);
+        }
+        std::vector<float>().swap(low_y), std::vector<std::uint8_t>().swap(low_up), std::vector<std::uint8_t>().swap(bed_under);
+        return n;
+    }
     static std::uint8_t encode(float depth) {
         if (depth <= 0.0f) return 0;
         return static_cast<std::uint8_t>(1 + std::min(254.0f, std::floor(254.0f * std::sqrt(std::min(depth, 500.0f) / 500.0f) + 0.5f)));
@@ -169,6 +212,11 @@ struct BedMap {
                 const std::uint8_t v = encode(y - sea_y);
                 std::uint8_t &dst = px[static_cast<std::size_t>(j) * w + i];
                 if (v < dst) dst = v;   // the highest ground wins (a heightfield: overlaps are only edges)
+                if (low_y.empty()) continue;
+                const std::size_t k = static_cast<std::size_t>(j) * w + i;
+                if (v) { bed_under[k] = std::min(bed_under[k], v); continue; }
+                if (y > low_y[k] + 0.01f) low_y[k] = y, low_up[k] = ar > 0.0f;   // ar > 0: the triangle faces up (the disc's winding, checked on the whole map: the highest surface of every cell has ar > 0)
+                else if (y >= low_y[k] - 0.01f) low_y[k] = std::max(low_y[k], y), low_up[k] |= ar > 0.0f;
             }
     }
 };

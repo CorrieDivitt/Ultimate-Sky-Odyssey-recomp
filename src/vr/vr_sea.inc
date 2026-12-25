@@ -1,7 +1,7 @@
 // New sea, renderer side (docs\NEW_SEA.md; SKYO_VR_SEA=1). Included INSIDE class Renderer in vr_render.cpp, so that vr_render.cpp itself only gets a few hook lines.
 // Own resources: shaders (vr_sea_spv.h), a descriptor set (UBO per eye, the wave array texture, the sea bed map), one pipeline, one query pool. Nothing of the world / far pipelines is touched.
 // Switches: SKYO_VR_SEA (0 = the game's sea, default; 1 = this), SKYO_VR_SEA_QUALITY (low / high, default high), SKYO_VR_SEA_WAVE (wave strength, 1 = calm, the value the weather can later drive),
-// SKYO_VR_SEA_SUBFIELD (0 = time from whole fields only), SKYO_VR_SEA_DEEP_GAIN, SKYO_VR_SEA_GLITTER, SKYO_VR_SEA_SUN_MIN_EL / _FADE_LO / _FADE_HI (degrees), SKYO_VR_SEA_BED_CELL (metres), SKYO_VR_SEA_DROP (metres under the game's sea plane).
+// SKYO_VR_SEA_ROOF (1, default: a cave roof or overhang over the sea is not land in the sea bed map; 0 = as before), SKYO_VR_SEA_SUBFIELD (0 = time from whole fields only), SKYO_VR_SEA_DEEP_GAIN, SKYO_VR_SEA_GLITTER, SKYO_VR_SEA_SUN_MIN_EL / _FADE_LO / _FADE_HI (degrees), SKYO_VR_SEA_BED_CELL (metres), SKYO_VR_SEA_DROP (metres under the game's sea plane).
 
     bool sea2_on_ = false;
     int sea2_quality_ = 1;
@@ -28,6 +28,7 @@
     std::uint32_t sea2_bg_ = 0xFFD2AA96u;
     sea::BedMap sea2_bed_;
     bool sea2_bed_ok_ = false;
+    bool sea2_roof_ = true;            // SKYO_VR_SEA_ROOF (B190)
     int sea2_foam_style_ = 0;          // SKYO_VR_SEA_FOAM_STYLE: 0 = the old foam (exactly as before), 1 = calm shore foam from the open-water map (docs\NEW_SEA.md "Shore foam style")
     std::vector<std::uint8_t> sea2_bed_open_;   // style 1: per bed texel, how much deep water lies within SKYO_VR_SEA_OPEN_RADIUS (1000 m): fraction / 0.5 as 0..255
     std::uint64_t sea2_tf_field_ = ~0ull;   // time: the field of the mesh we last saw, when we first saw it, and the measured field interval (ms)
@@ -92,6 +93,8 @@
         const double ex = (x1 - x0 + 1) * 4000.0, ez = (z1 - z0 + 1) * 4000.0;
         while (ex / cell * ez / cell > 56.0e6) cell *= 1.25f;   // the 64 MB staging buffer
         sea2_bed_.init(static_cast<float>(x0 * 4000.0), static_cast<float>(z0 * 4000.0), static_cast<float>(ex), static_cast<float>(ez), cell);
+        sea2_roof_ = env_num("SKYO_VR_SEA_ROOF", 1.0) != 0.0;
+        if (sea2_roof_) sea2_bed_.track_roofs();
         std::vector<std::uint8_t> vb, ib;
         std::uint64_t tris = 0;
         for (const FarChunk &c : far_chunks_) {
@@ -124,6 +127,11 @@
                 sea2_bed_.tri(a, b, cc, 0.0f);
                 ++tris;
             }
+        }
+        if (sea2_roof_) {   // before the open-water map, so that it agrees
+            std::size_t spread = 0;
+            const std::size_t roofs = sea2_bed_.apply_roofs(0.0f, 10.0f, spread);
+            std::fprintf(stderr, "[skyo-sea] SKYO_VR_SEA_ROOF=1: %zu roof cells (caves, arches, overhangs: not land, the bed under them or deep), %zu wall cells beside them given the same value (0 = as before)\n", roofs, spread);
         }
         std::size_t land = 0, shallow = 0, open = 0;
         for (std::uint8_t v : sea2_bed_.px) (v == 0 ? land : v == 255 ? open : shallow)++;
@@ -316,8 +324,8 @@
         }
         sea2_on_ = true;
         g_sea2_active.store(true);
-        std::fprintf(stderr, "[skyo-sea] NEW SEA ON (SKYO_VR_SEA=0 = the game's own sea): quality %s (SKYO_VR_SEA_QUALITY=low|high), wave strength %.2f (SKYO_VR_SEA_WAVE), time from the field count %s (SKYO_VR_SEA_SUBFIELD=0: whole fields only) | %d wave layers of %ux%u RGBA16F with %u mips (%.1f MB, generated in %.0f ms), bed map %s | the game's sea prims (TBP 0x3480 in the sea plane, the black sheet, the planar glitter wash) are dropped from the mesh, our far sea / wash layers are not drawn | drawn now: %s (the live sea switch, docs\\NEXT_BUILD.md)\n",
-                     sea2_quality_ ? "high" : "low", static_cast<double>(sea2_wave_), sea2_subfield_ ? "+ a smooth sub-field part" : "(whole fields)", sea::kLayers, N, N, levels, static_cast<double>(wt.bytes()) / 1048576.0, ms_between(t0, Clock::now()), sea2_bed_ok_ ? "ON" : "none (flat deep water, no shore)", sea2_requested() ? "YES" : "NO, the game's own sea until it is switched on");
+        std::fprintf(stderr, "[skyo-sea] NEW SEA ON (SKYO_VR_SEA=0 = the game's own sea): quality %s (SKYO_VR_SEA_QUALITY=low|high), wave strength %.2f (SKYO_VR_SEA_WAVE), time from the field count %s (SKYO_VR_SEA_SUBFIELD=0: whole fields only) | %d wave layers of %ux%u RGBA16F with %u mips (%.1f MB, generated in %.0f ms), bed map %s, roofs over the sea %s | the game's sea prims (TBP 0x3480 in the sea plane, the black sheet, the planar glitter wash) are dropped from the mesh, our far sea / wash layers are not drawn | drawn now: %s (the live sea switch, docs\\NEXT_BUILD.md)\n",
+                     sea2_quality_ ? "high" : "low", static_cast<double>(sea2_wave_), sea2_subfield_ ? "+ a smooth sub-field part" : "(whole fields)", sea::kLayers, N, N, levels, static_cast<double>(wt.bytes()) / 1048576.0, ms_between(t0, Clock::now()), sea2_bed_ok_ ? "ON" : "none (flat deep water, no shore)", sea2_roof_ ? "are water (SKYO_VR_SEA_ROOF=1)" : "count as land, as before (SKYO_VR_SEA_ROOF=0)", sea2_requested() ? "YES" : "NO, the game's own sea until it is switched on");
     }
 
     // timestamps around the new sea (both eyes): reset at the start of the frame, read back after the fence
