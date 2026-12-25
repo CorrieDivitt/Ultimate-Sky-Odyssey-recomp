@@ -2983,14 +2983,16 @@ int vu0_count(const std::uint8_t *code, std::uint32_t bits) {
     return n;
 }
 // B137: rewrite the VU0 micro-memory far words (stock 2000.0 x2 + reject 3000.0 x1, or the values written last) to far / far + 1000. Needed because a state load restores the micro memory of the save.
-void far_vu0_micro(std::uint64_t frame, float fm) {
+// B189: why = the switch named in the log; saved = a value a loaded state may carry (the RAM word of the save), 0 = none.
+float g_lw_vu0 = 0.0f;   // B189: the far value SKYO_LANDWATER_DIST needs in the VU0 words this field (0 = none)
+void far_vu0_micro(std::uint64_t frame, float fm, const char *why = nullptr, float saved = 0.0f) {
     static float cur = 2000.0f;   // what the micro memory is believed to hold now
     static int nlog = 0;
     std::uint8_t *vc = ::ps2::g_vu0_code;
-    const float cands[2] = {2000.0f, cur};
-    for (int k = 0; k < 2; ++k) {
+    const float cands[3] = {2000.0f, cur, saved};
+    for (int k = 0; k < 3; ++k) {
         const float c = cands[k];
-        if (k == 1 && c == 2000.0f) break;
+        if (k >= 1 && (c == 2000.0f || c < 1.0f)) continue;
         if (c == fm) { if (vu0_count(vc, fbits(c)) == 2 && vu0_count(vc, fbits(c + 1000.0f)) == 1) return; continue; }   // already there
         const int n = vu0_count(vc, fbits(c)), nr = vu0_count(vc, fbits(c + 1000.0f));
         if (n != 2 || nr != 1) continue;   // not (this) program
@@ -3001,14 +3003,75 @@ void far_vu0_micro(std::uint64_t frame, float fm) {
         }
         ::ps2::vu::code_changed(0);
         cur = fm;
-        if (nlog++ < 30) std::fprintf(stderr, "[skyo-far] field %llu: VU0 micro memory far words %.0f -> %.0f m (x2) and reject %.0f -> %.0f (x1) written (%s on; repeats after a state load or a re-upload of the program)\n", static_cast<unsigned long long>(frame), static_cast<double>(c), static_cast<double>(fm), static_cast<double>(c + 1000.0f), static_cast<double>(fm + 1000.0f), far_vu0_src());
+        if (nlog++ < 30) std::fprintf(stderr, "[skyo-far] field %llu: VU0 micro memory far words %.0f -> %.0f m (x2) and reject %.0f -> %.0f (x1) written (%s on; repeats after a state load or a re-upload of the program)\n", static_cast<unsigned long long>(frame), static_cast<double>(c), static_cast<double>(fm), static_cast<double>(c + 1000.0f), static_cast<double>(fm + 1000.0f), why ? why : far_vu0_src());
         return;
     }
+}
+// B189 SKYO_LANDWATER_DIST=<metres> (unset = follows SKYO_FAR when > 2000; 0 = as before): land rivers and lakes are drawn across the whole loaded land ring. Three things, always together:
+// the VU0 far words (their own value V = max(this distance, SKYO_FAR), so a rejected polygon's marker V + 1000 stays above every compare), the cut word 0x1CD960 (stock 2000.0; 0x1DFFB4 / 0x1E10E4
+// and the helper in front of 0x19C408 at the 40 land see-through sites) and the sort-depth clamp 0x1CD964 (stock 1e30; 1992 = the farthest slot instead of dropped), written ONLY while the VU0 words
+// are seen lifted. Needs the far_cave pnach (B189 words). The log also follows the game's polygon arena (cursor gp-0x55FC, base gp-0x569C, end gp-0x5274); above 75 % the clamp is left off.
+void landwater_vblank(std::uint64_t frame, std::uint8_t *ram, float far_m, float saved) {
+    static const bool set = [] { const char *e = std::getenv("SKYO_LANDWATER_DIST"); return e && *e; }();
+    static const float env = set ? std::min(std::max(env_f("SKYO_LANDWATER_DIST", 0.0f), 0.0f), 30000.0f) : 0.0f;
+    static unsigned long long off_from = 0, off_to = 0;   // test only: SKYO_LANDWATER_TEST_OFF=<field>-<field> acts as 0 in those fields (before / after pictures in one run)
+    static const bool toff = [] { const char *e = std::getenv("SKYO_LANDWATER_TEST_OFF"); return e && std::sscanf(e, "%llu-%llu", &off_from, &off_to) == 2; }();
+    const float dist = toff && frame >= off_from && frame <= off_to ? 0.0f : set ? env : far_m;
+    const bool cave = rd<std::uint32_t>(ram, 0x1CD968) == 0x3C01001Du && rd<std::uint32_t>(ram, 0x1CD96C) == 0xC420D960u && rd<std::uint32_t>(ram, 0x1CD980) == 0x08067102u &&
+                      rd<std::uint32_t>(ram, 0x1DFFB8) == 0xC420D960u && rd<std::uint32_t>(ram, 0x1E10E8) == 0xC420D960u && rd<std::uint32_t>(ram, 0x1DC9C0) == 0x0C07365Au && rd<std::uint32_t>(ram, 0x1E187C) == 0x0C07365Au;
+    // the arena: sampled at every field boundary, peak kept
+    static std::uint32_t peak = 0, peak_size = 0, logged = 0;   // the fullest sample (the size differs between flight and the menus)
+    static bool warned = false;
+    bool full = false;
+    {
+        const std::uint32_t base = rd<std::uint32_t>(ram, 0x283ED4), end = rd<std::uint32_t>(ram, 0x2842FC), cur = rd<std::uint32_t>(ram, 0x283F74);
+        if (base >= 0x100000u && end > base && end <= 0x2000000u && end - base >= 0x10000u && cur >= base && cur <= end) {
+            const std::uint32_t used = cur - base;
+            const std::uint32_t size = end - base;
+            full = used > size / 4u * 3u;
+            if (!peak_size || static_cast<std::uint64_t>(used) * peak_size > static_cast<std::uint64_t>(peak) * size) peak = used, peak_size = size;
+            if (full && !warned) { warned = true; std::fprintf(stderr, "[skyo-landwater] WARNING field %llu: the game's polygon arena is over 75 %% full (%u of %u bytes); the land water sort clamp is left off while it is\n", static_cast<unsigned long long>(frame), used, size); }
+        }
+        const std::uint32_t permille = peak_size ? static_cast<std::uint32_t>(static_cast<std::uint64_t>(peak) * 1000u / peak_size) : 0u;
+        if (peak && (permille >= logged + 15u || frame % 600 == 0)) { logged = permille; std::fprintf(stderr, "[skyo-landwater] field %llu: polygon arena peak %u of %u bytes (%.1f %%)\n", static_cast<unsigned long long>(frame), peak, peak_size, 100.0 * peak / peak_size); }
+    }
+    const bool want = dist > 2000.5f && cave;
+    static bool mine = false;   // the RAM / micro words hold our value
+    const bool other = far_vu0() && far_m > 2000.5f;   // SKYO_FAR_VU0 / SKYO_FAR_SORTED already lift the words to SKYO_FAR
+    float v = 2000.0f;
+    bool lifted = false;
+    g_lw_vu0 = 0.0f;
+    const std::uint8_t *vc = skyo_vu0_code_ptr();
+    if (want) {
+        v = other ? far_m : std::max(dist, far_m);
+        g_lw_vu0 = v;
+        if (!other) {
+            wr<float>(ram, 0x22DA78, v), wr<float>(ram, 0x22DC40, v), wr<float>(ram, 0x22DCF0, v + 1000.0f);
+            if (vc) far_vu0_micro(frame, v, "SKYO_LANDWATER_DIST", saved);
+            mine = true;
+        }
+        lifted = vc && vu0_count(vc, fbits(v)) == 2 && vu0_count(vc, fbits(v + 1000.0f)) == 1;
+    } else if (mine) {   // the menu went back to STOCK: put the stock words back (when SKYO_FAR_VU0 is on, its own code has done it)
+        mine = false;
+        if (!far_vu0()) {
+            wr<float>(ram, 0x22DA78, 2000.0f), wr<float>(ram, 0x22DC40, 2000.0f), wr<float>(ram, 0x22DCF0, 3000.0f);
+            if (vc) far_vu0_micro(frame, 2000.0f, "SKYO_LANDWATER_DIST", saved);
+        }
+    }
+    const float cut = lifted ? std::min(dist, v) : 2000.0f, clamp = lifted && !full ? 1992.0f : 1.0e30f;
+    if (cave) wr<float>(ram, 0x1CD960, cut), wr<float>(ram, 0x1CD964, clamp);
+    static std::string last;
+    char buf[700];
+    std::snprintf(buf, sizeof buf, "SKYO_LANDWATER_DIST=%.0f m (%s; 0 = as before), land water patch installed: %s; VU0 far words lifted: %s (%.0f / %.0f); cut 0x1CD960 = %.0f (stock 2000), sort clamp 0x1CD964 = %g (stock 1e30; 1992 = on)%s",
+                  static_cast<double>(dist), set ? "SKYO_LANDWATER_DIST" : "follows SKYO_FAR", cave ? "YES" : "NO", lifted ? "YES" : "NO", static_cast<double>(lifted ? v : 2000.0f), static_cast<double>(lifted ? v + 1000.0f : 3000.0f),
+                  static_cast<double>(cut), static_cast<double>(clamp), dist > 2000.5f && !cave ? "; SKYO_LANDWATER_DIST has NO effect on this build" : "");
+    if (last != buf) { last = buf; std::fprintf(stderr, "[skyo-landwater] field %llu: %s\n", static_cast<unsigned long long>(frame), buf); }
 }
 // writes the far words at every vblank (cheap, and it keeps them if the game ever re-uploads the VU0 program from its RAM copy) and logs at start and every 600 fields
 void far_vblank(std::uint64_t frame, std::uint8_t *ram) {
     const float far_m = skyo_far_m();
     static bool started = false;
+    const float saved_vu0 = rd<float>(ram, 0x22DA78);   // B189: read before anything writes it
     const std::uint32_t w1768 = rd<std::uint32_t>(ram, 0x1B1768), w1da16c = rd<std::uint32_t>(ram, 0x1DA16C);
     const bool cave = w1768 == 0x3C010022u && w1da16c == 0x3C090022u;
     if (!started) {
@@ -3058,6 +3121,7 @@ void far_vblank(std::uint64_t frame, std::uint8_t *ram) {
             far_vu0_micro(frame, fm);                                              // B137: and the VU0 micro memory itself
         }
     }
+    landwater_vblank(frame, ram, far_m, saved_vu0 > 2000.5f && saved_vu0 <= 30000.0f ? saved_vu0 : 0.0f);   // B189
     // SKYO_RING_DIST=<metres> (unset/0 = stock 1800 m; docs\COURSE_MARKERS.md): the course-ring (and classes 0x60/0x61/0x66, same routine 0x1B3918) draw cut. Needs the skyo_vf ELF patch (0x1B3950 = 3C010022).
     // SKYO_MARKER_DIST=<metres> (unset/0 = stock; B19): the mission checkpoint markers (class 0x92): draw cut 0x1CDDB0 (stock 2000.0) and spawn box 0x1CDDB4 (stock 2500 m << 15); needs the far_cave pnach (B19 words).
     {
@@ -3172,7 +3236,7 @@ void far_vblank(std::uint64_t frame, std::uint8_t *ram) {
         const std::uint32_t wf = rd<std::uint32_t>(ram, 0x225744), wc = rd<std::uint32_t>(ram, 0x225748);
         char vu[160] = "VU0 micro n/a";
         if (vc) {
-            const float want = far_m > 0.0f && far_vu0() ? far_m : 2000.0f, rej = far_m > 0.0f && far_vu0() ? far_m + 1000.0f : 3000.0f;
+            const float want = far_m > 0.0f && far_vu0() ? far_m : g_lw_vu0 > 0.0f ? g_lw_vu0 : 2000.0f, rej = want != 2000.0f ? want + 1000.0f : 3000.0f;
             std::snprintf(vu, sizeof vu, "VU0 micro memory words: %.0f x%d, %.0f x%d (expected far; 2 in the program), %.0f x%d (reject; 1)", want, vu0_count(vc, fbits(want)), 2000.0f, vu0_count(vc, fbits(2000.0f)), rej, vu0_count(vc, fbits(rej)));
         }
         std::fprintf(stderr, "[skyo-far] field %llu: 0x2834A0 = %.2f m; RAM words far base %.1f (%08X), chunk range %08X, ELF 22DA78 = %.1f, 22DC40 = %.1f, 22DCF0 = %.1f; %s\n", static_cast<unsigned long long>(frame), f2834,

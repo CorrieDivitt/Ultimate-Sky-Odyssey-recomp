@@ -364,3 +364,16 @@ Measured (flat, build\b143\out, owner settings, `SKYO_DIAG_TEXW=2f1f`):
 - Cost: frames.txt wall mean 16.68 ms in both (60 Hz paced), cpu column 19.53 -> 19.56 (fields 7100..8350), 19.50 -> 20.03 (owner view); shapes +0.1 %..+1 %. Gameplay unchanged: the eye position at field 8348 is the same (107400.6/7, -1810.1, 139652.9/139653.0) in the stock, all-off and patched runs. No crash (flat, VR offscreen, both states).
 - The 0x225744 finding (not a fault of ours): `PS2_WATCH=225744,c` shows the same three words written once per field with the stock values (44FA0000, 07D00000, 44E10000; "was" 463B8000 = our 12000 m) by the runtime itself, always with the same guest pc: `apply_patches(false)` (runtime `system.cpp`, line 508: the pnach words, `place 1`, are written again at every field boundary, like a PCSX2 continuous patch) and our `skyo_vr_vblank` (line 515, the next call in the same boundary) writes our values again before the game runs. So the game never runs with the stock words, but a diagnostic that reads RAM between the two calls sees them (the f7900 reading of I153 was such a read). The B143 data words are re-applied the same way and rewritten the same way (installed YES in the log, and the tests above).
 Not done: other 0x67 users or other record types' spawn boxes (a big spawn box needs nodes: see the node-pool findings above), ring wider than the 3x3 chunk ring.
+
+## B189: land rivers and lakes cut at about 2 km (SKYO_LANDWATER_DIST)
+
+Cause (I189, counters with the limits switched live): two cuts in series, both needed. (1) VU0 micro 0x338 / 0x460 rejects a polygon whose nearest corner is >= 2000 m (RAM words 0x22DA78, 0x22DC40, reject marker 0x22DCF0 = 3000).
+(2) The sorted-list insert 0x19C408 drops depth >= ~1999. Some land water also compares with 2000.0 first (0x1DFFB4 / 0x1E10E4).
+
+Switch `SKYO_LANDWATER_DIST=<m>`: unset = follows SKYO_FAR when > 2000 (live with the DISTANCE page), 0 = as before. It does three things together:
+1. VU0 far words = max(this distance, SKYO_FAR) (`src\vr\vr_bridge.cpp` `landwater_vblank()`; rewritten after a state load; SKYO_FAR_VU0 / SKYO_FAR_SORTED keep their meaning).
+2. 0x1CD960 = cut (stock 2000.0), read by 0x1DFFB4 / 0x1E10E4 (`lui at,0x1D ; lwc1 f0,0xD960(at)`). Not the sibling routines' `lwc1 f0,-0x60d0(gp)`: that word is SKYO_FAR whatever this switch says.
+3. 0x1CD964 = sort-depth clamp (stock 1e30, 1992 = on), helper 0x1CD968 in front of 0x19C408 at the 40 land see-through sites: `if (f12 <= cut) f12 = min(f12, clamp)`. A VU0-rejected polygon carries far + 1000 > cut and is never clamped; the clamp is written only while the VU0 words are seen lifted.
+Patch: `tools\pnr_patches\far_cave` ("B189"), in the unused routines at 0x1CD960..0x1CD984 (nothing in the ELF jumps, branches or points into 0x1CD8D0..0x1CDA4F).
+Log: `[skyo-landwater]` (switch state; polygon arena peak; warning above 75 %, and the clamp is then left off). Test only: `SKYO_LANDWATER_TEST_OFF=<field>-<field>`.
+Cost: with the VU0 words lifted, VU0 programs 0x338 and 0x460 have no compiled form and run in the interpreter (docs/FAR_BUILD.md).
