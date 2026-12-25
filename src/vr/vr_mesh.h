@@ -129,6 +129,7 @@ struct MeshStats {
     std::uint32_t wbin[2][1200] = {};   // docs\FAR_BUILD.md: drawn world prims by max view w, 50 m bins; [0] small prims, [1] big prims (longest edge >= 40 m)
     std::uint32_t fog_edge = 0;   // SKYO_VR_FOG_EDGE: prims fogged by the edge fog
     std::uint32_t fog_recomp = 0, fog_skip = 0;   // SKYO_VR_FOG_FIX: prims whose fog was recomputed / left as the game sent it
+    std::uint32_t fog_water = 0;   // SKYO_VR_FOG_WATER: land-water prims that failed the K*Z test and are counted in fog_recomp
     std::uint32_t flat_sat = 0, flat_other = 0, near_kept = 0, flat_kept = 0;   // flat = flat_sat + flat_other; near_kept = drawn prims with a saturated-depth vertex (SKYO_VR_NEAR_KEEP)
     // slice step 3 (HUD panel): prims drawn on the panel, and why others were not
     std::uint32_t hud_prims = 0, hud_unsupported = 0, hud_zonly = 0, hud_other_fb = 0, hud_fade_sprites = 0, hud_never = 0, hud_points = 0;

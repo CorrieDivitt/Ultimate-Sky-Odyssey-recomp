@@ -285,6 +285,20 @@ bool no_fog() {
     static const bool on = [] { const char *v = std::getenv("SKYO_VR_NO_FOG"); return !(v && v[0] == '0' && v[1] == 0); }();
     return on;
 }
+// SKYO_VR_FOG_WATER (default 1, 0 = as before): the land-water textures are drawn by the game through its sorted see-through list and their F is not K*Z, so the test above left
+// them with the game's fog byte, ~10x too heavy at near 0.1 (a river buried in sky colour). They get the same fog rules as the land around them.
+bool fog_water() {
+    static const bool on = [] { const char *v = std::getenv("SKYO_VR_FOG_WATER"); return !(v && v[0] == '0' && v[1] == 0); }();
+    return on;
+}
+// The game's texture table (ELF 0x265FC0, handle h at +8h; docs\FAR_TEX.md): TEX0 of 336 brown river, 337 blue-green river, 339 / 340 pale water. Compared: TBP, TBW, PSM, TW, TH.
+// Not here: 341 lava, 342-345 mist / falling water, 329 fence.
+bool land_water_tex(std::uint64_t tex0) {
+    constexpr std::uint64_t mask = 0x3FFFFFFFFull;
+    for (const std::uint64_t t : {0x8007af059930ac54ull, 0x8007ae859930ac64ull, 0x800797059930adb3ull, 0x80078a059d30af47ull})
+        if ((tex0 & mask) == (t & mask)) return true;
+    return false;
+}
 // SKYO_VR_SKY_DEBUG=1 / SKYO_VR_SKY_BAND=1 (default off; docs\SKY_CLASSIFY.md): the sky heuristic (textured, one Z, Q varies) may also catch far terrain whose three integer Z agree.
 // DEBUG: prims it calls sky whose w (from Q) is < 0.99 * game far are drawn as world geometry in solid magenta. BAND: sky only if all three w are in the cloud band
 // (1200..2200 m, measured 1379..1792) or all >= 0.99 * far; everything else goes to normal world drawing.
@@ -1884,6 +1898,15 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
                 const float e = std::min(255.0f, fogK * static_cast<float>(v[i].z));
                 if (std::fabs(static_cast<float>(v[i].f & 0xFF) - e) > 2.0f) { fog_re = false; break; }
             }
+            if (!fog_re && tme && fog_water() && land_water_tex(tex0)) {
+                fog_re = true;
+                ++out.st.fog_water;
+                static std::atomic<int> nw{0};
+                const int c = nw.fetch_add(1);
+                if (c == 0) std::fprintf(stderr, "[skyo-vr] FOG_WATER ON: land-water triangles whose fog byte is not K*Z get the land's fog rules (SKYO_VR_FOG_WATER=0 = as before)\n");
+                if (c < 6) std::fprintf(stderr, "[skyo-vr] FOG_WATER field %llu tbp %x: F %u %u %u, K*Z %.0f %.0f %.0f (K=%.5f, Z %u %u %u)\n", static_cast<unsigned long long>(out.field), static_cast<unsigned>(tex0 & 0x3FFF),
+                                        v[0].f & 0xFFu, v[1].f & 0xFFu, v[2].f & 0xFFu, fogK * v[0].z, fogK * v[1].z, fogK * v[2].z, fogK, static_cast<unsigned>(v[0].z), static_cast<unsigned>(v[1].z), static_cast<unsigned>(v[2].z));
+            }
             if (fog_re) ++out.st.fog_recomp; else ++out.st.fog_skip;
         }
 
@@ -2400,12 +2423,12 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
         if (++n % 600 == 0) { std::fprintf(stderr, "[skyo-vr] FOG_EDGE mesh %llu: last 600 meshes: %llu prims fogged by edge fog (start %.0f end %.0f)\n", static_cast<unsigned long long>(n), static_cast<unsigned long long>(sum), g_fog_start.load(), g_fog_end.load()); sum = 0; }
     }
     if (fog_fix() || no_fog()) {   // every 600 meshes: forced vs left counts (sum over the 600) and K used (prims may silently fail the K*Z check after visibility changes)
-        static std::uint64_t n = 0, sum_re = 0, sum_skip = 0;
-        sum_re += out.st.fog_recomp, sum_skip += out.st.fog_skip;
+        static std::uint64_t n = 0, sum_re = 0, sum_skip = 0, sum_water = 0;
+        sum_re += out.st.fog_recomp, sum_skip += out.st.fog_skip, sum_water += out.st.fog_water;
         if (++n % 600 == 0) {
-            std::fprintf(stderr, "[skyo-vr] %s mesh %llu: last 600 meshes: %s %llu prims, left as sent %llu; this mesh %u / %u; K=%.5f\n", no_fog() ? "NO_FOG" : "FOG_FIX", static_cast<unsigned long long>(n), no_fog() ? "forced F=255" : "recomputed",
-                         static_cast<unsigned long long>(sum_re), static_cast<unsigned long long>(sum_skip), out.st.fog_recomp, out.st.fog_skip, g_fog_k.load());
-            sum_re = sum_skip = 0;
+            std::fprintf(stderr, "[skyo-vr] %s mesh %llu: last 600 meshes: %s %llu prims, left as sent %llu; this mesh %u / %u; K=%.5f; land water by SKYO_VR_FOG_WATER=%d %llu (this mesh %u)\n", no_fog() ? "NO_FOG" : "FOG_FIX", static_cast<unsigned long long>(n), no_fog() ? "forced F=255" : "recomputed",
+                         static_cast<unsigned long long>(sum_re), static_cast<unsigned long long>(sum_skip), out.st.fog_recomp, out.st.fog_skip, g_fog_k.load(), fog_water() ? 1 : 0, static_cast<unsigned long long>(sum_water), out.st.fog_water);
+            sum_re = sum_skip = sum_water = 0;
         }
     }
     if (hud && flight && hud_mission()) hud_flush_pending(out);
