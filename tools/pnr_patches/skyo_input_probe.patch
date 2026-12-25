@@ -3,7 +3,7 @@ new file mode 100644
 index 0000000..19600f5
 --- /dev/null
 +++ b/host/skyo_input_probe.inc
-@@ -0,0 +1,369 @@
+@@ -0,0 +1,370 @@
 +// Sky Odyssey B150: SKYO_INPUT_PROBE, a LOG-ONLY input probe for one test run (patch skyo_input_probe.patch). Included by window.cpp inside its
 +// anonymous namespace. Default 0 = nothing at all: no extra device is opened, no line is written, no hint is changed.
 +// With 1: input_probe.txt in the run's log folder (SKYO_RUN_DIR, else beside PS2_FRAME_LOG, else stderr), one flushed line per event:
@@ -197,6 +197,7 @@ index 0000000..19600f5
 +    for (int port = 0; port < 2; ++port)
 +        if (g_pads[port] && SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(g_pads[port])) == id) return "USED as gamepad, port " + std::to_string(port + 1);
 +    if (g_hjoy && SDL_JoystickInstanceID(g_hjoy) == id) return "USED as the HOTAS (port 1)";
++    for (SDL_Joystick *j : g_joys) if (SDL_JoystickInstanceID(j) == id) return "USED as a HOTAS-type device, port 1 (controller map)";
 +    if (SDL_IsGameController(index)) return g_pads[0] && g_pads[1] ? "IGNORED: a game controller, but both ports already have one" : "IGNORED: a game controller, not opened by the game";
 +    if (!g_hotas_on) return "IGNORED: not a game controller and HOTAS input is off";
 +    if (g_hjoy) return "IGNORED: not a game controller and another device is the HOTAS";

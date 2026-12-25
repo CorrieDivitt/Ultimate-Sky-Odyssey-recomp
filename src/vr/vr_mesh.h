@@ -12,6 +12,8 @@
 #include <memory>
 #include <vector>
 
+namespace skyo { namespace brief { struct Snap; } }   // B193 (vr_briefing.h)
+
 namespace skyovr {
 
 // SKYO_VR_FOG_FIX (docs\FOG.md): set by the vblank hook (vr_bridge.cpp), read when a mesh is built. K = the game float at 0x26E21C, near = the value written to 0x28349C (0 = not written, stock 1.0).
@@ -153,6 +155,8 @@ struct MeshStats {
 struct Mesh {
     bool nobuild = false;   // B85 (SKYO_PAUSE_EARLY_POPUP): no flight-loop camera build in this field's interval (a pause already started, or a split frame)
     std::uint64_t field = 0;
+    std::shared_ptr<const skyo::brief::Snap> brief;   // B193 (SKYO_VR_BRIEFING): this field is drawn as a 3D briefing: `panel` holds the game's 2D only
+    float brief_fade = 0.0f;   // B201: the game's own full-screen black fade over a briefing field (0..1); the 3D scene follows it
     bool movie = false;            // B117 (docs\MOVIES.md): a movie field: the panel is one quad with the woven movie texture (skyo::movie), not the game's 172,800 points
     std::uint64_t built_ns = 0;
     bool has_bg = false;           // the game's clear colour of this field (first full-screen opaque sprite)
@@ -218,6 +222,7 @@ struct Mesh {
     float far_m[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1}, far_scale = 1.0f;
     std::int32_t far_wanted[9] = {}, far_resident[9] = {};
     std::uint8_t far_obj[9 * 0x400] = {};   // SKYO_VR_FAROBJ: per slot / record index, bit0 spawn flag, bit1 actor with nodes (same vblank as far_wanted)
+    bool far_night = false;   // B194: the game clock at that vblank is outside 06:00-18:00 (SKYO_VR_FAROBJ_NIGHT)
     // B13: the game's sea (TBP 0x3480) is drawn as TWO translucent layers (vertex colour / alpha 0x5F505050 then 0x46505050 in run 30), in the order of the records. Each layer's UV map is measured from its own vertices in
     // world coordinates (game metres): u = ux*x + uz*z + u0 (v alike). The game adds a small wave to the UVs (+-0.1 tile), so the fit is the mean map. Layer 0 = the first colour seen in the field, layer 1 = the second.
     struct SeaLayer {

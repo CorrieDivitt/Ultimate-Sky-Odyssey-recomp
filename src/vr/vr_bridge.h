@@ -59,6 +59,8 @@ typedef struct SkyoVrCamera {
     float far_lt[12];   // B58 lightning (B59: [8] = 1 while a vertical bolt may be cut at the ground, [9] = that ground, game y) (docs\LIGHTNING.md)
     // SKYO_VR_FAROBJ (docs\OBJECT_POPIN.md O6): per ring slot s (0..8) and record index i (0..0x3FF), byte [s*0x400+i]: bit0 = the game's spawn flag (0x3B9F50 + s*0x400 + i) is set, bit1 = an actor with model nodes holds that record. Same vblank as far_wanted.
     uint8_t far_obj[9 * 0x400];
+    // B194 (SKYO_VR_FAROBJ_NIGHT): 1 = the clock word 0x284324 at the same vblank is outside 06:00-18:00 (the game then spawns houses / windmills with their night wall texture); 0 = day, or not readable
+    uint32_t far_night;
     // B25 (docs\VIEW_LOCK.md): the first-person view lock of the flight-loop camera build this field was drawn with: lock_R = rotation from the plane camera's frame to the locked base frame (OpenXR axes, row-major, applied after the steering anchor); 0 = no lock (identity)
     uint32_t lock_on;
     float lock_R[9];

@@ -56,7 +56,7 @@ Defaults (Thrustmaster T.Flight Hotas X; other sticks get the same layout as far
 |---|---|---|
 | 1 | Action (Circle) | Cross |
 | 2 | Air brake | |
-| 3 | Landing gear (Triangle) | Triangle |
+| 3 | Landing gear (Triangle) | Triangle (back; also listed on the MENUS: BACK row) |
 | 4 | Zoom / modifier (L3) | |
 | 5 / 6 | Horizon lock / pitch lock | |
 | 7 | Recentre the headset | |

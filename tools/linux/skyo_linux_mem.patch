@@ -1,0 +1,37 @@
+--- a/runtime/src/disc_ram.cpp
++++ b/runtime/src/disc_ram.cpp
+@@ -34,6 +34,8 @@
+ std::uint8_t *allocate(std::uint64_t size) {
+ #ifdef _WIN32
+     return static_cast<std::uint8_t *>(VirtualAlloc(nullptr, static_cast<SIZE_T>(size), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
++#elif defined(__linux__)
++    return static_cast<std::uint8_t *>(std::malloc(static_cast<std::size_t>(size)));   // Linux: pages are used only as the loader fills them
+ #else
+     (void)size;
+     return nullptr;
+@@ -43,6 +45,8 @@
+ void release(std::uint8_t *p) {
+ #ifdef _WIN32
+     if (p) VirtualFree(p, 0, MEM_RELEASE);
++#elif defined(__linux__)
++    std::free(p);
+ #else
+     (void)p;
+ #endif
+@@ -74,6 +78,16 @@
+     MEMORYSTATUSEX status{};
+     status.dwLength = sizeof status;
+     if (GlobalMemoryStatusEx(&status)) return status.ullAvailPhys;
++#elif defined(__linux__)
++    // MemAvailable of /proc/meminfo (kB): the memory a new program can get without swapping, the Linux counterpart of ullAvailPhys
++    if (std::FILE *f = std::fopen("/proc/meminfo", "r")) {
++        char line[256];
++        unsigned long long kb = 0;
++        while (std::fgets(line, sizeof line, f))
++            if (std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1) break;
++        std::fclose(f);
++        return static_cast<std::uint64_t>(kb) * 1024u;
++    }
+ #endif
+     return 0;
+ }

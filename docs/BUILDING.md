@@ -1,5 +1,7 @@
 # Building from your own disc
 
+**On Linux** (flat screen only, experimental), use [LINUX.md](LINUX.md) instead of the steps below.
+
 **These steps have not been tried from start to finish on a clean PC.** They are written down from a PC where everything was set up over time. What was checked is marked. If a step is wrong, please report or fix it.
 
 You need Windows 10 or 11, a graphics card with Vulkan, and your own USA disc of the game. Keep everything on one drive, because the build scripts link to the disc image instead of copying it.

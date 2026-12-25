@@ -34,6 +34,7 @@ void main() {
     const vec3 lit = L.c0.rgb * d0 + L.c1.rgb * d1 + L.c2.rgb * d2 + L.amb.rgb;
     vec3 vc;
     if (pc.q.z > 0.0) vc = 128.0 * lit;
+    else if (pc.q.z < 0.0) vc = floor(in_base.rgb * 255.0 + 0.5);   // B194 (SKYO_VR_FAROBJ_NIGHT): unlit, the vertex colour as the game draws its night walls
     else vc = floor(in_base.rgb * 255.0 * lit);   // the VU1 truncates (FTOI0)
     col = vec4(vc / 255.0, in_base.a);
     uv = in_uv;
@@ -41,5 +42,11 @@ void main() {
     {
         const vec3 v0 = pc.q.z > 0.0 ? vec3(128.0) * L.c0.rgb * d0 : in_base.rgb * 255.0 * L.c0.rgb * d0;
         col0 = v0 / 255.0;
+        if (pc.q.z < 0.0) {   // B194: unlit, yet the game's near copy still takes received shadows (world_sh.frag: by the first light's share of the grey light): the same share here
+            const vec3 g = vec3(1.0 / 3.0);
+            const float s0 = dot(L.c0.rgb, g) * d0;
+            const float tot = s0 + dot(L.c1.rgb, g) * d1 + dot(L.c2.rgb, g) * d2 + dot(L.amb.rgb, g);
+            col0 = vc / 255.0 * (s0 / max(tot, 1e-4));
+        }
     }
 }

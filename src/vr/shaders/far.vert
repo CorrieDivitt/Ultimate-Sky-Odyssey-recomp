@@ -34,6 +34,7 @@ void main() {
     const vec3 lit = L.c0.rgb * d0 + L.c1.rgb * d1 + L.c2.rgb * d2 + L.amb.rgb;
     vec3 vc;
     if (pc.q.z > 0.0) vc = 128.0 * lit;
+    else if (pc.q.z < 0.0) vc = floor(in_base.rgb * 255.0 + 0.5);   // B194 (SKYO_VR_FAROBJ_NIGHT): unlit, the vertex colour as the game draws its night walls
     else vc = floor(in_base.rgb * 255.0 * lit);   // the VU1 truncates (FTOI0)
     col = vec4(vc / 255.0, in_base.a);
     uv = in_uv;

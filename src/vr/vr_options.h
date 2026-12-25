@@ -1652,12 +1652,12 @@ inline void hotas_draw(Canvas &cv, State &s, const std::vector<int> &rows) {
             label = a >= hm::hDUp && a <= hm::hDRight ? ctl_label(padmap::kDUp + (a - hm::hDUp)) : std::string(hm::def(a).label);
             if (s.cap == row) val = "PRESS A BUTTON OR HAT...", tint = 1;
             else {
-                val = hm::action_text_locked(l, l.map, a);
+                val = hm::shown_text_locked(l, l.map, a);
                 bool any = false;
                 for (const hm::Dev &d : l.dev) any = any || d.used;
                 if (!any) val = "-";
                 const hm::Map stock;
-                for (const hm::Dev &d : l.dev) if (d.used && hm::profile_of(l.map, d) && val != hm::action_text_locked(l, stock, a)) tint = 2;
+                for (const hm::Dev &d : l.dev) if (d.used && hm::profile_of(l.map, d) && val != hm::shown_text_locked(l, stock, a)) tint = 2;
             }
         }
         auto fit = [&](const std::string &t, float k, int maxw) { while (k > 0.45f && cv.width(kFontBold, t.c_str(), k) > maxw) k -= 0.02f; return k; };
@@ -1669,7 +1669,10 @@ inline void hotas_draw(Canvas &cv, State &s, const std::vector<int> &rows) {
         cv.text(kFontBold, label.c_str(), 224, base, k, info ? 0.82f : 1.0f, row == 8090 ? 255 : info ? (sel ? 220 : 150) : cr, row == 8090 ? 190 : info ? (sel ? 244 : 190) : cg, row == 8090 ? 120 : info ? (sel ? 230 : 180) : cb, 1.0f);
         const bool barred = bar <= 1.0f;
         const int vx = row >= 8100 && row < 8108 ? 960 : info ? 800 : 840;
-        cv.text(kFontBold, val.c_str(), vx, base, fit(val, info ? 0.66f : 0.82f, barred ? 250 : 1230 - vx), 0.9f, tint ? 255 : sel ? 244 : 130, tint == 1 ? 120 : tint == 2 ? 205 : sel ? 244 : 130, tint == 1 ? 110 : tint == 2 ? 90 : sel ? 244 : 134, 1.0f);
+        const int vroom = barred ? 250 : 1230 - vx;
+        const float vk = fit(val, info ? 0.66f : 0.82f, vroom);
+        for (size_t len = val.size(); len > 8 && cv.width(kFontBold, val.c_str(), vk) > vroom;) val = val.substr(0, --len - 2) + "..";   // B201: cut like the labels
+        cv.text(kFontBold, val.c_str(), vx, base, vk, 0.9f, tint ? 255 : sel ? 244 : 130, tint == 1 ? 120 : tint == 2 ? 205 : sel ? 244 : 130, tint == 1 ? 110 : tint == 2 ? 90 : sel ? 244 : 134, 1.0f);
         if (barred) {   // the present position: centre line, filled towards where the axis is
             const int x0 = 1100, x1 = 1230, mid = (x0 + x1) / 2, to = mid + static_cast<int>(bar * (x1 - x0) / 2);
             cv.rect(x0, base - 24, x1, base - 6, 60, 70, 80, 0.9f);

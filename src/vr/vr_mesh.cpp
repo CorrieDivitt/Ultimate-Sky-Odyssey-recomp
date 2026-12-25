@@ -2,6 +2,7 @@
 //   x_gs = cx + fx*X/w, y_gs = cy + fy*Y/w (GS pixels, vertex words are 12.4), Q = 1/w for textured prims, Zgs = A/w + B (untextured prims:
 //   Q is stale, w comes from Z). View space is x right, y down, z forward; the mesh is turned into x right, y up, -z forward (OpenXR).
 #include "vr_mesh.h"
+#include "vr_briefing.h"   // B193 (docs\BRIEFING_VR.md)
 #include "vr_movie.h"   // B117 (docs\MOVIES.md): the movies woven from their fields
 #include "vr_next.h"
 #include "vr_smooth.h"
@@ -1575,6 +1576,7 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
         for (int i = 0; i < 3; ++i) out.far_eye[i] = cam->far_eye[i];
         for (int r = 0; r < 3; ++r) for (int k = 0; k < 3; ++k) out.far_m[r * 3 + k] = cam->view[r * 4 + k];
         std::memcpy(out.far_obj, cam->far_obj, sizeof out.far_obj), std::memcpy(out.far_wanted, cam->far_wanted, sizeof out.far_wanted), std::memcpy(out.far_resident, cam->far_resident, sizeof out.far_resident), std::memcpy(out.far_light, cam->far_light, sizeof out.far_light), std::memcpy(out.far_lt, cam->far_lt, sizeof out.far_lt);
+        out.far_night = cam->far_night != 0;
     }
     out.water_light[0] = out.water_light[1] = out.water_light[2] = 1.0f;
     if (water_light_on() && out.far_valid) water_light_factor(out.far_light, out.field, out.water_light);
@@ -1612,6 +1614,12 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
     const bool hud = hud_enabled();
     const bool flight = !(hud && cam && cam->flight_valid && !cam->flight);
     const LiveBuild lbq = live_build();   // B79: the live pause variant (a pause field built as a flight picture); the request is for this call only
+    out.brief.reset();
+    out.brief_fade = 0.0f;
+    if (hud && !flight && !lbq.on) {   // B193: a mission briefing shown as a 3D scene (nothing with SKYO_VR_BRIEFING=0: no snapshot exists)
+        auto bs = skyo::brief::find(out.field);
+        if (bs && bs->look > 0) out.brief = std::move(bs);
+    }
     live_build() = LiveBuild{};
     std::uint32_t live_hud_n = 0;
     std::uint32_t main_fbp = 0, first_idx = ~0u, last_p1 = 0, p1n = 0;
@@ -1640,7 +1648,7 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
         if (cnt[0] > cnt[main_fbp]) main_fbp = 0;
     }
     const bool mv_on = hud && !flight && skyo::movie::on() && count >= 100000 && movie_weave(out, records, count, main_fbp);   // B117: the movie's points are taken here (woven); the loop below skips them
-    const bool pause_try = hud && skyo::opt::pause_ours_on() && !lbq.on && (flight ? out.flight_known : (p1n >= 200 && have_p1));   // B78 (SKYO_PAUSE_OURS): flight fields keep their HUD's structure; a non-flight field with a frozen 3D scene is tested for the pause rule
+    const bool pause_try = hud && skyo::opt::pause_ours_on() && !lbq.on && !out.brief && (flight ? out.flight_known : (p1n >= 200 && have_p1));   // B78 (SKYO_PAUSE_OURS): flight fields keep their HUD's structure; a non-flight field with a frozen 3D scene is tested for the pause rule
     g_pend.clear(), g_logq.clear(), g_points_font = 0, g_letters_seen = false;   // HUD2: build state of the held-back prims
     if (hud && flight && mappiece_panel_on() && mappiece_scene_now()) {   // B135
         out.st.fullscreen_prims += 1;
@@ -1750,6 +1758,34 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
                 ++out.st.hud_other_fb;
                 if (!flight) continue;
             } else if (!flight) {   // menu / hangar / briefing / pause: the whole picture flat, no 3D
+                if (out.brief) {   // B193: the panel keeps the 2D only: not the scene (PATH1), not the full-screen sprites (the 4 leading prims and the fade)
+                    if (path == 1) continue;
+                    std::uint64_t pa;
+                    std::memcpy(&pa, rec + 8, sizeof pa);
+                    if ((pa & 7) == 6 && need >= 2) {
+                        const RecVert a = read_vert(rec, 0), b = read_vert(rec, 1);
+                        if (std::abs(static_cast<long>(b.x) - static_cast<long>(a.x)) >= 600 * 16 && std::abs(static_cast<long>(b.y) - static_cast<long>(a.y)) >= 200 * 16) {
+                            {   // B201: the game's fade: any blend that takes the picture below toward black (ALPHA (A-B)*C+D with D = the frame)
+                                std::uint64_t al;
+                                std::memcpy(&al, rec + 8 + 8 * 5, 8);
+                                const unsigned ab = static_cast<unsigned>(al & 0xCF);   // A, B, D (C left out)
+                                const float cs = static_cast<float>(((b.rgba & 0xFFu) + ((b.rgba >> 8) & 0xFFu) + ((b.rgba >> 16) & 0xFFu)) / 3u) / 255.0f;
+                                const float c = ((al >> 4) & 3) == 2 ? static_cast<float>((al >> 32) & 0xFFu) / 128.0f : static_cast<float>(b.rgba >> 24) / 128.0f;
+                                float f = 0.0f;
+                                if ((pa & 0x40) && !(pa & 0x10)) {
+                                    if (ab == 0x44 && cs < 0.02f) f = c;          // (Cs - Cd) * C + Cd, black
+                                    else if (ab == 0x42) f = c * cs;              // Cd - Cs * C
+                                    else if (ab == 0x46) f = c;                   // Cd - Cd * C
+                                }
+                                out.brief_fade = std::max(out.brief_fade, std::min(1.0f, f));
+                                static std::set<std::uint64_t> seen;
+                                if (seen.size() < 12 && seen.insert((static_cast<std::uint64_t>(pa & 0x7FF) << 40) | (static_cast<std::uint64_t>(al & 0xFF) << 32) | (b.rgba & 0xFFFFFFu)).second)
+                                    std::fprintf(stderr, "[skyo-brief] full-screen sprite: field %llu prim %llx alpha %llx rgba %08x -> fade %.2f\n", static_cast<unsigned long long>(out.field), static_cast<unsigned long long>(pa), static_cast<unsigned long long>(al), b.rgba, static_cast<double>(f));
+                            }
+                            continue;
+                        }
+                    }
+                }
                 const std::uint32_t pv0 = static_cast<std::uint32_t>(out.verts.size());
                 add_panel_prim(out, rec, true);
                 if (pause_try && have_p1 && r > last_p1) {   // B78: a 2D record of the tail: its signature and the vertices it took

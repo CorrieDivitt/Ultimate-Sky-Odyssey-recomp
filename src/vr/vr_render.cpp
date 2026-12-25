@@ -19,6 +19,7 @@
 #include <openxr/openxr_platform.h>
 
 #include "vr_bridge.h"
+#include "vr_dynperiod.h"
 #include "vr_probe.h"    // B150 SKYO_INPUT_PROBE
 #include "vr_report.h"   // B146: the picture of an in-game report
 #include "ps2/skyo_diag.hpp"   // B134: SKYO_PIPE_LOG (a line per Vulkan shader module / pipeline we build)
@@ -27,6 +28,7 @@
 #include "vr_dash.h"
 #include "vr_dash_default_planes.h"
 #include "vr_internal.h"
+#include "vr_briefing.h"   // B193 (docs\BRIEFING_VR.md)
 #include "vr_landing.h"   // SKYO_LANDING_GUIDE: the trial's landing guide (docs\LANDING_GUIDE.md)
 #include "vr_sea.h"
 #include "vr_snap.h"   // B80 test only
@@ -224,6 +226,7 @@ public:
             create_framebuffers();
         }
         create_hud();
+        create_brief();   // B193
         create_dash();
         create_cockpit();
         create_farland();
@@ -446,6 +449,7 @@ private:
         }
         float now = 0;
         if (cur) cur(session_, &now);
+        dyn_refresh_fn_ = cur;   // B195: dyn_note_period asks it again for a suspect period
         std::fprintf(stderr, "[skyo-vr] refresh rates offered (XR_FB_display_refresh_rate): [%s] Hz, current %.1f Hz. Not requested: the game runs at 60.\n", list.c_str(), now);
     }
 
@@ -2201,12 +2205,17 @@ private:
     bool dyn_on_ = false, dyn_hold_full_ = false, dyn_eyes_pending_ = false, dyn_panel_pending_ = false;
     // B178b: SteamVR reports a doubled period (60 of 120 Hz) while frames are being missed (owner run b131vr: 81 s); taken at face value the budget would double just when it must not.
     // The shortest period counts; a longer one is accepted only after 30 s without a break (the headset's rate really changed).
-    Clock::time_point dyn_period_ok_ = Clock::now();
+    // B195 (vr_dynperiod.h): after those 30 s a doubled period was still taken, and the budget doubled with it. SKYO_VR_DYNRES_GUARD=0 = as before.
+    skyo::DynPeriod dyn_period_;
+    bool dyn_guard_ = true;
+    PFN_xrGetDisplayRefreshRateFB dyn_refresh_fn_ = nullptr;   // set by log_refresh_rates when the runtime offers it
     void dyn_note_period(double ms) {
-        const auto now = Clock::now();
-        if (!dyn_period_seen_ || ms <= dyn_period_ms_ * 1.05 || ms_between(dyn_period_ok_, now) > 30000.0) dyn_period_ms_ = ms, dyn_period_ok_ = now, dyn_period_seen_ = true;
+        float hz = 0;
+        const double now = std::chrono::duration<double, std::milli>(Clock::now().time_since_epoch()).count();
+        if (dyn_period_.note(ms, now, dyn_guard_, [&] { if (dyn_refresh_fn_ && XR_FAILED(dyn_refresh_fn_(session_, &hz))) hz = 0; return static_cast<double>(hz); }))
+            std::fprintf(stderr, "[skyo-dynres] display period %.2f ms refused: %.1f times the shortest seen (%.2f ms) and the runtime reports %.1f Hz (0 = not reported); the budget stays at the one for %.2f ms (SKYO_VR_DYNRES_GUARD=0 = as before)\n", ms, ms / dyn_period_.shortest, dyn_period_.shortest, static_cast<double>(hz), dyn_period_.ms);
+        dyn_period_ms_ = dyn_period_.ms;
     }
-    bool dyn_period_seen_ = false;
     double dyn_min_ = 0.75, dyn_ms_ = 0, dyn_force_ = 0, dyn_s_ = 1.0, dyn_period_ms_ = 1000.0 / 120.0;
     double dyn_area_ = 1.0, dyn_side_ = 1.0, dyn_panel_ms_ = 0, dyn_panel_last_[3] = {}, dyn_st_panel_max_ = 0;
     std::uint32_t dyn_panel_n_ = 0;
@@ -2220,6 +2229,7 @@ private:
     void dyn_init() {
         if (flat_) return;
         dyn_on_ = env_switch("SKYO_VR_DYNRES");
+        dyn_guard_ = env_switch("SKYO_VR_DYNRES_GUARD");   // B195
         dyn_min_ = std::min(1.0, std::max(0.5, env_num("SKYO_VR_DYNRES_MIN", 0.75)));
         dyn_ms_ = std::max(0.0, env_num("SKYO_VR_DYNRES_MS", 0.0));
         const double f = env_num("SKYO_VR_DYNRES_FORCE", 0.0);
@@ -2324,6 +2334,7 @@ private:
             float rgb[3] = {clear_rgb, clear_rgb, clear_rgb * 1.4f};
             if (mesh_ && mesh_->has_bg && !stale_ && !env("SKYO_VR_BG_DARK") && !(mesh_->hud && !mesh_->flight))   // the game's own clear colour (the sky) behind the world
                 rgb[0] = float(mesh_->bg_rgba & 255) / 255.0f, rgb[1] = float((mesh_->bg_rgba >> 8) & 255) / 255.0f, rgb[2] = float((mesh_->bg_rgba >> 16) & 255) / 255.0f;
+            if (br_on_) brief_clear_colour(rgb);   // B193
             for (float &x : rgb) x = srgb_ ? std::pow(x, 2.2f) : x;
             cv[0].color = {{rgb[0], rgb[1], rgb[2], 1.0f}};
             cv[1].depthStencil = {0.0f, 0};   // reversed Z
@@ -2335,7 +2346,8 @@ private:
             vkCmdSetViewport(cmd_, 0, 1, &vp);
             vkCmdSetScissor(cmd_, 0, 1, &sc);
             pf_mark(kPfOther);   // B175
-            if (mesh_ && !mesh_->verts.empty() && !stale_) {
+            if (br_on_) brief_record(e);   // B193: the briefing scene in place of the world
+            else if (mesh_ && !mesh_->verts.empty() && !stale_) {
                 const VkDeviceSize zero = 0;
                 vkCmdBindVertexBuffers(cmd_, 0, 1, &vb_, &zero);
                 if (!sm_only_own_) record_list(mesh_->sky, true, mul(proj[e], sky_view[e]));
@@ -2414,7 +2426,10 @@ private:
             }
             if (flat_) { record_flat_hud(); record_pause_ui(); }   // SKYO_FLAT: gauge tiles in screen space, anchored to the left / right edges (vr_flat_render.inc); B78: the game's pause UI over the held flight frame
             else if (sphere_now()) record_sphere_eye(e);
-            else if (mesh_ && mesh_->hud && panel_active() && !hud_.quad) record_present_eye(panel_vp_[e], cockpit_now_);
+            else if (mesh_ && mesh_->hud && panel_active() && (!hud_.quad || br_on_)) {
+                if (br_on_) brief_panel(e);   // B193: the game's 2D in three parts
+                else record_present_eye(panel_vp_[e], cockpit_now_);
+            }
             if (!flat_) record_dash_eye(e);   // B10: the dash tiles and the virtual stick (nothing unless SKYO_VR_DASH / SKYO_VR_VSTICK and first person)
             if (!flat_) pzv_record_eye(e);   // B79: the game's pause UI on its board (VR)
             ovl_record_eye(e);   // B69: the PC OPTIONS menu board
@@ -3195,6 +3210,10 @@ private:
     }
     float fo_bias_ = 3e-4f, fo_dist_ = 40000.0f, fo_t144_ = 2000.0f;   // fo_t144_: SKYO_VR_FAROBJ_T144 (m)
     bool fo_texfix_ = true;            // B136 SKYO_VR_FAROBJ_TEXFIX (default 1; 0 = type 52 keeps its baked texture AIM 333, the red glyph image): the file's record override for type 52 (AIM 332, white water) is used
+    // B194 (SKYO_VR_FAROBJ_NIGHT, default 1; 0 = as before): at night houses (type 1) and windmills (168) take their night wall textures AIM 336 / 337 and are drawn unlit (file vertex colour x texture), like the game's own copies
+    bool fo_night_on_ = false;
+    int fo_night_tex_[2] = {-1, -1}, fo_night_state_ = -1;   // dense texture ids of AIM 336 / 337; last logged state (-1 none yet, 0 day, 1 night)
+    std::uint32_t fo_night_n_[2] = {};                       // records of type 1 / 168
     std::uint32_t fo_skip_tex_ = 0;    // B136 SKYO_VR_FAROBJ_SKIP_TEX (default 0 = off): an AIM id; far-object groups whose texture is that entry are not drawn
     std::uint32_t fo_skip_groups_ = 0; // groups skipped by SKIP_TEX in the last frame (statistics only)
     std::uint64_t fo_last_field_ = ~0ull;
@@ -3405,6 +3424,15 @@ private:
             std::fprintf(stderr, "[skyo-obj] TEXFIX %s (SKYO_VR_FAROBJ_TEXFIX=0 off): %u type 52 records (the waterfalls) %s | SKIP_TEX %u (SKYO_VR_FAROBJ_SKIP_TEX=<AIM id>, 0 = off): far groups with that texture %s\n",
                          fo_texfix_ ? "ON" : "off", texfix_recs, tfx.c_str(), fo_skip_tex_, fo_skip_tex_ ? "are not drawn" : "are all drawn");
         }
+        {   // B194: the night wall textures are already in farobj.bin
+            fo_night_on_ = env_num("SKYO_VR_FAROBJ_NIGHT", 1.0) != 0.0;
+            for (std::uint32_t i = 0; i < ntex; ++i) { if (fo_tex_[i].aim == 336) fo_night_tex_[0] = static_cast<int>(i); if (fo_tex_[i].aim == 337) fo_night_tex_[1] = static_cast<int>(i); }
+            for (const FoRec &R : fo_recs_) { if (R.typ == 1) ++fo_night_n_[0]; else if (R.typ == 168) ++fo_night_n_[1]; }
+            const bool have = fo_night_tex_[0] >= 0 && fo_night_tex_[1] >= 0;
+            std::fprintf(stderr, "[skyo-obj] FAROBJ_NIGHT %s (SKYO_VR_FAROBJ_NIGHT=0 off): outside 06:00-18:00 of the game clock %u houses and %u windmills draw their night walls (AIM 336 / 337), unlit%s\n", fo_night_on_ && have ? "ON" : "off",
+                         fo_night_n_[0], fo_night_n_[1], have ? "" : " | this farobj.bin has no AIM 336 / 337: off");
+            fo_night_on_ = fo_night_on_ && have;
+        }
         std::string tl;
         for (const auto &kv : type_count) tl += (tl.empty() ? "" : ", ") + std::to_string(kv.first) + " x" + std::to_string(kv.second);
         std::fprintf(stderr, "[skyo-obj] FAROBJ ON (SKYO_VR_FAROBJ=0 off): file %s, %zu records in %zu chunks (%u triangles baked, %.1f MB vertices), %u textures preloaded before the first draw | types drawn: %s%s | hand-over: ours hidden only when chunk resident AND flag set AND actor has nodes, kept for %d more fields (SKYO_VR_FAROBJ_OVERLAP) depth-biased behind by %.1e (_BIAS) | yaw flip %s (SKYO_VR_FAROBJ_YAWFLIP) | drawn to %.0f m (_DIST)%s\n",
@@ -3604,6 +3632,11 @@ private:
         (void)slot_of_chunk_hint;
         const bool new_field = ms.field != fo_last_field_ && !overlay;
         if (new_field) fo_last_field_ = ms.field, fo_anim_update(ms);
+        const bool night = fo_night_on_ && ms.far_night;   // B194
+        if (new_field && fo_night_on_ && static_cast<int>(night) != fo_night_state_) {
+            fo_night_state_ = night ? 1 : 0;
+            std::fprintf(stderr, "[skyo-obj] FAROBJ_NIGHT field %llu: %s: %u houses and %u windmills on the whole map draw their %s walls\n", static_cast<unsigned long long>(ms.field), night ? "NIGHT" : "DAY", fo_night_n_[0], fo_night_n_[1], night ? "lit night" : "day");
+        }
         const std::uint32_t dcopy = fo_dmap_ ? (fo_dcall_++ % fo_dcopies_) : 0;
         const std::uint64_t vbl_now = ms.field + 1;
         const VkDeviceSize zero = 0;
@@ -3686,6 +3719,9 @@ private:
                         std::uint32_t tex = G.tex;
                         if (tex == 0xFFFFFFFEu) return false;
                         if (tex != 0xFFFFFFFFu && R.ovr >= 0) tex = static_cast<std::uint32_t>(R.ovr);
+                        const bool lit_walls = night && (R.typ == 1 || R.typ == 168);   // B194: every node of these models is a night-wall node in the game, the untextured triangles too
+                        if (lit_walls && tex != 0xFFFFFFFFu) tex = static_cast<std::uint32_t>(fo_night_tex_[R.typ == 1 ? 0 : 1]);
+                        fpc.q[2] = lit_walls ? -1.0f : 0.0f;   // q.z < 0: unlit (far.vert / far_sh.vert)
                         if (fo_skip_tex_ && tex != 0xFFFFFFFFu && tex < fo_tex_.size() && fo_tex_[tex].aim == fo_skip_tex_) { ++fo_skip_groups_; return false; }   // B136 SKYO_VR_FAROBJ_SKIP_TEX
                         VkDescriptorSet set = white_.set;
                         if (tex != 0xFFFFFFFFu) {
@@ -3794,6 +3830,7 @@ private:
     std::uint64_t sea_last_logged_ = 0, sea_last_field_ = ~0ull;
     std::uint32_t sea_fit_n_ = 0, sea_rej_ = 0;
 #include "vr_ufo.inc"   // B63: the own UFO
+#include "vr_briefing.inc"   // B193: the 3D mission briefing (VR only)
 #include "vr_sea.inc"   // the new sea (SKYO_VR_SEA=1, docs\NEW_SEA.md)
 #include "vr_shadow.inc"   // sun shadows of the land (SKYO_VR_SUN_SHADOWS=1, docs\SHADOWS.md Gate B)
     void create_sea() {
@@ -5675,7 +5712,7 @@ private:
 
     // the panel image drawn as a quad in an eye (SKYO_VR_HUD_TARGET=eyes); inside the eye's render pass
     void record_present_eye(const Mat4 &vp, bool depth_test = false) {   // depth_test: with the cockpit drawn, the panel is tested against it (and the world), so HUD_DIST decides whether it is in front or behind
-        if (!panel_active() || hud_.quad) return;
+        if (!panel_active() || (hud_.quad && !br_on_)) return;
         const VkDeviceSize zero = 0;
         vkCmdBindVertexBuffers(cmd_, 0, 1, &ov_vb_, &zero);
         vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_for((depth_test ? 1u << 3 : 0u) | 1u << 5 | 1u << 10));
@@ -5765,6 +5802,7 @@ private:
                 const auto &sc = *reinterpret_cast<XrEventDataSessionStateChanged *>(&ev);
                 std::fprintf(stderr, "[skyo-vr] session state %d\n", int(sc.state));
                 focused_ = sc.state == XR_SESSION_STATE_FOCUSED;
+                skyo::brief::g_xr_focused.store(focused_);   // B193
                 skyo::probe::note_xr(int(sc.state));   // B150 SKYO_INPUT_PROBE
                 if (focused_ && recenter_at_ == Clock::time_point{}) recenter_at_ = Clock::now() + std::chrono::milliseconds(1200);
                 if (sc.state == XR_SESSION_STATE_READY) {
@@ -5996,9 +6034,10 @@ private:
                 note_head_for_log(views[0].pose.orientation);
                 if (mesh_) age_fields_.add(static_cast<double>(g.newest_field.load() - mesh_->field));
                 ghost_prepare(a4, gpre);   // B122 SKYO_GHOST (VR): both eyes draw the ghost from this one pose
+                brief_prepare(gpre, {views[0].fov, views[1].fov});   // B193
                 record_eyes(img, proj, view, sky, false, sm_active_ ? &view_own : nullptr, sm_active_ ? &view_sh : nullptr, sm_active_ ? &view_tr : nullptr);
                 std::uint32_t quad_img = 0;
-                const bool quad_now = hud_.on && hud_.quad && quad_sc_ && panel_active() && pose_ok && !sphere_now();
+                const bool quad_now = hud_.on && hud_.quad && quad_sc_ && panel_active() && pose_ok && !sphere_now() && !br_on_;
                 if (quad_now) {   // the panel image into the quad layer's own swapchain image
                     XrSwapchainImageAcquireInfo qa{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
                     XrSwapchainImageWaitInfo qw{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
@@ -6296,6 +6335,10 @@ private:
             const std::uint64_t ovl_dump_ver = skyo::opt::g_version.load();
             const bool ovl_dump_now = !dump_dir_.empty() && skyo::opt::enabled() && std::getenv("SKYO_PC_OPTIONS_DUMP") && skyo::opt::wanted() && ovl_dump_ver != ovl_dump_ver_;   // B69 (test only): a picture of every change of what the PC OPTIONS menu shows
             ghost_prepare(a4, gpre);   // B122 SKYO_GHOST (VR, offscreen)
+            {   // B193
+                const XrFovf bf{-hfov * 0.5f * d2r, hfov * 0.5f * d2r, vfov * 0.5f * d2r, -vfov * 0.5f * d2r};
+                brief_prepare(gpre, {bf, bf});
+            }
             record_eyes({0, 0}, proj, view, sky, want_dump || time_dump || want_cov || ovl_dump_now || pzv_dump_now, sm_active_ ? &view_own : nullptr, sm_active_ ? &view_sh : nullptr, sm_active_ ? &view_tr : nullptr);
             end_submit();
             if (pf_qp_) pf_nowait_.add(ms_between(t0, Clock::now()) - pf_last_fence_);   // B175: before the queue wait below (offscreen)

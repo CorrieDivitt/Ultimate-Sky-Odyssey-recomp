@@ -377,3 +377,13 @@ Switch `SKYO_LANDWATER_DIST=<m>`: unset = follows SKYO_FAR when > 2000 (live wit
 Patch: `tools\pnr_patches\far_cave` ("B189"), in the unused routines at 0x1CD960..0x1CD984 (nothing in the ELF jumps, branches or points into 0x1CD8D0..0x1CDA4F).
 Log: `[skyo-landwater]` (switch state; polygon arena peak; warning above 75 %, and the clamp is then left off). Test only: `SKYO_LANDWATER_TEST_OFF=<field>-<field>`.
 Cost: with the VU0 words lifted, VU0 programs 0x338 and 0x460 have no compiled form and run in the interpreter (docs/FAR_BUILD.md).
+
+## B203: chimney smoke, waterfall foam and mist from further away (SKYO_FX_SPAWN, SKYO_FX_SPAWN_MIST)
+
+Land record types 172 (smoke), 139 (foam) and 110 (mist) only create an effect; they appeared at the spawn box of 2300 m (0x1D95A4 / CC) and left at 2500 m (0x182CE8).
+`SKYO_FX_SPAWN=<m>` (default 4000; 0 = stock; max 20000) moves 172 and 139; `SKYO_FX_SPAWN_MIST=1` (default 0) adds 110. Despawn = spawn + 200 m. At the STOCK draw distance nothing changes. Every other type keeps its distance.
+Patch: `tools\pnr_patches\far_cave` ("B203"), a 64-bit type mask (bit = type - 110) and two boxes at 0x1CD988..0x1CD994 and two helpers 0x1CD998 / 0x1CD9E0 in front of B143's (unused routine space). The game must be translated again. Log lines `[skyo-fx]`; `SKYO_FX_LOG=1` lists every actor that appears.
+Measured (build\b203, VR offscreen, replay of save f015431): the village plumes of fields 16164 / 16250 / 16465 / 16479 are there from 15433; 124 other actor spawns are the same (place within 8 m, field +-1); the replay drifts 1 m in height and 4 m sideways by field 16700.
+Foam (save f009833): there from the first field instead of 10113 (picture: clear). Actors used worst 105 (100 with the switch off) of 400, effects 25 (18) of 512. CPU cost not measured.
+Drawing distance (B203): the added plumes ARE drawn far out (a puff at 2.67 km, field 16620, only with the switch on). The others in that village are not to be seen at 1.8 to 2.2 km with the switch off or on (behind the bridge and the ground), so little changes on that approach.
+STOCK draw distance checked in the flat exe: patch off, boxes 2300 / 2500, mask 0.

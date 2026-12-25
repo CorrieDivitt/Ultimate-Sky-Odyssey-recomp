@@ -65,10 +65,10 @@ patch=1,EE,001AA198,word,0C073771
 // (metres << 15, stock 2500 = 0x04E20000). Spawn test 0x1D9490: the two compares `slti v0,v0,0x8FC` (0x1D95A4, 0x1D95CC) now follow `jal 0x1CDDF4` at 0x1D959C / 0x1D95C4 (the helper makes |diff| and does the slt with the box of the
 // record type in a0 = lhu 0(record); the old bltzl/negu/slti slots are nops). Despawn 0x182CE8: 0x182D08 / 0x182D38 `jal 0x1CDE18` (max(a1,v1) = |diff|, box of the actor type lhu 0x188(actor)), the x and z blocks rewritten
 // around it (0x182D10 b 0x182D24; 0x182D40..4C bnez / move / b / ld ra). Same unused routine as the B19 / B139 words (no jump, branch or pointer to 0x1CDDD4..0x1CDE3F in the ELF; 0x1CDE40 left alone).
-patch=1,EE,00182D08,word,0C073786
+patch=1,EE,00182D08,word,0C073678
 patch=1,EE,00182D10,word,10000004
 patch=1,EE,00182D14,word,00000000
-patch=1,EE,00182D38,word,0C073786
+patch=1,EE,00182D38,word,0C073678
 patch=1,EE,00182D3C,word,0043182F
 patch=1,EE,00182D40,word,14400009
 patch=1,EE,00182D44,word,0000102D
@@ -104,10 +104,10 @@ patch=1,EE,001CDE30,word,3C01001D
 patch=1,EE,001CDE34,word,8C23DDE0
 patch=1,EE,001CDE38,word,03E00008
 patch=1,EE,001CDE3C,word,0065102A
-patch=1,EE,001D959C,word,0C07377D
+patch=1,EE,001D959C,word,0C073666
 patch=1,EE,001D95A0,word,00000000
 patch=1,EE,001D95A4,word,00000000
-patch=1,EE,001D95C4,word,0C07377D
+patch=1,EE,001D95C4,word,0C073666
 patch=1,EE,001D95C8,word,00000000
 patch=1,EE,001D95CC,word,00000000
 
@@ -170,3 +170,50 @@ patch=1,EE,001E1230,word,0C07365A
 patch=1,EE,001E142C,word,0C07365A
 patch=1,EE,001E1654,word,0C07365A
 patch=1,EE,001E187C,word,0C07365A
+
+// B203 chimney smoke (record type 172), waterfall foam (139) and mist (110) from further away (SKYO_FX_SPAWN, SKYO_FX_SPAWN_MIST; docs\OBJECT_POPIN.md "B203"). Stock values in place (mask 0 = every type as before).
+// 0x1CD988 = 64-bit type mask (bit = type - 110; written by the runtime), 0x1CD990 = spawn box in metres for the masked types (stock 2300), 0x1CD994 = their despawn box (metres << 15, stock 2500).
+// 0x1CD998 = spawn helper in front of B143's 0x1CDDF4 (jal at 0x1D959C / 0x1D95C4; a0 = record type, v0 = difference; writes only v0, v1, at): a masked type gets |v0| < box, every other type goes on to 0x1CDDF4.
+// 0x1CD9E0 = despawn helper in front of B143's 0x1CDE18 (jal at 0x182D08 / 0x182D38; a0 = actor, a1 / v1 = the two differences; writes only v0, v1, a1, at), same rule on the actor type lhu 0x188(a0).
+// 0x1CD988..0x1CDA4F is part of the unused routines named in B189 below (B189 uses 0x1CD960..0x1CD987); no jump, branch, lui pair or data word of the ELF points into 0x1CD8D0..0x1CDA4F and no other pnach here writes there.
+patch=1,EE,001CD988,word,00000000
+patch=1,EE,001CD98C,word,00000000
+patch=1,EE,001CD990,word,000008FC
+patch=1,EE,001CD994,word,04E20000
+patch=1,EE,001CD998,word,2481FF92
+patch=1,EE,001CD99C,word,2C230040
+patch=1,EE,001CD9A0,word,1060000D
+patch=1,EE,001CD9A4,word,00000000
+patch=1,EE,001CD9A8,word,3C03001D
+patch=1,EE,001CD9AC,word,DC63D988
+patch=1,EE,001CD9B0,word,00231816
+patch=1,EE,001CD9B4,word,30630001
+patch=1,EE,001CD9B8,word,10600007
+patch=1,EE,001CD9BC,word,00000000
+patch=1,EE,001CD9C0,word,04420001
+patch=1,EE,001CD9C4,word,00021023
+patch=1,EE,001CD9C8,word,3C01001D
+patch=1,EE,001CD9CC,word,8C23D990
+patch=1,EE,001CD9D0,word,03E00008
+patch=1,EE,001CD9D4,word,0043102A
+patch=1,EE,001CD9D8,word,0807377D
+patch=1,EE,001CD9DC,word,00000000
+patch=1,EE,001CD9E0,word,94820188
+patch=1,EE,001CD9E4,word,2442FF92
+patch=1,EE,001CD9E8,word,2C410040
+patch=1,EE,001CD9EC,word,1020000D
+patch=1,EE,001CD9F0,word,00000000
+patch=1,EE,001CD9F4,word,3C01001D
+patch=1,EE,001CD9F8,word,DC21D988
+patch=1,EE,001CD9FC,word,00410816
+patch=1,EE,001CDA00,word,30210001
+patch=1,EE,001CDA04,word,10200007
+patch=1,EE,001CDA08,word,00000000
+patch=1,EE,001CDA0C,word,00A3102A
+patch=1,EE,001CDA10,word,0062280B
+patch=1,EE,001CDA14,word,3C01001D
+patch=1,EE,001CDA18,word,8C23D994
+patch=1,EE,001CDA1C,word,03E00008
+patch=1,EE,001CDA20,word,0065102A
+patch=1,EE,001CDA24,word,08073786
+patch=1,EE,001CDA28,word,00000000

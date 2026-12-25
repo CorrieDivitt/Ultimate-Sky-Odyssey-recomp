@@ -589,6 +589,23 @@ inline std::string action_text_locked(const Live &l, const Map &m, int act) {
     }
     return s.empty() ? "NONE" : s;
 }
+// B195: a MENUS row also names the controls of other actions that send the same PS2 button on menu screens (button 3, LANDING GEAR, is Triangle there too and goes back)
+inline std::string shown_text_locked(const Live &l, const Map &m, int act) {
+    std::string s = action_text_locked(l, m, act);
+    if (act < hOk || act > hMRight) return s;
+    for (const Dev &d : l.dev) {
+        if (!d.used) continue;
+        for (const Bind &b : binds_of(m, d)) {
+            if (b.act == act || !(b.when & kMenu) || def(b.act).word != def(act).word) continue;
+            const bool there = (b.c1 >> 12) == 1 ? (b.c1 & 0xFFF) < d.j.nbuttons : (b.c1 >> 12) == 2 ? ((b.c1 >> 4) & 0xF) < d.j.nhats : ((b.c1 & 0xFFF) >> 1) < d.j.naxes;
+            if (!there) continue;
+            const std::string t = dev_tag(l.dev, d.id) + ctl_name(b.c1) + (b.c2 ? " + " + ctl_name(b.c2) : std::string());
+            if (s == "NONE") s = t;
+            else if ((", " + s + ",").find(", " + t + ",") == std::string::npos) s += ", " + t;
+        }
+    }
+    return s;
+}
 // a pair that may share a control: quick save (tap) and quick load (hold)
 inline bool share(int a, int b) { const int s = ours(padmap::kQSave), q = ours(padmap::kQLoad); return (a == s && b == q) || (a == q && b == s); }
 // give action `act` the control c1 (+ c2) of device `id` (c1 = 0: clear). Whatever used it in the same situation (flight / menus) gets the action's old control.
