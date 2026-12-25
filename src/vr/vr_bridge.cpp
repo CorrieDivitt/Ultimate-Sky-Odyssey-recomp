@@ -55,7 +55,7 @@ namespace {
 struct DefEnv { const char *name, *value; };
 const DefEnv kDefaults[] = {
     {"SKYO_VR", "1"}, {"SKYO_SKIP_INTRO", "2"}, {"SKYO_VR_HUD", "1"}, {"SKYO_VR_HUD_LAYOUT", "sphere"}, {"SKYO_VR_HUD_TARGET", "eyes"}, {"SKYO_VR_COCKPIT", "0"},
-    {"SKYO_VR_SHOW_PLANE", "1"}, {"SKYO_VR_HIDE_PILOT", "1"}, {"SKYO_VR_SEAT_TABLE", "1"}, {"SKYO_VR_SEAT_Z", "1.4"}, {"SKYO_VR_SEAT_Y", "-0.35"}, {"SKYO_VR_GAME_NEAR", "0.1"}, {"SKYO_VR_PULLBACK", "1.0"}, {"SKYO_VR_FOG_FIX", "1"}, {"SKYO_VR_FOG_WATER", "1"}, {"SKYO_VR_NO_FOG", "1"}, {"SKYO_VR_FOG_EDGE", "1"}, {"SKYO_VR_FOG_RADIAL", "1"}, {"SKYO_VR_FARLAND", "1"}, {"SKYO_VR_FARSEA", "1"}, {"SKYO_VR_FARLAND_TEX", "1"}, {"SKYO_VR_FARLAND_MAP", "1"}, {"SKYO_VR_FARLAND_LIGHT", "1"},
+    {"SKYO_VR_SHOW_PLANE", "1"}, {"SKYO_VR_HIDE_PILOT", "1"}, {"SKYO_VR_SEAT_TABLE", "1"}, {"SKYO_VR_SEAT_Z", "1.4"}, {"SKYO_VR_SEAT_Y", "-0.35"}, {"SKYO_VR_GAME_NEAR", "0.1"}, {"SKYO_VR_PULLBACK", "1.0"}, {"SKYO_VR_FOG_FIX", "1"}, {"SKYO_VR_FOG_WATER", "1"}, {"SKYO_VR_WATER_LIGHT", "1"}, {"SKYO_VR_NO_FOG", "1"}, {"SKYO_VR_FOG_EDGE", "1"}, {"SKYO_VR_FOG_RADIAL", "1"}, {"SKYO_VR_FARLAND", "1"}, {"SKYO_VR_FARSEA", "1"}, {"SKYO_VR_FARLAND_TEX", "1"}, {"SKYO_VR_FARLAND_MAP", "1"}, {"SKYO_VR_FARLAND_LIGHT", "1"},
     {"SKYO_VR_STEER_ALLMODES", "1"}, {"SKYO_VR_STICK_CAM", "1"}, {"SKYO_VR_SCALE_LIVE", "1"}, {"SKYO_VR_SCALE", "1.25"}, {"SKYO_PAD_ANALOG", "1"},
     {"SKYO_TAP_FAST", "1"}, {"PS2_SCALE", "2"}, {"PS2_LOOK", "sharp"}, {"SKYO_FIELD_FIX", "1"}, {"PS2_VU_LIVE", "0"}, {"PS2_EE_LIVE", "0"},
     // main build (docs\MAIN_BUILD.md): the rest of what the owner-confirmed run 40 (tools\play_skyo_vr.ps1 -Build skyo_vf) set by hand

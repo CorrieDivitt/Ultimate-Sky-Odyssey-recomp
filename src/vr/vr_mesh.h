@@ -240,6 +240,7 @@ struct Mesh {
     UfoData ufo;                 // B63: SKYO_UFO_LOOK (vr_ufo.h)
     std::uint32_t ufo_at = 0;    // B63: world.size() when the game's first hull pass came: our UFO is drawn there
     float far_lt[12] = {};       // B59: [8] = 1 while a vertical bolt of the game is cut at the ground, [9] = the ground (game y, down positive). docs\LIGHTNING.md (B58): the lightning light of this field: intensity 0..1, x, z, bolt top y, bottom y (game y), 1 vertical / 2 horizontal, age in fields
+    float water_light[3] = {1.0f, 1.0f, 1.0f};   // B192 (SKYO_VR_WATER_LIGHT): factor on the unlit river textures 336 / 337, near and far
     float far_light[28] = {};   // docs\FAR_TEX.md: L rows q0..q2, C0..C2, ambient (float4 each), read at the same vblank
     float seat_fwd_m = 0;                // metres (mesh scale applied): the seat part of eye_fwd_m (B11)
     float eye_up_m = 0, seat_up_m = 0;   // metres (mesh scale applied): B12, the eye move along the camera up axis (+ = up), total and the seat part

@@ -39,6 +39,12 @@ vec3 own_fog(vec3 c, float d) {
 void main() {
     vec3 c = col.rgb * 255.0;
     float a = col.a * 255.0;
+    if (pc.org.w < 0.0) {   // B191: a mixed water square, one side of a height only (org.w = -split: above it; -(100000 + split): below it)
+        float s = -pc.org.w;
+        const bool low = s > 50000.0;
+        if (low) s -= 100000.0;
+        if ((pc.org.y - frel.y > s) == low) discard;
+    }
     if (pc.tint.a > 0.5) {
         vec4 t = texture(sampler2D(tex, smp), uv) * 255.0;
         if (pc.q.z <= 0.0) t.a *= pc.tint.g;   // texture pack (BC7): tint.g = 128 / 255 (the pack stores alpha as round(PS2 alpha * 255 / 128)); 1 for the RGBA8 textures
@@ -59,7 +65,8 @@ void main() {
             }
         }
     } else {
-        c = c * pc.tint.rgb;
+        c = pc.tint.a < -0.5 ? pc.tint.rgb * 255.0 : c * pc.tint.rgb;   // B191: tint.a -1 = unlit colour (rivers 336 / 337)
+        if (pc.tint.a > 0.0) a *= pc.tint.a * 2.0;   // B191: water 339 / 340, blended over the bed (tint.a is 0 everywhere else)
     }
     c = min(c, vec3(255.0));
     if (pc.fog.x < 1.0 || pc.fog.y > 0.0 || pc.fog.z > 0.0) c = own_fog(c, fdist);

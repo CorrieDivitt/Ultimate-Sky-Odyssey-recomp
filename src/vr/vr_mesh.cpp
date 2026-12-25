@@ -299,6 +299,38 @@ bool land_water_tex(std::uint64_t tex0) {
         if ((tex0 & mask) == (t & mask)) return true;
     return false;
 }
+// SKYO_VR_WATER_LIGHT (default 1, 0 = as before; docs\FAR_TEX.md "B192"): the game sends the river textures 336 / 337 with constant white, unlit, and hides them at night in dark fog, which we do not
+// draw. Their colour is therefore multiplied by the light of a flat, upward-facing surface (the game's sun + fill + ambient words, the ones the far land uses) relative to the same at full daylight
+// (the 12:00 words: 0.694, grey), per channel, at most 1. The same factor paints the far rivers (vr_render.cpp far_water_tint).
+bool water_light_on() {
+    static const bool on = [] { const char *v = std::getenv("SKYO_VR_WATER_LIGHT"); return !(v && v[0] == '0' && v[1] == 0); }();
+    return on;
+}
+bool land_water_unlit(std::uint64_t tex0) {   // 336 brown river (TBP 2c54), 337 blue-green river (TBP 2c64) only
+    constexpr std::uint64_t mask = 0x3FFFFFFFFull;
+    return (tex0 & mask) == (0x8007af059930ac54ull & mask) || (tex0 & mask) == (0x8007ae859930ac64ull & mask);
+}
+// u = Mesh::far_light: rows q0..q2 of the light matrix, C0..C2, ambient (float4 each). Up is -y, so n.L_k = -u[4 + k] (far.vert). All zero (not read) = factor 1.
+void water_light_factor(const float *u, std::uint64_t field, float *f) {
+    constexpr float kDay = 0.6943f;
+    bool zero = true;
+    for (int i = 12; i < 28; ++i) if (u[i] != 0.0f) zero = false;
+    for (int c = 0; c < 3; ++c) {
+        float lit = u[24 + c];
+        for (int k = 0; k < 3; ++k) lit += u[12 + 4 * k + c] * std::max(0.0f, -u[4 + k]);
+        f[c] = zero || !std::isfinite(lit) ? 1.0f : std::min(1.0f, std::max(0.0f, lit / kDay));
+    }
+    static float last[3] = {-1.0f, -1.0f, -1.0f};
+    static int logs = 0;
+    bool changed = false;
+    for (int c = 0; c < 3; ++c) changed = changed || std::fabs(f[c] - last[c]) > 0.1f * std::max(last[c], 0.05f) || last[c] < 0.0f;
+    if (changed && logs < 200) {
+        ++logs;
+        std::memcpy(last, f, sizeof last);
+        std::fprintf(stderr, "[skyo-vr] WATER_LIGHT field %llu: rivers 336 / 337 x (%.2f %.2f %.2f); source: %s (SKYO_VR_WATER_LIGHT=0 = as before)\n", static_cast<unsigned long long>(field), f[0], f[1], f[2],
+                     zero ? "the game's light words read as zero: factor 1" : "the game's sun + ambient words 0x57A640 / 0x57A050 / 0x57A080 on a flat surface, relative to 12:00");
+    }
+}
 // SKYO_VR_SKY_DEBUG=1 / SKYO_VR_SKY_BAND=1 (default off; docs\SKY_CLASSIFY.md): the sky heuristic (textured, one Z, Q varies) may also catch far terrain whose three integer Z agree.
 // DEBUG: prims it calls sky whose w (from Q) is < 0.99 * game far are drawn as world geometry in solid magenta. BAND: sky only if all three w are in the cloud band
 // (1200..2200 m, measured 1379..1792) or all >= 0.99 * far; everything else goes to normal world drawing.
@@ -1544,6 +1576,8 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
         for (int r = 0; r < 3; ++r) for (int k = 0; k < 3; ++k) out.far_m[r * 3 + k] = cam->view[r * 4 + k];
         std::memcpy(out.far_obj, cam->far_obj, sizeof out.far_obj), std::memcpy(out.far_wanted, cam->far_wanted, sizeof out.far_wanted), std::memcpy(out.far_resident, cam->far_resident, sizeof out.far_resident), std::memcpy(out.far_light, cam->far_light, sizeof out.far_light), std::memcpy(out.far_lt, cam->far_lt, sizeof out.far_lt);
     }
+    out.water_light[0] = out.water_light[1] = out.water_light[2] = 1.0f;
+    if (water_light_on() && out.far_valid) water_light_factor(out.far_light, out.field, out.water_light);
 
     {   // slice step 2: the steering of this field and the area the game drew around its (steered) forward axis
         out.fx = fx, out.fy = fy;
@@ -1947,6 +1981,12 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
             else o.fog = static_cast<float>(v[i].f & 0xFF) / 255.0f;
         }
         if (bad) { ++out.st.bad_q; continue; }
+        if (tme && !magenta && water_light_on() && land_water_unlit(tex0))   // B192: with or without the FOG_WATER rule above, so a river has no seams
+            for (int i = 0; i < 3; ++i) {
+                std::uint32_t c = out_v[i].rgba & 0xFF000000u;
+                for (int k = 0; k < 3; ++k) c |= static_cast<std::uint32_t>(std::lround(static_cast<float>((out_v[i].rgba >> (8 * k)) & 0xFFu) * out.water_light[k])) << (8 * k);
+                out_v[i].rgba = c;
+            }
         bool is_wash = false;   // B16: a planar TBP 0x1A40 triangle (the sea glitter wash)
         if (farsea_tex() && tme && ((tex0 & 0x3FFF) == 0x3480 || (tex0 & 0x3FFF) == 0x1A40) && tex && out.far_valid) {   // B13: the sea prim's vertices in world coordinates, with their UVs (cam = off * M, so off = M * cam)
             const std::size_t sea_first = sea_pts.size();

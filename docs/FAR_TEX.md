@@ -69,3 +69,13 @@ Modulate, blend ALPHA 0x44 (source-over), TEST 0x50000 (NO alpha test, depth GEQ
 
 ## Not checked
 Order between the coincident layers 342 / 343; our picture of 342-345 (the test flight crashed before that view); colours of 0x8x. No mission or time-of-day dependence found in the table, handles or file (4 RAM dumps, 1 mission, plus the test flight in free flight); the scroll runs on the flight counter.
+
+## B191: far lakes and rivers in their own water colour (`SKYO_VR_FARWATER_COLOR`, default 1; 0 = as before)
+The far land's untextured "odd" group does not store the texture index: `kFarWater` in `src\vr\vr_render.cpp` names the 57 land water squares and, for the five mixed ones, the height between the two kinds
+((21,15) river 336 below 150 m, lake 339 above; (16,19) lake below 80 m, fence above (keeps the rock colour); (7,36), (8,36), (7,37) 339 below 400 m, 340 above).
+336 / 337: unlit, texture mean x 255 / 128 (117,101,84 and 89,135,152). 339 / 340: lit vertex colour x texture mean / 128 (220.34, 158.43), alpha 119.75 / 108 over the bed. Full detail only (< 20 km).
+
+## B192: rivers at night (SKYO_VR_WATER_LIGHT, default 1)
+
+336 / 337 are sent unlit; we do not draw the dark fog that hides them at night. Their colour (near: the vertex colour; far: the B191 tint) is multiplied by the light on a flat surface
+(C_k * max(0, -L_k.y) + A, words 0x57A640.. / 0x57A050.. / 0x57A080) divided by the 12:00 value 0.694, per channel, at most 1. Needs the far land (the light words are read with it).

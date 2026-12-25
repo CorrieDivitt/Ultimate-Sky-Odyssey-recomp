@@ -41,6 +41,12 @@ vec3 own_fog(vec3 c, float d) {
 void main() {
     vec3 c = col.rgb * 255.0;
     float a = col.a * 255.0;
+    if (pc.org.w < 0.0) {   // B191: a mixed water square, one side of a height only (org.w = -split: above it; -(100000 + split): below it)
+        float s = -pc.org.w;
+        const bool low = s > 50000.0;
+        if (low) s -= 100000.0;
+        if ((pc.org.y - rel.y > s) == low) discard;
+    }
     float shl, shk; vec3 shw;
     sh_eval(rel, sh_facet_sun(rel), shl, shk, shw);
     c = max(c - shk * (1.0 - shl) * col0 * 255.0, vec3(0.0));   // the first light's share is taken out where the sun is blocked
@@ -66,7 +72,8 @@ void main() {
             }
         }
     } else {
-        c = c * pc.tint.rgb;
+        c = pc.tint.a < -0.5 ? pc.tint.rgb * 255.0 : c * pc.tint.rgb;   // B191: tint.a -1 = unlit colour (rivers 336 / 337)
+        if (pc.tint.a > 0.0) a *= pc.tint.a * 2.0;   // B191: water 339 / 340, blended over the bed (tint.a is 0 everywhere else)
         alb = pc.tint.rgb;
     }
     c += alb * lt_light(rel) * 255.0;   // B58: the lightning

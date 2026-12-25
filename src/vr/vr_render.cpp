@@ -2698,6 +2698,33 @@ private:
     struct FarChunk { int x = 0, z = 0; float ymin = 0, ymax = 0; std::uint64_t alb_off = 0; FarLod lod[3]; std::uint32_t grp0 = 0, ngrp = 0; std::uint64_t vo0 = 0, io0 = 0; std::uint32_t nv0 = 0, ni0 = 0; /* L0 file offsets / counts: the sea bed map (vr_sea.inc) */ std::uint32_t odd = 0; /* version 3: triangles drawn untextured (op 0x6f / undecodable texture index) */ };
     struct FarTex { std::uint16_t w = 0, h = 0; std::uint64_t off = 0; GpuTex gpu; bool queued = false; };
     static constexpr std::uint32_t kFarNoTex = 0xFFFFFFFFu;
+    // B191 SKYO_VR_FARWATER_COLOR: the land squares whose untextured "odd" group (texture index >= 328) is water, so that the far land paints it in the water's colour, not the square's rock colour (the file does
+    // not store the index; squares and heights from SO.MPD, docs\FAR_TEX.md "B191"). lo = the kind below split (all of it when split = 0), hi = the kind above split (metres above the sea).
+    enum : int { kWater336, kWater337, kWater339, kWater340, kWaterNone /* keeps the rock colour (fence 329) */ };
+    struct FarWaterSq { std::uint8_t x, z, lo; std::uint16_t split; std::uint8_t hi; };
+    static constexpr FarWaterSq kFarWater[] = {
+        {19, 11, kWater336}, {19, 12, kWater336}, {20, 12, kWater336}, {21, 12, kWater336}, {22, 12, kWater336}, {20, 13, kWater336}, {21, 13, kWater336}, {22, 13, kWater336}, {21, 14, kWater336}, {22, 14, kWater336},
+        {28, 16, kWater336}, {25, 17, kWater336}, {27, 17, kWater336}, {28, 17, kWater336}, {28, 18, kWater336}, {28, 19, kWater336},
+        {26, 34, kWater337}, {24, 35, kWater337}, {25, 35, kWater337}, {26, 35, kWater337}, {21, 55, kWater337}, {21, 56, kWater337},
+        {16, 15, kWater339}, {17, 15, kWater339}, {18, 15, kWater339}, {20, 15, kWater339}, {16, 16, kWater339}, {17, 16, kWater339}, {18, 16, kWater339}, {19, 16, kWater339}, {20, 16, kWater339},
+        {16, 17, kWater339}, {18, 17, kWater339}, {19, 17, kWater339}, {20, 17, kWater339}, {29, 17, kWater339}, {30, 17, kWater339}, {31, 17, kWater339}, {16, 18, kWater339}, {16, 20, kWater339}, {16, 21, kWater339},
+        {7, 35, kWater339}, {8, 35, kWater339}, {6, 36, kWater339}, {8, 37, kWater339}, {9, 37, kWater339}, {8, 38, kWater339}, {9, 38, kWater339}, {8, 39, kWater339}, {9, 42, kWater339}, {10, 42, kWater339}, {12, 55, kWater339},
+        // mixed squares: the two kinds lie at different heights
+        {21, 15, kWater336, 150, kWater339}, {16, 19, kWater339, 80, kWaterNone}, {7, 36, kWater339, 400, kWater340}, {8, 36, kWater339, 400, kWater340}, {7, 37, kWater339, 400, kWater340},
+    };
+    static const FarWaterSq *far_water_sq(int x, int z) {
+        for (const FarWaterSq &w : kFarWater) if (w.x == x && w.z == z) return &w;
+        return nullptr;
+    }
+    // tint for one kind (far.frag, untextured branch). 336 / 337: the game sends constant white, unlit, texel alpha 128 -> the texture's mean x 255 / 128 as it stands (tint.a = -1). 339 / 340: the game modulates
+    // the texture with the lit vertex colour and blends it over the bed with the texel alpha -> tint = texture mean / 128 (grey: 220.34, 158.43), tint.a = half the mean alpha (119.75, 108) / 128.
+    static void far_water_tint(int kind, float *t, const float *wl) {   // wl (B192, SKYO_VR_WATER_LIGHT): the scene's light relative to day, on the two unlit ones
+        if (kind == kWater336) t[0] = wl[0] * 117.0f / 255.0f, t[1] = wl[1] * 101.0f / 255.0f, t[2] = wl[2] * 84.4f / 255.0f, t[3] = -1.0f;
+        else if (kind == kWater337) t[0] = wl[0] * 89.2f / 255.0f, t[1] = wl[1] * 134.5f / 255.0f, t[2] = wl[2] * 152.2f / 255.0f, t[3] = -1.0f;
+        else if (kind == kWater339) t[0] = t[1] = t[2] = 220.34f / 128.0f, t[3] = 0.5f * 119.75f / 128.0f;
+        else if (kind == kWater340) t[0] = t[1] = t[2] = 158.43f / 128.0f, t[3] = 0.5f * 108.0f / 128.0f;
+    }
+    bool far_water_on_ = true;   // SKYO_VR_FARWATER_COLOR (default 1; 0 = the rock colour, as before)
     std::vector<FarChunk> far_chunks_;
     std::vector<FarGroup> far_groups_;
     // B80: sea-level skirts (build\farland\farland_seaskirt.bin, tools\farland\build_seaskirt.py): an extension of the ring file, extra faces on the chunk sides that face open sea. Drawn after the land when
@@ -2890,7 +2917,7 @@ private:
     void create_farland() {
         if (!farland_requested()) { std::fprintf(stderr, "[skyo-far] SKYO_VR_FARLAND off (not set or 0): far land not loaded, old behaviour\n"); return; }
         far_l0_ = static_cast<float>(env_num("SKYO_VR_FARLAND_L0", 20000.0)), far_l1_ = static_cast<float>(env_num("SKYO_VR_FARLAND_L1", 45000.0));
-        far_tex_on_ = env_switch("SKYO_VR_FARLAND_TEX"), far_map_on_ = env_switch("SKYO_VR_FARLAND_MAP"), far_light_on_ = env_switch("SKYO_VR_FARLAND_LIGHT");
+        far_tex_on_ = env_switch("SKYO_VR_FARLAND_TEX"), far_map_on_ = env_switch("SKYO_VR_FARLAND_MAP"), far_light_on_ = env_switch("SKYO_VR_FARLAND_LIGHT"), far_water_on_ = env_switch("SKYO_VR_FARWATER_COLOR");
         far_ring_ = static_cast<int>(env_num("SKYO_VR_FARLAND_RING", 0)), far_ring_lod_ = std::min(2, std::max(0, static_cast<int>(env_num("SKYO_VR_FARLAND_RING_LOD", 0)))), far_ring_lift_ = static_cast<float>(env_num("SKYO_VR_FARLAND_RING_BIAS", 3e-4));
         far_budget_ = static_cast<VkDeviceSize>(env_num("SKYO_VR_FARLAND_UPLOAD_MB", 12.0) * 1048576.0);
         const std::string path = far_file_path();
@@ -3026,8 +3053,15 @@ private:
         std::fprintf(stderr, "[skyo-far] FARLAND GPU buffers (device local): vertices %.0f MB + indices %.0f MB; textures (%u, ~%.0f MB RGBA8 + mips) and %ux%u albedo maps (%u, ~%.0f MB + mips) stream in at up to %.0f MB per frame\n", static_cast<double>(far_vb_bytes_) / 1048576.0,
                      static_cast<double>(far_ib_bytes_) / 1048576.0, ntex, [&] { double b = 0; for (const FarTex &t : far_tex_) b += 4.0 * t.w * t.h; return b / 1048576.0; }(), far_alb_res_, far_alb_res_, n, static_cast<double>(n) * far_alb_res_ * far_alb_res_ * 4.0 / 1048576.0,
                      static_cast<double>(far_budget_) / 1048576.0);
-        std::fprintf(stderr, "[skyo-far] FARLAND_TEX %s (SKYO_VR_FARLAND_TEX=0 off: L0 groups drawn flat in their mean texture colour) | FARLAND_MAP %s (=0 off: L1 / L2 per-vertex mean albedo) | FARLAND_LIGHT %s (=0 off: the one-light fit)%s\n", far_tex_on_ ? "ON" : "OFF",
-                     far_map_on_ ? "ON" : "OFF", far_light_on_ ? "ON" : "OFF", far_ring_ ? " | SKYO_VR_FARLAND_RING=1: our L0 is painted over the chunks the game draws (test pass after the world list, depth-tested with a small bias)" : "");
+        std::fprintf(stderr, "[skyo-far] FARLAND_TEX %s (SKYO_VR_FARLAND_TEX=0 off: L0 groups drawn flat in their mean texture colour) | FARLAND_MAP %s (=0 off: L1 / L2 per-vertex mean albedo) | FARLAND_LIGHT %s (=0 off: the one-light fit) | FARWATER_COLOR %s (SKYO_VR_FARWATER_COLOR=0 off: far lakes and rivers in the square's rock colour, as before)%s\n", far_tex_on_ ? "ON" : "OFF",
+                     far_map_on_ ? "ON" : "OFF", far_light_on_ ? "ON" : "OFF", far_water_on_ ? "ON" : "OFF", far_ring_ ? " | SKYO_VR_FARLAND_RING=1: our L0 is painted over the chunks the game draws (test pass after the world list, depth-tested with a small bias)" : "");
+        std::uint32_t nwater = 0;
+        if (far_water_on_ && far_ver_ == 3)
+            for (const FarChunk &c : far_chunks_) {
+                if (!far_water_sq(c.x, c.z)) continue;
+                for (std::uint32_t k = 0; k < c.ngrp; ++k) { const FarGroup &G = far_groups_[c.grp0 + k]; nwater += G.tex == kFarNoTex && G.tint[3] == 1 ? 1u : 0u; }
+            }
+        std::fprintf(stderr, "[skyo-far] FARWATER_COLOR: %u water groups recoloured (of %zu land squares in the table)\n", nwater, sizeof kFarWater / sizeof kFarWater[0]);
     }
 
     // Streams the far textures and albedo maps in (called from feed() with the frame's staging counter). Needed ones first, then the rest in file order.
@@ -4216,8 +4250,23 @@ private:
                         fpc.tint[3] = 0.0f;
                         if (G.tex == kFarNoTex) ++gtint; else ++gflat;
                     }
+                    const FarWaterSq *water = far_water_on_ && far_ver_ == 3 && G.tex == kFarNoTex && G.tint[3] == 1 ? far_water_sq(c.x, c.z) : nullptr;   // B191
+                    if (water) far_water_tint(water->lo, fpc.tint, ms.water_light);
                     bind(pk_alpha & dmask, set, smp);
+                    if (water && water->split) {   // a mixed square: the part above the split height first (org.w < 0: far.frag keeps one side; -split = above, -(100000 + split) = below)
+                        float lo_tint[4];
+                        std::memcpy(lo_tint, fpc.tint, sizeof lo_tint);
+                        if (water->hi == kWaterNone) { for (int k = 0; k < 3; ++k) fpc.tint[k] = static_cast<float>(G.tint[k]) / 128.0f; fpc.tint[3] = 0.0f; }
+                        else far_water_tint(water->hi, fpc.tint, ms.water_light);
+                        fpc.org[3] = -static_cast<float>(water->split);
+                        vkCmdPushConstants(cmd_, fl, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, fpc_size, &fpc);
+                        vkCmdDrawIndexed(cmd_, G.count, 1, Lo.first + G.first, Lo.voff, 0);   // ring_own never gets here (its odd groups are skipped above)
+                        ++ndraw;
+                        std::memcpy(fpc.tint, lo_tint, sizeof lo_tint);
+                        fpc.org[3] = -(100000.0f + static_cast<float>(water->split));
+                    }
                     vkCmdPushConstants(cmd_, fl, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, fpc_size, &fpc);
+                    if (water) fpc.org[3] = 0.0f;   // pushed already; the next group starts clean
                     if (!ring_own) {
                         vkCmdDrawIndexed(cmd_, G.count, 1, Lo.first + G.first, Lo.voff, 0);
                         ++ndraw, drawn_idx += G.count;
