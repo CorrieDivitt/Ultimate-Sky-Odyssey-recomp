@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "vr_landing_path.h"
+#include "vr_os.h"
 #include "vr_options.h"   // B69: live overrides from the PC OPTIONS menu
 
 #if defined(_WIN32) && !defined(SKYO_LANDING_OFFLINE)
@@ -59,6 +60,8 @@ inline std::string memcard_dir() {
     else while (*p && *p != ' ') path += *p++;
     const std::size_t k = path.find_last_of("\\/");
     return k == std::string::npos ? std::string() : path.substr(0, k + 1);
+#elif !defined(SKYO_LANDING_OFFLINE)
+    return skyo_os::memcard_dir();
 #else
     return std::string();
 #endif
@@ -370,7 +373,7 @@ inline void toggle(const char *how, std::uint64_t frame) {
 }
 inline void poll_key(std::uint64_t frame) {
     if (cfg::locked_off || !cfg::key_vk) return;
-#if defined(_WIN32) && !defined(SKYO_LANDING_OFFLINE)
+#if !defined(SKYO_LANDING_OFFLINE)
     static bool last = false;
     const bool k = (GetAsyncKeyState(cfg::key_vk) & 0x8000) != 0;
     if (k && !last) toggle("the key", frame);

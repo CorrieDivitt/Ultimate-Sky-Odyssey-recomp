@@ -252,7 +252,8 @@ function Set-WIdleMap {
     Set-WMap $(if ($v.AnyBuilt -and -not $v.Update) { 3 } else { 0 })
     $script:W.E.tStep.Text = $(if ($v.Update) { 'Update ready. Press UPDATE.' } elseif ($v.AnyBuilt) { 'Installed. Ready to fly.' } elseif ($script:W.DiscOk) { 'Ready to install.' } else { 'Choose your disc, then press INSTALL.' })
     $script:W.E.tPct.Text = ''
-    $script:W.E.barFill.Width = 0
+    # B174: a finished install shows a full bar (SKYO_BETA_BARFULL=0 = always empty, as before)
+    $script:W.E.barFill.Width = $(if ($v.AnyBuilt -and -not $v.Update -and (Test-BetaSwitch 'SKYO_BETA_BARFULL')) { 470 } else { 0 })
     $script:W.E.tHint.Text = ''
 }
 function Show-WLog([bool]$on) {

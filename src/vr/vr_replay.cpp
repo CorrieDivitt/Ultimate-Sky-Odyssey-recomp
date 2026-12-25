@@ -7,10 +7,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <string>
 #include <thread>
 #include <vector>
-#include <windows.h>
 
 static std::vector<std::uint8_t> slurp(const std::string &p) {
     std::vector<std::uint8_t> b;
@@ -30,27 +30,25 @@ int main(int argc, char **argv) {
     const std::string dir = argv[1];
     skyo_vr_start();
     // all textures of the directory
-    WIN32_FIND_DATAA fd;
-    HANDLE h = FindFirstFileA((dir + "\\tex_*.bin").c_str(), &fd);
     int nt = 0;
-    if (h != INVALID_HANDLE_VALUE) {
-        do {
-            const auto b = slurp(dir + "\\" + fd.cFileName);
-            if (b.size() < 8) continue;
-            std::uint32_t w, hh;
-            std::memcpy(&w, b.data(), 4);
-            std::memcpy(&hh, b.data() + 4, 4);
-            const std::uint64_t hash = std::strtoull(fd.cFileName + 4, nullptr, 16);
-            skyo_vr_texture(hash, w, hh, reinterpret_cast<const std::uint32_t *>(b.data() + 8));
-            ++nt;
-        } while (FindNextFileA(h, &fd));
-        FindClose(h);
+    std::error_code ec;
+    for (const auto &e : std::filesystem::directory_iterator(dir, ec)) {
+        const std::string name = e.path().filename().string();
+        if (name.rfind("tex_", 0) != 0 || e.path().extension() != ".bin") continue;
+        const auto b = slurp(e.path().string());
+        if (b.size() < 8) continue;
+        std::uint32_t w, hh;
+        std::memcpy(&w, b.data(), 4);
+        std::memcpy(&hh, b.data() + 4, 4);
+        const std::uint64_t hash = std::strtoull(name.c_str() + 4, nullptr, 16);
+        skyo_vr_texture(hash, w, hh, reinterpret_cast<const std::uint32_t *>(b.data() + 8));
+        ++nt;
     }
     std::fprintf(stderr, "[replay] %d textures sent\n", nt);
     for (int i = 2; i < argc; ++i) {
         const std::uint64_t f = std::strtoull(argv[i], nullptr, 10);
-        const auto prims = slurp(dir + "\\prims_" + std::to_string(f) + ".bin");
-        const auto ram = slurp(dir + "\\ram_" + std::to_string(f + 1) + ".bin");
+        const auto prims = slurp(dir + "/prims_" + std::to_string(f) + ".bin");
+        const auto ram = slurp(dir + "/ram_" + std::to_string(f + 1) + ".bin");
         SkyoVrCamera cam{};
         cam.field = f;
         if (ram.size() >= 8 + 192 + 12) {

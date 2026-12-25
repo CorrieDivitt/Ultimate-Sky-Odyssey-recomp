@@ -42,6 +42,9 @@ if not exist "!HERE!beta_common.ps1" goto :nofiles
 if not exist "!HERE!launcher_core.ps1" goto :nofiles
 if not "%T2%"=="%HERE%" echo WARNING: this looks like a temporary folder. Unzip the whole zip into a folder of its own, for example C:\SkyOdyssey.
 
+rem B174: said before the PowerShell probe, which can be slow on the first start after the PC was switched on (SKYO_BETA_EARLYTEXT=0 = said after it, as before)
+if not "%SKYO_BETA_EARLYTEXT%"=="0" echo Starting the Sky Odyssey beta launcher. The first start after switching on the PC can take a little longer.
+
 rem ---- B92 diagnostics (written to the log before the launcher starts)
 set "LVER=(no VERSION.txt: not a zip install)"
 if exist "!ROOT!\VERSION.txt" set /p LVER=<"!ROOT!\VERSION.txt"

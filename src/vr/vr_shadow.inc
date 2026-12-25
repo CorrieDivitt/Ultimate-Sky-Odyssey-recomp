@@ -436,12 +436,8 @@ void sh_toggle(const Mesh &ms, const char *who) {
     std::fprintf(stderr, "[skyo-shadow] %s: sun shadows %s at field %llu\n", who, sh_live_ ? "ON" : "OFF", static_cast<unsigned long long>(ms.field));
 }
 bool sh_key_down(int mask) const {   // mask 1 = Shift, 2 = Ctrl, 4 = Alt must be down and no others
-#if defined(_WIN32)
     const bool s = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0, c = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0, a = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
     return ((mask & 1) != 0) == s && ((mask & 2) != 0) == c && ((mask & 4) != 0) == a && (GetAsyncKeyState(sh_.key) & 0x8000) != 0;
-#else
-    (void)mask; return false;
-#endif
 }
 
 void sh_poll() {   // after the frame fence: the redraw's GPU time

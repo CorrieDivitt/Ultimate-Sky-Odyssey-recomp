@@ -3,11 +3,17 @@
 // offscreen images and writes side-by-side PPM files, so the pictures can be checked without a headset.
 // The OpenXR/Vulkan initialisation order follows F:\VibRibbonVR\Vib-Ribbon-VR\apps\common\xr_display.cpp (MIT, (c) 2026 Vib-Ribbon VR
 // contributors) and our spike spikes\xr_coexist\main.cpp. Docs: docs\SLICE_STEP1.md, docs\SLICE_STEP2.md (head steering).
+#ifdef _WIN32
 #include <windows.h>
 #include <unknwn.h>
 #define VK_USE_PLATFORM_WIN32_KHR   // SKYO_FLAT: the window surface
+#else
+#include "vr_os.h"
+#endif
 #include <vulkan/vulkan.h>
+#ifdef _WIN32
 #define XR_USE_PLATFORM_WIN32
+#endif
 #define XR_USE_GRAPHICS_API_VULKAN
 #include <openxr/openxr.h>
 #include <openxr/openxr_platform.h>
@@ -202,6 +208,7 @@ public:
             }
         }
         create_common();
+        dyn_init();   // B178
         if (flat_) {
             format_ = rt_format_ = VK_FORMAT_R8G8B8A8_SRGB, srgb_ = true;
             gamma_path_ = gamma_blend_mode() == 0 ? 0 : 1;   // SKYO_VR_GAMMA_BLEND in flat: our own render target image, sRGB with the mutable-format flag, drawn through a UNORM view (blending in gamma space, as the original); the blit to the sRGB swapchain reads it as sRGB, so the bytes arrive unchanged. Mode 2 (copy) is the same here.
@@ -259,7 +266,9 @@ private:
     std::uint32_t noshow_frames_ = 0, unfocused_frames_ = 0, notrunning_ms_ = 0;
     static bool near_keep_on() { const char *v = std::getenv("SKYO_VR_NEAR_KEEP"); return !(v && v[0] == '0' && v[1] == 0); }
     bool offscreen_ = false, running_ = false, focused_ = false, have_refresh_ext_ = false, have_qpc_ext_ = false;
+#ifdef _WIN32
     PFN_xrConvertWin32PerformanceCounterToTimeKHR qpc_to_xr_ = nullptr;
+#endif
     std::string runtime_name_;
     std::array<Eye, 2> eyes_;
 
@@ -276,6 +285,10 @@ private:
     }
 
     bool init_xr() {
+#ifndef _WIN32
+        std::fprintf(stderr, "[skyo-vr] OpenXR: this Linux build has no VR (no OpenXR runtime is used). For our renderer in a window run it with SKYO_FLAT=1.\n");
+        return false;
+#endif
         const char *rt = std::getenv("XR_RUNTIME_JSON");
         std::fprintf(stderr, "[skyo-vr] OpenXR: XR_RUNTIME_JSON=%s\n", rt ? rt : "(unset: the active runtime of the system is used)");
         std::uint32_t n = 0;
@@ -290,7 +303,9 @@ private:
         for (const auto &e : ext) {
             vk2 |= !std::strcmp(e.extensionName, XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME);
             have_refresh_ext_ |= !std::strcmp(e.extensionName, XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME);
+#ifdef _WIN32
             have_qpc_ext_ |= !std::strcmp(e.extensionName, XR_KHR_WIN32_CONVERT_PERFORMANCE_COUNTER_TIME_EXTENSION_NAME);
+#endif
         }
         std::fprintf(stderr, "[skyo-vr] OpenXR: %u extensions offered; XR_KHR_vulkan_enable2=%d XR_FB_display_refresh_rate=%d\n", n, vk2, have_refresh_ext_);
         if (!vk2) {
@@ -299,7 +314,9 @@ private:
         }
         std::vector<const char *> want = {XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME};
         if (have_refresh_ext_) want.push_back(XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME);
+#ifdef _WIN32
         if (have_qpc_ext_) want.push_back(XR_KHR_WIN32_CONVERT_PERFORMANCE_COUNTER_TIME_EXTENSION_NAME);
+#endif
         XrInstanceCreateInfo ci{XR_TYPE_INSTANCE_CREATE_INFO};
         std::strcpy(ci.applicationInfo.applicationName, "Sky Odyssey VR");
         std::strcpy(ci.applicationInfo.engineName, "skyo_vr");
@@ -406,8 +423,10 @@ private:
         rs.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_VIEW;
         if (XR_FAILED(xrCreateReferenceSpace(session_, &rs, &view_space_))) fail("xrCreateReferenceSpace(VIEW)");
         log_refresh_rates();
+#ifdef _WIN32
         if (have_qpc_ext_) qpc_to_xr_ = xr_fn<PFN_xrConvertWin32PerformanceCounterToTimeKHR>("xrConvertWin32PerformanceCounterToTimeKHR");
         std::fprintf(stderr, "[skyo-vr] XR_KHR_win32_convert_performance_counter_time: %s (used to measure how far ahead the runtime's predicted display time is)\n", qpc_to_xr_ ? "available" : "not offered; the prediction horizon is assumed to be one display period");
+#endif
         return true;
     }
 
@@ -1560,16 +1579,18 @@ private:
         const std::uint64_t fields = g.fields_submitted.load(), meshes = g.meshes_built.load(), fb = g.feedback_dropped.load(), dropped = g.fields_dropped_unbuilt.load();
         const std::uint64_t submit_ns = g.submit_ns_sum.load(), build_ns = g.build_ns_sum.load(), records = g.records_received.load(), trecv = g.textures_received.load();
         const double df = static_cast<double>(fields - last_fields_), dm = static_cast<double>(meshes - last_meshes_);
+        const std::string pf_suffix = pf_line_suffix(dt) + dyn_line_suffix();   // B175, B178
         std::fprintf(stderr,
                      "[skyo-vr] t=%.0fs xr %.1f fps of %.1f Hz (frame ms mean %.2f p95 %.2f max %.2f; wait %.2f; record %.2f max %.2f; fence %.2f) | fields/s %.1f meshes/s %.1f unbuilt-drops %llu | mesh age in fields mean %.1f max %.0f"
                      " | prims/field %.0f (3D %u, sky %u; feedback dropped %.1f/field) draws %u+%u verts %u | textures: received %llu (+%llu), uploads/s %u, on GPU %zu (%.0f MB), missing-texture draws %u"
-                     " | submit mean %.3f ms, build mean %.2f ms\n",
+                     " | submit mean %.3f ms, build mean %.2f ms%s\n",
                      ms_between(start_time_, now) / 1000.0, frames_ / dt, static_cast<double>(display_hz_), frame_ms_.mean(), frame_ms_.pct(0.95), frame_ms_.max(), wait_ms_.mean(), record_ms_.mean(), record_ms_.max(), fence_ms_.mean(), df / dt, dm / dt,
                      static_cast<unsigned long long>(dropped - last_dropped_), age_fields_.mean(), age_fields_.max(), df > 0 ? static_cast<double>(records - last_records_) / df : 0.0,
                      mesh_ ? mesh_->st.prims : 0, mesh_ ? mesh_->st.sky_prims : 0, df > 0 ? static_cast<double>(fb - last_fb_) / df : 0.0, mesh_ ? static_cast<unsigned>(mesh_->world.size()) : 0u,
                      mesh_ ? static_cast<unsigned>(mesh_->sky.size()) : 0u, mesh_ ? static_cast<unsigned>(mesh_->verts.size()) : 0u, static_cast<unsigned long long>(trecv),
                      static_cast<unsigned long long>(trecv - last_tex_recv_), uploads_this_second_, tex_.size(), static_cast<double>(tex_bytes_) / 1048576.0, missing_tex_draws_,
-                     df > 0 ? static_cast<double>(submit_ns - last_submit_ns_) / df / 1e6 : 0.0, dm > 0 ? static_cast<double>(build_ns - last_build_ns_) / dm / 1e6 : 0.0);
+                     df > 0 ? static_cast<double>(submit_ns - last_submit_ns_) / df / 1e6 : 0.0, dm > 0 ? static_cast<double>(build_ns - last_build_ns_) / dm / 1e6 : 0.0, pf_suffix.c_str());
+        pf_print_gpu();   // B175
         if (mesh_)
             std::fprintf(stderr, "[skyo-vr]   last mesh field %llu: records %u, drawn %u, skipped: path!=1 %u, non-triangle %u, FST %u, flat %u, bad Q %u, never %u%s\n", static_cast<unsigned long long>(mesh_->field), mesh_->st.recs, mesh_->st.prims,
                          mesh_->st.not_path1, mesh_->st.not_triangle, mesh_->st.fst, mesh_->st.flat, mesh_->st.bad_q, mesh_->st.never, mesh_->st.no_cam ? " (no camera words: default projection)" : "");
@@ -1936,6 +1957,7 @@ private:
             const bool shd_sun = shadow_ok && sh_use_ && sh_world_on_ && !sky && k.blend == 0 && k.color_write && !k.alpha_mode && !k.sky && d.own != 3 && d.own != 4 && (sh_.own || !d.own);   // opaque prims of the game's own: the sun's share is taken out by the ratio
             const bool shd_lt = !shd_sun && shadow_ok && sh_use_ && sh_lt_frame_ && sh_world_on_ && !sky && k.blend == 1 && k.color_write && !k.alpha_mode && !k.sky && d.own != 3 && d.own != 4;   // B58: translucent prims (clouds, rain, haze) get the lightning but no sun ratio
             const bool shd = shd_sun || shd_lt;
+            if (pf_world_) pf_mark(k.blend ? kPfSee : kPfOpaque);   // B175
             const bool gfade = ghost_pass_ && ghost_alpha_ < 0.999f;   // B122: the faded ghost: normal alpha blend (blend 1), fixed alpha = the fade, no alpha-to-coverage
             const std::uint32_t pk = gfade ? (1u | ((sky && !flare_depth_ ? 0u : k.depth_test) << 3) | ((sky ? 0u : k.depth_write) << 4) | (std::uint32_t(k.color_write) << 5) | (shd ? 1u << 14 : 0u))
                                            : (k.blend | ((sky && !flare_depth_ ? 0u : k.depth_test) << 3) | ((sky ? 0u : k.depth_write) << 4) | (std::uint32_t(k.color_write) << 5) | (a2c_draw(k, sky) ? 1u << 13 : 0u) | (shd ? 1u << 14 : 0u));
@@ -2050,6 +2072,230 @@ private:
         ghost_pass_ = false;
     }
 
+    // ---------------------------------------------------------------------------------------- B175 (SKYO_VR_PERF_SPLIT, default 1; 0 = none of this): VR performance log only, the picture is not touched
+    // GPU: a timestamp (bottom of pipe) is written where the kind of work changes, in the order the game draws (nothing is moved, no barrier added); the time between two marks belongs to the first one's kind and the kinds are summed
+    // per frame. The GPU overlaps neighbouring work, so a kind's share is "completion to completion", not an isolated cost. At most kPfQueries marks per frame (both eyes); past that the rest of the frame is counted as "unsplit".
+    static bool perf_split_env() { static const bool on = [] { const char *v = std::getenv("SKYO_VR_PERF_SPLIT"); return !(v && v[0] == '0' && !v[1]); }(); return on; }
+    enum PfCat : std::uint8_t { kPfPre, kPfFar, kPfOpaque, kPfSee, kPfOther, kPfEnd, kPfRest, kPfN };
+    static constexpr std::uint32_t kPfQueries = 4096;
+    VkQueryPool pf_qp_ = VK_NULL_HANDLE;   // null = switch off (or flat build, or no timestamps): every mark below returns at once
+    std::uint8_t pf_cat_[kPfQueries] = {};
+    std::uint32_t pf_n_ = 0, pf_full_ = 0;
+    bool pf_rec_ = false, pf_world_ = false, pf_pending_ = false;
+    Mat4 pf_vp_{};                          // eye 0's clip-from-mesh of the last recorded frame (the see-through screen-area sample)
+    Percentiles pf_ms_[kPfN], pf_tot_, pf_marks_, pf_nowait_;
+    double pf_worst_[kPfN] = {}, pf_worst_tot_ = 0;
+    std::uint64_t pf_last_steps_ = 0;
+    double pf_last_fence_ = 0;
+    void pf_mark(PfCat c) {
+        if (!pf_rec_ || pf_n_ >= kPfQueries - 1) return;
+        if (pf_n_ && (pf_cat_[pf_n_ - 1] == c || pf_cat_[pf_n_ - 1] == kPfRest)) return;
+        if (pf_n_ == kPfQueries - 2) c = kPfRest, ++pf_full_;
+        vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pf_qp_, pf_n_);
+        pf_cat_[pf_n_++] = c;
+    }
+    void pf_begin() {
+        if (!pf_qp_) return;
+        vkCmdResetQueryPool(cmd_, pf_qp_, 0, kPfQueries);
+        pf_n_ = 0, pf_rec_ = true, pf_world_ = false;
+        pf_mark(kPfPre);
+    }
+    void pf_end() {
+        if (!pf_rec_) return;
+        vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pf_qp_, pf_n_);   // the closing mark (a slot is always left for it)
+        pf_cat_[pf_n_++] = kPfRest;
+        pf_rec_ = false, pf_pending_ = true;
+    }
+    void pf_poll() {   // after the fence
+        if (!pf_pending_) return;
+        pf_pending_ = false;
+        static std::uint64_t r[kPfQueries];
+        if (pf_n_ < 2 || vkGetQueryPoolResults(dev_, pf_qp_, 0, pf_n_, sizeof r, r, 8, VK_QUERY_RESULT_64_BIT) != VK_SUCCESS) return;
+        double sum[kPfN] = {};
+        for (std::uint32_t i = 0; i + 1 < pf_n_; ++i) sum[pf_cat_[i]] += static_cast<double>(r[i + 1] - r[i]) * far_ts_period_ * 1e-6;
+        const double tot = static_cast<double>(r[pf_n_ - 1] - r[0]) * far_ts_period_ * 1e-6;
+        for (int c = 0; c < kPfN; ++c) pf_ms_[c].add(sum[c]);
+        pf_tot_.add(tot), pf_marks_.add(static_cast<double>(pf_n_));
+        if (tot > pf_worst_tot_) { pf_worst_tot_ = tot; std::memcpy(pf_worst_, sum, sizeof sum); }
+    }
+    // the see-through draws (blend != 0) of the newest mesh's world list, and how much of eye 0's picture their triangles cover (clipped to the view, no depth test: an upper bound); sampled once per log line
+    void pf_see_through(unsigned &draws, unsigned &tris, unsigned &large, double &cover) const {
+        draws = tris = large = 0, cover = 0;
+        if (!mesh_ || stale_) return;
+        const float *m = pf_vp_.m;
+        for (const std::vector<Draw> *list : {&mesh_->world, &mesh_->land_game}) {
+            if (list == &mesh_->land_game && land_use_own_) continue;
+            for (const Draw &d : *list) {
+                if (!d.key.blend) continue;
+                ++draws;
+                for (std::uint32_t t = d.first; t + 2 < d.first + d.count && t + 2 < mesh_->verts.size(); t += 3) {
+                    ++tris;
+                    float a[12][3], b[12][3];   // clip x, y, w
+                    int n = 3;
+                    for (int i = 0; i < 3; ++i) {
+                        const Vertex &v = mesh_->verts[t + i];
+                        a[i][0] = m[0] * v.x + m[4] * v.y + m[8] * v.z + m[12];
+                        a[i][1] = m[1] * v.x + m[5] * v.y + m[9] * v.z + m[13];
+                        a[i][2] = m[3] * v.x + m[7] * v.y + m[11] * v.z + m[15];
+                    }
+                    for (int p = 0; p < 5 && n >= 3; ++p) {   // w > 0, then -w <= x, y <= w
+                        auto dist = [p](const float *q) { return p == 0 ? q[2] - 1e-4f : p == 1 ? q[2] + q[0] : p == 2 ? q[2] - q[0] : p == 3 ? q[2] + q[1] : q[2] - q[1]; };
+                        int k = 0;
+                        for (int i = 0; i < n; ++i) {
+                            const float *s = a[i], *e = a[(i + 1) % n];
+                            const float ds = dist(s), de = dist(e);
+                            if (ds >= 0) { for (int j = 0; j < 3; ++j) b[k][j] = s[j]; ++k; }
+                            if ((ds >= 0) != (de >= 0)) { const float u = ds / (ds - de); for (int j = 0; j < 3; ++j) b[k][j] = s[j] + (e[j] - s[j]) * u; ++k; }
+                        }
+                        n = k;
+                        std::memcpy(a, b, sizeof(float) * 3 * static_cast<std::size_t>(n));
+                    }
+                    if (n < 3) continue;
+                    float area = 0;
+                    for (int i = 0; i < n; ++i) { const float *s = a[i], *e = a[(i + 1) % n]; area += s[0] / s[2] * (e[1] / e[2]) - e[0] / e[2] * (s[1] / s[2]); }
+                    const double frac = std::fabs(area) * 0.5 / 4.0;   // the view is 2 x 2 in these units
+                    cover += frac;
+                    if (frac > 0.25) ++large, pf_large_[d.key.blend & 7][d.key.depth_write & 1][d.key.alpha_mode & 1] += static_cast<float>(frac);
+                }
+            }
+        }
+    }
+    mutable float pf_large_[8][2][2] = {};
+    std::string pf_line_suffix(double dt) {   // appended to the per-second line; "" = switch off
+        if (!pf_qp_) return std::string();
+        const std::uint64_t steps = g.game_steps.load();
+        const auto t0 = Clock::now();
+        unsigned draws, tris, large;
+        double cover;
+        std::memset(pf_large_, 0, sizeof pf_large_);
+        pf_see_through(draws, tris, large, cover);
+        const double cost = ms_between(t0, Clock::now());
+        std::string kinds;   // B177: the big layers' kinds: blend mode, depth write, fixed alpha, eyes covered
+        for (int i = 0; i < 8; ++i) for (int j = 0; j < 2; ++j) for (int k = 0; k < 2; ++k) if (pf_large_[i][j][k] > 0) { char q[64]; std::snprintf(q, sizeof q, " b%d%s%s:%.1f", i, j ? "+zw" : "", k ? "+fix" : "", pf_large_[i][j][k]); kinds += q; }
+        char b[400];
+        std::snprintf(b, sizeof b, " | record-nowait %.2f max %.2f | game steps/s %.1f | see-through (world, one sample) draws %u of %zu, triangles %u, over 1/4 eye %u, cover %.2f eyes (sample cost %.2f ms)",
+                      pf_nowait_.mean(), pf_nowait_.max(), static_cast<double>(steps - pf_last_steps_) / dt, draws, mesh_ ? mesh_->world.size() : std::size_t(0), tris, large, cover, cost);
+        pf_last_steps_ = steps;
+        pf_nowait_.clear();
+        return kinds.empty() ? std::string(b) : std::string(b) + " big layers" + kinds;
+    }
+    void pf_print_gpu() {
+        if (!pf_qp_ || pf_tot_.v.empty()) return;
+        auto p = [&](int c) { return pf_ms_[c].mean(); };
+        auto x = [&](int c) { return pf_ms_[c].max(); };
+        std::fprintf(stderr, "[skyo-perf]   eye GPU split, ms mean/max (both eyes): total %.3f/%.3f = before the eyes (shadow maps etc.) %.3f/%.3f + far land (ours) %.3f/%.3f + world opaque %.3f/%.3f + world see-through %.3f/%.3f + objects / other in the pass (sky, UFO, flare, cockpit, HUD, menus) %.3f/%.3f"
+                     " + end of pass (MSAA resolve, copy) %.3f/%.3f + unsplit %.3f/%.3f | marks per frame mean %.0f max %.0f of %u, frames over the limit %u | worst frame %.3f = %.3f + %.3f + %.3f + %.3f + %.3f + %.3f + %.3f\n",
+                     pf_tot_.mean(), pf_tot_.max(), p(0), x(0), p(1), x(1), p(2), x(2), p(3), x(3), p(4), x(4), p(5), x(5), p(6), x(6), pf_marks_.mean(), pf_marks_.max(), kPfQueries, pf_full_,
+                     pf_worst_tot_, pf_worst_[0], pf_worst_[1], pf_worst_[2], pf_worst_[3], pf_worst_[4], pf_worst_[5], pf_worst_[6]);
+        for (Percentiles &q : pf_ms_) q.clear();
+        pf_tot_.clear(), pf_marks_.clear();
+        pf_worst_tot_ = 0, pf_full_ = 0;
+        std::memset(pf_worst_, 0, sizeof pf_worst_);
+    }
+
+    // ---------------------------------------------------------------------------------------- B178 SKYO_VR_DYNRES (default 1; 0 = as before): dynamic resolution of the VR eye pictures
+    // The images stay full size; both eyes draw into their top-left rw_ x rh_ and the submitted imageRect is that rectangle (same field of view). Controller: GPU time of the previous frame's
+    // eye pass (record_eyes) + the last HUD panel pass, from our own timestamps (no extra wait: read after the fence in begin_cmd). Over the budget: the scale drops at once to what time/pixels
+    // predicts. Under it: the scale rises slowly, and only as far as the heaviest frame of the last 6 s would still fit (peaks come every 3-6 s, so it does not pump). Flat: never scaled.
+    //   SKYO_VR_DYNRES_MIN=0.75 (per side, 0.5..1)  SKYO_VR_DYNRES_MS=<budget ms for eyes + panel; default 5.0 at 120 Hz, in proportion to the display period>  SKYO_VR_DYNRES_FORCE=<fixed scale, tests>
+    bool dyn_on_ = false, dyn_hold_full_ = false, dyn_eyes_pending_ = false, dyn_panel_pending_ = false;
+    // B178b: SteamVR reports a doubled period (60 of 120 Hz) while frames are being missed (owner run b131vr: 81 s); taken at face value the budget would double just when it must not.
+    // The shortest period counts; a longer one is accepted only after 30 s without a break (the headset's rate really changed).
+    Clock::time_point dyn_period_ok_ = Clock::now();
+    void dyn_note_period(double ms) {
+        const auto now = Clock::now();
+        if (!dyn_period_seen_ || ms <= dyn_period_ms_ * 1.05 || ms_between(dyn_period_ok_, now) > 30000.0) dyn_period_ms_ = ms, dyn_period_ok_ = now, dyn_period_seen_ = true;
+    }
+    bool dyn_period_seen_ = false;
+    double dyn_min_ = 0.75, dyn_ms_ = 0, dyn_force_ = 0, dyn_s_ = 1.0, dyn_period_ms_ = 1000.0 / 120.0;
+    double dyn_area_ = 1.0, dyn_side_ = 1.0, dyn_panel_ms_ = 0, dyn_panel_last_[3] = {}, dyn_st_panel_max_ = 0;
+    std::uint32_t dyn_panel_n_ = 0;
+    int dyn_panel_age_ = 0;
+    std::uint32_t rw_ = 0, rh_ = 0;   // the eye render size of the frame being / last recorded (set by record_eyes)
+    VkQueryPool dyn_qp_ = VK_NULL_HANDLE;   // 0/1 panel, 2/3 eyes
+    std::int64_t dyn_bkt_id_[12] = {}, dyn_last_ns_ = 0;   // 0.5 s buckets: the heaviest frame (ms at full size) of each
+    double dyn_bkt_max_[12] = {};
+    double dyn_st_sum_ = 0, dyn_st_min_ = 1.0, dyn_st_ms_ = 0, dyn_st_max_ = 0;
+    std::uint32_t dyn_st_n_ = 0, dyn_st_over_ = 0;
+    void dyn_init() {
+        if (flat_) return;
+        dyn_on_ = env_switch("SKYO_VR_DYNRES");
+        dyn_min_ = std::min(1.0, std::max(0.5, env_num("SKYO_VR_DYNRES_MIN", 0.75)));
+        dyn_ms_ = std::max(0.0, env_num("SKYO_VR_DYNRES_MS", 0.0));
+        const double f = env_num("SKYO_VR_DYNRES_FORCE", 0.0);
+        dyn_force_ = dyn_on_ && f > 0 ? std::min(1.0, std::max(0.5, f)) : 0.0;
+        VkPhysicalDeviceProperties pr;
+        vkGetPhysicalDeviceProperties(gpu_, &pr);
+        VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+        qi.queryType = VK_QUERY_TYPE_TIMESTAMP, qi.queryCount = 4;
+        far_ts_period_ = pr.limits.timestampPeriod;
+        if (!pr.limits.timestampComputeAndGraphics || !(far_ts_period_ > 0.0f) || vkCreateQueryPool(dev_, &qi, nullptr, &dyn_qp_) != VK_SUCCESS) dyn_qp_ = VK_NULL_HANDLE;
+        char ms[48];
+        if (dyn_ms_ > 0) std::snprintf(ms, sizeof ms, "%.2f ms", dyn_ms_);
+        else std::snprintf(ms, sizeof ms, "5.00 ms at 120 Hz (by display period)");
+        std::fprintf(stderr, "[skyo-dynres] SKYO_VR_DYNRES %s | SKYO_VR_DYNRES_MIN %.2f | SKYO_VR_DYNRES_MS %s | SKYO_VR_DYNRES_FORCE %.2f (0 = off) | GPU timestamps %s\n", dyn_on_ ? "on (default; 0 = off)" : "OFF", dyn_min_, ms, dyn_force_, dyn_qp_ ? "yes" : "NO (scale stays 1)");
+    }
+    void dyn_mark(std::uint32_t q, bool start) {
+        if (!dyn_qp_) return;
+        if (start) vkCmdResetQueryPool(cmd_, dyn_qp_, q, 2);
+        vkCmdWriteTimestamp(cmd_, start ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, dyn_qp_, start ? q : q + 1);
+        if (!start) (q == 0 ? dyn_panel_pending_ : dyn_eyes_pending_) = true;
+    }
+    void dyn_frame_size() {   // at the start of record_eyes: the size both eyes of this frame are drawn at
+        const std::uint32_t w = eyes_[0].w, h = eyes_[0].h;
+        const double sc = flat_ || !dyn_on_ || dyn_hold_full_ ? 1.0 : dyn_force_ > 0 ? dyn_force_ : dyn_qp_ ? dyn_s_ : 1.0;
+        rw_ = w, rh_ = h;
+        if (sc < 0.9999) {
+            rw_ = std::max(8u, static_cast<std::uint32_t>(sc * w / 8.0 + 1e-6) * 8u), rh_ = std::max(8u, static_cast<std::uint32_t>(sc * h / 8.0 + 1e-6) * 8u);
+            rw_ = std::min(rw_, w), rh_ = std::min(rh_, h);
+        }
+        dyn_side_ = static_cast<double>(rw_) / w, dyn_area_ = dyn_side_ * (static_cast<double>(rh_) / h);
+    }
+    VkExtent2D dyn_area_extent() const { return {std::min(eyes_[0].w, rw_ + 8u), std::min(eyes_[0].h, rh_ + 8u)}; }   // + an 8 px border cleared to the background: the compositor filters just past imageRect
+    void dyn_poll() {   // after the fence
+        if (!dyn_qp_) return;
+        std::uint64_t r[2] = {};
+        if (dyn_panel_pending_) {
+            dyn_panel_pending_ = false;
+            if (vkGetQueryPoolResults(dev_, dyn_qp_, 0, 2, sizeof r, r, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {   // the middle of the last three: one slow panel pass (texture uploads in front of it) must not drop the scale
+                const double v = static_cast<double>(r[1] - r[0]) * far_ts_period_ * 1e-6;
+                dyn_panel_last_[dyn_panel_n_++ % 3] = v, dyn_panel_age_ = 0, dyn_st_panel_max_ = std::max(dyn_st_panel_max_, v);
+                const double a = dyn_panel_last_[0], b = dyn_panel_last_[1], c = dyn_panel_last_[2];
+                dyn_panel_ms_ = std::max(std::min(a, b), std::min(std::max(a, b), c));
+            }
+        }
+        if (!dyn_eyes_pending_) return;
+        dyn_eyes_pending_ = false;
+        if (vkGetQueryPoolResults(dev_, dyn_qp_, 2, 2, sizeof r, r, 8, VK_QUERY_RESULT_64_BIT) != VK_SUCCESS) return;
+        const double t = static_cast<double>(r[1] - r[0]) * far_ts_period_ * 1e-6;
+        if (++dyn_panel_age_ > 240) dyn_panel_ms_ = 0;   // the panel has not been redrawn for 2 s: no time kept for it
+        ++dyn_st_n_, dyn_st_sum_ += dyn_side_, dyn_st_min_ = std::min(dyn_st_min_, dyn_side_), dyn_st_ms_ += t, dyn_st_max_ = std::max(dyn_st_max_, t), dyn_st_over_ += t > 6.0;
+        if (!dyn_on_ || dyn_force_ > 0 || dyn_hold_full_) return;
+        const double budget = dyn_ms_ > 0 ? dyn_ms_ : 5.0 * dyn_period_ms_ / (1000.0 / 120.0);
+        const double avail = std::max(0.5, budget - dyn_panel_ms_);
+        const double full = t / std::max(0.1, dyn_area_);   // this frame's load in ms at full size (time taken as proportional to pixels)
+        const std::int64_t now = static_cast<std::int64_t>(now_ns()), b = now / 500000000;
+        const int k = static_cast<int>(b % 12);
+        if (dyn_bkt_id_[k] != b) dyn_bkt_id_[k] = b, dyn_bkt_max_[k] = 0;
+        dyn_bkt_max_[k] = std::max(dyn_bkt_max_[k], full);
+        double peak = full;
+        for (int i = 0; i < 12; ++i) if (dyn_bkt_id_[i] > b - 12) peak = std::max(peak, dyn_bkt_max_[i]);
+        const double dt = dyn_last_ns_ ? std::min(0.1, static_cast<double>(now - dyn_last_ns_) * 1e-9) : 0.0;
+        dyn_last_ns_ = now;
+        if (t + dyn_panel_ms_ > budget) dyn_s_ = std::min(dyn_s_, std::max(dyn_min_, std::sqrt(avail / full)));   // drop at once
+        else {
+            const double ceil = std::min(1.0, std::max(dyn_min_, std::sqrt(0.95 * avail / std::max(0.01, peak))));
+            if (ceil > dyn_s_ + 0.01 || (ceil >= 1.0 && dyn_s_ < 1.0)) dyn_s_ = std::min(ceil, dyn_s_ + 0.1 * dt);   // recover: at most 0.1 per second
+        }
+    }
+    std::string dyn_line_suffix() {   // appended to the per-second line
+        if (!dyn_qp_ || !dyn_st_n_) return std::string();
+        char b[256];
+        std::snprintf(b, sizeof b, " | dynres scale mean %.3f min %.3f, eye GPU mean %.2f max %.2f ms, frames over 6 ms %u of %u, panel %.2f max %.2f ms", dyn_st_sum_ / dyn_st_n_, dyn_st_min_, dyn_st_ms_ / dyn_st_n_, dyn_st_max_, dyn_st_over_, dyn_st_n_, dyn_panel_ms_, dyn_st_panel_max_);
+        dyn_st_sum_ = dyn_st_ms_ = dyn_st_max_ = dyn_st_panel_max_ = 0, dyn_st_min_ = 1.0, dyn_st_n_ = dyn_st_over_ = 0;
+        return std::string(b);
+    }
+
     // Draws both eyes into image indices img[0], img[1]. eye_view: eye-from-mesh (full), sky_view: rotation only.
     void record_eyes(const std::array<std::uint32_t, 2> &img, const std::array<Mat4, 2> &proj, const std::array<Mat4, 2> &view, const std::array<Mat4, 2> &sky_view, bool dump, const std::array<Mat4, 2> *view_own = nullptr, const std::array<Mat4, 2> *view_sh = nullptr, const std::array<Mat4, 2> *view_tr = nullptr) {
         poll_layout();
@@ -2064,6 +2310,10 @@ private:
         spd_prepare();   // B112 SKYO_SPEEDRUN_HUD: the timer picture (outside any pass; nothing unless SKYO_SPEEDRUN_HUD=1)
         ufo_frame_update();   // B63: the eased glow and the pool, before the shadow frame (it carries the pool's light)
         if (far_qp_) { vkCmdResetQueryPool(cmd_, far_qp_, 0, 6); vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, far_qp_, 4); far_ts_pending_ = true; ts_flash_ = mesh_ && mesh_->far_valid && mesh_->far_lt[0] > 0.0f; }
+        dyn_frame_size();   // B178 SKYO_VR_DYNRES
+        dyn_mark(2, true);
+        pf_begin();   // B175 SKYO_VR_PERF_SPLIT
+        if (pf_qp_) pf_vp_ = mul(proj[0], view[0]);
         sun_prepare();   // SKYO_VR_SUN_OCCLUDE / SKYO_VR_FLARE_SIZE / SKYO_VR_FLARE_STRENGTH (nothing when all are at their off values)
         if (sun_use_ && sun_ts_) { vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, sun_ts_, 0); sun_ts_pending_ = true; }
         if (mesh_ && !stale_) { land_ring_watch(*mesh_); land_decide(*mesh_); }   // SKYO_VR_LAND_OWN: ONE land source for both eyes of this frame
@@ -2078,12 +2328,13 @@ private:
             cv[0].color = {{rgb[0], rgb[1], rgb[2], 1.0f}};
             cv[1].depthStencil = {0.0f, 0};   // reversed Z
             VkRenderPassBeginInfo bi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
-            bi.renderPass = rp_, bi.framebuffer = eyes_[e].fbs[img[e]], bi.renderArea.extent = {eyes_[0].w, eyes_[0].h}, bi.clearValueCount = 2, bi.pClearValues = cv;
+            bi.renderPass = rp_, bi.framebuffer = eyes_[e].fbs[img[e]], bi.renderArea.extent = dyn_area_extent(), bi.clearValueCount = 2, bi.pClearValues = cv;
             vkCmdBeginRenderPass(cmd_, &bi, VK_SUBPASS_CONTENTS_INLINE);
-            const VkViewport vp{0, 0, float(eyes_[0].w), float(eyes_[0].h), 0, 1};
-            const VkRect2D sc{{0, 0}, {eyes_[0].w, eyes_[0].h}};
+            const VkViewport vp{0, 0, float(rw_), float(rh_), 0, 1};
+            const VkRect2D sc{{0, 0}, {rw_, rh_}};
             vkCmdSetViewport(cmd_, 0, 1, &vp);
             vkCmdSetScissor(cmd_, 0, 1, &sc);
+            pf_mark(kPfOther);   // B175
             if (mesh_ && !mesh_->verts.empty() && !stale_) {
                 const VkDeviceSize zero = 0;
                 vkCmdBindVertexBuffers(cmd_, 0, 1, &vb_, &zero);
@@ -2093,7 +2344,9 @@ private:
                 if (far_ready_ && !sm_only_own_) {   // far land under the game's own world (depth tested against it), then back to the mesh buffer
                     if (far_qp_) vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, far_qp_, 2 * e);
                     sea2_eye_ = e;
+                    pf_mark(kPfFar);
                     record_farland(proj[e], view[e]);
+                    pf_mark(kPfOther);
                     if (far_qp_) vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, far_qp_, 2 * e + 1);
                     vkCmdBindVertexBuffers(cmd_, 0, 1, &vb_, &zero);
                 }
@@ -2110,13 +2363,17 @@ private:
                     auto world_part = [&](std::size_t i0, std::size_t i1) {
                         if (!ufo_done && ufo_at >= i0 && ufo_at <= i1) {
                             world_raw(i0, ufo_at);
+                            pf_mark(kPfOther);
                             record_ufo(e, proj[e], view_own ? (*view_own)[e] : view[e]);
                             ufo_done = true;
                             world_raw(ufo_at, i1);
                         } else world_raw(i0, i1);
                     };
+                    pf_world_ = pf_rec_;   // B175: the marks inside record_list
                     if (!game_land_here) world_part(0, wn);
                     else { world_part(0, la); record_list(mesh_->land_game, false, mul(proj[e], view[e])); world_part(la, wn); }
+                    pf_world_ = false;
+                    pf_mark(kPfOther);
                     if (!ufo_done) { record_ufo(e, proj[e], view_own ? (*view_own)[e] : view[e]); ufo_done = true; }   // B63: (no place found in the list: after it)
                 }
                 if (wash_replaced_) record_wash_late();   // B16: the whole glitter wash in place of the game's own prims
@@ -2162,6 +2419,7 @@ private:
             if (!flat_) pzv_record_eye(e);   // B79: the game's pause UI on its board (VR)
             ovl_record_eye(e);   // B69: the PC OPTIONS menu board
             spd_record_eye(e);   // B112 SKYO_SPEEDRUN_HUD: the timer
+            pf_mark(kPfEnd);   // B175
             vkCmdEndRenderPass(cmd_);
         }
         ghost_ok_ = false;
@@ -2174,7 +2432,7 @@ private:
                 b[1].srcQueueFamilyIndex = b[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, b[1].image = eyes_[e].images[img[e]], b[1].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
                 vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 2, b);
                 VkImageCopy rg{};
-                rg.srcSubresource = rg.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, rg.extent = {eyes_[0].w, eyes_[0].h, 1};
+                rg.srcSubresource = rg.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, rg.extent = {dyn_area_extent().width, dyn_area_extent().height, 1};
                 vkCmdCopyImage(cmd_, eyes_[e].cimg, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, eyes_[e].images[img[e]], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &rg);
                 VkImageMemoryBarrier d{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};   // back to the layout the runtime expects at release
                 d.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, d.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, d.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, d.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
@@ -2184,6 +2442,8 @@ private:
         }
         if (far_qp_ && eye_n_ < 2) { vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, far_qp_, 2); vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, far_qp_, 3); }   // the flat build draws one eye: the second eye's pair is written empty, or the results are never ready
         if (far_qp_) vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, far_qp_, 5);
+        pf_end();   // B175
+        dyn_mark(2, false);   // B178
         if (sun_use_ && sun_ts_) vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, sun_ts_, 1);
         if (dump) {
             for (int e = 0; e < 2; ++e) {
@@ -2193,14 +2453,14 @@ private:
                 b.image = eyes_[e].images[img[e]], b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
                 vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
                 VkBufferImageCopy rg{};
-                rg.bufferOffset = static_cast<VkDeviceSize>(e) * eyes_[0].w * eyes_[0].h * 4, rg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, rg.imageExtent = {eyes_[0].w, eyes_[0].h, 1};
+                rg.bufferOffset = static_cast<VkDeviceSize>(e) * rw_ * rh_ * 4, rg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, rg.imageExtent = {rw_, rh_, 1};
                 vkCmdCopyImageToBuffer(cmd_, eyes_[e].images[img[e]], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback_, 1, &rg);
             }
         }
         if (!flat_ && skyo::rpt::wanted()) {   // B146: an in-game report: the left eye as it goes to the headset
             if (!rpt_eye_src_) skyo::rpt::decline("the headset runtime does not let the eye images be copied, or SKYO_REPORT_PIC_XR=0");
             else rpt_copy(eyes_[0].images[img[0]], dump ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, dump ? VK_ACCESS_TRANSFER_READ_BIT : VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-                          dump ? VK_PIPELINE_STAGE_TRANSFER_BIT : VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, eyes_[0].w, eyes_[0].h, format_, skyo::opt::g_field.load(), hud_.on && hud_.quad ? "left eye (the HUD quad layer is not in it)" : "left eye");
+                          dump ? VK_PIPELINE_STAGE_TRANSFER_BIT : VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, rw_, rh_, format_, skyo::opt::g_field.load(), hud_.on && hud_.quad ? "left eye (the HUD quad layer is not in it)" : "left eye");
         }
     }
     // ---------------------------------------------------------------------------------------------- SKYO_VR_SUN_OCCLUDE (docs\SUN_FLARE.md "FAULT 19")
@@ -2382,7 +2642,10 @@ private:
         vk_check(vkWaitForFences(dev_, 1, &fence_, VK_TRUE, UINT64_MAX), "vkWaitForFences");
         vkResetFences(dev_, 1, &fence_);
         skyo::rpt::frame_done();   // B146
-        fence_ms_.add(ms_between(t0, Clock::now()));
+        pf_last_fence_ = ms_between(t0, Clock::now());
+        fence_ms_.add(pf_last_fence_);
+        pf_poll();   // B175
+        dyn_poll();   // B178
         if (far_ts_pending_ && far_qp_) {   // the previous frame's GPU timestamps (the fence has been waited)
             std::uint64_t r[6] = {};
             if (vkGetQueryPoolResults(dev_, far_qp_, 0, 6, sizeof r, r, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
@@ -2536,6 +2799,11 @@ private:
             qi.queryType = VK_QUERY_TYPE_TIMESTAMP, qi.queryCount = 6;
             if (pr.limits.timestampComputeAndGraphics && far_ts_period_ > 0.0f) vkCreateQueryPool(dev_, &qi, nullptr, &far_qp_);
             if (far_qp_) { qi.queryCount = 2; vkCreateQueryPool(dev_, &qi, nullptr, &panel_qp_); }
+            if (far_qp_ && !flat_ && perf_split_env()) {   // B175
+                qi.queryCount = kPfQueries;
+                if (vkCreateQueryPool(dev_, &qi, nullptr, &pf_qp_) != VK_SUCCESS) pf_qp_ = VK_NULL_HANDLE;
+                if (pf_qp_) std::fprintf(stderr, "[skyo-perf] SKYO_VR_PERF_SPLIT on (default; 0 = off): eye GPU split, record time without the fence wait, game steps/s and see-through counts on the per-second lines (log only)\n");
+            }
         }
         VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1};
         VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
@@ -4874,7 +5142,7 @@ private:
         if (!dash_depth_) {   // the dash and the stick over the world, sorted among themselves: clear the depth (reversed Z: 0 = far)
             VkClearAttachment ca{};
             ca.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT, ca.clearValue.depthStencil = {0.0f, 0};
-            const VkClearRect cr{{{0, 0}, {eyes_[0].w, eyes_[0].h}}, 0, 1};
+            const VkClearRect cr{{{0, 0}, {rw_, rh_}}, 0, 1};
             vkCmdClearAttachments(cmd_, 1, &ca, 1, &cr);
         }
         const float d2r = 3.14159265358979f / 180.0f;
@@ -5236,6 +5504,7 @@ private:
         ovl_prepare();   // B69: the hint
         const auto t0 = Clock::now();
         if (panel_qp_) { vkCmdResetQueryPool(cmd_, panel_qp_, 0, 2); vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, panel_qp_, 0); }
+        dyn_mark(0, true);   // B178
         VkClearValue cv[2] = {};
         cv[0].color = {{0.0f, 0.0f, 0.0f, 0.0f}};
         cv[1].depthStencil = {0.0f, 0};
@@ -5337,6 +5606,7 @@ private:
             }
         }
         if (panel_qp_) { vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, panel_qp_, 1); panel_ts_pending_ = true; }
+        dyn_mark(0, false);   // B178
         if (dump && panel_rb_) {
             VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
             b.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, b.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, b.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
@@ -5517,12 +5787,14 @@ private:
         }
         publish_game_fov(hh * 57.29578f, hv * 57.29578f);
         double dpred = fs.predictedDisplayPeriod > 0 ? static_cast<double>(fs.predictedDisplayPeriod) / 1e6 : 8.33;   // assumed: one display period
+#ifdef _WIN32
         if (qpc_to_xr_) {
             LARGE_INTEGER c;
             QueryPerformanceCounter(&c);
             XrTime xn = 0;
             if (XR_SUCCEEDED(qpc_to_xr_(xi_, &c, &xn))) dpred = static_cast<double>(fs.predictedDisplayTime - xn) / 1e6, dpred_measured_ = true;
         }
+#endif
         dpred_ema_ms_ = dpred_ema_ms_ == 0 ? dpred : dpred_ema_ms_ * 0.95 + dpred * 0.05;
         dpred_ms_.add(dpred);
         const double extra = std::max(0.0, static_cast<double>(lead_total_ms()) - dpred_ema_ms_);   // beyond the runtime's own prediction horizon
@@ -5573,6 +5845,7 @@ private:
             if (XR_FAILED(xrBeginFrame(session_, &bi))) fail("xrBeginFrame");
             begin_ms_.add(ms_between(t_b0, Clock::now()));
             if (fs.predictedDisplayPeriod > 0) display_hz_ = static_cast<float>(1e9 / static_cast<double>(fs.predictedDisplayPeriod));
+            if (fs.predictedDisplayPeriod > 0) dyn_note_period(static_cast<double>(fs.predictedDisplayPeriod) / 1e6);   // B178
             wait_ms_.add(ms_between(t_loop, t_waited));
             if (last_begin != Clock::time_point{}) frame_ms_.add(ms_between(last_begin, t_loop));
             last_begin = t_loop;
@@ -5614,12 +5887,14 @@ private:
                 if (pose_ok && steer_enabled()) publish_steering(views, fs);
                 if (smooth::available()) {   // SKYO_VR_SMOOTH: how far ahead of now the predicted display time is (the runtime's own horizon)
                     double dp = fs.predictedDisplayPeriod > 0 ? static_cast<double>(fs.predictedDisplayPeriod) / 1e6 : 8.33;
+#ifdef _WIN32
                     if (qpc_to_xr_) {
                         LARGE_INTEGER c;
                         QueryPerformanceCounter(&c);
                         XrTime xn = 0;
                         if (XR_SUCCEEDED(qpc_to_xr_(xi_, &c, &xn))) dp = static_cast<double>(fs.predictedDisplayTime - xn) / 1e6;
                     }
+#endif
                     sm_dpred_ms_ = dp > 0 && dp < 100 ? dp : 8.33;
                 }
                 const auto t_rec = Clock::now();
@@ -5695,10 +5970,11 @@ private:
                     pv[e] = {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW};
                     pv[e].pose = views[e].pose, pv[e].fov = views[e].fov;
                     pv[e].subImage.swapchain = eyes_[e].sc;
-                    pv[e].subImage.imageRect.extent = {static_cast<int32_t>(eyes_[0].w), static_cast<int32_t>(eyes_[0].h)};
+                    pv[e].subImage.imageRect.extent = {static_cast<int32_t>(rw_), static_cast<int32_t>(rh_)};   // B178: the part that was drawn
                 }
                 rel_ms_.add(ms_between(t_r0, Clock::now()));
                 record_ms_.add(ms_between(t_rec, Clock::now()));
+                if (pf_qp_) pf_nowait_.add(ms_between(t_rec, Clock::now()) - pf_last_fence_);   // B175
                 if (pose_ok) {
                     layer.space = local_, layer.viewCount = 2, layer.views = pv.data();
                     layers.push_back(reinterpret_cast<const XrCompositionLayerBaseHeader *>(&layer));
@@ -5752,7 +6028,7 @@ private:
     }
 
     void write_ppm(std::uint64_t field, const char *tag) {
-        const std::uint32_t w = eyes_[0].w, h = eyes_[0].h;
+        const std::uint32_t w = rw_, h = rh_;   // B178: the drawn size
         char name[512];
         std::snprintf(name, sizeof name, "%s/%s_%llu.ppm", dump_dir_.c_str(), tag, static_cast<unsigned long long>(field));
         if (std::FILE *f = std::fopen(name, "wb")) {
@@ -5802,7 +6078,7 @@ private:
 
     // fraction of the eye pixels (read back by the dump path) that still have the clear colour (sky or a hole), tolerance 4/255
     double clear_fraction(int eye, std::uint32_t rgba) const {
-        const std::uint32_t w = eyes_[0].w, h = eyes_[0].h;
+        const std::uint32_t w = rw_, h = rh_;
         const std::uint8_t cr = rgba & 255, cg = (rgba >> 8) & 255, cb = (rgba >> 16) & 255;
         const std::uint8_t *p = readback_ptr_ + static_cast<std::size_t>(eye) * w * h * 4;
         std::size_t n = 0;
@@ -5854,6 +6130,7 @@ private:
         sm_dpred_ms_ = env_num("SKYO_VR_SMOOTH_DPRED_MS", 8.0);
         const double off_hz = env_num("SKYO_VR_OFF_HZ", fake.kind ? 120.0 : 33.0);
         const double min_ms = 1000.0 / std::max(1.0, off_hz);
+        dyn_period_ms_ = min_ms;   // B178
         const std::uint64_t cov_every = static_cast<std::uint64_t>(env_num("SKYO_VR_COVERAGE", 0));   // read back every n-th frame and count clear-colour pixels
         std::fprintf(stderr, "[skyo-vr] offscreen eyes: head yaw %.1f pitch %.1f deg at (%.2f, %.2f, %.2f) m, IPD %.0f mm, fov %.0f x %.0f deg, loop %.0f Hz%s\n", yaw, pitch, px, py, pz, ipd * 1000.0f, hfov, vfov, off_hz,
                      fake.kind ? (fake.kind == 1 ? ", FAKE HEAD sweep" : ", FAKE HEAD snap") : "");
@@ -5972,6 +6249,7 @@ private:
             ghost_prepare(a4, gpre);   // B122 SKYO_GHOST (VR, offscreen)
             record_eyes({0, 0}, proj, view, sky, want_dump || time_dump || want_cov || ovl_dump_now || pzv_dump_now, sm_active_ ? &view_own : nullptr, sm_active_ ? &view_sh : nullptr, sm_active_ ? &view_tr : nullptr);
             end_submit();
+            if (pf_qp_) pf_nowait_.add(ms_between(t0, Clock::now()) - pf_last_fence_);   // B175: before the queue wait below (offscreen)
             vk_check(vkQueueWaitIdle(queue_), "vkQueueWaitIdle");
             record_ms_.add(ms_between(t0, Clock::now()));
             note_mesh_used(0.0);
@@ -5985,7 +6263,7 @@ private:
             if (want_dump && burst_now) {
                 ++burst_n, burst_now = false;
                 if (burst_freeze && burst_n >= burst_count) sea2_force_t_ = -1.0;
-                const std::uint32_t w = eyes_[0].w, h = eyes_[0].h;
+                const std::uint32_t w = rw_, h = rh_;
                 const std::uint32_t x0 = static_cast<std::uint32_t>(std::max(0, burst_box[0])), y0 = static_cast<std::uint32_t>(std::max(0, burst_box[1])), x1 = std::min<std::uint32_t>(w, static_cast<std::uint32_t>(burst_box[2])), y1 = std::min<std::uint32_t>(h, static_cast<std::uint32_t>(burst_box[3]));
                 char name[512];
                 std::snprintf(name, sizeof name, "%s/burst_%llu.ppm", dump_dir_.c_str(), static_cast<unsigned long long>(burst_freeze ? burst_t_field + burst_n - 1 : mesh_->field));
@@ -6040,6 +6318,7 @@ private:
             ma = ia->second, mb = ib->second;
         }
         sm_test_done_.push_back(A);
+        struct DynHold { bool &f; explicit DynHold(bool &x) : f(x) { f = true; } ~DynHold() { f = false; } } dyn_hold(dyn_hold_full_);   // B178: the passes are compared pixel by pixel
         const float d2r = 3.14159265f / 180.0f;
         const Mat4 head = mul(translation(px, py, pz), mul(rot_y(yaw * d2r), rot_x(pitch * d2r)));
         const smooth::Config cfg = sm_cfg_;

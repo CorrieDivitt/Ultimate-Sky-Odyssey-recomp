@@ -1,0 +1,128 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 3a4f357..9e2f603 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -146,7 +146,8 @@ target_include_directories(ps2runtime ${PS2_API} "${CMAKE_CURRENT_SOURCE_DIR}/ru
+ # SKYO_VR (Sky Odyssey port; tools/pnr_patches/README.md, docs/SLICE_STEP1.md): our OpenXR + Vulkan renderer lives in the Sky Odyssey repository (src/vr).
+ # It is compiled into the runtime only when SKYO_VR_DIR (cmake -D, or the environment variable of the same name) names that folder; without it nothing changes.
+ # OpenXR headers + static loader: SKYO_OPENXR_DIR (default <SKYO_VR_DIR>/../../external/openxr); Vulkan SDK: VULKAN_SDK.
+-if(WIN32 AND NOT PS2_PREBUILT AND NOT EMSCRIPTEN)
++# B180, Linux (flat build): the system's Vulkan (find_package), the OpenXR headers only (no loader), no RetroAchievements.
++if((WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux") AND NOT PS2_PREBUILT AND NOT EMSCRIPTEN)
+     if(NOT SKYO_VR_DIR AND DEFINED ENV{SKYO_VR_DIR})
+         file(TO_CMAKE_PATH "$ENV{SKYO_VR_DIR}" SKYO_VR_DIR)
+     endif()
+@@ -155,18 +156,36 @@ if(WIN32 AND NOT PS2_PREBUILT AND NOT EMSCRIPTEN)
+         if(DEFINED ENV{SKYO_OPENXR_DIR})
+             file(TO_CMAKE_PATH "$ENV{SKYO_OPENXR_DIR}" SKYO_OPENXR_DIR)
+         endif()
+-        file(TO_CMAKE_PATH "$ENV{VULKAN_SDK}" SKYO_VULKAN_SDK)
+-        if(NOT EXISTS "${SKYO_OPENXR_DIR}/lib/libopenxr_loader.a" OR NOT EXISTS "${SKYO_VULKAN_SDK}/Lib/vulkan-1.lib")
+-            message(FATAL_ERROR "SKYO_VR_DIR is set but ${SKYO_OPENXR_DIR}/lib/libopenxr_loader.a or ${SKYO_VULKAN_SDK}/Lib/vulkan-1.lib is missing (VULKAN_SDK must be set)")
++        if(WIN32)
++            file(TO_CMAKE_PATH "$ENV{VULKAN_SDK}" SKYO_VULKAN_SDK)
++            if(NOT EXISTS "${SKYO_OPENXR_DIR}/lib/libopenxr_loader.a" OR NOT EXISTS "${SKYO_VULKAN_SDK}/Lib/vulkan-1.lib")
++                message(FATAL_ERROR "SKYO_VR_DIR is set but ${SKYO_OPENXR_DIR}/lib/libopenxr_loader.a or ${SKYO_VULKAN_SDK}/Lib/vulkan-1.lib is missing (VULKAN_SDK must be set)")
++            endif()
++            set(_skyo_vk_include "${SKYO_VULKAN_SDK}/Include")
++        else()
++            find_package(Vulkan)
++            find_package(Threads REQUIRED)
++            if(NOT Vulkan_FOUND)
++                message(FATAL_ERROR "SKYO_VR_DIR is set but CMake finds no Vulkan loader and headers (install libvulkan-dev)")
++            endif()
++            if(NOT EXISTS "${SKYO_OPENXR_DIR}/include/openxr/openxr.h")
++                message(FATAL_ERROR "SKYO_VR_DIR is set but ${SKYO_OPENXR_DIR}/include/openxr/openxr.h is missing (SKYO_OPENXR_DIR; only the headers are needed on Linux)")
++            endif()
++            set(_skyo_vk_include "")   # Vulkan::Vulkan brings its own
++            message(STATUS "SKYO_VR: Linux: flat build only, no OpenXR loader is linked")
+         endif()
+         message(STATUS "SKYO_VR: building the VR renderer from ${SKYO_VR_DIR}")
+         target_sources(ps2runtime PRIVATE "${SKYO_VR_DIR}/vr_bridge.cpp" "${SKYO_VR_DIR}/vr_mesh.cpp" "${SKYO_VR_DIR}/vr_render.cpp")
+-        target_include_directories(ps2runtime PRIVATE "${SKYO_VR_DIR}" "${SKYO_OPENXR_DIR}/include" "${SKYO_VULKAN_SDK}/Include")
++        target_include_directories(ps2runtime PRIVATE "${SKYO_VR_DIR}" "${SKYO_OPENXR_DIR}/include" ${_skyo_vk_include})
+         target_compile_definitions(ps2runtime PRIVATE SKYO_VR_BUILD)
+         # B166, RetroAchievements (casual mode): only when SKYO_RA_SOURCES names an unpacked rcheevos 12.5.0; without it nothing changes.
+         # At run time it does nothing unless SKYO_RA=1 (the launcher's setting, default off). SKYO_RA_TEST_BUILD=1 (developer) makes
+         # the build that can only talk to a pretend server on 127.0.0.1. See src/ra/skyo_ra_game.c.
+         set(_skyo_ra "$ENV{SKYO_RA_SOURCES}")
++        if(NOT WIN32)
++            set(_skyo_ra "")
++            message(STATUS "SKYO_RA: RetroAchievements is not built on Linux yet (SKYO_RA_SOURCES is ignored)")
++        endif()
+         if(_skyo_ra)
+             file(TO_CMAKE_PATH "${_skyo_ra}" _skyo_ra)
+             if(NOT EXISTS "${_skyo_ra}/src/rc_client.c")
+@@ -187,8 +206,13 @@ if(WIN32 AND NOT PS2_PREBUILT AND NOT EMSCRIPTEN)
+             target_link_libraries(ps2runtime ${PS2_API} skyo_ra winhttp crypt32)
+             message(STATUS "SKYO_RA: RetroAchievements built in (rcheevos from ${_skyo_ra})")
+         endif()
+-        target_link_libraries(ps2runtime ${PS2_API} "${SKYO_OPENXR_DIR}/lib/libopenxr_loader.a" "${SKYO_VULKAN_SDK}/Lib/vulkan-1.lib"
+-                              advapi32 shlwapi pathcch ole32 oleaut32 bcrypt user32 gdi32)
++        if(WIN32)
++            target_link_libraries(ps2runtime ${PS2_API} "${SKYO_OPENXR_DIR}/lib/libopenxr_loader.a" "${SKYO_VULKAN_SDK}/Lib/vulkan-1.lib"
++                                  advapi32 shlwapi pathcch ole32 oleaut32 bcrypt user32 gdi32)
++        else()
++            target_sources(ps2runtime PRIVATE "${SKYO_VR_DIR}/vr_xr_none.cpp")   # B181: the OpenXR names, "no runtime"
++            target_link_libraries(ps2runtime ${PS2_API} Vulkan::Vulkan Threads::Threads)
++        endif()
+     endif()
+ endif()
+ if(WIN32)  # PNR_TRIAL: WaitOnAddress (queue.cpp) also without wgpu
+diff --git a/host/window.cpp b/host/window.cpp
+index 939e2ba..f68efcb 100644
+--- a/host/window.cpp
++++ b/host/window.cpp
+@@ -63,6 +63,9 @@
+ #include "ps2/os.hpp"
+ #include "ps2/video.hpp"
+ #include "stretch.hpp"
++#if defined(__linux__) && defined(SKYO_LISTEN)   // SKYO_LISTEN = built with our src/vr (CMakeLists.txt)
++#include "vr_host_sdl.h"   // B181: our renderer's keys, focus, size and Vulkan surface
++#endif
+ #ifdef PS2_GPU
+ #include "../runtime/src/gs/gpu/overlay.hpp"  // the quick menu's panel in the WebGPU present pass
+ #endif
+@@ -2133,6 +2136,9 @@ void poll() {
+     while (timed_poll_event(e)) {
+         window_stage("handling a window event");
+         const EventTimer event_timer{e.type};
++#if defined(__linux__) && defined(SKYO_LISTEN)
++        if (ps2::skyo_flat_on()) skyo_host::window_event(g_window, e);
++#endif
+         probe_event(e);   // B150 SKYO_INPUT_PROBE: log only
+         if (e.type == SDL_QUIT) {
+             ps2::flush_memory_card();  // right away: a save made a moment ago must not wait for the emulation to wind down
+@@ -2186,6 +2192,9 @@ void poll() {
+             std::fprintf(stderr, "[pad] %s is not used: SDL knows no button layout for it (docs/sound-pad.md: gamecontrollerdb.txt)\n",
+                          or_unknown(SDL_JoystickNameForIndex(e.jdevice.which)));
+     }
++#if defined(__linux__) && defined(SKYO_LISTEN)
++    skyo_host::update(g_window);   // the keys our renderer asks for, only while the window has the keyboard
++#endif
+     window_stage("reading the controllers");
+     const auto after_events = ps2::hitch::on() ? ps2::hitch::Clock::now() : ps2::hitch::Clock::time_point{};
+     {   // B151 SKYO_PAD_MAP
+@@ -2805,6 +2814,9 @@ bool open_window(bool fullscreen) {
+     // PS2_WINDOW_HIDDEN=1: the window is created hidden and is never shown or raised (helper test runs must not take the owner's focus)
+     const bool hidden = ps2::os::env("PS2_WINDOW_HIDDEN") == "1";
+     if (hidden) flags |= SDL_WINDOW_HIDDEN;
++#if defined(__linux__) && defined(SKYO_LISTEN)
++    if (ps2::skyo_flat_on()) flags |= SDL_WINDOW_VULKAN;   // B181: SDL makes the surface for our renderer
++#endif
+     g_window = SDL_CreateWindow(initial_title.c_str(), SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, start_w, start_h, flags);
+     if (!g_window) {
+         std::fprintf(stderr, "SDL: %s\n", SDL_GetError());
+@@ -2823,6 +2835,12 @@ bool open_window(bool fullscreen) {
+             std::fprintf(stderr, "[skyo-flat] no Windows window handle from SDL: the flat renderer cannot present\n");
+         }
+     }
++#elif defined(__linux__) && defined(SKYO_LISTEN)
++    if (ps2::skyo_flat_on()) {   // B181: the SDL window goes over in place of the Windows handle; skyo_make_surface makes the surface from it
++        int fw = 0, fh = 0;
++        SDL_GetWindowSizeInPixels(g_window, &fw, &fh);
++        ps2::skyo_flat_window(g_window, nullptr, fw, fh);
++    }
+ #endif
+     if (!hidden) {
+     SDL_ShowWindow(g_window);

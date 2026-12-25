@@ -32,6 +32,7 @@
 #include <vector>
 
 #include "vr_options.h"
+#include "vr_os.h"
 #include "vr_cheat.h"            // B149: no speedrun time while the Adventure Sports Model cheat is on
 #include "vr_ghost_state.h"      // B114: the loaded ghost's clear time (NEW RECORD)
 #include "vr_speedrun_state.h"   // B112: Clock, env_on / env_int, fmt_ms / fmt_il, State / state() (no OS declarations: vr_render.cpp includes it after windows.h)
@@ -149,7 +150,8 @@ inline std::string ini_path() {
         const std::size_t k = path.find_last_of("\\/");
         return k == std::string::npos ? std::string() : path.substr(0, k + 1) + "skyo_speedrun.ini";
 #else
-        return std::string();
+        const std::string d = skyo_os::memcard_dir();
+        return d.empty() ? d : d + "skyo_speedrun.ini";
 #endif
     }();
     return p;
@@ -435,10 +437,8 @@ template <class Rd> inline void engine(const std::uint8_t *ram, std::uint64_t fr
         db_load(e.db);
         publish(e);
     }
-#ifdef _WIN32
     if (e.vk_start) { const bool k = (GetAsyncKeyState(e.vk_start) & 0x8000) != 0; if (k && !e.k_start_last) do_start(e, frame, "key: reset and start"); e.k_start_last = k; }
     if (e.vk_reset) { const bool k = (GetAsyncKeyState(e.vk_reset) & 0x8000) != 0; if (k && !e.k_reset_last) do_reset(e, frame, "key: reset"); e.k_reset_last = k; }
-#endif
     if (e.cat_seen != category()) {   // B114 item 6: the category changed (menu): a run of the old category is cleared
         if (e.cat_seen >= 0) { std::fprintf(stderr, "[skyo-speedrun] CATEGORY changed to %s at field %llu%s\n", category_name(category()), static_cast<unsigned long long>(frame), e.running || e.ended ? ": the run is cleared" : ""); if (e.running || e.ended) do_reset(e, frame, "category changed"); }
         e.cat_seen = category();

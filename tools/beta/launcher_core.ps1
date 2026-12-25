@@ -303,13 +303,44 @@ function Start-LauncherPlay([string]$mode, [bool]$fullscreen, $changed) {
     $note = ($r.Launch.Notes -join ' ')
     "Started $mode. $note`r`nLogs: $($r.Out)"
 }
+# B174: right after the game ends another program can still hold its log files for a moment. A run that could not be thinned is tried again every 2 s for a minute
+# (after that the next Play does it, Invoke-RunsMaintenance). SKYO_BETA_THIN_RETRY=0 = one try only, as before.
+$script:ThinRetry = $null
+function Test-RunThinned([string]$dir) { Test-Path -LiteralPath (Join-Path $dir 'logs_thinned.txt') }
+function Start-ThinRetry([string]$dir) {
+    $script:ThinRetry = $null
+    if (-not (Test-BetaSwitch 'SKYO_BETA_THIN_RETRY') -or (Test-RunThinned $dir)) { return }
+    if ($env:SKYO_LOG_QUIET -eq '0' -and $env:SKYO_FRAMES_LOG -eq 'full') { return }   # thinning is switched off
+    $now = Get-Date
+    $script:ThinRetry = @{ Dir = $dir; Since = $now; Next = $now.AddSeconds(2); Tries = 1 }
+}
+function Update-ThinRetry {
+    $t = $script:ThinRetry
+    if ($null -eq $t -or (Get-Date) -lt $t.Next) { return }
+    $t.Tries++
+    $notes = Invoke-RunLogCompaction $t.Dir
+    $s = [int]((Get-Date) - $t.Since).TotalSeconds
+    if (Test-RunThinned $t.Dir) {
+        foreach ($n in $notes) { Write-LLog "log clean-up: $n" }
+        Write-LLog "log clean-up: done on try $($t.Tries), $s s after the game ended"
+        $script:ThinRetry = $null
+    }
+    elseif ($s -ge 60) {
+        foreach ($n in $notes) { Write-LLog "log clean-up: $n" }
+        Write-LLog "log clean-up: given up after $($t.Tries) tries; the next Play tries again"
+        $script:ThinRetry = $null
+    }
+    else { $t.Next = (Get-Date).AddSeconds(2) }
+}
 # Called by the window's timer. $null while nothing ended; once after the game closed: @{ Code; Out; Status }. A crash to report: Get-PendingCrashRun.
 function Update-LauncherGame {
+    Update-ThinRetry
     if ($null -eq $script:Game -or -not $script:Game.Process.HasExited) { return $null }
     $code = $script:Game.Process.ExitCode
     Write-LLog "game ended: exit code $code"
     if (Invoke-CrashCheck $script:Game $code) { $script:PendingCrashRun = $script:Game.Out }   # B145
     foreach ($n in (Invoke-RunLogCompaction $script:Game.Out)) { Write-LLog "log clean-up: $n" }; foreach ($n in (Invoke-EngineLogThinning $Root)) { Write-LLog "log clean-up: $n" }   # B126: SKYO_FRAMES_LOG / SKYO_LOG_QUIET
+    Start-ThinRetry $script:Game.Out
     $r = @{ Code = $code; Out = $script:Game.Out; Status = "The game closed (exit code $code). Logs: $($script:Game.Out)" }
     $unsent = Read-RaUnsent $Root   # B166: unlocks the game could not send before it closed
     $script:RaUnsentNote = ''

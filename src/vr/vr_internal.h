@@ -44,6 +44,7 @@ struct Shared {
     std::atomic<std::uint64_t> meshes_built{0};
     std::atomic<std::uint64_t> build_ns_sum{0}, submit_ns_sum{0}, submit_ns_max{0};
     std::atomic<std::uint64_t> flat_sat_sum{0}, flat_other_sum{0}, near_kept_sum{0};   // per-second log: built meshes' "flat" skips by cause
+    std::atomic<std::uint64_t> game_steps{0};     // B175 (SKYO_VR_PERF_SPLIT): submitted fields in whose interval the flight loop built the camera (one per new game picture)
 
     // ---- slice step 2: head steering (vr_bridge.cpp skyo_vr_vblank on the EE thread; the renderer thread publishes `head`)
     std::mutex steer_m;                            // guards head and the stats below

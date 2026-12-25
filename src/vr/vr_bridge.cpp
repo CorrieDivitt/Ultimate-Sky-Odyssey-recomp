@@ -41,7 +41,11 @@
 #include <set>
 #include <chrono>
 
+#ifdef _WIN32
 extern "C" __declspec(dllimport) unsigned long __stdcall GetModuleFileNameA(void *, char *, unsigned long);
+#else
+#include "vr_os.h"
+#endif
 
 // ---- Built-in defaults = the owner's "run 11" settings (2026-12-12), so this VR build runs correctly with no SKYO_* env vars set.
 // Every variable that is NOT set in the environment gets the value below, before any other code reads it (priority-101 constructor, so it runs
@@ -94,7 +98,7 @@ void put_env(const char *n, const char *v) {
 #ifdef _WIN32
     _putenv_s(n, v);
 #else
-    setenv(n, v, 0);
+    setenv(n, v, 1);   // callers skip variables that have a value; a set but empty one gets the default, as on Windows
 #endif
 }
 // SteamVR for this process only (the system's OpenXR runtime setting and the registry are never touched): if XR_RUNTIME_JSON is unset and the SteamVR
@@ -180,9 +184,10 @@ __attribute__((constructor(101))) void apply_default_env() {
         if (!set) put_env(d.name, d.value);
         line += std::string(" ") + d.name + "=" + (set ? cur : d.value) + (set ? skyo::opt::src_tag(d.name) : "(default sea2)");
     }
-    if (flat && SKYO_FLAT6_BUILD_ON && !(std::getenv("SKYO_FLAT_EE_HOLD") && *std::getenv("SKYO_FLAT_EE_HOLD"))) {   // skyo_flat6: the stick camera's terrain queries do not use the game's time (runtime system.cpp; 0 = they do)
+    // B176: VR too (skyo_beta): the queries pushed heavy scenes over one field of game time = true slow motion in the mine while looking to the side (docs/FLAT_MODE.md fault 23, build/b175)
+    if (((flat && SKYO_FLAT6_BUILD_ON) || (!flat && SKYO_BETA_BUILD == 1)) && !(std::getenv("SKYO_FLAT_EE_HOLD") && *std::getenv("SKYO_FLAT_EE_HOLD"))) {   // skyo_flat6: the stick camera's terrain queries do not use the game's time (runtime system.cpp; 0 = they do)
         put_env("SKYO_FLAT_EE_HOLD", "1");
-        line += " SKYO_FLAT_EE_HOLD=1(default flat6)";
+        line += flat ? " SKYO_FLAT_EE_HOLD=1(default flat6)" : " SKYO_FLAT_EE_HOLD=1(default VR B176)";
     }
     if (SKYO_HITCH_BUILD_ON) for (const DefEnv &d : kHitchDefaults) {
         const char *cur = std::getenv(d.name);
@@ -970,7 +975,7 @@ bool stick_sea_on() {
 bool ground_fast_on() {
     static const bool on = [] {
         const char *v = std::getenv("SKYO_FLAT_GROUND_FAST");
-        const bool o = v && *v ? !(v[0] == '0' && !v[1]) : SKYO_FLAT6_BUILD_ON;
+        const bool o = v && *v ? !(v[0] == '0' && !v[1]) : (SKYO_FLAT6_BUILD_ON || SKYO_BETA_BUILD == 1);   // B176: VR (skyo_beta) too
         std::fprintf(stderr, "[skyo-flat] SKYO_FLAT_GROUND_FAST=%d: stick camera ground search %s\n", o ? 1 : 0, o ? "reuses the last height nearby and bisects (few terrain queries)" : "steps 2 m at a time (old)");
         return o;
     }();
@@ -2163,6 +2168,10 @@ extern "C" void skyo_flat_window_handle(void *hwnd, void *hinstance, int w, int 
     skyovr::g_flat.hwnd = hwnd;
     std::fprintf(stderr, "[skyo-flat] window handle received: %p, %d x %d\n", hwnd, w, h);
 }
+#ifndef _WIN32
+// Linux (B181): the window's size after a resize, 0 x 0 while minimised (vr_host_sdl.h; Wayland's surface does not report a size itself)
+extern "C" void skyo_flat_window_resized(int w, int h) { skyovr::g_flat.win_w = w, skyovr::g_flat.win_h = h; }
+#endif
 extern "C" int skyo_flat_picture_in(const uint32_t *rgba, uint32_t w, uint32_t h, uint32_t tag) {
     if (skyovr::g_started.load() && skyovr::g.state.load() == skyovr::kFailed) return 0;   // the flat renderer could not start (or died): the host shows PNR's picture itself
     if (!rgba || !w || !h || w > 4096 || h > 4096) return 1;
@@ -2267,7 +2276,9 @@ static int pad_filter_inner(uint16_t *buttons, uint8_t *axes, uint64_t frame) { 
 
 // B24: the hide-parts toggle. Gamepad: a SHORT press of L3 (down and up within 0.7 s, the right stick not moved meanwhile: L3 + right stick stays world size / fog edge; the game does not read L3, and it never sees it with
 // SKYO_VR_HIDE_PARTS on). HOTAS: map a free button to l3 in hotas.ini (button4 = l3). Keyboard: F7 (GetAsyncKeyState, works without window focus). Test: SKYO_VR_HIDE_PARTS_TEST=<field>[,<field>...] = a press at those fields.
+#ifdef _WIN32
 extern "C" __declspec(dllimport) short __stdcall GetAsyncKeyState(int vKey);
+#endif
 
 // B25: the view lock controls. A press does something only in first person flight (camera mode 2, flight loop running); elsewhere nothing happens (and nothing is swallowed).
 //   gamepad: hold L3 + D-pad LEFT = horizon lock, L3 + D-pad RIGHT = pitch lock (the D-pad is swallowed while L3 is held in first person; the game never sees L3 with hide parts on). HOTAS: hotas.ini names
@@ -2490,7 +2501,9 @@ std::atomic<bool> g_light_req{false};   // B79: set by clock_vblank_inner in the
 const double kCkSpeeds[5] = {0.0, 1.0, 60.0, 600.0, 3600.0};
 double ck_wrap(double x) { x = std::fmod(x, 86400.0); if (x < 0) x += 86400.0; if (!(x >= 0.0 && x < 86400.0)) x = 0.0; return x; }
 void ck_fmt(double t, char *b, std::size_t n) { const int s = static_cast<int>(ck_wrap(t)); std::snprintf(b, n, "%02d:%02d:%02d", s / 3600, s / 60 % 60, s % 60); }
+#ifdef _WIN32
 extern "C" __declspec(dllimport) void *__stdcall GetForegroundWindow();
+#endif
 void clock_pad(std::uint64_t frame) {
     if (!ck_cfg()) return;
     static bool init = false;
@@ -2515,7 +2528,11 @@ void clock_pad(std::uint64_t frame) {
     while (next < tests.size() && frame >= tests[next].first) g_ck.ev.push_back(tests[next++].second);
     const bool flat_on = flat::Settings::get().on;
     // flat: only while our window has the focus (the window of the game); VR: any focus, as the other VR keys
+#ifdef _WIN32
     if (flat_on && (!g_flat.hwnd || GetForegroundWindow() != g_flat.hwnd)) { for (bool &b : last) b = false; return; }
+#else
+    if (flat_on && !skyo_window_focused()) { for (bool &b : last) b = false; return; }
+#endif
     const int vks[4] = {0x21, 0x22, 0x2D, 0x2E};   // Page Up, Page Down, Insert, Delete
     for (int i = 0; i < 4; ++i) {
         const bool k = (GetAsyncKeyState(vks[i]) & 0x8000) != 0;
@@ -3315,13 +3332,11 @@ void lightning_vblank(std::uint64_t frame, std::uint8_t *ram) {
     if (g_lt_button.exchange(false) && L.cfg_mode != 0) { L.mode = L.mode ? 0 : L.cfg_mode; L.cur_valid = false; std::fprintf(stderr, "[skyo-lightning] gamepad button: lightning light %s at vblank %llu\n", L.mode ? "ON" : "OFF", static_cast<unsigned long long>(frame)); }
     std::memset(L.out, 0, sizeof L.out);
     if (!L.log && L.cfg_mode == 0) return;
-#if defined(_WIN32)
     if (L.key && L.cfg_mode != 0) {
         const bool d = (GetAsyncKeyState(0x10) & 0x8000) && (GetAsyncKeyState(L.key) & 0x8000);
         if (d && !L.key_last) { L.mode = L.mode ? 0 : L.cfg_mode; L.cur_valid = false; std::fprintf(stderr, "[skyo-lightning] key Shift+F8: lightning light %s at vblank %llu\n", L.mode ? "ON" : "OFF", static_cast<unsigned long long>(frame)); }
         L.key_last = d;
     }
-#endif
     if (L.mode == 1 && rd<std::uint32_t>(ram, 0x28432Cu) != 0u) L.out[7] = std::max(0.05f, L.strength);   // reduced: the game's own full-screen flash (0x28432C, sources C and D) is scaled by the strength (vr_mesh.cpp add_fade_draws); full / off leave it as it is
     const std::uint32_t kPool = 0x3C7440u, kSlot = 0x440u;
     double eye[3];
@@ -3955,6 +3970,7 @@ void skyo_vr_submit_field(const uint8_t *records, uint32_t count, const SkyoVrCa
     if (s == kFailed || s == kOff || !records || !count) return;
     ++g.fields_submitted;
     if (cam) g.newest_field = cam->field;
+    if (cam && cam->built_valid && cam->built) ++g.game_steps;   // B175: one game step = one flight-loop camera build (a split picture has it in the head only); 0 in menus / pause / with head steering off
     if (!g_test_fields.empty()) {   // SKYO_VR_SMOOTH_TEST: do not let the builder skip a field
         for (int i = 0; i < 3000; ++i) {
             { ps2::blk::Lock<std::mutex> l(g_raw_m, "g_raw_m"); if (!g_raw.full) break; }

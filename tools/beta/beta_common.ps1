@@ -23,7 +23,7 @@ $Beta = @{
     PnrUrl    = 'https://github.com/exoteric33/ps2-native-recomp.git'
     PnrBase   = 'b33a00b495a58476b037090f9ff30070fd18a61c'
     Patches   = @('skyo_trial_and_tap', 'skyo_flat', 'skyo_hitch', 'skyo_f9', 'skyo_flat6', 'skyo_own_range', 'skyo_flat8', 'skyo_land_tag',
-                  'skyo_minimap_clamp', 'skyo_speed_cap', 'skyo_hotas_recentre', 'skyo_halt_guard', 'skyo_pad_menu', 'skyo_pause_step', 'skyo_exfat', 'skyo_quicksave', 'skyo_qol', 'skyo_speedrun_search', 'skyo_rumble', 'skyo_diag', 'skyo_report', 'skyo_input_probe', 'skyo_pad_map', 'skyo_hotas_map', 'skyo_listen', 'skyo_borderless', 'skyo_ra_game')
+                  'skyo_minimap_clamp', 'skyo_speed_cap', 'skyo_hotas_recentre', 'skyo_halt_guard', 'skyo_pad_menu', 'skyo_pause_step', 'skyo_exfat', 'skyo_quicksave', 'skyo_qol', 'skyo_speedrun_search', 'skyo_rumble', 'skyo_diag', 'skyo_report', 'skyo_input_probe', 'skyo_pad_map', 'skyo_hotas_map', 'skyo_listen', 'skyo_borderless', 'skyo_ra_game', 'skyo_linux')
     VkTag     = 'v1.4.363'
     VkUrl     = 'https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/v1.4.363.zip'
     VkSha256  = '112c94f35e6ff2f85d4b92b50d0611883a6467dab202a2547312defb87351c16'
@@ -1271,8 +1271,10 @@ function Invoke-RunLogCompaction([string]$runDir) {
         $dirTime = (Get-Item -LiteralPath $runDir).LastWriteTime   # restored below: the bug report takes the newest run folder by this time
         $f = Join-Path $runDir 'frames.txt'; $e = Join-Path $runDir 'stderr.txt'
         $sizeBefore = 0; foreach ($x in @($f, $e)) { if (Test-Path -LiteralPath $x) { $sizeBefore += (Get-Item -LiteralPath $x).Length } }
-        if ($frames -and (Test-Path -LiteralPath $f)) { $notes.Add('log thinning: ' + [SkyoLogCompact]::Frames($f, 100.0, 3000, 3000)) }
-        if ($quiet -and (Test-Path -LiteralPath $e)) { $notes.Add('log thinning: ' + [SkyoLogCompact]::Stderr($e, 30, 20, 300, 400)) }
+        # B174: a try that stopped half way (stderr.txt in use) left a thinned frames.txt: never thin a file twice
+        $isThin = { param($p) $r = New-Object IO.StreamReader($p); try { [string]$l = $r.ReadLine() } finally { $r.Dispose() }; $l.StartsWith('# frames.txt, compact') -or $l.StartsWith('[skyo-log]') }
+        if ($frames -and (Test-Path -LiteralPath $f) -and -not (& $isThin $f)) { $notes.Add('log thinning: ' + [SkyoLogCompact]::Frames($f, 100.0, 3000, 3000)) }
+        if ($quiet -and (Test-Path -LiteralPath $e) -and -not (& $isThin $e)) { $notes.Add('log thinning: ' + [SkyoLogCompact]::Stderr($e, 30, 20, 300, 400)) }
         [IO.File]::WriteAllText($marker, ("logs thinned by the launcher at {0} (SKYO_FRAMES_LOG={1}, SKYO_LOG_QUIET={2}); frames.txt + stderr.txt were {3} KB`r`n" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $(if ($frames) { 'compact' } else { 'full' }), $(if ($quiet) { '1' } else { '0' }), [int]($sizeBefore / 1024)) + ($notes -join "`r`n") + "`r`n")
         (Get-Item -LiteralPath $runDir).LastWriteTime = $dirTime
     } catch { $notes.Add("log thinning of $runDir failed (the logs stay as they are): $($_.Exception.Message)") }

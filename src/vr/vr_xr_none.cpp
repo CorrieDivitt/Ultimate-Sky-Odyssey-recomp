@@ -1,0 +1,33 @@
+// Build B181 (Linux step 5): the OpenXR functions the renderer names, for systems where we link no OpenXR loader (Linux: the flat build only).
+// Every call says "no runtime". Not part of the Windows build. init_xr() in vr_render.cpp already stops before calling any of them.
+#ifndef _WIN32
+#define NO_XR(n) extern "C" int n() { return -51; }   // XR_ERROR_RUNTIME_UNAVAILABLE
+NO_XR(xrAcquireSwapchainImage)
+NO_XR(xrBeginFrame)
+NO_XR(xrBeginSession)
+NO_XR(xrCreateInstance)
+NO_XR(xrCreateReferenceSpace)
+NO_XR(xrCreateSession)
+NO_XR(xrCreateSwapchain)
+NO_XR(xrDestroyInstance)
+NO_XR(xrDestroySession)
+NO_XR(xrDestroySwapchain)
+NO_XR(xrEndFrame)
+NO_XR(xrEndSession)
+NO_XR(xrEnumerateInstanceExtensionProperties)
+NO_XR(xrEnumerateSwapchainFormats)
+NO_XR(xrEnumerateSwapchainImages)
+NO_XR(xrEnumerateViewConfigurationViews)
+NO_XR(xrGetInstanceProcAddr)
+NO_XR(xrGetInstanceProperties)
+NO_XR(xrGetSystem)
+NO_XR(xrGetSystemProperties)
+NO_XR(xrLocateSpace)
+NO_XR(xrLocateViews)
+NO_XR(xrPollEvent)
+NO_XR(xrReleaseSwapchainImage)
+NO_XR(xrRequestExitSession)
+NO_XR(xrResultToString)
+NO_XR(xrWaitFrame)
+NO_XR(xrWaitSwapchainImage)
+#endif

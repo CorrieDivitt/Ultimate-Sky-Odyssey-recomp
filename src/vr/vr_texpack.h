@@ -14,6 +14,8 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#else
+#include "vr_os.h"
 #endif
 #include <algorithm>
 #include <atomic>
@@ -218,11 +220,24 @@ struct Config {
                 if (!e.empty()) base = e + "\\build";
             }
         }
+#else
+        if (base.empty() && SKYO_TEX_BUILD) {   // skyo_next4 (the launcher sets no SKYO_VR_FARLAND_FILE): <project>\build is found from the exe, <project>\external\ps2-native-recomp\build\native-<name>\ps2run.exe, as the far land file is
+            char exe[MAX_PATH] = {};
+            if (GetModuleFileNameA(nullptr, exe, MAX_PATH)) {
+                std::string e = exe;
+                for (int i = 0; i < 5; ++i) { const std::size_t s = e.find_last_of('/'); if (s == std::string::npos) { e.clear(); break; } e.erase(s); }
+                if (!e.empty()) base = e + "/build";
+            }
+        }
 #endif
         auto pick = [&](const char *name, const char *def_file, std::string &out) {
             const char *v = env(name);
             if (v) { if (v[0] == '0' && !v[1]) { log += std::string(" ") + name + "=0"; return; } out = v; log += std::string(" ") + name + "=" + v + "(env)"; }
+#ifdef _WIN32
             else if (SKYO_TEX_BUILD && !base.empty()) { out = base + "\\texpack\\" + def_file; log += std::string(" ") + name + "=" + out + "(default skyo_tex)"; }
+#else
+            else if (SKYO_TEX_BUILD && !base.empty()) { out = base + "/texpack/" + def_file; log += std::string(" ") + name + "=" + out + "(default skyo_tex)"; }
+#endif
             else log += std::string(" ") + name + "=off(default)";
         };
         pick("SKYO_VR_TEXPACK", "skyo_tex_v4_s70.pack", c.path_tex);

@@ -110,7 +110,19 @@
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
         if (!hwnd) fail("the flat renderer got no window handle from the host in 20 s");
+#ifdef _WIN32
         std::vector<const char *> exts = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_WIN32_SURFACE_EXTENSION_NAME}, layers;
+#else
+        std::vector<const char *> exts = {VK_KHR_SURFACE_EXTENSION_NAME}, layers;
+        {   // whichever of the two window systems this machine's Vulkan offers
+            std::uint32_t n = 0;
+            vkEnumerateInstanceExtensionProperties(nullptr, &n, nullptr);
+            std::vector<VkExtensionProperties> xp(n);
+            if (n) vkEnumerateInstanceExtensionProperties(nullptr, &n, xp.data());
+            for (const char *want : {"VK_KHR_xlib_surface", "VK_KHR_wayland_surface"})
+                for (const auto &e : xp) if (!std::strcmp(e.extensionName, want)) { exts.push_back(want); break; }
+        }
+#endif
         bool dbg = false;
         {
             std::uint32_t n = 0;
@@ -189,9 +201,13 @@
     }
 
     void create_surface(void *hwnd) {
+#ifdef _WIN32
         VkWin32SurfaceCreateInfoKHR si{VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR};
         si.hinstance = static_cast<HINSTANCE>(g_flat.hinst.load()), si.hwnd = static_cast<HWND>(hwnd);
         vk_check(vkCreateWin32SurfaceKHR(inst_, &si, nullptr, &surf_), "vkCreateWin32SurfaceKHR");
+#else
+        vk_check(static_cast<VkResult>(skyo_make_surface(inst_, g_flat.hinst.load(), hwnd, &surf_)), "skyo_make_surface");
+#endif
     }
 
     // ------------------------------------------------------------------------------------------------ flat: swapchain and targets
@@ -554,6 +570,7 @@
             const double left = ms_between(Clock::now(), t);
             if (left <= 0.0 || g.stop.load()) return;
             if (left > 2.0) {
+#ifdef _WIN32
                 if (!flat_timer_) flat_timer_ = CreateWaitableTimerExW(nullptr, nullptr, 0x2 /*CREATE_WAITABLE_TIMER_HIGH_RESOLUTION*/, TIMER_ALL_ACCESS);
                 if (flat_timer_) {
                     LARGE_INTEGER due;
@@ -563,6 +580,9 @@
                 } else {
                     Sleep(1);
                 }
+#else
+                std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(left - 1.5));
+#endif
             } else {
                 std::this_thread::yield();
             }
@@ -642,12 +662,21 @@
                 if (!parsed) { parsed = true; for (const char *c = tl; *c;) { char *e2 = nullptr; const unsigned long long v = std::strtoull(c, &e2, 10); if (e2 == c) break; at.push_back(v); c = e2; while (*c == ',') ++c; } }
                 if (std::find(at.begin(), at.end(), flat_presents_) != at.end()) flat_remake_surface("TEST: surface loss simulated");
             }
+#ifndef _WIN32
+            if (g_flat.win_w.load() <= 0 || g_flat.win_h.load() <= 0) { std::this_thread::sleep_for(std::chrono::milliseconds(20)); continue; }   // minimised (B181: a Wayland surface does not say so)
+#endif
             // the swapchain follows the window (minimised = nothing to do; a resize makes a new one; the picture of the last frame stays on the screen meanwhile)
             if (!sc_ || sc_dirty_) {
                 if (!create_swapchain()) { std::this_thread::sleep_for(std::chrono::milliseconds(20)); continue; }
             } else {
                 VkSurfaceCapabilitiesKHR caps{};
                 if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(gpu_, surf_, &caps) == VK_SUCCESS) {
+#ifndef _WIN32
+                    if (caps.currentExtent.width == 0xFFFFFFFFu) {   // Wayland: the size is the window's own, so a resize is seen here (B181)
+                        const std::uint32_t ww = static_cast<std::uint32_t>(std::max(0, g_flat.win_w.load())), wh = static_cast<std::uint32_t>(std::max(0, g_flat.win_h.load()));
+                        if (ww && wh && (std::clamp(ww, caps.minImageExtent.width, caps.maxImageExtent.width) != sc_ext_.width || std::clamp(wh, caps.minImageExtent.height, caps.maxImageExtent.height) != sc_ext_.height)) sc_dirty_ = true;
+                    }
+#endif
                     if (caps.currentExtent.width == 0 || caps.currentExtent.height == 0) { std::this_thread::sleep_for(std::chrono::milliseconds(20)); continue; }
                     if (caps.currentExtent.width != 0xFFFFFFFFu && (caps.currentExtent.width != sc_ext_.width || caps.currentExtent.height != sc_ext_.height)) sc_dirty_ = true;
                 }
