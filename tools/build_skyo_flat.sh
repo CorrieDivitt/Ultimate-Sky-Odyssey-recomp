@@ -2,6 +2,8 @@
 # Builds the flat-screen build (SKYO_FLAT=1 runs it; docs/FLAT_MODE.md): game name skyo_flat in a runtime source tree that has
 # tools/pnr_patches/skyo_trial_and_tap.patch AND tools/pnr_patches/skyo_flat.patch applied, with our renderer from src/vr.
 # Run from Git Bash:   bash tools/build_skyo_flat.sh
+# Linux (B183, the same command in a shell): needs clang++, cmake, ninja, python3, libsdl2-dev, libvulkan-dev, the OpenXR headers
+# (SKYO_OPENXR_DIR) and the tree's third_party/wgpu-native (scripts/fetch_wgpu.sh, needs unzip). VULKAN_SDK and the OpenXR loader are not used.
 # Variables (all optional):
 #   SKYO_FLAT_PNR      the runtime source tree (default <repo>/external/ps2-native-recomp; a worktree build uses its own copy)
 #   SKYO_FLAT_SEED     a game folder to copy the recorded vector programs (vu0, vu1), hotas.ini and the disc link from
@@ -14,6 +16,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PNR="${SKYO_FLAT_PNR:-$ROOT/external/ps2-native-recomp}"
 # B68: SKYO_RETCOMM=0 = do not put the owner PC's retcomm toolchain first on the PATH (a tester's PC: the compiler comes from the PATH, e.g. the portable kit of ps2-native-recomp); CXX from the environment is kept
 [ "${SKYO_RETCOMM:-1}" = 0 ] || export PATH="$HOME/.local/share/retcomm/toolchains/cmake-clang-v1/latest/bin:$PATH"
+[ "$(uname -s)" != Linux ] || CXX="${CXX:-clang++}"   # B183: Linux builds with the system's clang
 export CXX="${CXX:-x86_64-w64-mingw32-clang++.exe}"
 export PS2_SHARED_RUNTIME=0
 export SKYO_VR_DIR="$ROOT/src/vr"
