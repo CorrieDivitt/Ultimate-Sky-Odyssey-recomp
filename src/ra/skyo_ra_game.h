@@ -15,6 +15,8 @@ extern "C" {
 #define SKYO_RA_F_MARKERS 0x10u   /* far mission markers */
 #define SKYO_RA_F_HARNESS 0x20u   /* the run is driven by a recording or a press script (developer use) */
 
+#define SKYO_RA_F_WIND 0x40u      /* B218: the WIND display is on */
+
 /* once per emulated vblank (field), after the runtime's patches are applied. ram = 32 MB guest RAM, spr = 16 KB scratchpad. */
 void skyo_ra_game_vblank(const uint8_t* ram, const uint8_t* spr, const char* disc_path, uint64_t field, unsigned flags);
 /* memory was restored (a quick load, a resume, a save state): hit counts and "was it true already" are started afresh */

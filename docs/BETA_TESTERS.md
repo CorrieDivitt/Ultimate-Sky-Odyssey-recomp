@@ -83,6 +83,8 @@ New in 0.5.0. It is optional and **off** until you switch it on.
 2. Open the launcher's **Achievements** tab and log in. This also fetches the list.
 3. Switch **Earn achievements while playing** on, then press Play. It works in flat and VR.
 
+The WIND display (PC OPTIONS > FLIGHT AIDS > WIND, off by default) shows the wind on your aircraft: an arrow, its strength, and small chevrons for rising or sinking air. Achievements are paused while it is on, until that mission ends.
+
 When you earn one, a message pops up in the game. The list is in the Achievements tab, and as text only in the game under PC OPTIONS > ACHIEVEMENTS. The PC OPTIONS menu now shows more rows.
 
 **What to know**

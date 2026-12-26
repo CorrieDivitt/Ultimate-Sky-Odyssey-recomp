@@ -44,6 +44,8 @@
 #include "vr_ghost_state.h"   // B113 SKYO_GHOST: the ghost pose per field (docs\SPEEDRUN.md)
 #include "vr_movie.h"   // B117 SKYO_MOVIE_WEAVE: the woven movie frame (docs\MOVIES.md)
 #include "vr_hudcfg.h"   // B116 SKYO_HUD_MENU: the HUD parts the PC OPTIONS page HUD edits
+#include "vr_wind.h"   // B218 SKYO_WIND: the WIND display
+#include "vr_wind_disc.h"   // B221: its alphabet from the disc when the game has not loaded it
 #include "vr_speedrun_state.h"   // B112 SKYO_SPEEDRUN_HUD: the timer state the engine publishes (docs\SPEEDRUN.md)
 
 #include <algorithm>
@@ -55,6 +57,7 @@
 #include <cstring>
 #include <deque>
 #include <fstream>
+#include <future>
 #include <sstream>
 #include <sys/stat.h>
 #include <map>
@@ -2319,6 +2322,7 @@ private:
         ufo_frame_begin();
         ovl_prepare();   // B69: the PC OPTIONS bitmap (outside any pass)
         spd_prepare();   // B112 SKYO_SPEEDRUN_HUD: the timer picture (outside any pass; nothing unless SKYO_SPEEDRUN_HUD=1)
+        wnd_prepare();   // B218 SKYO_WIND
         ufo_frame_update();   // B63: the eased glow and the pool, before the shadow frame (it carries the pool's light)
         if (far_qp_) { vkCmdResetQueryPool(cmd_, far_qp_, 0, 6); vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, far_qp_, 4); far_ts_pending_ = true; ts_flash_ = mesh_ && mesh_->far_valid && mesh_->far_lt[0] > 0.0f; }
         dyn_frame_size();   // B178 SKYO_VR_DYNRES
@@ -2433,6 +2437,7 @@ private:
             }
             if (!flat_) record_dash_eye(e);   // B10: the dash tiles and the virtual stick (nothing unless SKYO_VR_DASH / SKYO_VR_VSTICK and first person)
             if (!flat_) pzv_record_eye(e);   // B79: the game's pause UI on its board (VR)
+            wnd_record_eye(e);   // B218 SKYO_WIND: the arrow and the number (under the menu and the speedrun timer)
             ovl_record_eye(e);   // B69: the PC OPTIONS menu board
             spd_record_eye(e);   // B112 SKYO_SPEEDRUN_HUD: the timer
             pf_mark(kPfEnd);   // B175
@@ -4673,6 +4678,8 @@ private:
     static constexpr int kMaxGauges = 16;
     std::vector<Gauge> gauges_;
     skyo::hudcfg::V spd_part_, spd_part_def_;   // B116: the speedrun panel as a HUD part (section [speedrun] of the layout file)
+    skyo::hudcfg::V wnd_part_ = wnd_part_default();   // B218: the WIND display as a HUD part (section [wind])
+    static skyo::hudcfg::V wnd_part_default() { skyo::hudcfg::V v; v.yaw = -27.0f, v.pitch = -9.0f; return v; }   // VR: left, above the speed dial
     std::uint64_t hud_applied_ver_ = 0;
     bool sphere_layout_ = true, sphere_depth_ = false, sphere_logged_state_ = false, fs_logged_state_ = false;
     float sphere_radius_ = 1.2f;
@@ -4732,10 +4739,13 @@ private:
              "radius = 1.2\n";
         for (const Gauge &g : default_gauges())
             f << "\n[" << g.name << "]\non = " << (g.on ? 1 : 0) << "\nyaw = " << g.yaw << "\npitch = " << g.pitch << "\nscale = " << g.scale << "\n";
+        const skyo::hudcfg::V w = wnd_part_default();   // B218
+        f << "\n# the WIND display (PC OPTIONS, FLIGHT AIDS)\n[wind]\non = 1\nyaw = " << w.yaw << "\npitch = " << w.pitch << "\nscale = " << w.scale << "\n";
     }
     void load_layout(bool first) {
         gauges_ = default_gauges();
         spd_part_ = skyo::hudcfg::V();   // B116
+        wnd_part_ = wnd_part_default();   // B218
         sphere_radius_ = 1.2f;
         std::ifstream f(layout_path_);
         if (!f) {
@@ -4762,6 +4772,11 @@ private:
                     found = true;
                     if (key == "on") spd_part_.on = v != 0.0f; else if (key == "fx") spd_part_.fx = v; else if (key == "fy") spd_part_.fy = v; else if (key == "fscale") spd_part_.fs = v > 0.05f ? v : spd_part_.fs;
                     else if (key == "yaw") spd_part_.yaw = v; else if (key == "pitch") spd_part_.pitch = v; else if (key == "scale") spd_part_.scale = v > 0.05f ? v : spd_part_.scale; else ++bad;
+                }
+                if (sect == "wind") {   // B218 (flat: on fx fy fscale; VR: on yaw pitch scale)
+                    found = true;
+                    if (key == "on") wnd_part_.on = v != 0.0f; else if (key == "fx") wnd_part_.fx = v; else if (key == "fy") wnd_part_.fy = v; else if (key == "fscale") wnd_part_.fs = v > 0.05f ? v : wnd_part_.fs;
+                    else if (key == "yaw") wnd_part_.yaw = v; else if (key == "pitch") wnd_part_.pitch = v; else if (key == "scale") wnd_part_.scale = v > 0.05f ? v : wnd_part_.scale; else ++bad;
                 }
                 for (Gauge &g : gauges_)
                     if (sect == g.name) {
@@ -4802,6 +4817,7 @@ private:
             skyo::hudcfg::publish(g.name, c, d, first);
         }
         if (skyo::spd::menu_on()) skyo::hudcfg::publish("speedrun", spd_part_, spd_part_def_, first);
+        skyo::hudcfg::publish("wind", wnd_part_, wnd_part_default(), first);   // B218
     }
     // once per drawn frame: the menu changed the table (a part moved, resized, hidden) -> the renderer's own layout follows at once
     void hud_shared_apply() {
@@ -4813,6 +4829,7 @@ private:
         for (int i = 0; i < t.n; ++i) {
             const skyo::hudcfg::V &c = t.cur[i];
             if (!std::strcmp(t.name[i], "speedrun")) { spd_part_ = c; continue; }
+            if (!std::strcmp(t.name[i], "wind")) { wnd_part_ = c; continue; }   // B218
             for (Gauge &g : gauges_)
                 if (!std::strcmp(g.name, t.name[i])) { g.on = c.on, g.yaw = c.yaw, g.pitch = c.pitch, g.scale = c.scale, g.fx = c.fx, g.fy = c.fy, g.fs = c.fs; }
         }
@@ -6390,6 +6407,7 @@ private:
 #include "vr_options_gpu.inc"   // B69: the PC OPTIONS menu: picture, draw calls, live settings (docs\PC_OPTIONS.md)
 #include "vr_scene.inc"   // B131 (VR): the map-piece scene and the crash view
 #include "vr_speedrun_gpu.inc"   // B112 SKYO_SPEEDRUN_HUD: the speedrun timer on screen (docs\SPEEDRUN.md)
+#include "vr_wind_gpu.inc"   // B218 SKYO_WIND: the WIND display
     // ---------------------------------------------------------------------------------------- SKYO_VR_SMOOTH_TEST (offscreen proof 2, docs\SMOOTH_MOTION.md)
     // For each listed field A (meshes A and A + 1 kept by the builder): mesh A drawn normally, mesh A + 1 drawn with D set exactly to the camera of field A, the same head pose; the two pictures
     // are compared (pixel differences, a difference image) and the own-aircraft classifier is scored against the prims that are fixed in the un-steered camera frame between the two fields.

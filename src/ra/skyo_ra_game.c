@@ -18,7 +18,7 @@
  * SKYO_RA_TEST (compile switch, NOT in the build a player gets): the build then talks to http://127.0.0.1:<port> named in
  * SKYO_RA_TEST_HOST and to nothing else (without it the feature stays off), and reads two test variables:
  *   SKYO_RA_TEST_ALLOW_HARNESS=1        hidden runs, recordings and test switches do not keep the feature off
- *   SKYO_RA_TEST_PAUSE=<from>-<to>:<special|unlock|demo|clock|guide|markers>[,...]   pause reasons for a range of fields
+ *   SKYO_RA_TEST_PAUSE=<from>-<to>:<special|unlock|demo|clock|guide|markers|oldsave|wind>[,...]   pause reasons for a range of fields
  *
  * Uses rcheevos (MIT, Copyright (c) 2018 RetroAchievements.org).
  */
@@ -40,6 +40,7 @@
 #define PAUSE_ON_CLOCK_CONTROL 0
 #define PAUSE_ON_LANDING_GUIDE 0
 #define PAUSE_ON_FAR_MARKERS   0
+#define PAUSE_ON_WIND          1   /* B218, owner decision: the WIND display is an aid; paused until that mission ends */
 
 #ifndef WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
 #define WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY 4
@@ -55,7 +56,7 @@
 #define W_END 0x283FBCu     /* end-of-mission word; 0 again when a flight is set up */
 #define W_TIMER 0x283F00u   /* mission timer, 1/60 s */
 
-enum { R_SPECIAL = 1, R_UNLOCK = 2, R_DEMO = 4, R_CLOCK = 8, R_GUIDE = 16, R_MARKERS = 32, R_OLDSAVE = 64 };
+enum { R_SPECIAL = 1, R_UNLOCK = 2, R_DEMO = 4, R_CLOCK = 8, R_GUIDE = 16, R_MARKERS = 32, R_OLDSAVE = 64, R_WIND = 128 };
 
 static int g_state;              /* 0 = not looked yet, 1 = on, -1 = off */
 static rc_client_t* g_client;
@@ -70,6 +71,7 @@ static int g_loaded;             /* the set is loaded: achievements are tracked 
 static int g_failed;             /* one message was given; nothing more happens */
 static int g_reasons, g_announced;
 static int g_latch_special, g_latch_unlock;
+static int g_latch_wind;   /* B218 */
 static int g_latch_oldsave, g_saw_setup;   /* a quick save without a note was loaded */
 
 /* ------------------------------------------------------------------ log: one line, one write */
@@ -787,7 +789,7 @@ static int start(const char* disc_path, unsigned flags)
 #ifdef SKYO_RA_TEST
 static unsigned injected(uint64_t field)
 {
-  static const char* const names[] = { "special", "unlock", "demo", "clock", "guide", "markers", "oldsave" };
+  static const char* const names[] = { "special", "unlock", "demo", "clock", "guide", "markers", "oldsave", "wind" };
   const char* p = getenv("SKYO_RA_TEST_PAUSE");
   unsigned out = 0;
   while (p && *p) {
@@ -795,7 +797,7 @@ static unsigned injected(uint64_t field)
     char what[16] = "";
     int used = 0, i;
     if (sscanf(p, "%llu-%llu:%15[a-z]%n", &from, &to, what, &used) != 3) break;
-    for (i = 0; i < 7; ++i) if (!strcmp(what, names[i]) && field >= from && field <= to) out |= 1u << i;
+    for (i = 0; i < 8; ++i) if (!strcmp(what, names[i]) && field >= from && field <= to) out |= 1u << i;
     p += used;
     if (*p == ',') ++p;
   }
@@ -812,6 +814,8 @@ static unsigned pause_reasons(unsigned flags)
   if ((flags & SKYO_RA_F_UNLOCK) || (test & R_UNLOCK)) g_latch_unlock = 1;   /* the rest of the session */
   if ((flags & SKYO_RA_F_SPECIAL) || (test & R_SPECIAL)) g_latch_special = 1;
   else if (g_latch_special && !peek32(W_END) && !peek32(W_TIMER)) g_latch_special = 0;   /* a new flight is being set up */
+  if (PAUSE_ON_WIND && ((flags & SKYO_RA_F_WIND) || (test & R_WIND))) g_latch_wind = 1;   /* as the game-changing option: until the mission ends */
+  else if (g_latch_wind && !peek32(W_END) && !peek32(W_TIMER)) g_latch_wind = 0;
   if (test & R_OLDSAVE) { g_latch_oldsave = 1; g_saw_setup = 0; }
   else if (g_latch_oldsave) {   /* lifted when a flight is set up AFTER the load: end word and timer at 0, then the timer starting */
     const uint32_t end = peek32(W_END), timer = peek32(W_TIMER);
@@ -820,6 +824,7 @@ static unsigned pause_reasons(unsigned flags)
   }
   if (g_latch_oldsave) r |= R_OLDSAVE;
   if (g_latch_special) r |= R_SPECIAL;
+  if (g_latch_wind) r |= R_WIND;
   if (g_latch_unlock) r |= R_UNLOCK;
   if (peek32(W_DEMO) || (test & R_DEMO)) r |= R_DEMO;
   if (PAUSE_ON_CLOCK_CONTROL && ((flags & SKYO_RA_F_CLOCK) || (test & R_CLOCK))) r |= R_CLOCK;
@@ -833,6 +838,7 @@ static const char* reason_text(unsigned reasons)
   return reasons & R_UNLOCK ? "UNLOCK ALL PLANES - UNTIL YOU RESTART" :
          reasons & R_SPECIAL ? "GAME-CHANGING OPTION - UNTIL THE MISSION ENDS" :
          reasons & R_OLDSAVE ? "OLD QUICK SAVE - UNTIL THE NEXT FLIGHT" :
+         reasons & R_WIND ? "WIND DISPLAY - UNTIL THE MISSION ENDS" :
          reasons & R_CLOCK ? "CLOCK CONTROL IS ON" :
          reasons & R_GUIDE ? "LANDING GUIDE IS ON" : "FAR MARKERS ARE ON";
 }
@@ -916,7 +922,7 @@ void skyo_ra_game_vblank(const uint8_t* ram, const uint8_t* spr, const char* dis
 
   reasons = pause_reasons(flags);
   if (reasons != (unsigned)g_reasons) {
-    say("field %llu pause reasons 0x%02X -> 0x%02X (1 game-changing option, 2 unlock all, 4 demo/replay, 8 clock, 16 guide, 32 markers, 64 quick save without a note)",
+    say("field %llu pause reasons 0x%02X -> 0x%02X (1 game-changing option, 2 unlock all, 4 demo/replay, 8 clock, 16 guide, 32 markers, 64 quick save without a note, 128 wind display)",
         (unsigned long long)field, g_reasons, reasons);
     if (g_reasons && !reasons && g_loaded) {   /* what was counted before the pause is not carried over it */
       rc_client_reset(g_client);
@@ -985,7 +991,7 @@ static int note_path(wchar_t* out, size_t n, const char* state_path, const wchar
 int skyo_ra_game_save_note(void)
 {
   if (g_state != 1) return -1;
-  return (g_latch_special ? 1 : 0) | (g_latch_unlock ? 2 : 0) | (g_latch_oldsave ? 4 : 0);
+  return (g_latch_special ? 1 : 0) | (g_latch_unlock ? 2 : 0) | (g_latch_oldsave ? 4 : 0) | (g_latch_wind ? 8 : 0);
 }
 
 void skyo_ra_game_write_note(const char* state_path, const void* data, size_t size, int note)
@@ -1023,13 +1029,14 @@ void skyo_ra_game_read_note(const char* state_path, const void* data, size_t siz
     }
   }
   if (sscanf(text, "skyo-ra-note 1\nstate %llu %llx\npause %d", &n, &hash, &note) != 3 || n != (unsigned long long)size ||
-      note < 0 || note > 7 || hash != (unsigned long long)state_hash(data, size)) {
+      note < 0 || note > 15 || hash != (unsigned long long)state_hash(data, size)) {
     g_latch_oldsave = 1;
     g_saw_setup = 0;
     say("loaded a state without a matching note: paused until the next flight is set up");
     return;
   }
   g_latch_special = note & 1;                 /* the memory is wholly that moment's: its own answer replaces ours */
+  g_latch_wind = (note & 8) != 0;
   if (note & 2) g_latch_unlock = 1;           /* for the rest of this session; never cleared by a load */
   g_latch_oldsave = (note & 4) != 0;
   g_saw_setup = 0;

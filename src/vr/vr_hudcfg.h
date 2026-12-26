@@ -65,6 +65,7 @@ inline const Info *info(const char *name) {
         {"checkpoint", "CHECKPOINT LINE", "The Checkpoint n / m line."},
         {"other", "OTHER HUD", "Whatever the other parts do not own (markers, arrows)."},
         {"speedrun", "SPEEDRUN PANEL", "The speedrun timer panel. It shows when TIMER is ON (SPEEDRUN page)."},
+        {"wind", "WIND", "The wind arrow and number. It shows when WIND is ON (FLIGHT AIDS page)."},
     };
     for (const Info &i : I) if (!std::strcmp(i.name, name)) return &i;
     static Info unk{"", "HUD PART", ""};

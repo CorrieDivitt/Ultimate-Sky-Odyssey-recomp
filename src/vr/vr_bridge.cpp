@@ -17,6 +17,7 @@
 #include "vr_mesh.h"
 #include "vr_briefing.h"   // B193 (docs\BRIEFING_VR.md)
 #include "vr_landing.h"   // SKYO_LANDING_GUIDE (docs\LANDING_GUIDE.md)
+#include "vr_wind.h"   // B218 SKYO_WIND: the WIND display
 #include "vr_sports.h"    // B65 SKYO_SPORTS_MODEL (docs\SPORTS_MODEL.md)
 #include "vr_options.h"   // B69 the PC OPTIONS menu and the settings file (docs\PC_OPTIONS.md)
 #include "vr_ghost.h"   // B113 SKYO_GHOST (docs\SPEEDRUN.md "Ghost replays")
@@ -2111,6 +2112,7 @@ extern "C" int64_t skyo_vr_eye_hook(int phase, uint8_t *ram, uint32_t record, Sk
     if (!skyo_vr_enabled() || !ram) return 0;
     const bool hand = allmodes() && steer_enabled();   // all-views steering: the cave words stay 0 (the game's LookAt makes the exact unsteered matrices), the head angles are applied here after the build
     if (phase == 0) {
+        skyo::wind::tick(ram, g_frame);   // B218 SKYO_WIND: the wind on the aircraft, once per game step (read only)
         skyo::landing::tick(ram, g_frame);   // SKYO_LANDING_GUIDE: the guide's rules, once per game frame (nothing unless the switch is on)
         skyo::sports::flight_step(ram, g_frame, terrain, ctx);   // B65 SKYO_SPORTS_MODEL: the Sports Model's attitude and velocity, once per game step (nothing unless the switch is on)
         g_used_a = hand ? g_req_a : 0.0f, g_used_b = hand ? g_req_b : 0.0f;
@@ -3630,6 +3632,7 @@ void opt_bridge_apply(const char *k, const char *v) {
     else if (is("SKYO_UFO_LOOK")) skyo::opt::set_live(skyo::opt::L_UFOLOOK, iv);
     else if (is("SKYO_UFO_GLOW")) skyo::opt::set_live(skyo::opt::L_UFOGLOW, iv != 0 ? 1 : 0);
     else if (is("SKYO_LANDING_GUIDE")) skyo::landing::cfg::menu_set(v);
+    else if (is("SKYO_WIND")) skyo::wind::set_on(iv != 0);   // B218
     else if (is("SKYO_SPEEDRUN")) skyo::spd::set_on(iv != 0);   // B114: PC OPTIONS page SPEEDRUN, row TIMER (the engine acts at the next vblank)
     else if (is("SKYO_SPEEDRUN_CATEGORY")) skyo::spd::set_category(v);   // B114 item 6
     else if (is("SKYO_GHOST")) skyo::ghost::set_on(iv != 0);    // B114: row GHOST
@@ -3746,6 +3749,7 @@ void ra_vblank(std::uint8_t *ram, std::uint64_t frame) {
     if (const char *v = std::getenv("SKYO_UNLOCK_PLANES"); v && *v && std::strcmp(v, "0") != 0) f |= SKYO_RA_F_UNLOCK;
     if (skyovr::g_ck.active) f |= SKYO_RA_F_CLOCK;
     if (landing::mode() != landing::Mode::Off) f |= SKYO_RA_F_GUIDE;
+    if (wind::on()) f |= SKYO_RA_F_WIND;   // B218
     if (const char *v = std::getenv("SKYO_MARKER_DIST"); v && std::atof(v) > 0.0) f |= SKYO_RA_F_MARKERS;
     if (!ps2::g_options.replay_path.empty() || !ps2::g_options.presses.empty() || !ps2::g_options.axis_presses.empty()) f |= SKYO_RA_F_HARNESS;
     skyo_ra_game_vblank(ram, ps2::g_spr, ps2::g_options.disc_path.c_str(), frame, f);
@@ -3766,6 +3770,7 @@ extern "C" void skyo_vr_vblank(uint64_t frame, uint8_t *ram) {
 #endif
     if (!skyo_vr_enabled() || !ram) return;
     g_frame = frame;
+    skyo::wind::vblank(ram);   // B218 SKYO_WIND: demo / mission end
     skyo::opt::note_game(ram, frame);   // B69: pause / Options page, for the PC OPTIONS menu and its hint
     if (skyo::opt::take_recentre()) g.recentre_req.store(1);   // B69: the menu's RECENTRE
     skyo::landing::detail::ceiling::tick(ram, frame);   // SKYO_FLIGHT_CEILING (docs\ALTITUDE.md): nothing unless the switch is set

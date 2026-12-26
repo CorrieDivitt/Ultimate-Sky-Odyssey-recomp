@@ -262,6 +262,7 @@ struct Model {
             C("SKYO_LANDING_GUIDE", "common", "LANDING GUIDE", {{"off", "OFF"}, {"trial", "TRIAL"}, {"any", "ANY"}}, "off", kOnResume, "Glowing plates in the air that lead down to the runway. ANY: every runway. TRIAL: the trial's rules."),
             C("SKYO_OPEN_WORLD", "common", "OPEN WORLD", offon, "0", kLive, "Free Flight: the aircraft is no longer turned back at the edge of the game's areas."),
             C("SKYO_FLIGHT_CEILING", "common", "HIGH FLIGHT", {{"0", "OFF"}, {"15000", "15 KM"}, {"30000", "30 KM"}}, "0", kLive, "Free Flight: the engine keeps its power above 3000 m (15 or 30 km ceiling)."),
+            C("SKYO_WIND", "common", "WIND", offon, "0", kLive, "Wind on your aircraft: arrow, strength, up or down. Achievements are paused while it is on."),   // B218
             C("SKYO_SPORTS_MODEL", "common", "SPORTS MODEL", offon, "0", kAfterRestart, "The extra UFO at the end of the Select Aircraft list (Free Flight)."),
         };
         game.items = {

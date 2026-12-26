@@ -12,7 +12,7 @@ Source: `src/vr/vr_options.h` (pages, values, input, settings file), `src/vr/vr_
 - Up / down move, left / right change a value, CROSS enters or changes, TRIANGLE goes back, SELECT closes (and saves). The game gets a neutral pad while the menu is open and until every button is up again.
 
 ## Pages
-FLIGHT AIDS (landing guide, open world, high flight, Sports Model), PICTURE (shadows, lightning, texture packs, smooth motion, UFO look, UFO glow),
+FLIGHT AIDS (landing guide, open world, high flight, B218 WIND = OFF (default) / ON, key `SKYO_WIND`: an arrow and a number for the wind on your aircraft, faint chevrons for rising or sinking air; achievements are paused while it is on; Sports Model), PICTURE (shadows, lightning, texture packs, smooth motion, UFO look, UFO glow),
 VIEW (flat only: field of view, render scale, HUD size and width, sides, vsync), VR (VR only: HUD distance and size, world scale, hide cockpit parts, horizon lock, recentre; B210: MISSION BRIEFING = FLAT (default) / TABLETOP / INSIDE, key `SKYO_VR_BRIEFING` 0 / 2 / 1, docs\BRIEFING_VR.md),
 TIME OF DAY (B71; clock speed, one hour later, mission time),
 DISTANCE (B73; draw distance, fog, fog density),
