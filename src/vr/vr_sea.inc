@@ -1,7 +1,7 @@
 // New sea, renderer side (docs\NEW_SEA.md; SKYO_VR_SEA=1). Included INSIDE class Renderer in vr_render.cpp, so that vr_render.cpp itself only gets a few hook lines.
 // Own resources: shaders (vr_sea_spv.h), a descriptor set (UBO per eye, the wave array texture, the sea bed map), one pipeline, one query pool. Nothing of the world / far pipelines is touched.
 // Switches: SKYO_VR_SEA (0 = the game's sea, default; 1 = this), SKYO_VR_SEA_QUALITY (low / high, default high), SKYO_VR_SEA_WAVE (wave strength, 1 = calm, the value the weather can later drive),
-// SKYO_VR_SEA_ROOF (1, default: a cave roof or overhang over the sea is not land in the sea bed map; 0 = as before), SKYO_VR_SEA_SUBFIELD (0 = time from whole fields only), SKYO_VR_SEA_DEEP_GAIN, SKYO_VR_SEA_GLITTER, SKYO_VR_SEA_SUN_MIN_EL / _FADE_LO / _FADE_HI (degrees), SKYO_VR_SEA_BED_CELL (metres), SKYO_VR_SEA_DROP (metres under the game's sea plane).
+// SKYO_VR_SEA_ROOF (1, default: a cave roof or overhang over the sea is not land in the sea bed map; 0 = as before), SKYO_VR_SEA_LAKE (metres, 45 = default, 0 = off, up to 60: a soft turquoise band of this width along the banks of enclosed waters; colour only), SKYO_VR_SEA_LAKE_CELLS (5000: a water of more 40 m cells is open water), SKYO_VR_SEA_SUBFIELD (0 = time from whole fields only), SKYO_VR_SEA_DEEP_GAIN, SKYO_VR_SEA_GLITTER, SKYO_VR_SEA_SUN_MIN_EL / _FADE_LO / _FADE_HI (degrees), SKYO_VR_SEA_BED_CELL (metres), SKYO_VR_SEA_DROP (metres under the game's sea plane).
 
     bool sea2_on_ = false;
     int sea2_quality_ = 1;
@@ -29,6 +29,14 @@
     sea::BedMap sea2_bed_;
     bool sea2_bed_ok_ = false;
     bool sea2_roof_ = true;            // SKYO_VR_SEA_ROOF (B190)
+    float sea2_lake_w_ = 0.0f;         // SKYO_VR_SEA_LAKE (B225): width of the lake band in metres, 0 = off
+    unsigned sea2_lake_blink_ = 0;     // test aid SKYO_VR_SEA_LAKE_BLINK=N: the band off in every second stretch of N sea frames, GPU time of the sea logged for both
+    bool sea2_lake_now_ = true;
+    std::vector<double> sea2_lake_ms_[2];
+    sea::LakeField sea2_lake_;         // built with the bed map, freed once uploaded
+    VkImage sea2_limg_ = VK_NULL_HANDLE;
+    VkDeviceMemory sea2_lmem_ = VK_NULL_HANDLE;
+    VkImageView sea2_lview_ = VK_NULL_HANDLE;
     int sea2_foam_style_ = 0;          // SKYO_VR_SEA_FOAM_STYLE: 0 = the old foam (exactly as before), 1 = calm shore foam from the open-water map (docs\NEW_SEA.md "Shore foam style")
     std::vector<std::uint8_t> sea2_bed_open_;   // style 1: per bed texel, how much deep water lies within SKYO_VR_SEA_OPEN_RADIUS (1000 m): fraction / 0.5 as 0..255
     std::uint64_t sea2_tf_field_ = ~0ull;   // time: the field of the mesh we last saw, when we first saw it, and the measured field interval (ms)
@@ -95,6 +103,9 @@
         sea2_bed_.init(static_cast<float>(x0 * 4000.0), static_cast<float>(z0 * 4000.0), static_cast<float>(ex), static_cast<float>(ez), cell);
         sea2_roof_ = env_num("SKYO_VR_SEA_ROOF", 1.0) != 0.0;
         if (sea2_roof_) sea2_bed_.track_roofs();
+        sea2_lake_w_ = static_cast<float>(std::min(60.0, std::max(0.0, env_num("SKYO_VR_SEA_LAKE", 45.0))));
+        const bool lake = sea2_lake_w_ > 0.0f && sea2_quality_;
+        const int lnx = x1 - x0 + 1, lnz = z1 - z0 + 1;
         std::vector<std::uint8_t> vb, ib;
         std::uint64_t tris = 0;
         for (const FarChunk &c : far_chunks_) {
@@ -128,6 +139,7 @@
                 ++tris;
             }
         }
+        const std::vector<std::uint8_t> lake_pre = lake ? sea2_bed_.px : std::vector<std::uint8_t>();
         if (sea2_roof_) {   // before the open-water map, so that it agrees
             std::size_t spread = 0;
             const std::size_t roofs = sea2_bed_.apply_roofs(0.0f, 10.0f, spread);
@@ -137,6 +149,42 @@
         for (std::uint8_t v : sea2_bed_.px) (v == 0 ? land : v == 255 ? open : shallow)++;
         sea2_bed_ok_ = true;
         if (sea2_foam_style_) sea2_build_open();
+        if (lake) {
+            const auto tl = Clock::now();
+            std::vector<std::uint8_t> lv, li;
+            auto load = [&](int sx, int sz, std::vector<float> &out) {   // the triangles above the sea of one square, from the far land file
+                for (const FarChunk &c : far_chunks_) {
+                    if (c.x - x0 != sx || c.z - z0 != sz || !c.ni0 || !c.nv0) continue;
+                    lv.resize(static_cast<std::size_t>(c.nv0) * 28), li.resize(static_cast<std::size_t>(c.ni0) * 4);
+#ifdef _WIN32
+                    _fseeki64(far_file_, static_cast<__int64>(c.vo0), SEEK_SET);
+                    if (std::fread(lv.data(), 1, lv.size(), far_file_) != lv.size()) continue;
+                    _fseeki64(far_file_, static_cast<__int64>(c.io0), SEEK_SET);
+#else
+                    fseeko(far_file_, static_cast<off_t>(c.vo0), SEEK_SET);
+                    if (std::fread(lv.data(), 1, lv.size(), far_file_) != lv.size()) continue;
+                    fseeko(far_file_, static_cast<off_t>(c.io0), SEEK_SET);
+#endif
+                    if (std::fread(li.data(), 1, li.size(), far_file_) != li.size()) continue;
+                    for (std::uint32_t t = 0; t + 2 < c.ni0; t += 3) {
+                        float v[3][3];
+                        bool ok = true;
+                        for (int k = 0; k < 3; ++k) {
+                            std::uint32_t id;
+                            std::memcpy(&id, li.data() + static_cast<std::size_t>(t + k) * 4, 4);
+                            if (id >= c.nv0) { ok = false; break; }
+                            std::memcpy(v[k], lv.data() + static_cast<std::size_t>(id) * 28, 12);
+                            v[k][0] += static_cast<float>(c.x * 4000.0) - sea2_bed_.x0, v[k][2] += static_cast<float>(c.z * 4000.0) - sea2_bed_.z0;
+                        }
+                        if (ok && std::min({v[0][1], v[1][1], v[2][1]}) <= 0.0f)
+                            for (const auto &q : v) out.insert(out.end(), {q[0], q[1], q[2]});
+                    }
+                }
+            };
+            sea2_lake_.build(lake_pre, sea2_bed_.px, sea2_bed_.w, sea2_bed_.h, sea2_bed_.cell, load, lnx, lnz, static_cast<std::size_t>(std::max(0.0, env_num("SKYO_VR_SEA_LAKE_CELLS", 5000.0))));
+            std::fprintf(stderr, "[skyo-sea] lake edge (SKYO_VR_SEA_LAKE=%.0f m; 0 = off): %zu water areas, %zu of them enclosed (%zu cells, the biggest %zu), distance to the bank in %d tiles of 4 km, %.1f MB, built in %.0f ms\n",
+                         static_cast<double>(sea2_lake_w_), sea2_lake_.comps, sea2_lake_.enclosed, sea2_lake_.enclosed_cells, sea2_lake_.biggest, sea2_lake_.tiles, static_cast<double>(sea2_lake_.atlas.size()) / 1048576.0, ms_between(tl, Clock::now()));
+        }
         if (const char *dump = std::getenv("SKYO_VR_SEA_BED_DUMP")) {   // test aid only (docs\NEW_SEA.md): the bed map as a binary PGM, the origin in a comment line
             if (std::FILE *f = std::fopen(dump, "wb")) {
                 std::fprintf(f, "P5\n# x0 %.1f z0 %.1f cell %.3f\n%d %d\n255\n", static_cast<double>(sea2_bed_.x0), static_cast<double>(sea2_bed_.z0), static_cast<double>(sea2_bed_.cell), sea2_bed_.w, sea2_bed_.h);
@@ -199,6 +247,7 @@
         sea2_wave_ = static_cast<float>(env_num("SKYO_VR_SEA_WAVE", 1.0));
         sea2_foam_style_ = env_num("SKYO_VR_SEA_FOAM_STYLE", 0.0) != 0.0 ? 1 : 0;
         sea2_subfield_ = env_num("SKYO_VR_SEA_SUBFIELD", 1.0) != 0.0;
+        sea2_lake_blink_ = static_cast<unsigned>(std::max(0.0, env_num("SKYO_VR_SEA_LAKE_BLINK", 0.0)));
         const auto t0 = Clock::now();
         sea2_vs_ = shader(k_sea_vert_spv, sizeof k_sea_vert_spv);
         sea2_fs_ = shader(k_sea_frag_spv, sizeof k_sea_frag_spv);
@@ -244,6 +293,27 @@
             }, "sea bed upload");
             if (sea2_bed_ok_) { sea2_bed_.px.clear(); sea2_bed_.px.shrink_to_fit(); }
         }
+        // B225: the lake atlas (a 1 x 1 dummy while SKYO_VR_SEA_LAKE is 0; the shader does not read it then)
+        {
+            VkPhysicalDeviceProperties pp;
+            vkGetPhysicalDeviceProperties(gpu_, &pp);
+            if (sea2_lake_.tiles && static_cast<std::uint32_t>(std::max(sea2_lake_.aw, sea2_lake_.ah)) > pp.limits.maxImageDimension2D) { std::fprintf(stderr, "[skyo-sea] lake edge: the atlas (%d x %d) is too large for this GPU: off\n", sea2_lake_.aw, sea2_lake_.ah); sea2_lake_.tiles = 0; }
+            if (!sea2_lake_.tiles) sea2_lake_w_ = 0.0f;
+            const std::uint32_t lw = sea2_lake_.tiles ? static_cast<std::uint32_t>(sea2_lake_.aw) : 1u, lh = sea2_lake_.tiles ? static_cast<std::uint32_t>(sea2_lake_.ah) : 1u;
+            sea2_image(lw, lh, 1, 1, VK_FORMAT_R8_UNORM, sea2_limg_, sea2_lmem_, sea2_lview_);
+            sea2_oneshot([&](VkCommandBuffer c) { sea2_barrier(c, sea2_limg_, 1, 1, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT); }, "sea lake begin");
+            const std::uint32_t band = std::max<std::uint32_t>(1u, static_cast<std::uint32_t>(std::min<VkDeviceSize>(kStagingBytes, 32u << 20) / lw));   // rows per staging load
+            for (std::uint32_t y = 0; y < lh; y += band) {
+                const std::uint32_t rows = std::min(band, lh - y);
+                if (sea2_lake_.tiles) std::memcpy(staging_ptr_, sea2_lake_.atlas.data() + static_cast<std::size_t>(y) * lw, static_cast<std::size_t>(rows) * lw);
+                else staging_ptr_[0] = 255;
+                VkBufferImageCopy r{};
+                r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, r.imageOffset = {0, static_cast<std::int32_t>(y), 0}, r.imageExtent = {lw, rows, 1};
+                sea2_oneshot([&](VkCommandBuffer c) { vkCmdCopyBufferToImage(c, staging_, sea2_limg_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r); }, "sea lake upload");
+            }
+            sea2_oneshot([&](VkCommandBuffer c) { sea2_barrier(c, sea2_limg_, 1, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT); }, "sea lake end");
+            std::vector<std::uint8_t>().swap(sea2_lake_.atlas);
+        }
         // samplers
         {
             VkSamplerCreateInfo si{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
@@ -258,17 +328,18 @@
         }
         // descriptors
         {
-            const VkDescriptorSetLayoutBinding b[4] = {{0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            const VkDescriptorSetLayoutBinding b[5] = {{0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
                                                        {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
                                                        {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
-                                                       {3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};   // B80: 3 = the SMART mist map
+                                                       {3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},   // B80: 3 = the SMART mist map
+                                                       {4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};   // B225: the lake atlas
             VkDescriptorSetLayoutCreateInfo dl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-            dl.bindingCount = 4, dl.pBindings = b;
+            dl.bindingCount = 5, dl.pBindings = b;
             vk_check(vkCreateDescriptorSetLayout(dev_, &dl, nullptr, &sea2_dsl_), "vkCreateDescriptorSetLayout(sea)");
             VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
             pl.setLayoutCount = 1, pl.pSetLayouts = &sea2_dsl_;
             vk_check(vkCreatePipelineLayout(dev_, &pl, nullptr, &sea2_pl_), "vkCreatePipelineLayout(sea)");
-            const VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1}, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3}};
+            const VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1}, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4}};
             VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
             dpi.maxSets = 1, dpi.poolSizeCount = 2, dpi.pPoolSizes = ps;
             vk_check(vkCreateDescriptorPool(dev_, &dpi, nullptr, &sea2_dp_), "vkCreateDescriptorPool(sea)");
@@ -279,7 +350,7 @@
             make_buffer(kSea2Stride * 2, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, sea2_ubo_, sea2_ubo_mem_, &mp);
             sea2_ubo_ptr_ = static_cast<std::uint8_t *>(mp);
             std::memset(sea2_ubo_ptr_, 0, kSea2Stride * 2);
-            const VkDescriptorBufferInfo bi{sea2_ubo_, 0, 400};   // B80: + smart0 / smart1 (floats 88..95)
+            const VkDescriptorBufferInfo bi{sea2_ubo_, 0, 416};   // B80: + smart0 / smart1 (floats 88..95)
    // B75: SeaU now ends with fogp (floats 84..87)
             const VkDescriptorImageInfo wi{sea2_wsmp_, sea2_wview_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}, di{sea2_bsmp_, sea2_bview_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
             VkWriteDescriptorSet w[3] = {{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
@@ -287,6 +358,10 @@
             w[1].dstSet = sea2_set_, w[1].dstBinding = 1, w[1].descriptorCount = 1, w[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, w[1].pImageInfo = &wi;
             w[2].dstSet = sea2_set_, w[2].dstBinding = 2, w[2].descriptorCount = 1, w[2].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, w[2].pImageInfo = &di;
             vkUpdateDescriptorSets(dev_, 3, w, 0, nullptr);
+            const VkDescriptorImageInfo li{sea2_bsmp_, sea2_lview_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            VkWriteDescriptorSet lws{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            lws.dstSet = sea2_set_, lws.dstBinding = 4, lws.descriptorCount = 1, lws.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, lws.pImageInfo = &li;
+            vkUpdateDescriptorSets(dev_, 1, &lws, 0, nullptr);   // B225
             smart_bind_sea();   // B80
         }
         // pipeline: opaque, depth test + write (reversed Z), no vertex input (the polar grid comes from gl_VertexIndex)
@@ -335,7 +410,11 @@
     void sea2_poll() {
         if (!sea2_ts_pending_ || !sea2_qp_) return;
         std::uint64_t r[4] = {};
-        if (vkGetQueryPoolResults(dev_, sea2_qp_, 0, 4, sizeof r, r, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) sea2_gpu_ms_.add(static_cast<double>((r[1] - r[0]) + (r[3] - r[2])) * far_ts_period_ * 1e-6);
+        if (vkGetQueryPoolResults(dev_, sea2_qp_, 0, 4, sizeof r, r, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+            const double ms_ = static_cast<double>((r[1] - r[0]) + (r[3] - r[2])) * far_ts_period_ * 1e-6;
+            sea2_gpu_ms_.add(ms_);
+            if (sea2_lake_blink_) sea2_lake_ms_[sea2_lake_now_ ? 1 : 0].push_back(ms_);
+        }
         sea2_ts_pending_ = false;
     }
 
@@ -433,13 +512,22 @@
             const unsigned long long n = std::strtoull(pl, nullptr, 10);
             if (n && ms.field % n == 0) std::fprintf(stderr, "[sea-pos] field %llu x %.1f y %.1f z %.1f\n", static_cast<unsigned long long>(ms.field), ms.far_eye[0], ms.far_eye[1], ms.far_eye[2]);
         }
+        if (e == 0 && sea2_lake_blink_) {
+            sea2_lake_now_ = (sea2_draws_ / sea2_lake_blink_) % 2 == 0;
+            if (sea2_draws_ % (8u * sea2_lake_blink_) == 8u * sea2_lake_blink_ - 1) {
+                double med[2] = {0.0, 0.0};
+                for (int k = 0; k < 2; ++k)
+                    if (!sea2_lake_ms_[k].empty()) { std::vector<double> v = sea2_lake_ms_[k]; std::nth_element(v.begin(), v.begin() + static_cast<std::ptrdiff_t>(v.size() / 2), v.end()); med[k] = v[v.size() / 2]; }
+                std::fprintf(stderr, "[skyo-sea] lake edge GPU test: sea GPU both eyes, median %.4f ms with the band (%zu frames), %.4f ms without (%zu frames)\n", med[1], sea2_lake_ms_[1].size(), med[0], sea2_lake_ms_[0].size());
+            }
+        }
         if (e == 0) {   // one time for both eyes
             sea2_tsec_ = sea2_time_s(ms);
             if (sm_active_ && sea2_subfield_) sea2_tsec_ = sm_phi_ / 59.94;   // SKYO_VR_SMOOTH: the time of the world that is drawn (the sampled field, fractional, from the smoothing clock): the waves run with the corrected camera
             if (sea2_force_t_ >= 0.0) sea2_tsec_ = sea2_force_t_;
         }
         const double tsec = sea2_tsec_;
-        float u[100] = {};
+        float u[104] = {};
         std::memcpy(u, vp.m, 64);
         u[16] = static_cast<float>(eye_l[0]), u[17] = static_cast<float>(eye_l[1]), u[18] = static_cast<float>(eye_l[2]), u[19] = yl;
         u[20] = sdir[0], u[21] = sdir[1], u[22] = sdir[2], u[23] = sunk;
@@ -472,6 +560,7 @@
         u[88] = static_cast<float>(ms.far_eye[0]), u[89] = smart_fog_now_ ? 1.0f : 0.0f, u[90] = static_cast<float>(ms.far_eye[2]), u[91] = smart_inv_texel_;   // B80: smart0 / smart1
         u[92] = smart_x0_, u[93] = smart_z0_, u[94] = static_cast<float>(smart_w_), u[95] = static_cast<float>(smart_h_);
         smart_ray_params(&u[96]);   // B82: smart2
+        if (sea2_quality_ && sea2_bed_ok_ && sea2_lake_w_ > 0.0f && sea2_lake_now_) u[100] = sea2_lake_w_, u[101] = static_cast<float>(sea2_lake_.cols), u[102] = static_cast<float>(sea2_lake_.nx), u[103] = static_cast<float>(sea2_lake_.nz);   // B225: lake
         std::memcpy(sea2_ubo_ptr_ + static_cast<std::size_t>(e) * kSea2Stride, u, sizeof u);
         if (sea2_qp_) vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, sea2_qp_, 2 * e);
         const bool sea_shd = sh_use_ && sh_sea_on_ && sea_sh_pipe_ != VK_NULL_HANDLE;   // SKYO_VR_SUN_SHADOWS: the water receives the land's shadows

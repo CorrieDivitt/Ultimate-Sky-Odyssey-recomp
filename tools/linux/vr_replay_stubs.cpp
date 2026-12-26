@@ -6,6 +6,7 @@
 #include <string>
 
 #include "ps2/crash.hpp"
+#include "ps2/disc.hpp"
 #include "ps2/hitch.hpp"
 #include "ps2/system.hpp"
 
@@ -20,6 +21,8 @@ void flush_memory_card(bool) {}
 std::uint8_t g_vu0_code[4096];
 void halt(const std::string &s) { std::fprintf(stderr, "halt %s\n", s.c_str()); std::_Exit(3); }
 namespace vu { void code_changed(int) {} }
+Options g_options;   // vr_wind_disc.h: no disc here, so find() gives nothing
+namespace disc { std::optional<Entry> find(const std::string &) { return std::nullopt; } }
 }  // namespace ps2
 extern "C" const std::uint8_t *skyo_vu0_code_ptr() { return ps2::g_vu0_code; }
 ps2::crash::Where ps2::crash::where() { return {}; }

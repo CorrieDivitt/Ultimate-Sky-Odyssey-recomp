@@ -3251,15 +3251,15 @@ void far_vblank(std::uint64_t frame, std::uint8_t *ram) {
             }
         }
     }
-    // B203 SKYO_FX_SPAWN=<metres> (default 4000 again since B215: with B212's compiled VU0 routines the falls run at full speed; 0 = stock; max 20000) and SKYO_FX_SPAWN_MIST (default 0): chimney smoke (record type 172), waterfall foam (139) and, with MIST=1, mist (110) get their actor at this distance instead of
+    // B203 SKYO_FX_SPAWN=<metres> (default 4000 again since B215: with B212's compiled VU0 routines the falls run at full speed; 0 = stock; max 20000), SKYO_FX_SPAWN_MIST and SKYO_FX_SPAWN_SURF (both default 1 since B226): chimney smoke (record type 172), waterfall foam (139) and, with MIST=1, mist (110) and, with SURF=1, surf at the rocks (126) get their actor at this distance instead of
     // the spawn box of 2300 m, with a despawn box 200 m beyond it. NO other type changes (set pieces and triggers fire by distance). At the STOCK draw distance nothing changes. Needs the far_cave pnach (B203 words). Docs OBJECT_POPIN.md.
     {
         static const float fx_m = [] { const float f = env_f("SKYO_FX_SPAWN", 4000.0f); return f > 0.0f ? std::min(f, 20000.0f) : 0.0f; }();
-        static const bool mist = env_on("SKYO_FX_SPAWN_MIST", false);
+        static const bool mist = env_on("SKYO_FX_SPAWN_MIST", true), surf = env_on("SKYO_FX_SPAWN_SURF", true);
         const bool cave = rd<std::uint32_t>(ram, 0x1D959C) == 0x0C073666u && rd<std::uint32_t>(ram, 0x1D95C4) == 0x0C073666u && rd<std::uint32_t>(ram, 0x182D08) == 0x0C073678u && rd<std::uint32_t>(ram, 0x182D38) == 0x0C073678u &&
                           rd<std::uint32_t>(ram, 0x1CD998) == 0x2481FF92u && rd<std::uint32_t>(ram, 0x1CD9B0) == 0x00231816u && rd<std::uint32_t>(ram, 0x1CD9E0) == 0x94820188u && rd<std::uint32_t>(ram, 0x1CD9FC) == 0x00410816u;
         const bool stock = skyovr::fog_stock_step(), on = cave && fx_m > 2300.0f && !stock;
-        const std::uint64_t mask = on ? (1ull << (172 - 110)) | (1ull << (139 - 110)) | (mist ? 1ull : 0ull) : 0ull;
+        const std::uint64_t mask = on ? (1ull << (172 - 110)) | (1ull << (139 - 110)) | (mist ? 1ull : 0ull) | (surf ? 1ull << (126 - 110) : 0ull) : 0ull;
         const float spawn_m = on ? fx_m : 2300.0f, despawn_m = on ? std::max(2500.0f, fx_m + 200.0f) : 2500.0f;
         if (cave) {
             wr<std::uint32_t>(ram, 0x1CD988, static_cast<std::uint32_t>(mask));
@@ -3269,8 +3269,8 @@ void far_vblank(std::uint64_t frame, std::uint8_t *ram) {
         }
         static std::string last_fxs;
         char buf[500];
-        std::snprintf(buf, sizeof buf, "SKYO_FX_SPAWN=%.0f m (0 = stock) SKYO_FX_SPAWN_MIST=%d, fx-spawn patch installed: %s, draw distance STOCK: %s -> %s: types 172 (smoke), 139 (foam)%s spawn at %.0f m, despawn at %.0f m; type mask %08X%08X; every other type as before%s",
-                      static_cast<double>(fx_m), mist ? 1 : 0, cave ? "YES" : "NO", stock ? "yes" : "no", on ? "ON" : "OFF", mist ? ", 110 (mist)" : "", static_cast<double>(spawn_m), static_cast<double>(despawn_m),
+        std::snprintf(buf, sizeof buf, "SKYO_FX_SPAWN=%.0f m (0 = stock) SKYO_FX_SPAWN_MIST=%d SKYO_FX_SPAWN_SURF=%d, fx-spawn patch installed: %s, draw distance STOCK: %s -> %s: types 172 (smoke), 139 (foam)%s%s spawn at %.0f m, despawn at %.0f m; type mask %08X%08X; every other type as before%s",
+                      static_cast<double>(fx_m), mist ? 1 : 0, surf ? 1 : 0, cave ? "YES" : "NO", stock ? "yes" : "no", on ? "ON" : "OFF", mist ? ", 110 (mist)" : "", surf ? ", 126 (surf)" : "", static_cast<double>(spawn_m), static_cast<double>(despawn_m),
                       static_cast<unsigned>(mask >> 32), static_cast<unsigned>(mask), (fx_m > 0.0f && !cave) ? "; SKYO_FX_SPAWN has NO effect on this build" : "");
         if (last_fxs != buf) { last_fxs = buf; std::fprintf(stderr, "[skyo-fx] field %llu: %s\n", static_cast<unsigned long long>(frame), buf); }
         // counts (log only): actors used of 400 (free count 0x284074) and effects used of 512 (free count 0x283ED0), worst of every field. SKYO_FX_LOG=1 (default 0, test): a line for every actor that appears (type, distance)
@@ -3384,12 +3384,13 @@ bool g_fo_anim = false;
 float g_fo_trig = 0.0f;
 std::atomic<bool> g_fo_ready{false};
 std::vector<SkyoFoLive> g_live;
-std::uint64_t g_live_frame = ~0ull;
+std::uint64_t g_live_frame = ~0ull, g_live_step = 0;
 std::uint32_t g_trig_writes = 0, g_trig_mismatch = 0;
 bool trigger_type(unsigned t) { return (t >= 36 && t <= 44) || t == 48 || t == 51 || t == 66 || t == 169; }
 void far_anim_vblank(std::uint64_t frame, std::uint8_t *ram, const std::int32_t *wanted, const std::uint8_t *obj) {
     if (!g_fo_ready.load()) return;
     std::vector<SkyoFoLive> live;
+    static const bool phase = [] { const char *v = std::getenv("SKYO_VR_FAROBJ_PHASE"); return !(v && v[0] == '0'); }();
     for (std::uint32_t a = 0; a < 400; ++a) {
         const std::uint32_t b = 0x458040u + a * 0x700u;
         const std::uint32_t slot = rd<std::uint16_t>(ram, b + 0x1BA), idx = rd<std::uint16_t>(ram, b + 0x1BC);
@@ -3398,7 +3399,9 @@ void far_anim_vblank(std::uint64_t frame, std::uint8_t *ram, const std::int32_t 
         const auto it = g_fo_info.find((cz * 40u + cx) * 0x400u + idx);   // read-only after registration
         if (it == g_fo_info.end()) continue;
         const SkyoFoInfo &fi = it->second;
-        if (g_fo_anim && (fi.typ == 168 || fi.typ == 56)) {
+        // B222: a destroyed actor keeps its slot, record index and node count (but its angle is stale); the destroy routine 0x182E88 clears +0x17C
+        const bool alive = !phase || (rd<std::uint32_t>(ram, b + 0x17C) != 0 && rd<std::uint16_t>(ram, b + 0x1B8) > 0);
+        if (g_fo_anim && alive && (fi.typ == 168 || fi.typ == 56)) {
             SkyoFoLive l{};
             l.cx = static_cast<std::uint16_t>(cx), l.cz = static_cast<std::uint16_t>(cz), l.idx = static_cast<std::uint16_t>(idx), l.typ = fi.typ;
             l.a0 = rd<float>(ram, b + 0xA0), l.a4 = rd<float>(ram, b + 0xA4), l.inst = 1e30f;
@@ -3419,7 +3422,7 @@ void far_anim_vblank(std::uint64_t frame, std::uint8_t *ram, const std::int32_t 
         }
     }
     ps2::blk::Lock<std::mutex> l(g_anim_m, "g_anim_m");
-    g_live.swap(live), g_live_frame = frame;
+    g_live.swap(live), g_live_frame = frame, g_live_step = rd<std::uint64_t>(ram, 0x283FA0u);
 }
 // ------------------------------------------------------------------------------------------------ lightning (docs\LIGHTNING.md, B58)
 // SKYO_LIGHTNING = 0 (default) | reduced | full (1 = full), SKYO_LIGHTNING_STRENGTH 0..1 (default 0.35 reduced, 1.0 full), SKYO_LIGHTNING_LOG=1 (the strike log alone, read only), SKYO_LIGHTNING_KEY (virtual-key code, default 0x77 = F8, with Shift; 0 = none).
@@ -3515,7 +3518,7 @@ void lightning_vblank(std::uint64_t frame, std::uint8_t *ram) {
     if (a >= R + F + 4.0) { L.cur_valid = false; return; }
     L.out[0] = static_cast<float>(std::min(1.0, env) * L.strength), L.out[1] = static_cast<float>(L.x), L.out[2] = static_cast<float>(L.z), L.out[3] = static_cast<float>(L.ytop), L.out[4] = static_cast<float>(L.ybot), L.out[5] = L.vertical ? 1.0f : 2.0f, L.out[6] = static_cast<float>(a);
 }
-struct FarRec { std::uint32_t gmode = 0; std::int32_t aircraft = -1; float rpm = 0.0f; std::uint32_t sports = 0; std::uint64_t frame = ~0ull; double eye[3] = {}; bool own_ok = false; double apos[3] = {}; float att[9] = {}; std::int32_t wanted[9] = {}, resident[9] = {}; float light[28] = {}; float lt[12] = {}; std::uint8_t obj[9 * 0x400] = {}; bool night = false; };
+struct FarRec { std::uint64_t step = 0; double ppos[2] = {}; std::uint32_t gmode = 0; std::int32_t aircraft = -1; float rpm = 0.0f; std::uint32_t sports = 0; std::uint64_t frame = ~0ull; double eye[3] = {}; bool own_ok = false; double apos[3] = {}; float att[9] = {}; std::int32_t wanted[9] = {}, resident[9] = {}; float light[28] = {}; float lt[12] = {}; std::uint8_t obj[9 * 0x400] = {}; bool night = false; };
 std::mutex g_far_m;
 FarRec g_far_ring[8];
 std::uint64_t g_far_reuse = 0;
@@ -3541,6 +3544,8 @@ void far_land_vblank(std::uint64_t frame, std::uint8_t *ram) {
     for (int i = 0; i < 12; ++i) r.light[12 + i] = rd<float>(ram, 0x57A050u + 4u * i);
     for (int i = 0; i < 4; ++i) r.light[24 + i] = rd<float>(ram, 0x57A080u + 4u * i);
     r.aircraft = rd<std::int32_t>(ram, 0x283F24u), r.gmode = rd<std::uint32_t>(ram, 0x283F7Cu), r.rpm = rd<float>(ram, 0x3765C4u), r.sports = skyo::sports::g_look.load() ? 1u : 0u;   // B63 (docs\UFO_LOOK.md): read only; B65: the Sports Model look
+    r.step = rd<std::uint64_t>(ram, 0x283FA0u);   // B222: stands still in the pause
+    r.ppos[0] = static_cast<double>(rd<std::int64_t>(ram, 0x457240u)) / 32768.0, r.ppos[1] = static_cast<double>(rd<std::int64_t>(ram, 0x457250u)) / 32768.0;
     if (farobj_requested()) {   // SKYO_VR_FAROBJ: the spawn flags and the actors holding them, in the SAME vblank as the ring words (docs\OBJECT_POPIN.md O6)
         {   // B194 (SKYO_VR_FAROBJ_NIGHT): the game clock, the same window as its own choice of the wall texture at spawn (0x16A178.., 0x17DE34..: day = 21600..64800, both ends); not a time of day = day
             const float t = rd<float>(ram, kClock);
@@ -3807,9 +3812,14 @@ extern "C" void skyo_vr_vblank(uint64_t frame, uint8_t *ram) {
     if (hud_enabled() || cockpit_enabled()) flight_note(frame);
     if (hud_enabled() && !flat::Settings::get().on) {   // B193 SKYO_VR_BRIEFING (VR only)
         const int bk = skyo::brief::cfg().key;
+#ifdef _WIN32
         unsigned long front = 0;   // the key counts only with a window of ours in front or the headset session focused
         if (void *w = GetForegroundWindow()) GetWindowThreadProcessId(w, &front);
-        skyo::brief::vblank(ram, frame, bk && (front == GetCurrentProcessId() || skyo::brief::g_xr_focused.load()) && (GetAsyncKeyState(bk) & 0x8000));
+        const bool ours = front == GetCurrentProcessId();
+#else
+        const bool ours = skyo_window_focused() != 0;
+#endif
+        skyo::brief::vblank(ram, frame, bk && (ours || skyo::brief::g_xr_focused.load()) && (GetAsyncKeyState(bk) & 0x8000));
     }
     clock_vblank(frame, ram);   // SKYO_CLOCK_CTL
     rig_second_log(frame, ram);
@@ -3969,6 +3979,7 @@ extern "C" void skyo_vr_fill_steer(SkyoVrCamera *cam) {
     cam->built_valid = 0, cam->built = 1;
     cam->far_reused = 0;
     cam->far_night = 0;
+    cam->far_step_ok = 0, cam->far_step = 0;
     cam->own_valid = 0;
     { static const float id[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1}; std::memcpy(cam->lock_R, id, sizeof id); }
     if (hud_enabled() || cockpit_enabled()) {   // slice step 3 (and the cockpit, step 4): flight or not (a field whose class is not in the ring yet keeps the previous field's class)
@@ -3990,6 +4001,7 @@ extern "C" void skyo_vr_fill_steer(SkyoVrCamera *cam) {
             cam->ufo_valid = 1, cam->aircraft = f.aircraft, cam->game_mode = f.gmode, cam->rpm = f.rpm, cam->sports = f.sports;   // B63; B65
             std::memcpy(cam->far_eye, f.eye, sizeof f.eye), std::memcpy(cam->far_wanted, f.wanted, sizeof f.wanted), std::memcpy(cam->far_resident, f.resident, sizeof f.resident), std::memcpy(cam->far_light, f.light, sizeof f.light), std::memcpy(cam->far_lt, f.lt, sizeof f.lt), std::memcpy(cam->far_obj, f.obj, sizeof f.obj);
             cam->far_night = f.night ? 1u : 0u;
+            cam->far_step_ok = 1, cam->far_step = f.step, cam->far_ppos[0] = f.ppos[0], cam->far_ppos[1] = f.ppos[1];
         }
     }
     SteerRec r;
@@ -4156,11 +4168,11 @@ void skyo_vr_far_anim_register(const SkyoFoInfo *recs, uint32_t n, int want_anim
     g_fo_anim = want_anim != 0, g_fo_trig = trigger_m;
     g_fo_ready.store(true);
 }
-uint32_t skyo_vr_far_anim_get(uint64_t *frame, SkyoFoLive *out, uint32_t max) {
+uint32_t skyo_vr_far_anim_get(uint64_t *frame, uint64_t *step, SkyoFoLive *out, uint32_t max) {
     using namespace skyovr;
     if (!g_fo_ready.load()) return 0;
     ps2::blk::Lock<std::mutex> l(g_anim_m, "g_anim_m");
-    *frame = g_live_frame;
+    *frame = g_live_frame, *step = g_live_step;
     const uint32_t k = std::min<uint32_t>(max, static_cast<uint32_t>(g_live.size()));
     for (uint32_t i = 0; i < k; ++i) out[i] = g_live[i];
     return k;

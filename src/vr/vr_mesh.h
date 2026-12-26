@@ -223,6 +223,9 @@ struct Mesh {
     std::int32_t far_wanted[9] = {}, far_resident[9] = {};
     std::uint8_t far_obj[9 * 0x400] = {};   // SKYO_VR_FAROBJ: per slot / record index, bit0 spawn flag, bit1 actor with nodes (same vblank as far_wanted)
     bool far_night = false;   // B194: the game clock at that vblank is outside 06:00-18:00 (SKYO_VR_FAROBJ_NIGHT)
+    bool far_step_ok = false;   // B222: the game's step counter and the own aircraft's x, z of that vblank (SKYO_VR_FAROBJ_PHASE)
+    std::uint64_t far_step = 0;
+    double far_ppos[2] = {};
     // B13: the game's sea (TBP 0x3480) is drawn as TWO translucent layers (vertex colour / alpha 0x5F505050 then 0x46505050 in run 30), in the order of the records. Each layer's UV map is measured from its own vertices in
     // world coordinates (game metres): u = ux*x + uz*z + u0 (v alike). The game adds a small wave to the UVs (+-0.1 tile), so the fit is the mean map. Layer 0 = the first colour seen in the field, layer 1 = the second.
     struct SeaLayer {

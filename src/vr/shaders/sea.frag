@@ -21,6 +21,7 @@ layout(set = 0, binding = 0, std140) uniform SeaU {
     vec4 smart0;   // B80: see sea.vert
     vec4 smart1;
     vec4 smart2;   // B82: x: most ray steps (0 = lookup at the surface), y: K, z: profile start, w: highest top
+    vec4 lake;     // B225: x: lake band width (m, 0 = off), y: tiles per atlas row, z, w: the map in 4 km squares
 } u;
 layout(set = 0, binding = 1) uniform sampler2DArray waves;   // 4 layers: (mean sx, mean sz, mean sx^2, mean sz^2), RGBA16F with mips, repeat
 layout(set = 0, binding = 2) uniform sampler2D bedmap;       // R: 0 = land, else 1 + 254 * sqrt(depth / 500 m); G (foam style 1 only, else 0): how open the water is (share of deep water within 1 km, 255 = half or more)
@@ -83,6 +84,31 @@ vec3 bed_info(vec2 p) {
     return vec3(b < 0.5 ? 0.0 : 500.0 * q * q, t.g, b);
 }
 
+layout(set = 0, binding = 4) uniform sampler2D lakemap;   // B225 (vr_sea.h LakeField): rows 0..nz-1 the square index, then 402 x 402 tiles of the distance to the nearest bank (10 m texels)
+float lake_hash(ivec2 i) {   // integers in, the same everywhere on the map
+    uint h = uint(i.x) * 1597334677u ^ uint(i.y) * 3812015801u;
+    h = (h ^ (h >> 16)) * 2246822519u;
+    return float(h >> 8) / 16777216.0;
+}
+float lake_noise(vec2 p) {
+    const ivec2 i = ivec2(floor(p));
+    const vec2 f = p - floor(p), s = f * f * (3.0 - 2.0 * f);
+    return mix(mix(lake_hash(i), lake_hash(i + ivec2(1, 0)), s.x), mix(lake_hash(i + ivec2(0, 1)), lake_hash(i + ivec2(1, 1)), s.x), s.y);
+}
+// B225 (SKYO_VR_SEA_LAKE): how much of the shallow colour this point of an enclosed water takes (1 at the bank, 0 one width out). World fixed: nothing moves with the camera.
+float lake_tint(vec2 p) {
+    const vec2 q = p - u.bed.xy;   // metres from the map's corner
+    const ivec2 c = ivec2(floor(q / 4000.0));
+    if (any(lessThan(c, ivec2(0))) || any(greaterThanEqual(c, ivec2(u.lake.zw)))) return 0.0;
+    const int n = int(texelFetch(lakemap, ivec2(2 * c.x, c.y), 0).r * 255.0 + 0.5) + 256 * int(texelFetch(lakemap, ivec2(2 * c.x + 1, c.y), 0).r * 255.0 + 0.5);
+    if (n == 0) return 0.0;
+    const int cols = int(u.lake.y);
+    const vec2 org = vec2(float(((n - 1) % cols) * 402), u.lake.w + float(((n - 1) / cols) * 402));
+    const float d = textureLod(lakemap, (org + (q - vec2(c) * 4000.0) * 0.1 + 1.0) / vec2(textureSize(lakemap, 0)), 0.0).r * 102.0;
+    const float irr = 0.65 * lake_noise(q / 35.0) + 0.35 * lake_noise(q / 17.5);   // the outer edge wanders: 0.7 .. 1.3 of the width
+    return 1.0 - smoothstep(0.0, u.lake.x * (0.7 + 0.6 * irr), d);
+}
+
 void main() {
     const bool hi = u.skyh.w > 0.5;
     const vec2 p = lp.xz;
@@ -128,7 +154,9 @@ void main() {
     const float fr = (F0 + (1.0 - F0) * pow(1.0 - ca, 5.0)) / (1.0 + 6.0 * rg) * (1.0 - 0.3 * enc);
     const vec3 sk = sky(r, sundir, u.sunc.rgb, sunk);
     // water body: deep colour, turquoise over a shallow bed
-    const vec3 body = mix(u.deep.rgb, u.shal.rgb, exp(-wd / 9.0)) * (1.0 - 0.2 * enc);
+    float shallow = exp(-wd / 9.0);
+    if (hi && u.lake.x > 0.0) shallow += (1.0 - shallow) * lake_tint(p) * (1.0 - enc);   // B225: colour only; depth, foam, waves and glitter are untouched
+    const vec3 body = mix(u.deep.rgb, u.shal.rgb, shallow) * (1.0 - 0.2 * enc);
     // sun glitter: GGX of the microfacet normal, Fresnel at the half vector, no glitter without sun
     const vec3 H = normalize(L + V);
     const float nh = max(dot(n, H), 0.0);

@@ -3148,8 +3148,10 @@ private:
         // SKYO_VR_FAROBJ_ANIM: animated records (windmill 168 / waterwheel 56)
         int dyn = -1; std::uint32_t dv0 = 0; float r8 = 0.0f, rot[3] = {}, Mr[9] = {};
         std::uint32_t pl0 = 0, npl = 0;   // SKYO_VR_FAROBJ_SORTCUT: this record's polygons of the game's sorted (see-through) draw path, in fo_polys_
-        double ang_base = 0.0, anchor_ang = 0.0; std::uint64_t ang_t0 = 0, anchor_fr = 0; bool live = false, seen_live = false; };
-    struct FoDyn { std::uint32_t mid = 0, kind = 0, nv = 0, g0 = 0, ng = 0; const std::uint8_t *v = nullptr; float p[3] = {}, B[9] = {}; };
+        double ang_base = 0.0, anchor_ang = 0.0; std::uint64_t ang_t0 = 0, anchor_fr = 0; bool live = false, seen_live = false;
+        // B222 (SKYO_VR_FAROBJ_PHASE): the drawn angle (game's sense), the easing before the hand-over
+        double ph = 0.0; std::uint64_t ease_st = 0, ease_ok_st = 0; bool ease_on = false, ease_ok = false; std::uint32_t seen = 0; };
+    struct FoDyn { std::uint32_t mid = 0, kind = 0, nv = 0, g0 = 0, ng = 0; const std::uint8_t *v = nullptr; float p[3] = {}, B[9] = {}; double sym = 360.0; /* B222 */ };
     struct FoChunk { int x = 0, z = 0; std::uint32_t r0 = 0, nr = 0; };
     struct FoTex { std::uint16_t w = 0, h = 0; std::uint32_t aim = 0; std::uint64_t off = 0; GpuTex gpu; };
     std::vector<std::uint8_t> fo_data_;
@@ -3179,6 +3181,11 @@ private:
     double fo_upf_sum_ = 0.0;
     std::uint32_t fo_upf_n_ = 0, fo_anim_logs_ = 0;
     std::uint64_t fo_anim_next_log_ = 0;
+    bool fo_phase_ = false, fo_ph_have_ = false, fo_ph_vel_ok_ = false;   // B222
+    std::vector<std::uint32_t> fo_dynrecs_;
+    std::uint64_t fo_ph_step_ = 0;
+    double fo_ph_pos_[2] = {}, fo_ph_vel_[2] = {};
+    std::uint32_t fo_ph_pass_ = 0, fo_ph_logs_ = 0;
     std::vector<FoTex> fo_tex_;
     std::vector<std::uint16_t> fo_hid_run_;
     std::vector<std::uint8_t> fo_hid_prev_;
@@ -3424,6 +3431,9 @@ private:
                          fo_sortcut_ ? "ON" : "off", static_cast<double>(fo_cut_m_), static_cast<double>(fo_cut_margin_), nrec, ntri, fo_polys_.size(), sl.empty() ? "" : " | ", sl.c_str());
         }
         fo_ready_ = true;
+        fo_phase_ = fo_anim_ && !fo_dyn_.empty() && env_num("SKYO_VR_FAROBJ_PHASE", 1.0) != 0.0;
+        if (fo_phase_) fo_phase_init();
+        else std::fprintf(stderr, "[skyo-obj] FAROBJ_PHASE off (SKYO_VR_FAROBJ_PHASE=0 or no animation): old windmill angles\n");
         {
             const std::string tfx = texfix_recs == 0 ? std::string("carry no texture override in this farobj.bin (old file: rebuild it with tools\\farland\\build_farobj.py; they keep AIM 333)")
                                   : (fo_texfix_ ? "draw AIM " + std::to_string(texfix_aim) + " (white water) instead of AIM 333 (red glyph image)" : std::string("keep the baked AIM 333 (the old red image)"));
@@ -3542,6 +3552,7 @@ private:
         for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) { M[i][j] = 0; for (int k = 0; k < 3; ++k) M[i][j] += A[i][k] * Ry[k][j]; }
     }
     double fo_angle(const FoRec &R, std::uint64_t vbl) const {
+        if (fo_phase_) return R.ph;   // B222
         const FoDyn &D = fo_dyn_[R.dyn];
         const double steps = static_cast<double>(fo_upf_) * (static_cast<double>(vbl) - static_cast<double>(R.ang_t0));
         const double a = D.kind == 1 ? R.ang_base - static_cast<double>(R.r8) * steps : R.ang_base + 0.5 * steps;
@@ -3549,10 +3560,11 @@ private:
     }
     void fo_anim_update(const Mesh &ms) {   // once per new field: take the game's live angles, keep phase when its actor appears / goes
         if (!fo_anim_ || fo_dyn_.empty()) return;
+        if (fo_phase_) { fo_phase_update(ms); return; }   // B222
         const std::uint64_t vbl = ms.field + 1;
         SkyoFoLive buf[128];
-        std::uint64_t fr = 0;
-        const std::uint32_t n = skyo_vr_far_anim_get(&fr, buf, 128);
+        std::uint64_t fr = 0, sl = 0;
+        const std::uint32_t n = skyo_vr_far_anim_get(&fr, &sl, buf, 128);
         std::vector<std::uint32_t> now;
         for (std::uint32_t i = 0; i < n; ++i) {
             const auto it = fo_key_rec_.find((static_cast<std::uint32_t>(buf[i].cz) * 40u + buf[i].cx) * 0x400u + buf[i].idx);
@@ -3589,6 +3601,124 @@ private:
             } else ++i;
         }
         if (vbl >= fo_anim_next_log_) { fo_anim_next_log_ = vbl + 1200; std::fprintf(stderr, "[skyo-obj] ANIM status vblank %llu: %zu game actors live, updates per vblank %.3f (%u samples), game snapshot vblank %llu\n", static_cast<unsigned long long>(vbl), fo_live_.size(), static_cast<double>(fo_upf_), fo_upf_n_, static_cast<unsigned long long>(fr)); }
+    }
+    // ---- B222 (SKYO_VR_FAROBJ_PHASE, default 1; 0 = the code above as before). docs\WINDMILLS.md, "Fix (B222)".
+    // Our angle of every windmill / waterwheel is kept and advanced by the game's own step count (still in the pause). While the game's actor lives, ours IS its angle. Before the actor exists, ours is eased, turning at
+    // 0.5 .. 1.5 x the normal rate (never backwards), so that it matches the game's start angle (mod the model's symmetry) at the predicted spawn: the game creates the actor when |dx| and |dz| to the plane are under 2300 m.
+    static double fo_wrap(double a, double p) { a = std::fmod(a, p); return a > 0.5 * p ? a - p : (a <= -0.5 * p ? a + p : a); }
+    // the smallest turn that maps the moving part onto itself (deg), from the model's own vertices: the largest n <= 36 for which every vertex turned by 360 / n lies on a vertex of the same texture group (within 4 % of the model's radius: the windmill's blades are hand-made, 2.5 m off each other on a 77 m rotor)
+    double fo_symmetry(const FoDyn &D) const {
+        std::vector<double> p(3ull * D.nv);
+        for (std::uint32_t v = 0; v < D.nv; ++v) { float f[3]; std::memcpy(f, D.v + 28ull * v, 12); for (int j = 0; j < 3; ++j) p[3ull * v + j] = f[j] - (D.kind == 1 ? D.p[j] : 0.0f); }
+        double tol = 0.3;
+        for (std::uint32_t v = 0; v < D.nv; ++v) tol = std::max(tol, 0.04 * std::sqrt(p[3ull * v] * p[3ull * v] + p[3ull * v + 1] * p[3ull * v + 1] + p[3ull * v + 2] * p[3ull * v + 2]));
+        for (int n = 36; n >= 2; --n) {
+            const double r = 2.0 * 3.14159265358979323846 / n, c = std::cos(r), s = std::sin(r);
+            double Rs[3][3] = {{1, 0, 0}, {0, c, s}, {0, -s, c}};
+            if (D.kind == 1) {
+                const double Rx[3][3] = {{1, 0, 0}, {0, c, s}, {0, -s, c}};
+                double T[3][3] = {};
+                for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) for (int k = 0; k < 3; ++k) T[i][j] += D.B[k * 3 + i] * Rx[k][j];
+                for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) { Rs[i][j] = 0; for (int k = 0; k < 3; ++k) Rs[i][j] += T[i][k] * D.B[k * 3 + j]; }
+            } else if (D.kind != 2) { const double Ry[3][3] = {{c, 0, -s}, {0, 1, 0}, {s, 0, c}}; std::memcpy(Rs, Ry, sizeof Rs); }
+            bool all = D.nv > 0;
+            for (std::uint32_t g = 0; g < D.ng && all; ++g) {
+                const FoGroup &G = fo_dgroups_[D.g0 + g];
+                for (std::uint32_t v = G.first; v < G.first + G.count && all; ++v) {
+                    double q[3];
+                    for (int j = 0; j < 3; ++j) q[j] = p[3ull * v] * Rs[0][j] + p[3ull * v + 1] * Rs[1][j] + p[3ull * v + 2] * Rs[2][j];
+                    bool hit = false;
+                    for (std::uint32_t u = G.first; u < G.first + G.count && !hit; ++u) hit = std::fabs(p[3ull * u] - q[0]) < tol && std::fabs(p[3ull * u + 1] - q[1]) < tol && std::fabs(p[3ull * u + 2] - q[2]) < tol;
+                    all = hit;
+                }
+            }
+            if (all) return 360.0 / n;
+        }
+        return 360.0;
+    }
+    void fo_phase_init() {
+        fo_dynrecs_.clear();
+        for (std::uint32_t i = 0; i < fo_recs_.size(); ++i) if (fo_recs_[i].dyn >= 0) { fo_recs_[i].ph = fo_recs_[i].ang_base; fo_dynrecs_.push_back(i); }
+        std::string sl;
+        for (FoDyn &D : fo_dyn_) {
+            D.sym = fo_symmetry(D);
+            char b[80];
+            std::snprintf(b, sizeof b, "%smodel %u (%s): %.1f deg", sl.empty() ? "" : ", ", D.mid, D.kind == 1 ? "windmill" : "waterwheel", D.sym);
+            sl += b;
+        }
+        std::fprintf(stderr, "[skyo-obj] FAROBJ_PHASE ON (SKYO_VR_FAROBJ_PHASE=0 = the old behaviour): %zu windmills / waterwheels advance by the game's step count; destroyed actors ignored; ours is eased to the game's start angle before the game creates its own (2300 m) | symmetry %s\n", fo_dynrecs_.size(), sl.c_str());
+    }
+    void fo_phase_update(const Mesh &ms) {
+        if (!ms.far_step_ok) return;
+        std::uint64_t s = ms.far_step;
+        if (fo_ph_have_ && s < fo_ph_step_ && fo_ph_step_ - s <= 8) s = fo_ph_step_;   // a field without its own record shows an older one: ours never goes back
+        std::uint64_t ds = 0;
+        if (fo_ph_have_ && s >= fo_ph_step_ && s - fo_ph_step_ <= 600) ds = s - fo_ph_step_;
+        if (!fo_ph_have_ || s != fo_ph_step_) {   // plane velocity, game metres per step (a jump, a retry or a loaded state: forgotten)
+            const double vx = ds ? (ms.far_ppos[0] - fo_ph_pos_[0]) / static_cast<double>(ds) : 0.0, vz = ds ? (ms.far_ppos[1] - fo_ph_pos_[1]) / static_cast<double>(ds) : 0.0;
+            if (ds && std::fabs(vx) < 20.0 && std::fabs(vz) < 20.0) {
+                const double k = fo_ph_vel_ok_ ? std::min(1.0, 0.1 * static_cast<double>(ds)) : 1.0;
+                fo_ph_vel_[0] += k * (vx - fo_ph_vel_[0]), fo_ph_vel_[1] += k * (vz - fo_ph_vel_[1]), fo_ph_vel_ok_ = true;
+            } else fo_ph_vel_ok_ = false, fo_ph_vel_[0] = fo_ph_vel_[1] = 0.0;
+            fo_ph_have_ = true, fo_ph_step_ = s, fo_ph_pos_[0] = ms.far_ppos[0], fo_ph_pos_[1] = ms.far_ppos[1];
+        }
+        auto rate = [&](const FoRec &R) { return fo_dyn_[R.dyn].kind == 1 ? -static_cast<double>(R.r8) : 0.5; };   // deg per step, in the game's own sense
+        if (ds) for (const std::uint32_t i : fo_dynrecs_) { FoRec &R = fo_recs_[i]; R.ph = std::fmod(R.ph + rate(R) * static_cast<double>(ds), 360.0); }
+        SkyoFoLive buf[128];
+        std::uint64_t fr = 0, sl = 0;
+        const std::uint32_t n = skyo_vr_far_anim_get(&fr, &sl, buf, 128);
+        ++fo_ph_pass_;
+        for (std::uint32_t i = 0; i < n; ++i) {
+            const auto it = fo_key_rec_.find((static_cast<std::uint32_t>(buf[i].cz) * 40u + buf[i].cx) * 0x400u + buf[i].idx);
+            if (it == fo_key_rec_.end()) continue;
+            FoRec &R = fo_recs_[it->second];
+            if (R.dyn < 0) continue;
+            const FoDyn &D = fo_dyn_[R.dyn];
+            const double v = D.kind == 1 ? static_cast<double>(buf[i].inst) : static_cast<double>(D.kind == 2 ? buf[i].a0 : buf[i].a4);
+            if (!(std::fabs(v) < 1e6)) continue;   // no valid reading
+            const std::int64_t lag = static_cast<std::int64_t>(s - sl);   // the newest reading may be some steps ahead of this picture
+            if (lag < -600 || lag > 600) continue;
+            const double game = std::fmod(v + rate(R) * static_cast<double>(lag), 360.0);
+            if (!R.live) {
+                R.live = true;
+                const double wx = R.cx * 4000.0 + R.pos[0], wz = R.cz * 4000.0 + R.pos[2], px = ms.far_ppos[0], pz = ms.far_ppos[1];
+                const double ex = wx - ms.far_eye[0], ey = R.pos[1] - ms.far_eye[1], ez = wz - ms.far_eye[2];
+                const double eased = R.ease_on ? static_cast<double>(s - R.ease_st) / 60.0 : 0.0, early = R.ease_on && R.ease_ok ? static_cast<double>(s - R.ease_ok_st) / 60.0 : 0.0;
+                if (fo_ph_logs_ < 400) ++fo_ph_logs_, std::fprintf(stderr, "[skyo-obj] PHASE hand-over step %llu chunk (%d,%d) rec %d type %d: %.0f m away (max |dx|,|dz| of the plane %.0f m), angle difference %.1f deg, game %.1f ours %.1f, eased for %.1f s, matched %.1f s before\n",
+                        static_cast<unsigned long long>(s), R.cx, R.cz, R.idx, R.typ, std::sqrt(ex * ex + ey * ey + ez * ez), std::max(std::fabs(wx - px), std::fabs(wz - pz)), fo_wrap(game - R.ph, D.sym), game, R.ph, eased, early);
+                R.ease_on = false, R.ease_ok = false;
+            }
+            R.ph = game, R.seen = fo_ph_pass_;
+        }
+        for (const std::uint32_t i : fo_dynrecs_) {
+            FoRec &R = fo_recs_[i];
+            if (R.live && R.seen != fo_ph_pass_) {
+                R.live = false;
+                if (fo_ph_logs_ < 400) ++fo_ph_logs_, std::fprintf(stderr, "[skyo-obj] PHASE step %llu chunk (%d,%d) rec %d type %d: the game's actor is gone, ours goes on from %.1f deg\n", static_cast<unsigned long long>(s), R.cx, R.cz, R.idx, R.typ, R.ph);
+            }
+            if (R.live || !ds || !fo_ph_vel_ok_) continue;
+            // steps until the plane, going on as now, is inside the 2300 m box of this record (the game's actor starts about 1.5 steps later: measured)
+            const double rel[2] = {R.cx * 4000.0 + R.pos[0] - ms.far_ppos[0], R.cz * 4000.0 + R.pos[2] - ms.far_ppos[1]};
+            double in = -1e30, out = 1e30;
+            for (int k = 0; k < 2; ++k) {
+                if (std::fabs(fo_ph_vel_[k]) < 1e-4) { if (std::fabs(rel[k]) >= 2300.0) out = -1e30; continue; }
+                const double a = (rel[k] - 2300.0) / fo_ph_vel_[k], b = (rel[k] + 2300.0) / fo_ph_vel_[k];
+                in = std::max(in, std::min(a, b)), out = std::min(out, std::max(a, b));
+            }
+            if (!(in <= out && in > 0.0 && in < 3600.0)) continue;   // not coming, already inside, or more than a minute away
+            const FoDyn &D = fo_dyn_[R.dyn];
+            const double w = rate(R), T = std::max(in, static_cast<double>(ds)), d = fo_wrap(R.ang_base - (R.ph + w * (in + 1.5)), D.sym), most = 0.5 * std::fabs(w) * static_cast<double>(ds);
+            const double turn = std::max(-most, std::min(most, d * static_cast<double>(ds) / T));
+            if (!R.ease_on) R.ease_on = true, R.ease_st = s, R.ease_ok = false;
+            R.ph = std::fmod(R.ph + turn, 360.0);
+            if (std::fabs(d - turn) < 2.0) { if (!R.ease_ok) R.ease_ok = true, R.ease_ok_st = s; } else R.ease_ok = false;
+        }
+        static const bool plog = [] { const char *v = std::getenv("SKYO_VR_FAROBJ_PHASE_LOG"); return v && v[0] == '1'; }();   // test only: the drawn angle of every windmill / waterwheel within 5 km, each field
+        if (plog) for (const std::uint32_t i : fo_dynrecs_) {
+            const FoRec &R = fo_recs_[i];
+            const double dx = R.cx * 4000.0 + R.pos[0] - ms.far_eye[0], dz = R.cz * 4000.0 + R.pos[2] - ms.far_eye[2];
+            if (dx * dx + dz * dz < 25e6) std::fprintf(stderr, "[skyo-phlog] %llu %llu %d %d %d %.3f %d %.0f\n", static_cast<unsigned long long>(ms.field), static_cast<unsigned long long>(s), R.cx, R.cz, R.idx, R.ph, R.live ? 1 : 0, std::sqrt(dx * dx + dz * dz));
+        }
     }
     // writes the transformed vertices of the dynamic part of R at angle a (deg) into the mapped buffer copy; same space as the baked static vertices (chunk-local game metres)
     void fo_rebake(const FoRec &R, double a, FarVertex *dst) const {
@@ -4679,7 +4809,7 @@ private:
     std::vector<Gauge> gauges_;
     skyo::hudcfg::V spd_part_, spd_part_def_;   // B116: the speedrun panel as a HUD part (section [speedrun] of the layout file)
     skyo::hudcfg::V wnd_part_ = wnd_part_default();   // B218: the WIND display as a HUD part (section [wind])
-    static skyo::hudcfg::V wnd_part_default() { skyo::hudcfg::V v; v.yaw = -27.0f, v.pitch = -9.0f; return v; }   // VR: left, above the speed dial
+    static skyo::hudcfg::V wnd_part_default() { skyo::hudcfg::V v; v.yaw = -27.0f, v.pitch = -9.0f, v.scale = 0.80f; return v; }   // VR: left, above the speed dial; B223: 20 % smaller (owner)
     std::uint64_t hud_applied_ver_ = 0;
     bool sphere_layout_ = true, sphere_depth_ = false, sphere_logged_state_ = false, fs_logged_state_ = false;
     float sphere_radius_ = 1.2f;

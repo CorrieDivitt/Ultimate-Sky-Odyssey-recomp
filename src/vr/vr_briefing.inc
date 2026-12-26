@@ -54,7 +54,8 @@
         auto c = [](float x) { return static_cast<std::uint32_t>(std::max(0.0f, std::min(255.0f, x))); };
         return c(r) | c(g) << 8 | c(b) << 16 | 0x80000000u;
     }
-    void brief_model(std::vector<Vertex> &out, const skyo::brief::Model &m, float dim = 1.0f) {   // the game's vertex colours with a simple light baked in; dim: for models whose texture is not used (their colours are the texture's tint, white)
+    void brief_model(std::vector<Vertex> &out, const skyo::brief::Model &m, float dim = 1.0f, bool rings = false) {   // the game's vertex colours with a simple light baked in; dim: for models whose texture is not used (their colours are the texture's tint, white)
+        std::size_t nrings = 0;   // B223: rings = mission 8's land: its drop rings are the untextured faces of colour 204
         for (std::size_t t = 0; t < m.tris(); ++t) {
             if (m.part[t] >= 0 && br_known_.count(m.parts[m.part[t]].key)) continue;   // B203: drawn by brief_parts
             const float *p = &m.p[t * 9], *c = &m.c[t * 9];
@@ -62,8 +63,11 @@
             const float n[3] = {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]};
             const float len = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
             const float s = dim * (len > 1e-6f ? 0.55f + 0.45f * std::fabs(n[0] * 0.35f - n[1] * 0.8f + n[2] * 0.48f) / len : 1.0f);
-            for (int k = 0; k < 3; ++k) brief_vertex(out, p + 3 * k, brief_rgba(c[3 * k] * s * 1.75f, c[3 * k + 1] * s * 1.75f, c[3 * k + 2] * s * 1.75f));
+            float gain = 1.75f;
+            if (rings && m.part[t] < 0 && std::all_of(c, c + 9, [](float v) { return std::fabs(v - 204.0f) < 0.5f; })) gain = 0.75f, ++nrings;   // B223: at 1.75 they clip to white; the game shows them grey
+            for (int k = 0; k < 3; ++k) brief_vertex(out, p + 3 * k, brief_rgba(c[3 * k] * s * gain, c[3 * k + 1] * s * gain, c[3 * k + 2] * s * gain));
         }
+        if (nrings) std::fprintf(stderr, "[skyo-brief] drop rings (mission 8): %zu triangles drawn grey (SKYO_VR_BRIEFING_RINGS=0 = white as before)\n", nrings);
     }
     std::map<std::uint64_t, skyo::brief::Learned> br_known_;   // B203: a copy of the learned parts, taken at an upload
     void brief_parts(std::vector<Vertex> &out, const skyo::brief::Model &m, int matrix) {   // B203: with the game's texture, colour and alpha
@@ -154,7 +158,8 @@
         br_parts_.clear();
         br_hold_[0] = br_land_, br_hold_[1] = s.obj[0], br_hold_[2] = s.plane, br_hold_[3] = s.obj[1];
         std::vector<Vertex> v;
-        brief_model(v, *br_land_);
+        static const bool rings_on = [] { const char *e = std::getenv("SKYO_VR_BRIEFING_RINGS"); return !(e && e[0] == '0' && !e[1]); }();
+        brief_model(v, *br_land_, 1.0f, rings_on && s.mission == 8);
         br_nland_ = static_cast<std::uint32_t>(v.size());
         brief_sea(v, *br_land_);
         br_nsea_ = static_cast<std::uint32_t>(v.size()) - br_nland_;

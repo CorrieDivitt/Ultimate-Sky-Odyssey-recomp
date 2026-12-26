@@ -79,6 +79,10 @@ typedef struct SkyoVrCamera {
     // B85 (SKYO_PAUSE_EARLY_POPUP): 1 = the flight loop built the camera in the interval of this field (0 = no build: a pause already started, a split frame); built_valid 1 = known. Filled by skyo_vr_fill_steer.
     uint32_t built_valid;
     uint32_t built;
+    // B222 (SKYO_VR_FAROBJ_PHASE, docs\WINDMILLS.md): the game's step counter 0x283FA0 and the own aircraft's x, z at the same vblank as the far_* words. Filled by skyo_vr_fill_steer (far_step_ok = 0: not read).
+    uint32_t far_step_ok;
+    uint64_t far_step;
+    double far_ppos[2];
 } SkyoVrCamera;
 
 // B10 Dash v1 (docs\COCKPIT_DESIGN.md): the live flight values read from the guest RAM at the newest vblank (read only; never written). valid = 0 until the first read.
@@ -128,7 +132,7 @@ typedef struct { uint16_t cx, cz, idx, typ, mid, pad; float r8; } SkyoFoInfo;
 typedef struct { uint16_t cx, cz, idx, typ; float inst, a0, a4; } SkyoFoLive;   // inst = windmill node-11 instance angle (+0x80), a0 / a4 = actor +0xA0 / +0xA4
 void skyo_vr_far_anim_register(const SkyoFoInfo *recs, uint32_t n, int want_anim, float trigger_m);
 // the live game actors (flag set, with model nodes) of the registered types at vblank *frame; returns the count (<= max)
-uint32_t skyo_vr_far_anim_get(uint64_t *frame, SkyoFoLive *out, uint32_t max);
+uint32_t skyo_vr_far_anim_get(uint64_t *frame, uint64_t *step, SkyoFoLive *out, uint32_t max);   // *step = the game's step counter at that vblank
 
 // ---- slice step 2: the head steers the game camera (called by the runtime on the emulated EE thread)
 // At every vblank, before the game builds that field's camera: writes the steering words (rotY / rotX angle of the code cave, clip half

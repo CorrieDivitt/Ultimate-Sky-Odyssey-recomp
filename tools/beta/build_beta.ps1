@@ -328,6 +328,24 @@ function Save-HotasInis {
     }
 }
 
+# B227: the flat game keeps the player's HUD layout (PC OPTIONS, page HUD) and view lock in its working folder, which is the recompiler folder
+# that the step below deletes when a patch changed: carry them over in saves\. A copy left by a run that stopped half way is put back by the next one.
+$FlatOwnFiles = @('skyo_vr_hud.ini', 'skyo_vr_viewlock.ini')
+function Save-FlatOwnFiles {
+    foreach ($n in $FlatOwnFiles) {
+        $src = Join-Path $Pnr $n
+        if (-not (Test-Path -LiteralPath $src)) { continue }
+        New-Item -ItemType Directory -Force -Path (Join-Path $Root 'saves') | Out-Null
+        Copy-Item -LiteralPath $src -Destination (Join-Path $Root "saves\keep_flat_$n") -Force
+    }
+}
+function Restore-FlatOwnFiles {
+    foreach ($n in $FlatOwnFiles) {
+        $keep = Join-Path $Root "saves\keep_flat_$n"
+        if (Test-Path -LiteralPath $keep) { Move-Item -LiteralPath $keep -Destination (Join-Path $Pnr $n) -Force; Say "  kept your flat-screen $n" }
+    }
+}
+
 # 4. the recompiler with our patches ---------------------------------------
 $PatchFiles = @($Beta.Patches | ForEach-Object { Join-Path $Root "tools\pnr_patches\$_.patch" })
 Add-Step 'pnr' "Get ps2-native-recomp ($($Beta.PnrBase.Substring(0,7))) and apply our $($Beta.Patches.Count) patches" {
@@ -337,7 +355,7 @@ Add-Step 'pnr' "Get ps2-native-recomp ($($Beta.PnrBase.Substring(0,7))) and appl
     (Test-Path -LiteralPath $m) -and ((Get-Content -LiteralPath $m -Raw).Trim() -eq ($Beta.PnrBase + '|' + (Get-FilesHash $PatchFiles)))
 } {
     foreach ($p in $PatchFiles) { if (-not (Test-Path -LiteralPath $p)) { Fail "A patch file is missing: $p. The install folder is incomplete." } }
-    if (Test-Path -LiteralPath $Pnr) { Save-HotasInis; Say '  removing an unfinished or outdated copy'; Remove-Item -LiteralPath $Pnr -Recurse -Force }
+    if (Test-Path -LiteralPath $Pnr) { Save-HotasInis; Save-FlatOwnFiles; Say '  removing an unfinished or outdated copy'; Remove-Item -LiteralPath $Pnr -Recurse -Force }
     New-Item -ItemType Directory -Force -Path $Pnr | Out-Null
     Invoke-ToolOk 'git init' 'git' @('init', '--quiet') $Pnr
     Invoke-ToolOk 'git config' 'git' @('config', 'core.autocrlf', 'true') $Pnr
@@ -354,6 +372,7 @@ Add-Step 'pnr' "Get ps2-native-recomp ($($Beta.PnrBase.Substring(0,7))) and appl
         Invoke-ToolOk "Applying $name" 'git' @('apply', '--whitespace=nowarn', (Join-Path $Root "tools\pnr_patches\$name.patch")) $Pnr
     }
     [IO.File]::WriteAllText((Join-Path $Pnr '.skyo_patched'), ($Beta.PnrBase + '|' + (Get-FilesHash $PatchFiles)))
+    Restore-FlatOwnFiles   # B227
     foreach ($note in (Remove-ThirdPartySender $Root)) { Say $note }   # B145: also when a later step fails
 }
 

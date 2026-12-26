@@ -1577,6 +1577,7 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
         for (int r = 0; r < 3; ++r) for (int k = 0; k < 3; ++k) out.far_m[r * 3 + k] = cam->view[r * 4 + k];
         std::memcpy(out.far_obj, cam->far_obj, sizeof out.far_obj), std::memcpy(out.far_wanted, cam->far_wanted, sizeof out.far_wanted), std::memcpy(out.far_resident, cam->far_resident, sizeof out.far_resident), std::memcpy(out.far_light, cam->far_light, sizeof out.far_light), std::memcpy(out.far_lt, cam->far_lt, sizeof out.far_lt);
         out.far_night = cam->far_night != 0;
+        out.far_step_ok = cam->far_step_ok != 0, out.far_step = cam->far_step, out.far_ppos[0] = cam->far_ppos[0], out.far_ppos[1] = cam->far_ppos[1];
     }
     out.water_light[0] = out.water_light[1] = out.water_light[2] = 1.0f;
     if (water_light_on() && out.far_valid) water_light_factor(out.far_light, out.field, out.water_light);

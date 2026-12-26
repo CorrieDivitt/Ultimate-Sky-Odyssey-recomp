@@ -1,0 +1,42 @@
+diff --git a/host/main.cpp b/host/main.cpp
+index 73ce6c3..0d34fa6 100644
+--- a/host/main.cpp
++++ b/host/main.cpp
+@@ -224,9 +224,16 @@ public:
+         if (_pipe(fds, 1 << 20, _O_BINARY) != 0) return false;
+         saved_ = _dup(err_fd_);
+         if (saved_ < 0) saved_ = _open("NUL", _O_WRONLY | _O_BINARY);
+-        if (_dup2(fds[1], err_fd_) != 0) return false;
+-        _setmode(err_fd_, _O_BINARY);
+-        SetStdHandle(STD_ERROR_HANDLE, reinterpret_cast<HANDLE>(_get_osfhandle(err_fd_)));  // code that writes to the handle (wgpu-native) too
++        // Other threads may be printing already. _dup2 closes the old descriptor before it opens the new one, and the C runtime refuses a
++        // write in between, which ends the program. The stream's own lock keeps fprintf(stderr) out until the swap is done.
++        _lock_file(stderr);
++        const bool moved = _dup2(fds[1], err_fd_) == 0;
++        if (moved) {
++            _setmode(err_fd_, _O_BINARY);
++            SetStdHandle(STD_ERROR_HANDLE, reinterpret_cast<HANDLE>(_get_osfhandle(err_fd_)));  // code that writes to the handle (wgpu-native) too
++        }
++        _unlock_file(stderr);
++        if (!moved) return false;
+ #else
+         if (pipe(fds) != 0) return false;
+         saved_ = dup(2);
+@@ -281,12 +288,16 @@ public:
+     // stderr goes straight to where it went before; the file is closed. Safe to call twice.
+     void stop() {
+         if (!active_) return;
+-        flush(500);
++#ifdef _WIN32
++        _lock_file(stderr);  // as in start(): no fprintf(stderr) while the descriptor is swapped back, or between the flush and the swap
++#endif
++        flush(500);          // waits for the copy thread at most this long; that thread does not print to stderr
+         active_ = false;
+ #ifdef _WIN32
+         _dup2(saved_, err_fd_);
+         _setmode(err_fd_, _O_BINARY);
+         SetStdHandle(STD_ERROR_HANDLE, reinterpret_cast<HANDLE>(_get_osfhandle(err_fd_)));
++        _unlock_file(stderr);
+         _close(write_fd_);
+ #else
+         dup2(saved_, 2);
