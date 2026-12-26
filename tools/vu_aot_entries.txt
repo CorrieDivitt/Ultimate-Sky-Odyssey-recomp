@@ -15,3 +15,5 @@
 2 3D08
 4 2968
 4 2B28
+# B213: VU0 program that play calls and exploring does not: 'vu0 key entry' (key and offset only)
+vu0 6C1029096C9C377F 0A40

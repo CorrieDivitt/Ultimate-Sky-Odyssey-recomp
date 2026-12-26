@@ -1,0 +1,150 @@
+diff --git a/recomp/vurecomp_gen.cpp b/recomp/vurecomp_gen.cpp
+index 3253639..37681b1 100644
+--- a/recomp/vurecomp_gen.cpp
++++ b/recomp/vurecomp_gen.cpp
+@@ -664,8 +664,38 @@ struct Calls {
+     std::vector<std::pair<std::uint32_t, std::uint64_t>> subs;   // entry and key of each subroutine
+     std::vector<std::uint32_t> returns;                          // the return addresses inside the program
+     std::vector<std::uint32_t> targets;                          // both: where a jump through a register can go
++    bool direct = false;                                         // vu0_direct_calls: BAL and JR only
+ };
+ 
++// A VU0 program whose subroutines are called by BAL (a fixed address) and left by JR: every pair of it is already in the program (reachable()
++// follows a BAL and the code after it), so nothing is merged in and nothing about its code is guessed. The one thing not known from the code
++// is where a JR goes: the return addresses of the program's BALs are the targets the function knows, and any other value of the register puts
++// everything back and runs the whole program in the interpreter (the bail of vu0_calls below). The pairs and the entry are the interpreter's,
++// so a read of Q is decided the same way there and here (q_read_kind) and the divide unit needs no restriction.
++bool vu0_direct_calls(const Program &p, const std::vector<std::uint32_t> &own, Calls &c) {
++    constexpr std::uint32_t m = 4095u;
++    std::vector<std::uint8_t> mine(512, 0);
++    for (std::uint32_t pc : own) mine[pc >> 3] = 1;
++    bool jumps = false;
++    for (std::uint32_t pc : own) {
++        const std::uint32_t lo = word(p.code, pc), hi = word(p.code, pc + 4);
++        if (ps2::vu::branch_in_delay_slot(p.code.data(), m, pc)) return false;
++        if (hi & 0x80000000u) continue;
++        const Lower l = lower(lo, pc, m, true);
++        if (!l.supported || l.kick || (lo >> 25) == 0x25u) return false;
++        jumps = jumps || l.jump;
++        if ((lo >> 25) == 0x21u && mine[((pc + 16u) & m) >> 3]) c.returns.push_back((pc + 16u) & m);
++    }
++    if (!jumps || c.returns.empty()) return false;
++    std::sort(c.returns.begin(), c.returns.end());
++    c.returns.erase(std::unique(c.returns.begin(), c.returns.end()), c.returns.end());
++    c.code = p.code;
++    c.pcs = own;
++    c.targets = c.returns;
++    c.direct = true;
++    return true;
++}
++
+ // false: the program cannot be compiled this way (it is left to the interpreter, as before).
+ bool vu0_calls(const Program &p, const std::vector<std::uint32_t> &own, const std::vector<Program> *peers, Calls &c) {
+     constexpr std::uint32_t m = 4095u;
+@@ -750,7 +780,10 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
+         for (std::uint32_t pc : pcs)
+             if (!(word(p0.code, pc + 4) & 0x80000000u) && ps2::vu::is_jump_register(word(p0.code, pc))) jumps = true;
+         if (jumps) {
+-            if (!vu0_calls(p0, pcs, peers, calls)) return {};
++            if (!vu0_direct_calls(p0, pcs, calls)) {
++                calls = Calls{};
++                if (!vu0_calls(p0, pcs, peers, calls)) return {};
++            }
+             dyn = true;
+             merged = Program{p0.key, p0.entry, calls.code, 0};
+             pcs = calls.pcs;
+@@ -1079,6 +1112,7 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
+     // the lanes each site flushes on its way out, done at the way out itself (`site`), so the loops hold only the count
+     std::vector<std::string> give_up_flush;
+     if (any_back && (lazy || any_kick)) o += "    unsigned site = 0;\n    (void)site;\n";
++    if (calls.direct) o += std::format("    if (vu::vu0_calls_off()) {{ vu::interpret(0, {}u); return; }}\n", p.entry & kMask);
+     if (dyn) o += "    const Vu0Regs saved = r;\n    std::uint8_t saved_mem[4096];\n    std::memcpy(saved_mem, mem, sizeof saved_mem);\n";
+     if (!delay.empty()) o += "    std::uint16_t bk = 0, next_bk = 0;\n    unsigned bi = 0;\n    (void)bk;\n    (void)next_bk;\n    (void)bi;\n";
+     // An instruction whose stall depends on the path that led to it reads the pipeline state index `st` the edges set.
+@@ -1256,6 +1290,7 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
+         replace_all(o, "vu::kick(1,", "vu::kick(0,");
+         replace_all(o, "vu::interpret(1,", "vu::interpret(0,");
+     }
++    if (calls.direct) replace_all(o, "r.tpc = ", "vu::g_vu0_cycles = fl.t; r.tpc = ");
+     // Keep VI state in the register file for VU0 early-stop/budget exits.
+     if (p.unit == 0) return o;
+     if (!lazy) {
+diff --git a/runtime/include/ps2/vu_ops.hpp b/runtime/include/ps2/vu_ops.hpp
+index 782ff6b..f5c9cc5 100644
+--- a/runtime/include/ps2/vu_ops.hpp
++++ b/runtime/include/ps2/vu_ops.hpp
+@@ -49,6 +49,10 @@ inline void give_up(int unit, std::uint32_t address, std::uint32_t rounds) {
+ // already back as they were at the start; the whole program runs in the interpreter).
+ std::uint64_t vu0_key(std::uint32_t entry);
+ void vu0_restart(std::uint32_t entry);
++// A compiled VU0 program with BAL / JR subroutines (vurecomp_gen.cpp, vu0_direct_calls): PS2_VU0_CALLS=0 sends it to the interpreter, and
++// PS2_VU0_VERIFY compares the cycle count it ends with against the interpreter's.
++bool vu0_calls_off();
++extern std::uint32_t g_vu0_cycles;
+ 
+ using ProgramFn = void (*)(Vu0Regs &r, std::uint8_t *mem);
+ 
+diff --git a/runtime/src/vu_micro.cpp b/runtime/src/vu_micro.cpp
+index c4ba6e1..4729c34 100644
+--- a/runtime/src/vu_micro.cpp
++++ b/runtime/src/vu_micro.cpp
+@@ -967,6 +967,18 @@ bool same_vu0_regs(const Vu0Regs &a, const Vu0Regs &b) {
+ 
+ bool stopped() { return ps2::halted(); }
+ 
++std::uint32_t g_vu0_cycles = 0;
++
++bool vu0_calls_off() {
++    static const bool off = [] {
++        const char *v = std::getenv("PS2_VU0_CALLS");
++        const bool no = v && std::strcmp(v, "0") == 0;
++        std::fprintf(stderr, "[vu0] programs with BAL / JR subroutines: %s\n", no ? "interpreter (PS2_VU0_CALLS=0)" : "compiled (PS2_VU0_CALLS=0 = interpreter)");
++        return no;
++    }();
++    return off;
++}
++
+ bool run_compiled_vu0(std::uint32_t address) {
+     const ProgramFn fn = lookup_vu0(address);
+     static const bool interpret_only = std::getenv("PS2_VU0_INTERPRET") != nullptr;
+@@ -978,7 +990,9 @@ bool run_compiled_vu0(std::uint32_t address) {
+     const Vu0Regs before = g_cpu.vu0;
+     std::uint8_t memory[4096], after_memory[4096];
+     std::memcpy(memory, g_vu0_mem, sizeof memory);
++    g_vu0_cycles = ~0u;
+     fn(g_cpu.vu0, g_vu0_mem);
++    const std::uint32_t cycles = g_vu0_cycles;  // stays ~0 in a program that does not say (and in one that went to the interpreter)
+     const Vu0Regs after = g_cpu.vu0;
+     std::memcpy(after_memory, g_vu0_mem, sizeof after_memory);
+     g_cpu.vu0 = before;
+@@ -988,7 +1002,11 @@ bool run_compiled_vu0(std::uint32_t address) {
+     auto &mismatches = g_vu0_mismatches;
+     ++checked;
+     const bool registers_match = same_vu0_regs(after, g_cpu.vu0);
+-    if (!registers_match || std::memcmp(after_memory, g_vu0_mem, sizeof after_memory)) {
++    const bool cycles_match = cycles == ~0u || cycles == g_vu0_cycles;
++    static std::uint64_t cycles_checked = 0;
++    cycles_checked += cycles != ~0u;
++    if (!cycles_match) std::fprintf(stderr, "[vu0-check] entry %04X cycles: compiled %u interpreter %u\n", address, cycles, g_vu0_cycles);
++    if (!registers_match || !cycles_match || std::memcmp(after_memory, g_vu0_mem, sizeof after_memory)) {
+         ++mismatches;
+         Vu0Entry &e = g_vu0_entries[(address & 4095u) >> 3];
+         std::fprintf(stderr, "[vu0-check] key %016llX entry %04X mismatch: regs %d mem %d; using reference\n",
+@@ -999,7 +1017,8 @@ bool run_compiled_vu0(std::uint32_t address) {
+         for (Vu0Entry &entry : g_vu0_entries) entry.generation = 0;
+     }
+     if (checked == 1 || checked % 10000 == 0)
+-        std::fprintf(stderr, "[vu0-check-summary] %llu calls, %llu mismatches\n", static_cast<unsigned long long>(checked), static_cast<unsigned long long>(mismatches));
++        std::fprintf(stderr, "[vu0-check-summary] %llu calls, %llu mismatches, %llu with cycle counts compared\n", static_cast<unsigned long long>(checked), static_cast<unsigned long long>(mismatches),
++                     static_cast<unsigned long long>(cycles_checked));
+     return true;
+ }
+ 
+@@ -1698,6 +1717,7 @@ void run_reference(int n, std::uint32_t address) {
+             }
+             if (log_calls && n == 0) log_state("vu0ret");
+             pipe.flush_q(r);
++            if (n == 0) g_vu0_cycles = pipe.t;
+             r.tpc = pc;
+             return;
+         }

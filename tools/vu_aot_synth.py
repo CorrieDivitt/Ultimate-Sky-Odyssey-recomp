@@ -1,6 +1,6 @@
 """Sky Odyssey: synthesize PNR VU1 recordings (16 KB micro-memory images named KEY_ENTRY.bin) for every VU1 overlay group
 from SLUS_201.34 .vutext, at E-bit program starts + MSCAL targets + entries recorded in earlier runs, and report how recorded
-entries relate to static starts. Read-only on the ELF and the recording dirs; writes only <outdir>. vurecomp recomputes VU1 keys
+entries relate to static starts. Read-only on the ELF and the recording dirs; writes only <outdir> (and, for 'vu0' lines, the vu0 folder beside it). vurecomp recomputes VU1 keys
 from content, so the key in the file name is a placeholder (the group number).
 Usage: python -I tools/vu_aot_synth.py extracted/disc/SLUS_201.34 <outdir> <recorded vu1 dir>... [--entries=tools/vu_aot_entries.txt]  (see docs/AOT_COVERAGE.md)"""
 # For each VU1 overlay group: E-bit program starts, and how recorded entries relate to them.
@@ -40,6 +40,16 @@ for a in extra:
     for ln in open(a[len('--entries='):]):
         ln=ln.split('#')[0].split()
         if len(ln)==2: rec.setdefault(int(ln[0]),set()).add(int(ln[1],16))
+# B213: VU0 lines 'vu0 key entry': a program that exploring does not call. The image (overlays 16 + 17, the whole VU0 code) comes from the
+# disc; vurecomp checks the key against it and skips the file if it differs. Written beside <outdir> (games/*/vu1 -> vu0), if that folder is there.
+vu0=os.path.join(os.path.dirname(os.path.abspath(outdir)),'vu0')
+for a in extra:
+    for ln in open(a[len('--entries='):]):
+        ln=ln.split('#')[0].split()
+        if len(ln)==3 and ln[0]=='vu0' and os.path.isdir(vu0):
+            m=bytearray(4096)
+            for i in (16,17): va,p=ovl[i]; m[va:va+len(p)]=p
+            open(os.path.join(vu0,'%s_%04X.bin'%(ln[1],int(ln[2],16))),'wb').write(m); print('synthesized VU0 entry',ln[2])
 os.makedirs(outdir,exist_ok=True)
 total=0
 for g,m in imgs.items():

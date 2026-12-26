@@ -449,6 +449,8 @@ Add-Step 'aot' 'Translate the game program and record its vector programs (about
     (Test-Path -LiteralPath (Join-Path $Pnr 'games\skyo_aot\disc.iso')) -and ((Get-Item -LiteralPath (Join-Path $Pnr 'games\skyo_aot\disc.iso')).Length -eq $Beta.IsoSize) -and (Test-Path -LiteralPath (Join-Path $Pnr 'games\skyo_aot\vu1')) -and
         (@(Get-ChildItem -LiteralPath (Join-Path $Pnr 'games\skyo_aot\vu1') -ErrorAction SilentlyContinue).Count -gt 10)
 } {
+    # B213: what 'synth' adds goes into the folder this step fills: its marker must not outlive that folder (an update deletes it)
+    Remove-Item -LiteralPath (Join-Path $StateDir 'synth.ok') -ErrorAction SilentlyContinue
     Use-Env @{ VULKAN_SDK = $VkDir } {
         Invoke-ToolOk 'port.sh skyo_aot' "$Tools\mingit\usr\bin\bash.exe" @('scripts/port.sh', 'skyo_aot', (ConvertTo-Fwd $IsoDest), '--native-only') $Pnr -Quiet
     }
