@@ -2853,7 +2853,7 @@ extern "C" int skyo_vr_padmap_quick_chord() { return !skyo::padmap::enabled() ||
 extern "C" int skyo_vr_pad_filter(uint16_t *buttons, uint8_t *axes, uint64_t frame) {
     using namespace skyovr;
     if (!skyo_vr_enabled() || !buttons || !axes) return 0;
-    if (skyo::opt::pad(buttons, axes, frame)) return 1;   // B69: the PC OPTIONS menu is open (or was just closed and a button is still down): the game gets a neutral pad, none of the filters below run
+    if (skyo::opt::pad(buttons, axes, frame)) { skyo::brief::turn_clear(); return 1; }   // B69: the PC OPTIONS menu is open (or was just closed and a button is still down): the game gets a neutral pad, none of the filters below run
     int br_sw = 0;   // B193: R3 switches the briefing's look while a 3D briefing is possible; the game never sees it then
     {
         static bool r3_last = false;
@@ -2864,6 +2864,7 @@ extern "C" int skyo_vr_pad_filter(uint16_t *buttons, uint8_t *axes, uint64_t fra
         }
         r3_last = r3;
     }
+    if (skyo::brief::turn_pad(*buttons, axes)) br_sw = 1;   // B214: TABLE turned / zoomed: the right stick and L1 / L2 / R1 / R2 are ours then
     pad_actions(frame);   // B151: the extra actions on their own gamepad buttons
     clock_pad(frame);   // SKYO_CLOCK_CTL (docs\GAME_CLOCK.md): key polling; the clock is written at the vblank
     int vl_sw = br_sw | vl_pad(buttons, frame);   // B25: view lock presses (L3 + D-pad), first person only
@@ -2884,7 +2885,7 @@ extern "C" int skyo_vr_pad_filter(uint16_t *buttons, uint8_t *axes, uint64_t fra
     }
     const bool l3 = (*buttons & 2u) != 0;
     if (l3 && !l3_last) l3_from = frame, moved = false;
-    if (l3 && (std::abs(static_cast<int>(axes[0]) - 128) > 24 || std::abs(static_cast<int>(axes[1]) - 128) > 24 || g_vl_combo)) moved = true;
+    if (l3 && (std::abs(static_cast<int>(axes[0]) - 128) > 24 || std::abs(static_cast<int>(axes[1]) - 128) > 24 || g_vl_combo || skyo::brief::g_l3_taken.load())) moved = true;   // B216: a TABLE briefing: L3 is the table's
     if (!l3 && l3_last && !moved && frame - l3_from <= 42 && !pad_moved(skyo::padmap::kHideParts, 2u)) hp_toggle("a short L3 press", frame);
     l3_last = l3;
     if (key_vk) {
@@ -3248,10 +3249,10 @@ void far_vblank(std::uint64_t frame, std::uint8_t *ram) {
             }
         }
     }
-    // B203 SKYO_FX_SPAWN=<metres> (default 0 = stock since B211: 4000 cost 3-4 ms per field on the emulation thread at the falls; max 20000) and SKYO_FX_SPAWN_MIST (default 0): chimney smoke (record type 172), waterfall foam (139) and, with MIST=1, mist (110) get their actor at this distance instead of
+    // B203 SKYO_FX_SPAWN=<metres> (default 4000 again since B215: with B212's compiled VU0 routines the falls run at full speed; 0 = stock; max 20000) and SKYO_FX_SPAWN_MIST (default 0): chimney smoke (record type 172), waterfall foam (139) and, with MIST=1, mist (110) get their actor at this distance instead of
     // the spawn box of 2300 m, with a despawn box 200 m beyond it. NO other type changes (set pieces and triggers fire by distance). At the STOCK draw distance nothing changes. Needs the far_cave pnach (B203 words). Docs OBJECT_POPIN.md.
     {
-        static const float fx_m = [] { const float f = env_f("SKYO_FX_SPAWN", 0.0f); return f > 0.0f ? std::min(f, 20000.0f) : 0.0f; }();
+        static const float fx_m = [] { const float f = env_f("SKYO_FX_SPAWN", 4000.0f); return f > 0.0f ? std::min(f, 20000.0f) : 0.0f; }();
         static const bool mist = env_on("SKYO_FX_SPAWN_MIST", false);
         const bool cave = rd<std::uint32_t>(ram, 0x1D959C) == 0x0C073666u && rd<std::uint32_t>(ram, 0x1D95C4) == 0x0C073666u && rd<std::uint32_t>(ram, 0x182D08) == 0x0C073678u && rd<std::uint32_t>(ram, 0x182D38) == 0x0C073678u &&
                           rd<std::uint32_t>(ram, 0x1CD998) == 0x2481FF92u && rd<std::uint32_t>(ram, 0x1CD9B0) == 0x00231816u && rd<std::uint32_t>(ram, 0x1CD9E0) == 0x94820188u && rd<std::uint32_t>(ram, 0x1CD9FC) == 0x00410816u;

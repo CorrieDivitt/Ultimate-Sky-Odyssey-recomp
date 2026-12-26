@@ -33,6 +33,14 @@
     float br_dur_ = 1.0f / 60.0f;
     bool br_apply_ = false, br_game_black_ = false;
     skyo::brief::Timeline br_tl_;   // B208
+    struct BrTurn {   // B214: the table as the player holds it, for one briefing
+        std::uint64_t serial = 0, land = 0;
+        float yaw = 0, tilt = 0, zoom = 1, x = 0, y = 0, z = 0, used = 0, fit = 3.0f, fit_yaw = 0, fit_tilt = 0;
+        double t = 0;
+        bool told = false, fit_set = false;
+        std::uint32_t resets = 0;   // B216: short L3 presses seen; back = time into the way back (under 0: none), from = where it started
+        float back = -1, from[3] = {};
+    } br_turn_;
     double br_disp_last_ = 0;
     int br_source_ = -1;
     std::uint64_t br_source_serial_ = 0;
@@ -251,6 +259,75 @@
         if (br_eye_[1] > under) br_eye_[1] = under;
     }
 
+    // B214: TABLE turned, tilted and zoomed about the table's centre (table space = the stage of the seat: the eye's rest place is the origin). Returns the transform to put before `scene`.
+    Mat4 brief_turn(const skyo::brief::Snap &s, const Mat4 &scene, double disp) {
+        constexpr float kC[3] = {0.0f, -0.9f, -1.2f}, kRad = 0.0174532925f, kNear = 0.25f;
+        constexpr float kTiltLo = -25.0f, kTiltHi = 55.0f, kZoomLo = 0.5f, kZoomHi = 3.0f;   // the eye looks down 37 degrees: at -37 it would see the underside, at +53 straight onto the land
+        BrTurn &t = br_turn_;
+        if (t.serial != s.serial) t = BrTurn{}, t.serial = s.serial, t.t = disp, t.resets = skyo::brief::g_turn_reset.load();
+        const float dt = static_cast<float>(std::min(0.1, std::max(0.0, disp - t.t)));
+        t.t = disp;
+        const float ease = 1.0f - std::exp(-dt / 0.1f);
+        auto follow = [&](float &v, float to) { v += (to - v) * ease; if (std::fabs(v - to) < 0.002f) v = to; };
+        const bool live = skyo::brief::g_table.load();
+        follow(t.x, live ? skyo::brief::g_turn_x.load() : 0.0f);
+        follow(t.y, live ? skyo::brief::g_turn_y.load() : 0.0f);
+        follow(t.z, live ? skyo::brief::g_turn_z.load() : 0.0f);
+        t.yaw = std::remainder(t.yaw + t.x * 90.0f * dt, 360.0f);
+        t.tilt = std::max(kTiltLo, std::min(kTiltHi, t.tilt + t.y * 45.0f * dt));
+        t.zoom *= std::exp(0.6931472f * t.z * dt);   // full: twice as large (or half) in a second
+        if (const std::uint32_t n = skyo::brief::g_turn_reset.load(); n != t.resets) {   // B216: a short L3 press: turn, tilt and zoom back to normal in 0.25 s
+            t.resets = n, t.back = 0, t.from[0] = t.yaw, t.from[1] = t.tilt, t.from[2] = t.zoom;
+            std::fprintf(stderr, "[skyo-brief] table back to normal: short L3 press (briefing %llu, field %llu), from turn %.0f deg, tilt %.0f deg, zoom %.2f\n", static_cast<unsigned long long>(s.serial), static_cast<unsigned long long>(s.field), static_cast<double>(t.yaw), static_cast<double>(t.tilt), static_cast<double>(t.zoom));
+        }
+        if (t.back >= 0) {
+            if (live && (skyo::brief::g_turn_x.load() != 0.0f || skyo::brief::g_turn_y.load() != 0.0f || skyo::brief::g_turn_z.load() != 0.0f)) t.back = -1;   // the player moves it again: that wins
+            else {
+                t.back += dt, t.x = t.y = t.z = 0;
+                const float u = std::min(1.0f, t.back / 0.25f), left = 1.0f - u * u * (3.0f - 2.0f * u);
+                t.yaw = t.from[0] * left, t.tilt = t.from[1] * left, t.zoom = std::pow(t.from[2], left);
+                if (u >= 1.0f) t.back = -1;
+            }
+        }
+        const skyo::brief::TurnStep *step = nullptr;
+        for (const auto &q : skyo::brief::turn_test())
+            if (s.field >= q.field) step = &q;
+        if (step) t.yaw = step->turn, t.tilt = std::max(kTiltLo, std::min(kTiltHi, step->tilt)), t.zoom = step->zoom;
+        const Mat4 rot = mul(rot_x(t.tilt * kRad), rot_y(t.yaw * kRad));
+        t.zoom = std::max(kZoomLo, std::min(kZoomHi, t.zoom));
+        if (t.zoom > 1.0f) {   // zoomed in: nothing closer than 25 cm to the eye's rest place
+            constexpr float c = kC[0] * kC[0] + kC[1] * kC[1] + kC[2] * kC[2] - kNear * kNear;
+            auto limit = [&](const float *p, float so_far) {   // p: model space; the largest zoom at which this point stays outside
+                float q[3], w[3];
+                for (int i = 0; i < 3; ++i) q[i] = scene.m[i] * p[0] + scene.m[4 + i] * p[1] + scene.m[8 + i] * p[2] + scene.m[12 + i] - kC[i];
+                for (int i = 0; i < 3; ++i) w[i] = rot.m[i] * q[0] + rot.m[4 + i] * q[1] + rot.m[8 + i] * q[2];
+                const float a = w[0] * w[0] + w[1] * w[1] + w[2] * w[2], b = kC[0] * w[0] + kC[1] * w[1] + kC[2] * w[2], d = b * b - a * c;
+                return a > 1e-9f && b < 0.0f && d > 0.0f ? std::min(so_far, (-b - std::sqrt(d)) / a) : so_far;
+            };
+            if (!t.fit_set || t.land != br_land_->id || std::fabs(t.fit_yaw - t.yaw) > 0.25f || std::fabs(t.fit_tilt - t.tilt) > 0.25f) {
+                t.fit_set = true, t.land = br_land_->id, t.fit_yaw = t.yaw, t.fit_tilt = t.tilt, t.fit = kZoomHi;
+                for (std::size_t q = 0; q + 2 < br_land_->p.size(); q += 3) t.fit = limit(&br_land_->p[q], t.fit);
+            }
+            float fit = t.fit;
+            if (s.plane) fit = limit(&br_shown_.plane[12], fit);
+            for (int i = 0; i < 2; ++i)
+                if (s.obj[i]) fit = limit(&br_shown_.obj[i][12], fit);
+            t.zoom = std::max(1.0f, std::min(t.zoom, fit));
+        }
+        if (!t.told) {
+            const bool moving = t.x != 0.0f || t.y != 0.0f || t.z != 0.0f;
+            if (moving) t.used += dt;
+            if (t.used >= 1.0f || (t.used > 0.0f && !moving) || (step && (step->turn != 0.0f || step->tilt != 0.0f || step->zoom != 1.0f))) {
+                t.told = true;
+                std::fprintf(stderr, "[skyo-brief] table turned by the player (briefing %llu, field %llu%s): turn %.0f deg, tilt %.0f deg, zoom %.2f\n", static_cast<unsigned long long>(s.serial), static_cast<unsigned long long>(s.field), step ? ", test script" : "",
+                             static_cast<double>(t.yaw), static_cast<double>(t.tilt), static_cast<double>(t.zoom));
+            }
+        }
+        Mat4 z = identity();
+        z.m[0] = z.m[5] = z.m[10] = t.zoom;
+        return mul(translation(kC[0], kC[1], kC[2]), mul(rot, mul(z, translation(-kC[0], -kC[1], -kC[2]))));
+    }
+
     // after the loop has made the eye matrices: pre = eye from the seat frame, fov = the eyes'. Sets the briefing's matrices and puts the panel where this look wants it.
     void brief_prepare(const std::array<Mat4, 2> &pre, std::array<XrFovf, 2> fov, double disp) {
         br_on_ = false;
@@ -283,7 +360,7 @@
         } else scene = mul(rot_y(br_head_), mul(flip, translation(-br_eye_[0], -br_eye_[1], -br_eye_[2])));
         const Mat4 test = gamecam ? identity() : mul(rot_x(s.pitch * 0.0174532925f), rot_y(s.yaw * 0.0174532925f));   // test only: a turned head
         float k = 1.0f;
-        if (table && s.plane) {   // B206: the plane shown 5.5 cm across whatever the land's scale (never under true size); SKYO_VR_BRIEFING_PLANE = other cm or a fixed factor
+        if (table && s.plane) {   // B206, B217: the plane shown 2.5 cm across (5.5 before) whatever the land's scale (never under true size); SKYO_VR_BRIEFING_PLANE = other cm or a fixed factor
             float size = std::max(s.plane->hi[0] - s.plane->lo[0], s.plane->hi[2] - s.plane->lo[2]);
             if (br_tex_ && !br_tex_->verts.empty()) {
                 float lo[2] = {1e9f, 1e9f}, hi[2] = {-1e9f, -1e9f};
@@ -294,7 +371,6 @@
             k = c.plane_set ? c.plane : std::max(1.0f, c.plane_cm * 0.01f / span);
             if (!br_logged_) std::fprintf(stderr, "[skyo-brief] table plane: enlarged %.1f times, %.1f cm across\n", static_cast<double>(k), static_cast<double>(span * k * 100.0f));
         }
-        const float lift = (k - 1.0f) * br_plane_bottom_;   // enlarged: the wheels stay where they were
         float ko[2] = {1.0f, 1.0f};   // TABLE: a small object (under 40 m) that would be under 4 cm is shown 4 cm; a big one (carrier, ship) keeps its true scale
         for (int i = 0; table && i < 2; ++i) {
             if (!s.obj[i]) continue;
@@ -315,6 +391,15 @@
             }
             br_edge_[0] = amax, br_edge_[1] = zmin;
         }
+        Mat4 shown_scene = scene;
+        if (table && skyo::brief::turn_enabled()) {   // B214 (after the panel's edge: the text stays where it is)
+            shown_scene = mul(brief_turn(s, scene, disp), scene);
+            const float zoom = std::max(0.01f, br_turn_.zoom);   // B217: an enlarged plane or object keeps its shown size at every zoom, until the land's own scale is larger
+            if (s.plane && !c.plane_set && k > 1.0f) k = std::max(1.0f, k / zoom);
+            for (int i = 0; i < 2; ++i)
+                if (ko[i] > 1.0f) ko[i] = std::max(1.0f, ko[i] / zoom);
+        }
+        const float lift = (k - 1.0f) * br_plane_bottom_;   // enlarged: the wheels stay where they were
         // the game's 2D: text box, minimap, info table (field pixels; the rest of the frame is empty). Their size = the whole field W wide at distance d, W / d = 0.775 (the flat panel: 1.0)
         static const float rect[3][4] = {{24, 640, 150, 218}, {24, 172, 12, 88}, {300, 640, 0, 90}};   // x0 x1 y0 y1
         std::vector<Vertex> quads;
@@ -343,7 +428,7 @@
         for (int e = 0; e < 2; ++e) {
             const Mat4 proj = projection(fov[e], 0.05f, 100000.0f);
             const Mat4 eye = gamecam ? proj : mul(proj, mul(pre[e], test));
-            const Mat4 vp = mul(eye, scene);
+            const Mat4 vp = mul(eye, shown_scene);
             br_vp_[e][0] = br_vp_[e][1] = br_vp_[e][4] = vp;
             br_vp_[e][2] = mul(vp, brief_pose(br_shown_.obj[0], ko[0], (ko[0] - 1.0f) * br_obj_bottom_[0]));
             br_vp_[e][6] = mul(vp, brief_pose(br_shown_.obj[1], ko[1], (ko[1] - 1.0f) * br_obj_bottom_[1]));

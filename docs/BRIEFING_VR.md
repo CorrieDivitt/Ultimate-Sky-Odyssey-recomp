@@ -2,9 +2,12 @@
 
 VR only. Chosen in PC OPTIONS > VR > MISSION BRIEFING: FLAT (default, the panel as released), TABLETOP (land 1.5 m long on a table) or INSIDE (1:1, at the game's eye, horizon level).
 Saved as `SKYO_VR_BRIEFING` (0 / 2 / 1) in the `[vr]` section of the settings file; an environment variable of that name is the start value instead (test runs). A change in the menu acts at once (B210).
-`SKYO_VR_BRIEFING_PLANE` (TABLE plane: 5.5 cm across by default; `6cm` = that size, 2-20; a plain number = enlargement factor, 1-20), `SKYO_VR_BRIEFING_STILL=1` (INSIDE: stand still during each shot),
+`SKYO_VR_BRIEFING_PLANE` (TABLE plane: 2.5 cm across by default since B217, 5.5 before, the same at every zoom until true scale is larger; `6cm` = that size, 1-20; a plain number = enlargement factor, 1-20), `SKYO_VR_BRIEFING_STILL=1` (INSIDE: stand still during each shot),
 `SKYO_VR_BRIEFING_KEY` (default 0x42 = B; counts only with a window of ours in front or the headset session focused), `SKYO_VR_BRIEFING_PAD=0` (do not use R3).
 While a briefing shows and the option is TABLETOP or INSIDE: B or pad R3 (keyboard C with the default keys) cycles TABLE -> flat -> INSIDE. A press holds for this session only, the saved option is not changed; choosing in the menu ends it. With FLAT there is no switching.
+TABLETOP only (B214, VR; `SKYO_VR_BRIEFING_TURN=0` = off): right stick left / right turns the table, up / down tilts it (-25 to +55 degrees, back = top towards you); hold R1 / R2 to zoom in, L1 / L2 to zoom out (0.5 to 3 times, nothing closer than 25 cm).
+The game does not get those buttons meanwhile; the text panel stays; each briefing starts in the normal position. B216: a short press of L3 (under 0.4 s, no other button, right stick at rest) brings turn, tilt and zoom back to normal in 0.25 s; it does not hide the windshield and frame then.
+Test only: `SKYO_VR_BRIEFING_TURN_TEST="field:turn:tilt:zoom,..."`.
 `SKYO_VR_BRIEFING_SMOOTH` (B208; default 1; 0 = the B206 motion): plane, objects and the INSIDE follow target are samples at the game field's number
 and every display frame shows one point of that time, 1.5 fields behind, advancing with the predicted display time (`src/vr/vr_brief_smooth.h`).
 Test only: `SKYO_VR_BRIEFING_POSELOG=1` (a line per field), `SKYO_VR_BRIEFING_TEST="field:look[:yaw:pitch],..."` (look 3 = from the game's own camera).
@@ -39,3 +42,5 @@ The air current of mission 10 is SOLID in the game (ABE with alpha 128, lit grey
 Checked by picture with the final build (build\b203\sheet_brief.jpg): mission 10 TABLE, INSIDE and the eye-inside shot against the game's own picture; the Target page; Stormy Seas against B201 (plane 1876 triangles).
 B204: the models' UV table is 8 bytes an entry (two floats), not 16 as vertex and colour entries are. B203 read it at 16, so every textured part was wrongly mapped. With that fixed the Target discs (number and rim), the Stormy Seas carrier and the mission 8 parachute match the game's picture (build\b203\sheet_brief.jpg). `SKYO_VR_BRIEFING_UVLOG=1` (log only, `[skyo-brief-uv]`) compares the game's UVs with ours.
 Open: the mission 8 drop rings are white here, grey and shaded in the game.
+
+B216: the drawn eye (0x57A830) and the camera record can differ by whole turns of 2^32 raw (131072 m) in x and z after a flight; the plane's capture and the part matching take the difference modulo 2^32. Before, both failed in every briefing after the first flight.

@@ -22,7 +22,7 @@ using skyovr::Vertex;
 struct Cfg {
     int look = 0, key = 0x42, pad = 1;
     bool still = false;
-    float plane = 0.0f, plane_cm = 5.5f;   // TABLE plane: a factor (plane_set) or a size across in cm
+    float plane = 0.0f, plane_cm = 2.5f;   // TABLE plane: a factor (plane_set) or a size across in cm
     struct Step { std::uint64_t field; int look; float yaw, pitch; };
     bool plane_set = false;   // SKYO_VR_BRIEFING_PLANE given as a factor: used as it is
     std::vector<Step> test;   // SKYO_VR_BRIEFING_TEST="field:look[:yaw:pitch],..." (look 3 = from the game's own camera); test only
@@ -40,7 +40,7 @@ inline const Cfg &cfg() {
         if (const char *p = std::getenv("SKYO_VR_BRIEFING_PLANE"); p && *p) {   // "6cm" = across; a plain number = enlargement factor
             char *e = nullptr;
             const double n = std::strtod(p, &e);
-            if (e != p && (e[0] == 'c' || e[0] == 'C') && (e[1] == 'm' || e[1] == 'M')) r.plane_cm = static_cast<float>(std::min(20.0, std::max(2.0, n)));
+            if (e != p && (e[0] == 'c' || e[0] == 'C') && (e[1] == 'm' || e[1] == 'M')) r.plane_cm = static_cast<float>(std::min(20.0, std::max(1.0, n)));
             else if (e != p) r.plane_set = true, r.plane = static_cast<float>(std::min(20.0, std::max(1.0, n)));
         }
         for (const char *q = std::getenv("SKYO_VR_BRIEFING_TEST"); q && *q;) {
@@ -74,6 +74,70 @@ inline void toggle(const char *why, std::uint64_t field) {
     const int n = (look() + 1) % 3;
     g_look.store(n);
     std::fprintf(stderr, "[skyo-brief] look -> %s (%s, field %llu)\n", look_name(n), why, static_cast<unsigned long long>(field));
+}
+
+// ---- B214: the player turns, tilts and zooms the TABLE. SKYO_VR_BRIEFING_TURN=0: off (as before). Right stick: left / right turns, up / down tilts; R1 / R2 zoom in, L1 / L2 zoom out.
+// The pad filter (below, once per game field) takes these from the game while the TABLE is on and leaves what is asked for here; the renderer moves the table on every display frame.
+inline bool turn_enabled() { static const bool on = [] { const char *e = std::getenv("SKYO_VR_BRIEFING_TURN"); return !(e && e[0] == '0' && !e[1]); }(); return on; }
+inline std::atomic<bool> g_table{false};                                   // a TABLE briefing is on show and the switch is on
+inline std::atomic<float> g_turn_x{0.0f}, g_turn_y{0.0f}, g_turn_z{0.0f};  // -1..1: turn (+ = near edge to the right), tilt (+ = stick back), zoom (+ = in)
+inline std::atomic<std::uint32_t> g_turn_reset{0};   // B216: short L3 presses (the renderer brings the table back to normal)
+inline std::atomic<bool> g_l3_taken{false};          // B216: L3 is down in a TABLE briefing: its flight job (hide the parts) does not fire for this press
+inline void turn_clear() { g_turn_x.store(0.0f), g_turn_y.store(0.0f), g_turn_z.store(0.0f); }
+struct TurnStep { std::uint64_t field; float turn, tilt, zoom; };
+inline const std::vector<TurnStep> &turn_test() {   // SKYO_VR_BRIEFING_TURN_TEST="field:turn:tilt:zoom,..." (degrees, factor): the position from that field on; test only
+    static const std::vector<TurnStep> v = [] {
+        std::vector<TurnStep> r;
+        for (const char *q = std::getenv("SKYO_VR_BRIEFING_TURN_TEST"); q && *q;) {
+            char *e = nullptr;
+            TurnStep s{0, 0.0f, 0.0f, 1.0f};
+            s.field = std::strtoull(q, &e, 10);
+            if (e == q || *e != ':') break;
+            s.turn = std::strtof(e + 1, &e);
+            if (*e == ':') s.tilt = std::strtof(e + 1, &e);
+            if (*e == ':') s.zoom = std::strtof(e + 1, &e);
+            r.push_back(s);
+            q = *e == ',' ? e + 1 : e;
+        }
+        return r;
+    }();
+    return v;
+}
+// buttons: the game's pad word (L3 2, L2 0x100, R2 0x200, L1 0x400, R1 0x800); axes: right stick x, y (128 = centre, y 0 = up). With L3 held nothing is taken (quick save / load, world size).
+inline bool turn_pad(std::uint16_t &buttons, std::uint8_t *axes) {
+    static std::uint16_t held = 0;   // shoulder buttons taken: they stay ours until let go, also when the TABLE goes away meanwhile
+    if (!turn_enabled()) return false;
+    const bool table = g_table.load(), l3 = (buttons & 2u) != 0;
+    {   // B216: L3 down and up within 24 fields (0.4 s), the TABLE on all the time, no other button, right stick at rest (the left stick is not looked at: pressing L3 moves it)
+        static int down = 0;
+        static bool clean = false;
+        if (l3) {
+            if (!down) clean = true;
+            down = std::min(down + 1, 1000);
+            clean = clean && table && (buttons & ~2u) == 0 && std::abs(static_cast<int>(axes[0]) - 128) <= 24 && std::abs(static_cast<int>(axes[1]) - 128) <= 24;
+        } else {
+            if (down && down <= 24 && clean && table) g_turn_reset.fetch_add(1);
+            down = 0;
+        }
+        g_l3_taken.store(l3 && table);
+    }
+    if (table && !l3) held = static_cast<std::uint16_t>(held | (buttons & 0x0F00u));
+    held = static_cast<std::uint16_t>(held & buttons);
+    buttons = static_cast<std::uint16_t>(buttons & ~held);
+    bool changed = held != 0;
+    float x = 0.0f, y = 0.0f, z = 0.0f;
+    if (table && !l3) {
+        auto shape = [](std::uint8_t b) {   // dead zone 0.2, soft curve
+            const float v = std::max(-1.0f, std::min(1.0f, (static_cast<int>(b) - 128) / 127.0f)), m = (std::fabs(v) - 0.2f) / 0.8f;
+            return m > 0.0f ? std::copysign(std::pow(m, 1.6f), v) : 0.0f;
+        };
+        x = shape(axes[0]), y = shape(axes[1]);
+        z = ((held & 0x0A00u) ? 1.0f : 0.0f) - ((held & 0x0500u) ? 1.0f : 0.0f);
+        changed = changed || axes[0] != 128 || axes[1] != 128;
+        axes[0] = axes[1] = 128;   // the camera rig does not move meanwhile
+    }
+    g_turn_x.store(x), g_turn_y.store(y), g_turn_z.store(z);
+    return changed;
 }
 
 // ---- the scene -------------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -124,6 +188,7 @@ struct Snap {
     std::shared_ptr<const Model> land, plane, obj[2];   // obj: slots 2 and 3 (carrier, ship, targets)
     Pose plane_pose, obj_pose[2];
     float draw_eye[3] = {};   // the eye the field was drawn from (0x57A830)
+    int eye_turns[3] = {};    // B216: turns of 2^32 taken off it
     float eye[3] = {}, target[3] = {}, view[16] = {};
     std::vector<float> trail;   // xyz, newest first
     bool plane_still = false;
@@ -266,7 +331,7 @@ struct Learned { DrawKey key; float rgb[3]; float alpha; bool translucent; };   
 struct PlaneStore {
     std::mutex m;
     std::shared_ptr<const PlaneTex> tex;
-    std::map<int, std::shared_ptr<const PlaneTex>> kept;   // B206: the last capture per aircraft (0x283F24), for a briefing that has none yet
+    std::map<std::uint64_t, std::shared_ptr<const PlaneTex>> kept;   // B206: the last capture per aircraft (0x283F24, and the triangle count of its model in memory), for a briefing that has none yet
     std::map<std::uint64_t, Learned> parts;   // B203, by Model::Part::key
     std::uint32_t parts_rev = 0;
 };
@@ -333,6 +398,7 @@ inline void vblank(const std::uint8_t *ram, std::uint64_t frame, int key_down) {
         if (on) st.from = frame, st.warned = false, ++st.serial, st.mission = -1, st.script = 0, st.last_plane.on = false;
     }
     g_possible.store(on && (option() != 0 || !c.test.empty()));
+    if (!on) g_table.store(false);
     const bool key = key_down != 0;
     if (on && key && !st.key_last) toggle("key", frame);
     st.key_last = key;
@@ -374,11 +440,17 @@ inline void vblank(const std::uint8_t *ram, std::uint64_t frame, int key_down) {
         snap->obj[i] = st.model[2 + i];
         if (snap->obj[i] && !slot_pose(r, 2 + i, snap->obj_pose[i])) snap->obj[i].reset();
     }
-    if (!r.fixed3(0x57A830, snap->draw_eye)) std::memset(snap->draw_eye, 0, sizeof snap->draw_eye);
     const bool cam_ok = r.fixed3(0x5504C0 + 8, snap->eye) && r.fixed3(0x5504C0 + 0x20, snap->target);
+    for (int i = 0; i < 3; ++i) {
+        // B216: after a flight the drawn eye's x and z stay one turn of 2^32 (131072 m) away from the briefing's coordinates (raw high words 1 and 0 instead of 0 and -1); the difference to the camera record is taken modulo 2^32
+        const std::int64_t raw = r.at<std::int64_t>(0x57A830 + 8 * i), rec = r.at<std::int64_t>(0x5504C0 + 8 + 8 * i);
+        const std::int64_t at = rec + static_cast<std::int32_t>(static_cast<std::uint32_t>(static_cast<std::uint64_t>(raw) - static_cast<std::uint64_t>(rec)));
+        snap->draw_eye[i] = static_cast<float>(static_cast<double>(at) / 32768.0), snap->eye_turns[i] = static_cast<int>((raw - at) >> 32);
+    }
     snap->mode = static_cast<int>(r.u(0x5504C0));
     r.floats(0x57A600, snap->view, 16, 1e7f);   // the game's view matrix (test look 3)
     if (!snap->land || !cam_ok) {
+        g_table.store(false);
         if (!st.warned && frame - st.from >= 30) st.warned = true, std::fprintf(stderr, "[skyo-brief] field %llu: scene not usable (%s): the flat panel stays\n", static_cast<unsigned long long>(frame), cam_ok ? why : "camera record");
         return;
     }
@@ -413,11 +485,13 @@ inline void vblank(const std::uint8_t *ram, std::uint64_t frame, int key_down) {
             if (start <= static_cast<int>(script) && start > best && static_cast<int>(script) - start < 0x400) best = start, st.mission = m;
         }
     snap->mission = st.mission;
+    g_table.store(snap->look == 2 && turn_enabled());
     static std::uint64_t told = 0;
     if (told != st.serial) {
         told = st.serial;
         std::fprintf(stderr, "[skyo-brief] briefing start: field %llu, mission %d, triangles land %zu plane %zu slot 2 %zu slot 3 %zu, trail %zu points, look %s\n", static_cast<unsigned long long>(frame), snap->mission, snap->land->tris(),
                      snap->plane ? snap->plane->tris() : 0, snap->obj[0] ? snap->obj[0]->tris() : 0, snap->obj[1] ? snap->obj[1]->tris() : 0, snap->trail.size() / 3, look_name(snap->look));
+        std::fprintf(stderr, "[skyo-brief] table turn/zoom: SKYO_VR_BRIEFING_TURN=%d (%s)\n", turn_enabled() ? 1 : 0, turn_enabled() ? "TABLE only: right stick turns / tilts, R1 / R2 zoom in, L1 / L2 zoom out, a short L3 = back to normal" : "off");
     }
     Shared &s = shared();
     std::lock_guard<std::mutex> l(s.m);
@@ -560,16 +634,22 @@ inline void capture_parts(const std::uint8_t *records, std::uint32_t count, cons
 // ---- the textured plane (builder thread): the memory model holds every optional part; the game's own prims are what it draws. Taken while the plane stands still, in plane space, from one view.
 inline void capture_plane(const std::uint8_t *records, std::uint32_t count, const SkyoVrCamera *cam, float scale, const Snap &snap) {
     static std::uint64_t serial = 0, last_field = 0;
-    static std::uint32_t samples = 0, best = 0, calls = 0, no_cam = 0, moving = 0, short_ = 0, most = 0;
-    if (serial != snap.serial) {
+    static std::uint32_t samples = 0, best = 0, calls = 0, no_cam = 0, moving = 0, short_ = 0, most = 0, game_tris = 0;
+    static float nearest = 0;
+    static std::uint64_t shown = 0;
+    // B216: a kept capture belongs to an aircraft word AND a model: one that changes during a briefing starts over, and a plane of another aircraft is never shown
+    const std::uint64_t who = snap.plane ? static_cast<std::uint64_t>(static_cast<std::uint32_t>(snap.aircraft)) << 32 | static_cast<std::uint32_t>(snap.plane->tris()) : 0;
+    if (serial != snap.serial || (who && who != shown)) {
+        shown = who, game_tris = 0, nearest = 0;
         serial = snap.serial, samples = 0, last_field = 0, best = 0, calls = no_cam = moving = short_ = most = 0;
         std::lock_guard<std::mutex> l(plane_store().m);
-        const auto it = plane_store().kept.find(snap.aircraft);
+        const auto it = plane_store().kept.find(who);
         plane_store().tex = it == plane_store().kept.end() ? nullptr : it->second;
     }
     // B206: a briefing that has no capture says why, after 60 fields and then every 600
     if (!samples && snap.plane && (++calls == 60 || calls % 600 == 0))
-        std::fprintf(stderr, "[skyo-brief] plane not captured yet: field %llu, %u fields seen: no camera %u, plane moving %u, too few triangles %u (most %u)\n", static_cast<unsigned long long>(snap.field), calls, no_cam, moving, short_, most);
+        std::fprintf(stderr, "[skyo-brief] plane not captured yet: field %llu, %u fields seen: no camera %u, plane moving %u, too few triangles %u (most %u) | last try: %u game triangles, nearest %.1f m from the model's box, drawn eye %.1f %.1f %.1f (turns taken off %d %d %d), camera record %.1f %.1f %.1f, plane %.1f %.1f %.1f\n", static_cast<unsigned long long>(snap.field), calls, no_cam, moving, short_, most,
+                     game_tris, static_cast<double>(nearest), snap.draw_eye[0], snap.draw_eye[1], snap.draw_eye[2], snap.eye_turns[0], snap.eye_turns[1], snap.eye_turns[2], snap.eye[0], snap.eye[1], snap.eye[2], snap.plane_pose.m[12], snap.plane_pose.m[13], snap.plane_pose.m[14]);
     if (!samples) no_cam += !cam || !cam->valid ? 1u : 0u, moving += !snap.plane_still ? 1u : 0u;
     // test only: SKYO_VR_BRIEFING_CAPTURE_BLOCK="from-to[,from-to]": no capture in these fields (to see the kept plane and the hidden one)
     static const char *const block = std::getenv("SKYO_VR_BRIEFING_CAPTURE_BLOCK");
@@ -589,7 +669,8 @@ inline void capture_plane(const std::uint8_t *records, std::uint32_t count, cons
     struct Tri { Vertex v[3]; DrawKey key; };
     // Which triangles are the plane (B199). The drawn model can reach beyond the box of the model read from memory (nose and probe, 1.3 m on the first plane), so the box alone cuts it off.
     // The game sends one model as one unbroken run of textured triangles (the low-poly land is untextured): a run with >= 100 triangles inside the box is the plane's, and is taken to 2 m beyond the box.
-    constexpr float kTight = 0.4f, kRun = 2.0f, kNear = 3.0f;
+    // B216: a part of the run up to 5 m beyond the box is taken too when its texture is used nowhere farther away (the Shinden's nose wing, 2 to 3 m out; a carrier's or a train's texture reaches farther).
+    constexpr float kTight = 0.4f, kRun = 2.0f, kPart = 5.0f, kNear = 5.0f;
     constexpr std::uint32_t kGap = 3 * 8;   // vertices: up to 8 other triangles inside a run
     struct Cand { Tri t; std::uint32_t at; float out; };   // out = how far beyond the box the farthest corner is
     std::vector<Cand> cand;
@@ -616,6 +697,9 @@ inline void capture_plane(const std::uint8_t *records, std::uint32_t count, cons
             }
     std::sort(cand.begin(), cand.end(), [](const Cand &a, const Cand &b) { return a.at < b.at; });
     std::vector<std::uint8_t> take(cand.size(), 0);
+    std::map<std::uint64_t, float> reach;   // per texture: its farthest triangle
+    for (const Cand &q : cand)
+        if (q.t.key.tme) { float &m = reach[q.t.key.tex]; m = std::max(m, q.out); }
     for (std::size_t a = 0; a < cand.size();) {
         if (!cand[a].t.key.tme) { ++a; continue; }
         std::size_t e = a, last = a;
@@ -623,7 +707,7 @@ inline void capture_plane(const std::uint8_t *records, std::uint32_t count, cons
         for (; e < cand.size() && cand[e].at - cand[last].at <= kGap; ++e)
             if (cand[e].t.key.tme) last = e, inside += cand[e].out <= kTight ? 1u : 0u;
         for (std::size_t i = a; i <= last; ++i)
-            take[i] = cand[i].t.key.tme ? cand[i].out <= (inside >= 100 ? kRun : kTight) : inside >= 100 && cand[i].out <= kTight;
+            take[i] = cand[i].t.key.tme ? cand[i].out <= (inside < 100 ? kTight : reach[cand[i].t.key.tex] <= kPart ? kPart : kRun) : inside >= 100 && cand[i].out <= kTight;
         a = last + 1;
     }
     std::vector<Tri> tris;   // this view's triangles of the plane
@@ -643,7 +727,8 @@ inline void capture_plane(const std::uint8_t *records, std::uint32_t count, cons
     }
     const std::uint32_t found = static_cast<std::uint32_t>(tris.size());
     if (!samples && found < 300) {   // not (whole) on screen
-        ++short_, most = std::max(most, found);
+        ++short_, most = std::max(most, found), game_tris = static_cast<std::uint32_t>(cand.size()), nearest = 1e6f;
+        for (const Cand &q : cand) nearest = std::min(nearest, q.out);
         return;
     }
     ++samples;
@@ -653,7 +738,7 @@ inline void capture_plane(const std::uint8_t *records, std::uint32_t count, cons
     std::uint32_t beyond = 0, n_left = 0;
     for (std::size_t i = 0; i < cand.size(); ++i) beyond += take[i] && cand[i].out > kTight ? 1u : 0u;
     const float ed[3] = {snap.draw_eye[0] - snap.eye[0], snap.draw_eye[1] - snap.eye[1], snap.draw_eye[2] - snap.eye[2]};
-    std::fprintf(stderr, "[skyo-brief] capture eye: drawn (0x57A830) %.2f %.2f %.2f, minus the camera record's %.3f %.3f %.3f m\n", snap.draw_eye[0], snap.draw_eye[1], snap.draw_eye[2], ed[0], ed[1], ed[2]);
+    std::fprintf(stderr, "[skyo-brief] capture eye: drawn (0x57A830) %.2f %.2f %.2f, minus the camera record's %.3f %.3f %.3f m; turns of 131072 m taken off %d %d %d\n", snap.draw_eye[0], snap.draw_eye[1], snap.draw_eye[2], ed[0], ed[1], ed[2], snap.eye_turns[0], snap.eye_turns[1], snap.eye_turns[2]);
     std::string by;
     for (const auto &kv : left) {
         char b[48];
@@ -675,7 +760,7 @@ inline void capture_plane(const std::uint8_t *records, std::uint32_t count, cons
         }
     out->serial = snap.serial;
     std::lock_guard<std::mutex> l(plane_store().m);
-    plane_store().kept[snap.aircraft] = out;
+    plane_store().kept[who] = out;
     plane_store().tex = std::move(out);
 }
 
