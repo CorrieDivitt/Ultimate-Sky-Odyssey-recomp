@@ -32,6 +32,10 @@
     Clock::time_point br_t_field_{}, br_t_last_{};
     float br_dur_ = 1.0f / 60.0f;
     bool br_apply_ = false, br_game_black_ = false;
+    skyo::brief::Timeline br_tl_;   // B208
+    double br_disp_last_ = 0;
+    int br_source_ = -1;
+    std::uint64_t br_source_serial_ = 0;
 
     void brief_vertex(std::vector<Vertex> &out, const float *p, std::uint32_t rgba) {
         Vertex v{};
@@ -156,7 +160,6 @@
         at = v.size();
         br_plane_bottom_ = 0;
         if (br_tex_ && !br_tex_->verts.empty()) v.insert(v.end(), br_tex_->verts.begin(), br_tex_->verts.end());
-        else if (s.plane) brief_model(v, *s.plane, 0.4f);
         br_nplane_ = static_cast<std::uint32_t>(v.size() - at);
         for (std::size_t i = at; i < v.size(); ++i) br_plane_bottom_ = std::max(br_plane_bottom_, v[i].y);
         brief_parts(v, *br_land_, 0);
@@ -181,12 +184,20 @@
         if (dx * dx + dz * dz < 1.0f && s.plane) dx = s.plane_pose.m[12] - s.eye[0], dz = s.plane_pose.m[14] - s.eye[2];
         if (dx * dx + dz * dz >= 1.0f) br_head_ = std::atan2(dx, dz);
     }
-    void brief_advance(const skyo::brief::Snap &s) {
+    static bool brief_smooth() {   // B208 (default 1; 0 = the B206 motion)
+        static const bool on = [] { const char *e = std::getenv("SKYO_VR_BRIEFING_SMOOTH"); return !(e && e[0] == '0' && !e[1]); }();
+        return on;
+    }
+    void brief_advance(const skyo::brief::Snap &s, double disp) {   // disp: the predicted display time of this frame, s
+        const bool smooth = brief_smooth();
         const auto now = Clock::now();
-        const float dt = std::min(0.1f, std::max(0.0f, std::chrono::duration<float>(now - br_t_last_).count()));
+        float dt = std::min(0.1f, std::max(0.0f, std::chrono::duration<float>(now - br_t_last_).count()));
         br_t_last_ = now;
+        const float dt_disp = static_cast<float>(std::min(0.1, std::max(0.0, disp - br_disp_last_)));
+        br_disp_last_ = disp;
+        if (smooth) dt = dt_disp;
         const bool first = s.serial != br_serial_ || s.look != br_look_;
-        if (first) br_serial_ = s.serial, br_look_ = s.look, br_field_ = s.field + 1000, br_logged_ = false, br_swap_ = false, br_land_ = s.land;
+        if (first) br_serial_ = s.serial, br_look_ = s.look, br_field_ = s.field + 1000, br_logged_ = false, br_swap_ = false, br_land_ = s.land, br_tl_.reset();
         else if (s.land != br_land_ && !br_swap_) br_swap_ = true, br_phase_ = 1;   // a new land (a mission's next part): fade out, change, fade in
         if (s.field != br_field_) {
             BrPoses p{};
@@ -209,33 +220,44 @@
                     follow = follow || (s.obj[i] && moved(p.obj[i], br_obj_last_[i]) && (!s.plane || from_target(p.obj[i]) < from_target(p.plane)));
                 if (follow) br_want_[0] += ex, br_want_[1] += ey, br_want_[2] += ez;
             }
+            {
+                skyo::brief::Poses q{};
+                std::memcpy(q.plane, p.plane, sizeof q.plane), std::memcpy(q.obj, p.obj, sizeof q.obj), std::memcpy(q.want, br_want_, sizeof q.want);
+                br_tl_.push(s.field, q, disp, jump || px * px + pz * pz > 30.0f * 30.0f);
+            }
             br_field_ = s.field, br_cut_ = s.cut, br_mode_ = s.mode;
             for (int i = 0; i < 3; ++i) br_cam_last_[i] = s.eye[i], br_plane_last_[i] = p.plane[12 + i], br_obj_last_[0][i] = p.obj[0][12 + i], br_obj_last_[1][i] = p.obj[1][12 + i];
         }
         const float a = std::min(1.0f, std::max(0.0f, std::chrono::duration<float>(now - br_t_field_).count() / br_dur_));
-        for (int i = 0; i < 16; ++i) br_shown_.plane[i] = br_from_.plane[i] + (br_to_.plane[i] - br_from_.plane[i]) * a, br_shown_.obj[0][i] = br_from_.obj[0][i] + (br_to_.obj[0][i] - br_from_.obj[0][i]) * a, br_shown_.obj[1][i] = br_from_.obj[1][i] + (br_to_.obj[1][i] - br_from_.obj[1][i]) * a;
+        if (!smooth) for (int i = 0; i < 16; ++i) br_shown_.plane[i] = br_from_.plane[i] + (br_to_.plane[i] - br_from_.plane[i]) * a, br_shown_.obj[0][i] = br_from_.obj[0][i] + (br_to_.obj[0][i] - br_from_.obj[0][i]) * a, br_shown_.obj[1][i] = br_from_.obj[1][i] + (br_to_.obj[1][i] - br_from_.obj[1][i]) * a;
         if (br_phase_ == 1) {   // a cut: black (0.15 s), the new shot, back in (0.15 s); the player's head is never turned in view
             br_fade_ = std::min(1.0f, br_fade_ + dt / 0.15f);
-            if (br_fade_ >= 1.0f) br_land_ = s.land, br_swap_ = false, brief_new_shot(s), br_phase_ = 2;
+            if (br_fade_ >= 1.0f) br_land_ = s.land, br_swap_ = false, brief_new_shot(s), br_tl_.set_want(br_want_), br_phase_ = 2;
         } else if (br_phase_ == 2) {
             br_fade_ = std::max(0.0f, br_fade_ - dt / 0.15f);
             if (br_fade_ <= 0.0f) br_phase_ = 0;
         }
-        const float k = 1.0f - std::exp(-dt / 0.15f);
-        br_goal_[0] = br_want_[0], br_goal_[2] = br_want_[2];
-        br_goal_[1] = std::min(br_want_[1], br_land_->ground(br_goal_[0], br_goal_[2], br_want_[1]) - 2.0f);   // the height limit on the goal, before the smoothing
+        float want[3] = {br_want_[0], br_want_[1], br_want_[2]}, de = dt;
+        if (smooth) {   // B208: plane, objects and the follow target at one point of the game's time; the eye's filter steps by the same time
+            de = static_cast<float>(br_tl_.advance(disp, dt_disp));
+            skyo::brief::Poses q{};
+            if (br_tl_.sample(q)) std::memcpy(br_shown_.plane, q.plane, sizeof q.plane), std::memcpy(br_shown_.obj, q.obj, sizeof q.obj), std::memcpy(want, q.want, sizeof want);
+        }
+        const float k = 1.0f - std::exp(-std::max(0.0f, de) / 0.15f);
+        br_goal_[0] = want[0], br_goal_[2] = want[2];
+        br_goal_[1] = std::min(want[1], br_land_->ground(br_goal_[0], br_goal_[2], want[1]) - 2.0f);   // the height limit on the goal, before the smoothing
         for (int i = 0; i < 3; ++i) br_eye_[i] += (br_goal_[i] - br_eye_[i]) * k;
         const float under = br_land_->ground(br_eye_[0], br_eye_[2], br_want_[1]) - 0.2f;   // a hard limit only when the eye is really under the surface
         if (br_eye_[1] > under) br_eye_[1] = under;
     }
 
     // after the loop has made the eye matrices: pre = eye from the seat frame, fov = the eyes'. Sets the briefing's matrices and puts the panel where this look wants it.
-    void brief_prepare(const std::array<Mat4, 2> &pre, std::array<XrFovf, 2> fov) {
+    void brief_prepare(const std::array<Mat4, 2> &pre, std::array<XrFovf, 2> fov, double disp) {
         br_on_ = false;
         if (flat_ || !mesh_ || !mesh_->brief || stale_ || !br_vb_) return;
         const skyo::brief::Snap &s = *mesh_->brief;
         if (s.look < 1 || s.look > 3 || !s.land) return;
-        brief_advance(s);
+        brief_advance(s, disp);
         brief_static(s);
         const auto &c = skyo::brief::cfg();
         const bool table = s.look == 2, gamecam = s.look == 3;
@@ -261,18 +283,23 @@
         } else scene = mul(rot_y(br_head_), mul(flip, translation(-br_eye_[0], -br_eye_[1], -br_eye_[2])));
         const Mat4 test = gamecam ? identity() : mul(rot_x(s.pitch * 0.0174532925f), rot_y(s.yaw * 0.0174532925f));   // test only: a turned head
         float k = 1.0f;
-        if (table && s.plane) {   // the plane enlarged; unless SKYO_VR_BRIEFING_PLANE is set, to a wingspan of 6 cm if it would be under 5.5, and never over 8 cm
-            const float span = std::max(0.001f, std::max(s.plane->hi[0] - s.plane->lo[0], s.plane->hi[2] - s.plane->lo[2]) * sc);
-            k = c.plane;
-            if (!c.plane_set) k = std::min(0.08f / span, span * k < 0.055f ? 0.06f / span : k);
-            if (!br_logged_) std::fprintf(stderr, "[skyo-brief] table plane: enlarged %.1f times, wingspan %.1f cm\n", static_cast<double>(k), static_cast<double>(span * k * 100.0f));
+        if (table && s.plane) {   // B206: the plane shown 5.5 cm across whatever the land's scale (never under true size); SKYO_VR_BRIEFING_PLANE = other cm or a fixed factor
+            float size = std::max(s.plane->hi[0] - s.plane->lo[0], s.plane->hi[2] - s.plane->lo[2]);
+            if (br_tex_ && !br_tex_->verts.empty()) {
+                float lo[2] = {1e9f, 1e9f}, hi[2] = {-1e9f, -1e9f};
+                for (const Vertex &v : br_tex_->verts) lo[0] = std::min(lo[0], v.x), hi[0] = std::max(hi[0], v.x), lo[1] = std::min(lo[1], v.z), hi[1] = std::max(hi[1], v.z);
+                size = std::max(hi[0] - lo[0], hi[1] - lo[1]);
+            }
+            const float span = std::max(0.001f, size * sc);
+            k = c.plane_set ? c.plane : std::max(1.0f, c.plane_cm * 0.01f / span);
+            if (!br_logged_) std::fprintf(stderr, "[skyo-brief] table plane: enlarged %.1f times, %.1f cm across\n", static_cast<double>(k), static_cast<double>(span * k * 100.0f));
         }
         const float lift = (k - 1.0f) * br_plane_bottom_;   // enlarged: the wheels stay where they were
-        float ko[2] = {1.0f, 1.0f};   // TABLE: a small object (under 40 m) that would be under 5.5 cm is shown 6 cm; a big one (carrier, ship) keeps its true scale
+        float ko[2] = {1.0f, 1.0f};   // TABLE: a small object (under 40 m) that would be under 4 cm is shown 4 cm; a big one (carrier, ship) keeps its true scale
         for (int i = 0; table && i < 2; ++i) {
             if (!s.obj[i]) continue;
             const float size = std::max({0.001f, s.obj[i]->hi[0] - s.obj[i]->lo[0], s.obj[i]->hi[2] - s.obj[i]->lo[2]});
-            if (size < 40.0f && size * sc < 0.055f) ko[i] = 0.06f / (size * sc);
+            if (size < 40.0f && size * sc < 0.04f) ko[i] = 0.04f / (size * sc);   // B206: in proportion to the plane
             if (!br_logged_) std::fprintf(stderr, "[skyo-brief] table slot %d: %.1f m, shown %.1f cm (%.1f times)\n", 2 + i, static_cast<double>(size), static_cast<double>(size * sc * ko[i] * 100.0f), static_cast<double>(ko[i]));
         }
         if (table && br_edge_key_ != br_land_->id) {   // where the panel's parts must stand so that they cover no land
@@ -341,6 +368,15 @@
         const std::uint32_t plane0 = br_nland_ + br_nsea_ + br_nobj_[0] + br_nobj_[1];
         std::vector<Vertex> dyn;
         std::vector<float> tr = s.trail;
+        if (brief_smooth() && s.plane) {   // B208: the plane is shown a little behind: trail points it has not reached yet are left out
+            const float fw[3] = {s.plane_pose.m[12] - br_shown_.plane[12], s.plane_pose.m[13] - br_shown_.plane[13], s.plane_pose.m[14] - br_shown_.plane[14]};
+            const float f2 = fw[0] * fw[0] + fw[1] * fw[1] + fw[2] * fw[2];
+            while (f2 > 1e-4f && f2 < 30.0f * 30.0f && tr.size() >= 6) {
+                const float x = tr[3] - br_shown_.plane[12], y = tr[4] - br_shown_.plane[13], z = tr[5] - br_shown_.plane[14];
+                if (x * fw[0] + y * fw[1] + z * fw[2] <= 0.0f || x * x + y * y + z * z > 4.0f * f2 + 25.0f) break;
+                tr.erase(tr.begin() + 3, tr.begin() + 6);
+            }
+        }
         if (tr.size() >= 3 && s.plane) {   // the newest point follows the smoothed plane
             const float dx = tr[0] - br_shown_.plane[12], dy = tr[1] - br_shown_.plane[13], dz = tr[2] - br_shown_.plane[14];
             if (dx * dx + dy * dy + dz * dz < 30.0f * 30.0f) tr[0] = br_shown_.plane[12], tr[1] = br_shown_.plane[13], tr[2] = br_shown_.plane[14];
@@ -409,7 +445,6 @@
                 b.part = 3, b.d = d, b.d.first += plane0;
                 br_list_.push_back(b);
             }
-        else add(3, plane0, br_nplane_);
         parts_see_through();
         if (fading) {
             add(5, br_static_ + ntrail, 6);
@@ -417,10 +452,16 @@
             k5.blend = 1, k5.alpha_mode = 1, k5.alpha_fix = static_cast<std::uint8_t>(fade * 128.0f), k5.depth_test = 0, k5.depth_write = 0;
         }
         br_on_ = true;
+        const int source = !br_tex_ || br_tex_->verts.empty() ? 0 : br_tex_->serial == s.serial ? 2 : 1;
+        if (source != br_source_ || s.serial != br_source_serial_) {
+            br_source_ = source, br_source_serial_ = s.serial;
+            std::fprintf(stderr, "[skyo-brief] plane drawn (briefing %llu, field %llu): %s (%zu triangles)\n", static_cast<unsigned long long>(s.serial), static_cast<unsigned long long>(s.field),
+                         source == 2 ? "captured in this briefing" : source == 1 ? "kept capture of this aircraft" : "HIDDEN until captured", br_tex_ ? br_tex_->verts.size() / 3 : std::size_t(0));
+        }
         if (!br_logged_) {
             br_logged_ = true;
             std::fprintf(stderr, "[skyo-brief] drawing %s: field %llu, per eye %u triangles in %zu draws (land %u, sea ring %u, slot 2+3 %u, plane %u %s, trail %u), static upload on a model change only\n", skyo::brief::look_name(s.look), static_cast<unsigned long long>(s.field),
-                         (br_nland_ + (table ? 0 : br_nsea_) + br_nobj_[0] + br_nobj_[1] + br_nplane_ + ntrail) / 3, br_list_.size(), br_nland_ / 3, table ? 0 : br_nsea_ / 3, (br_nobj_[0] + br_nobj_[1]) / 3, br_nplane_ / 3, br_tex_ ? "textured" : "from memory", ntrail / 3);
+                         (br_nland_ + (table ? 0 : br_nsea_) + br_nobj_[0] + br_nobj_[1] + br_nplane_ + ntrail) / 3, br_list_.size(), br_nland_ / 3, table ? 0 : br_nsea_ / 3, (br_nobj_[0] + br_nobj_[1]) / 3, br_nplane_ / 3, br_tex_ ? "textured" : "hidden", ntrail / 3);
         }
     }
     void brief_clear_colour(float *rgb) const {
@@ -458,7 +499,7 @@
         }
     }
     void create_brief() {
-        if (flat_ || (!skyo::brief::cfg().look && skyo::brief::cfg().test.empty())) return;
+        if (flat_) return;   // B210: always made in VR, the menu can turn the scene on at any time
         void *map = nullptr;
         make_buffer(static_cast<VkDeviceSize>(sizeof(Vertex)) * kBrMax, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, br_vb_, br_mem_, &map);
         br_ptr_ = static_cast<std::uint8_t *>(map);

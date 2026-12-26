@@ -28,7 +28,8 @@
 #include "vr_dash.h"
 #include "vr_dash_default_planes.h"
 #include "vr_internal.h"
-#include "vr_briefing.h"   // B193 (docs\BRIEFING_VR.md)
+#include "vr_briefing.h"
+#include "vr_brief_smooth.h"   // B193 (docs\BRIEFING_VR.md)
 #include "vr_landing.h"   // SKYO_LANDING_GUIDE: the trial's landing guide (docs\LANDING_GUIDE.md)
 #include "vr_sea.h"
 #include "vr_snap.h"   // B80 test only
@@ -6034,7 +6035,7 @@ private:
                 note_head_for_log(views[0].pose.orientation);
                 if (mesh_) age_fields_.add(static_cast<double>(g.newest_field.load() - mesh_->field));
                 ghost_prepare(a4, gpre);   // B122 SKYO_GHOST (VR): both eyes draw the ghost from this one pose
-                brief_prepare(gpre, {views[0].fov, views[1].fov});   // B193
+                brief_prepare(gpre, {views[0].fov, views[1].fov}, static_cast<double>(fs.predictedDisplayTime) * 1e-9);   // B193
                 record_eyes(img, proj, view, sky, false, sm_active_ ? &view_own : nullptr, sm_active_ ? &view_sh : nullptr, sm_active_ ? &view_tr : nullptr);
                 std::uint32_t quad_img = 0;
                 const bool quad_now = hud_.on && hud_.quad && quad_sc_ && panel_active() && pose_ok && !sphere_now() && !br_on_;
@@ -6337,7 +6338,7 @@ private:
             ghost_prepare(a4, gpre);   // B122 SKYO_GHOST (VR, offscreen)
             {   // B193
                 const XrFovf bf{-hfov * 0.5f * d2r, hfov * 0.5f * d2r, vfov * 0.5f * d2r, -vfov * 0.5f * d2r};
-                brief_prepare(gpre, {bf, bf});
+                brief_prepare(gpre, {bf, bf}, mesh_ ? static_cast<double>(mesh_->field) * skyo::brief::Timeline::kField : 0.0);   // B208: offscreen, the field is the clock
             }
             record_eyes({0, 0}, proj, view, sky, want_dump || time_dump || want_cov || ovl_dump_now || pzv_dump_now, sm_active_ ? &view_own : nullptr, sm_active_ ? &view_sh : nullptr, sm_active_ ? &view_tr : nullptr);
             end_submit();

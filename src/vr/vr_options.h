@@ -318,6 +318,7 @@ struct Model {
             N("SKYO_VR_SCALE", "vr", "WORLD SCALE", 0.50, 2.00, 0.05, 2, "1.25", kOnResume, "Size of the world. Larger makes everything feel bigger."),
             C("SKYO_VR_HIDE_PARTS", "vr", "HIDE COCKPIT PARTS", {{"2", "OFF"}, {"1", "ON"}}, "2", kOnResume, "First person: hides frame, glass, propeller and struts. Applies from the next camera of the flight."),
             C("SKYO_VR_HORIZON_LOCK", "vr", "HORIZON LOCK", offon, "0", kOnResume, "First person: keeps the horizon level while the aircraft rolls."),
+            C("SKYO_VR_BRIEFING", "vr", "MISSION BRIEFING", {{"0", "FLAT"}, {"2", "TABLETOP"}, {"1", "INSIDE"}}, "0", kLive, "As in the original game."),   // B210 (the tip per choice: distance_tip)
         };
         {   // B131 (B14): invert the right-stick orbit in the chase views 0 and 3 (vr_bridge.cpp, docs\\CAMERA_CONTROLS.md); flat and VR, read live every camera build; the environment variable of the same name wins over the saved value
             const int ix = C("SKYO_CAM_INVERT_X", "common", "INVERT ORBIT X", offon, "0", kLive, "Chase views: reverses the right stick's left / right orbit round the aircraft.");
@@ -609,6 +610,8 @@ inline void note_change(State &s, int idx) {
 inline std::atomic<bool> g_smart_row_hidden{false};
 // B171: DRAW DISTANCE's help line speaks of the chosen step only (owner: short and simple); empty = the item's own help text. The fog-row and old fog builds keep their long text.
 inline std::string distance_tip(const Item &it, const std::string &v) {
+    if (!std::strcmp(it.key, "SKYO_VR_BRIEFING"))   // B210
+        return v == "2" ? "A 3D model in front of you. Right-stick click switches views." : v == "1" ? "Stand inside the scene. Right-stick click switches views." : "As in the original game.";
     if (std::strcmp(it.key, "SKYO_FAR") || !fog_model_on() || fog_row_shown()) return "";
     if (v == "0") return "As far as the original game.";
     if (v == "smart" && !g_smart_row_hidden.load(std::memory_order_relaxed)) return "Renders everything, with fog over the map edges.";

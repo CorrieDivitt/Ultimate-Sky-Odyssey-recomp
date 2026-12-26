@@ -22,9 +22,9 @@ using skyovr::Vertex;
 struct Cfg {
     int look = 0, key = 0x42, pad = 1;
     bool still = false;
-    float plane = 5.0f;
+    float plane = 0.0f, plane_cm = 5.5f;   // TABLE plane: a factor (plane_set) or a size across in cm
     struct Step { std::uint64_t field; int look; float yaw, pitch; };
-    bool plane_set = false;   // SKYO_VR_BRIEFING_PLANE given: used as it is
+    bool plane_set = false;   // SKYO_VR_BRIEFING_PLANE given as a factor: used as it is
     std::vector<Step> test;   // SKYO_VR_BRIEFING_TEST="field:look[:yaw:pitch],..." (look 3 = from the game's own camera); test only
 };
 inline const Cfg &cfg() {
@@ -36,9 +36,13 @@ inline const Cfg &cfg() {
         const char *k = std::getenv("SKYO_VR_BRIEFING_KEY");
         r.key = k && *k ? static_cast<int>(std::strtol(k, nullptr, 0)) : 0x42;
         r.pad = static_cast<int>(num("SKYO_VR_BRIEFING_PAD", 1));
-        r.plane_set = std::getenv("SKYO_VR_BRIEFING_PLANE") != nullptr;
         r.still = num("SKYO_VR_BRIEFING_STILL", 0) != 0;
-        r.plane = static_cast<float>(std::min(20.0, std::max(1.0, num("SKYO_VR_BRIEFING_PLANE", 5.0))));
+        if (const char *p = std::getenv("SKYO_VR_BRIEFING_PLANE"); p && *p) {   // "6cm" = across; a plain number = enlargement factor
+            char *e = nullptr;
+            const double n = std::strtod(p, &e);
+            if (e != p && (e[0] == 'c' || e[0] == 'C') && (e[1] == 'm' || e[1] == 'M')) r.plane_cm = static_cast<float>(std::min(20.0, std::max(2.0, n)));
+            else if (e != p) r.plane_set = true, r.plane = static_cast<float>(std::min(20.0, std::max(1.0, n)));
+        }
         for (const char *q = std::getenv("SKYO_VR_BRIEFING_TEST"); q && *q;) {
             char *e = nullptr;
             Cfg::Step s{0, 0, 0, 0};
@@ -58,7 +62,14 @@ inline const char *look_name(int l) { return l == 1 ? "INSIDE" : l == 2 ? "TABLE
 inline std::atomic<int> g_look{-1};          // live look; -1 = cfg().look
 inline std::atomic<bool> g_xr_focused{false};  // the headset session is FOCUSED (vr_render.cpp): the toggle key then counts as with our window in front
 inline std::atomic<bool> g_possible{false};  // switch on and a briefing on screen: the toggle is live and swallowed
-inline int look() { const int l = g_look.load(); return l < 0 ? cfg().look : l; }
+// B210: PC OPTIONS > VR > MISSION BRIEFING (key SKYO_VR_BRIEFING, 0 flat, 2 table, 1 inside). g_look (R3 / B) holds for this session only and never changes the option.
+inline std::atomic<int> g_option{-1};        // set by the menu; -1 = cfg().look (environment or settings file)
+inline int option() { const int o = g_option.load(); return o < 0 ? cfg().look : o; }
+inline int look() { const int l = g_look.load(); return l < 0 ? option() : l; }
+inline void set_option(int v) {
+    g_option.store(v == 1 || v == 2 ? v : 0), g_look.store(-1);
+    std::fprintf(stderr, "[skyo-brief] option MISSION BRIEFING -> %s (PC OPTIONS)\n", look_name(option()));
+}
 inline void toggle(const char *why, std::uint64_t field) {
     const int n = (look() + 1) % 3;
     g_look.store(n);
@@ -108,7 +119,7 @@ struct Model {   // one slot's triangles in its own space (game metres, y down),
 struct Pose { float m[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}; bool on = false; };   // the game's row-vector matrix (rotation) with the position in row 3
 struct Snap {
     std::uint64_t field = 0, serial = 0, cut = 0;
-    int look = 0, mission = -1, mode = 0;
+    int look = 0, mission = -1, mode = 0, aircraft = -1;
     float yaw = 0, pitch = 0;   // test only
     std::shared_ptr<const Model> land, plane, obj[2];   // obj: slots 2 and 3 (carrier, ship, targets)
     Pose plane_pose, obj_pose[2];
@@ -249,11 +260,13 @@ inline std::shared_ptr<const Model> read_model(const Ram &r, int s, const char *
 struct PlaneTex {
     std::vector<Vertex> verts;   // plane space, game metres
     std::vector<Draw> draws;
+    std::uint64_t serial = 0;   // the briefing it was taken in
 };
 struct Learned { DrawKey key; float rgb[3]; float alpha; bool translucent; };   // B203: how the game draws a part (alpha 0..128)
 struct PlaneStore {
     std::mutex m;
     std::shared_ptr<const PlaneTex> tex;
+    std::map<int, std::shared_ptr<const PlaneTex>> kept;   // B206: the last capture per aircraft (0x283F24), for a briefing that has none yet
     std::map<std::uint64_t, Learned> parts;   // B203, by Model::Part::key
     std::uint32_t parts_rev = 0;
 };
@@ -284,10 +297,11 @@ inline void vblank(const std::uint8_t *ram, std::uint64_t frame, int key_down) {
     static bool logged = false;
     if (!logged) {
         logged = true;
-        std::fprintf(stderr, "[skyo-brief] settings: SKYO_VR_BRIEFING=%d (%s; 0 = flat panel, 1 = inside, 2 = table) SKYO_VR_BRIEFING_PLANE=%.1f SKYO_VR_BRIEFING_STILL=%d toggle key 0x%X (SKYO_VR_BRIEFING_KEY), pad R3 %s (SKYO_VR_BRIEFING_PAD)%s\n", c.look, look_name(c.look),
-                     static_cast<double>(c.plane), c.still ? 1 : 0, c.key, c.pad ? "on" : "off", c.test.empty() ? "" : " | SKYO_VR_BRIEFING_TEST set");
+        std::fprintf(stderr, "[skyo-brief] settings: SKYO_VR_BRIEFING=%d (%s; 0 = flat panel, 1 = inside, 2 = table) SKYO_VR_BRIEFING_PLANE=%.1f%s SKYO_VR_BRIEFING_STILL=%d toggle key 0x%X (SKYO_VR_BRIEFING_KEY), pad R3 %s (SKYO_VR_BRIEFING_PAD)%s\n", c.look, look_name(c.look),
+                     static_cast<double>(c.plane_set ? c.plane : c.plane_cm), c.plane_set ? " x" : " cm", c.still ? 1 : 0, c.key, c.pad ? "on" : "off", c.test.empty() ? "" : " | SKYO_VR_BRIEFING_TEST set");
     }
-    if ((!c.look && c.test.empty()) || frame < 1) return;
+    const bool wanted = option() != 0 || !c.test.empty();   // FLAT: as released, no scene and no switching
+    if (frame < 1) return;
     static struct {
         bool on = false, key_last = false, warned = false;
         std::uint64_t from = 0, serial = 0, cut = 0;
@@ -299,7 +313,7 @@ inline void vblank(const std::uint8_t *ram, std::uint64_t frame, int key_down) {
     } st;
     const Ram r{ram};
     const std::uint32_t block = r.u(0x282F10);
-    bool on = block != 0 && r.ok(block, 0x4040);
+    bool on = wanted && block != 0 && r.ok(block, 0x4040);
     if (const std::uint32_t n = g_loads.load(); n != st.loads) {   // a quick load: one field as "ended", so that nothing of an earlier briefing stays
         st.loads = n;
         if (st.on) on = false;
@@ -318,7 +332,7 @@ inline void vblank(const std::uint8_t *ram, std::uint64_t frame, int key_down) {
         st.on = on;
         if (on) st.from = frame, st.warned = false, ++st.serial, st.mission = -1, st.script = 0, st.last_plane.on = false;
     }
-    g_possible.store(on);
+    g_possible.store(on && (option() != 0 || !c.test.empty()));
     const bool key = key_down != 0;
     if (on && key && !st.key_last) toggle("key", frame);
     st.key_last = key;
@@ -331,6 +345,7 @@ inline void vblank(const std::uint8_t *ram, std::uint64_t frame, int key_down) {
     snap->field = frame - 1, snap->serial = st.serial;
     snap->look = test_look >= 0 ? test_look : look();
     snap->yaw = yaw, snap->pitch = pitch;
+    snap->aircraft = static_cast<int>(r.u(0x283F24));
     // the models: read once per briefing (and again if the game swaps one)
     const char *why = "slot 0 not active";
     for (int s = 0; s < 4; ++s) {
@@ -406,6 +421,13 @@ inline void vblank(const std::uint8_t *ram, std::uint64_t frame, int key_down) {
     }
     Shared &s = shared();
     std::lock_guard<std::mutex> l(s.m);
+    static const bool poselog = std::getenv("SKYO_VR_BRIEFING_POSELOG") != nullptr;
+    if (poselog) {   // B208, test only: one line per field
+        std::string line = "[skyo-pose] " + std::to_string(snap->field) + " " + std::to_string(snap->serial) + " " + std::to_string(snap->cut) + " " + std::to_string(snap->mode);
+        auto add = [&](const float *v, int n) { char b[32]; for (int i = 0; i < n; ++i) std::snprintf(b, sizeof b, " %.5f", static_cast<double>(v[i])), line += b; };
+        add(snap->eye, 3), add(snap->target, 3), add(snap->plane_pose.m, 16);
+        std::fprintf(stderr, "%s\n", line.c_str());
+    }
     s.ring[snap->field & 15] = std::move(snap);
 }
 
@@ -415,6 +437,9 @@ inline void capture_parts(const std::uint8_t *records, std::uint32_t count, cons
     static const bool on = [] { const char *e = std::getenv("SKYO_VR_BRIEFING_PARTS"); return !(e && e[0] == '0' && !e[1]); }();
     static std::uint64_t serial = 0, last_field = 0;
     static std::uint32_t tries = 0;
+    static std::uint64_t models[3] = {};
+    const std::uint64_t now_models[3] = {snap.land ? snap.land->id : 0, snap.obj[0] ? snap.obj[0]->id : 0, snap.obj[1] ? snap.obj[1]->id : 0};
+    if (std::memcmp(models, now_models, sizeof models) != 0) std::memcpy(models, now_models, sizeof models), tries = 0, last_field = 0;
     if (serial != snap.serial) {
         serial = snap.serial, last_field = 0, tries = 0;
         std::lock_guard<std::mutex> l(plane_store().m);
@@ -535,11 +560,22 @@ inline void capture_parts(const std::uint8_t *records, std::uint32_t count, cons
 // ---- the textured plane (builder thread): the memory model holds every optional part; the game's own prims are what it draws. Taken while the plane stands still, in plane space, from one view.
 inline void capture_plane(const std::uint8_t *records, std::uint32_t count, const SkyoVrCamera *cam, float scale, const Snap &snap) {
     static std::uint64_t serial = 0, last_field = 0;
-    static std::uint32_t samples = 0, best = 0;
+    static std::uint32_t samples = 0, best = 0, calls = 0, no_cam = 0, moving = 0, short_ = 0, most = 0;
     if (serial != snap.serial) {
-        serial = snap.serial, samples = 0, last_field = 0, best = 0;
+        serial = snap.serial, samples = 0, last_field = 0, best = 0, calls = no_cam = moving = short_ = most = 0;
         std::lock_guard<std::mutex> l(plane_store().m);
-        plane_store().tex.reset();
+        const auto it = plane_store().kept.find(snap.aircraft);
+        plane_store().tex = it == plane_store().kept.end() ? nullptr : it->second;
+    }
+    // B206: a briefing that has no capture says why, after 60 fields and then every 600
+    if (!samples && snap.plane && (++calls == 60 || calls % 600 == 0))
+        std::fprintf(stderr, "[skyo-brief] plane not captured yet: field %llu, %u fields seen: no camera %u, plane moving %u, too few triangles %u (most %u)\n", static_cast<unsigned long long>(snap.field), calls, no_cam, moving, short_, most);
+    if (!samples) no_cam += !cam || !cam->valid ? 1u : 0u, moving += !snap.plane_still ? 1u : 0u;
+    // test only: SKYO_VR_BRIEFING_CAPTURE_BLOCK="from-to[,from-to]": no capture in these fields (to see the kept plane and the hidden one)
+    static const char *const block = std::getenv("SKYO_VR_BRIEFING_CAPTURE_BLOCK");
+    for (const char *q = block; q && *q; q = std::strchr(q, ',') ? std::strchr(q, ',') + 1 : nullptr) {
+        unsigned long long a = 0, b = 0;
+        if (std::sscanf(q, "%llu-%llu", &a, &b) == 2 && snap.field >= a && snap.field <= b) return;
     }
     if (!cam || !cam->valid || !snap.plane || !snap.plane_still || !(scale > 0) || samples >= 60 || (last_field && snap.field < last_field + 10)) return;
     last_field = snap.field;   // failed captures are spaced too
@@ -606,7 +642,10 @@ inline void capture_plane(const std::uint8_t *records, std::uint32_t count, cons
         tris.push_back(t);
     }
     const std::uint32_t found = static_cast<std::uint32_t>(tris.size());
-    if (!samples && found < 300) return;   // not (whole) on screen
+    if (!samples && found < 300) {   // not (whole) on screen
+        ++short_, most = std::max(most, found);
+        return;
+    }
     ++samples;
     // ONE view is used, the one with the most triangles: the game sends the whole plane in each, and merging views doubled edges (the views do not line up to the centimetre)
     if (found <= best) return;
@@ -634,7 +673,9 @@ inline void capture_plane(const std::uint8_t *records, std::uint32_t count, cons
             out->verts.insert(out->verts.end(), t.v, t.v + 3);
             out->draws.back().count += 3;
         }
+    out->serial = snap.serial;
     std::lock_guard<std::mutex> l(plane_store().m);
+    plane_store().kept[snap.aircraft] = out;
     plane_store().tex = std::move(out);
 }
 

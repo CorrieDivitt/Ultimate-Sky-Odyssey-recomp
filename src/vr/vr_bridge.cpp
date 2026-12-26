@@ -3248,10 +3248,10 @@ void far_vblank(std::uint64_t frame, std::uint8_t *ram) {
             }
         }
     }
-    // B203 SKYO_FX_SPAWN=<metres> (default 4000; 0 = stock; max 20000) and SKYO_FX_SPAWN_MIST (default 0): chimney smoke (record type 172), waterfall foam (139) and, with MIST=1, mist (110) get their actor at this distance instead of
+    // B203 SKYO_FX_SPAWN=<metres> (default 0 = stock since B211: 4000 cost 3-4 ms per field on the emulation thread at the falls; max 20000) and SKYO_FX_SPAWN_MIST (default 0): chimney smoke (record type 172), waterfall foam (139) and, with MIST=1, mist (110) get their actor at this distance instead of
     // the spawn box of 2300 m, with a despawn box 200 m beyond it. NO other type changes (set pieces and triggers fire by distance). At the STOCK draw distance nothing changes. Needs the far_cave pnach (B203 words). Docs OBJECT_POPIN.md.
     {
-        static const float fx_m = [] { const float f = env_f("SKYO_FX_SPAWN", 4000.0f); return f > 0.0f ? std::min(f, 20000.0f) : 0.0f; }();
+        static const float fx_m = [] { const float f = env_f("SKYO_FX_SPAWN", 0.0f); return f > 0.0f ? std::min(f, 20000.0f) : 0.0f; }();
         static const bool mist = env_on("SKYO_FX_SPAWN_MIST", false);
         const bool cave = rd<std::uint32_t>(ram, 0x1D959C) == 0x0C073666u && rd<std::uint32_t>(ram, 0x1D95C4) == 0x0C073666u && rd<std::uint32_t>(ram, 0x182D08) == 0x0C073678u && rd<std::uint32_t>(ram, 0x182D38) == 0x0C073678u &&
                           rd<std::uint32_t>(ram, 0x1CD998) == 0x2481FF92u && rd<std::uint32_t>(ram, 0x1CD9B0) == 0x00231816u && rd<std::uint32_t>(ram, 0x1CD9E0) == 0x94820188u && rd<std::uint32_t>(ram, 0x1CD9FC) == 0x00410816u;
@@ -3274,8 +3274,10 @@ void far_vblank(std::uint64_t frame, std::uint8_t *ram) {
         // and the aircraft position every 100 fields.
         static int worst_a = 0, worst_e = 0;
         const int ua = 400 - static_cast<int>(rd<std::uint32_t>(ram, 0x284074)), ue = 512 - static_cast<int>(rd<std::uint32_t>(ram, 0x283ED0));
-        if (ua >= 0 && ua <= 400) worst_a = std::max(worst_a, ua);
-        if (ue >= 0 && ue <= 512) worst_e = std::max(worst_e, ue);
+        static bool seen_a = false, seen_e = false;   // B206: before the game sets its pools up the free count is 0 (read as "all used")
+        seen_a = seen_a || ua != 400, seen_e = seen_e || ue != 512;
+        if (seen_a && ua >= 0 && ua <= 400) worst_a = std::max(worst_a, ua);
+        if (seen_e && ue >= 0 && ue <= 512) worst_e = std::max(worst_e, ue);
         if (frame % 600 == 0) std::fprintf(stderr, "[skyo-fx] field %llu: actors used %d/400 (worst %d), effects used %d/512 (worst %d)\n", static_cast<unsigned long long>(frame), ua, worst_a, ue, worst_e);
         static const bool fxlog = env_on("SKYO_FX_LOG", false);
         if (fxlog) {
@@ -3639,6 +3641,7 @@ void opt_bridge_apply(const char *k, const char *v) {
             g_lt.log = g_lt.log || m != 0;
         }
     }
+    else if (is("SKYO_VR_BRIEFING")) skyo::brief::set_option(iv);   // B210
     else if (is("SKYO_VR_SMOOTH")) { if (smooth::available()) smooth::mode_atomic().store(iv != 0 ? 1 : 0); }
     else if (is("SKYO_VR_HIDE_PARTS")) { if (hp_on()) g_hp_mod = iv == 1; }
     else if (is("SKYO_VR_HORIZON_LOCK")) { if (vl_enabled()) { g_vl_h = iv != 0; vl_save(); } }

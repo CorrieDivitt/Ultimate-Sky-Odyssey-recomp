@@ -1,15 +1,19 @@
 # Mission briefings in VR as 3D scenes (B193)
 
-VR only. `SKYO_VR_BRIEFING`: 0 = flat panel as before (default), 1 = INSIDE (1:1, at the game's eye, horizon level), 2 = TABLE (land 1.5 m long on a table).
-`SKYO_VR_BRIEFING_PLANE` (TABLE plane enlargement; default 5, adjusted to a 5.5-8 cm wingspan; a given value is used as is), `SKYO_VR_BRIEFING_STILL=1` (INSIDE: stand still during each shot),
+VR only. Chosen in PC OPTIONS > VR > MISSION BRIEFING: FLAT (default, the panel as released), TABLETOP (land 1.5 m long on a table) or INSIDE (1:1, at the game's eye, horizon level).
+Saved as `SKYO_VR_BRIEFING` (0 / 2 / 1) in the `[vr]` section of the settings file; an environment variable of that name is the start value instead (test runs). A change in the menu acts at once (B210).
+`SKYO_VR_BRIEFING_PLANE` (TABLE plane: 5.5 cm across by default; `6cm` = that size, 2-20; a plain number = enlargement factor, 1-20), `SKYO_VR_BRIEFING_STILL=1` (INSIDE: stand still during each shot),
 `SKYO_VR_BRIEFING_KEY` (default 0x42 = B; counts only with a window of ours in front or the headset session focused), `SKYO_VR_BRIEFING_PAD=0` (do not use R3).
-While a briefing shows and the switch is 1 or 2: B or pad R3 (keyboard C with the default keys) cycles TABLE -> flat -> INSIDE. With 0 there is no switching.
-Test only: `SKYO_VR_BRIEFING_TEST="field:look[:yaw:pitch],..."` (look 3 = from the game's own camera).
+While a briefing shows and the option is TABLETOP or INSIDE: B or pad R3 (keyboard C with the default keys) cycles TABLE -> flat -> INSIDE. A press holds for this session only, the saved option is not changed; choosing in the menu ends it. With FLAT there is no switching.
+`SKYO_VR_BRIEFING_SMOOTH` (B208; default 1; 0 = the B206 motion): plane, objects and the INSIDE follow target are samples at the game field's number
+and every display frame shows one point of that time, 1.5 fields behind, advancing with the predicted display time (`src/vr/vr_brief_smooth.h`).
+Test only: `SKYO_VR_BRIEFING_POSELOG=1` (a line per field), `SKYO_VR_BRIEFING_TEST="field:look[:yaw:pitch],..."` (look 3 = from the game's own camera).
 
 Code: `src/vr/vr_briefing.h` (reading the scene from EE memory, plane capture), `src/vr/vr_briefing.inc` (drawing), small hooks in
 `vr_mesh.cpp`, `vr_bridge.cpp`, `vr_render.cpp`. No shader change. Log lines start with `[skyo-brief]`.
 
-Briefing on screen = the word at 0x282F10 is not 0. Land, carrier: parsed from the CXM models in memory (vertex colours). Plane: textured triangles
+Briefing on screen = the word at 0x282F10 is not 0. Land, carrier: parsed from the CXM models in memory (vertex colours). Plane: only ever the capture (B206): this briefing's, else the last one of the same
+aircraft, else hidden until captured. It is textured triangles
 taken from the game's own prims while it stands still, from ONE view (the one with the most; views are not merged; the unbroken run of textured triangles may reach 2 m beyond the parsed model's box, so the nose is kept); until then the parsed model. Trail: the ring list at 0x282F10.
 The 2D panel is the game's frame without the scene and the fade, drawn as three parts (text box, minimap, info table; `brief_prepare`), 0.775 of the
 flat panel's angular size. TABLE: upright behind the table, just above the land. INSIDE: text 27 degrees below eye level, minimap 35 degrees left, table 38 right.

@@ -34,6 +34,8 @@ The physical D-pad, A (enter), B (back), Back, and the keyboard arrows, Enter an
 | Quick menu | Back + Start |
 | Recentre (VR), report, new sea, smooth outside views, clock faster / slower / hour / mission time, lightning, speedrun start / reset, full screen and picture look (flat) | none |
 
+During a 3D mission briefing (VR; PC OPTIONS > VR > MISSION BRIEFING = TABLETOP or INSIDE): RS click (keyboard C with the default keys) or the keyboard's B switches TABLETOP / flat / INSIDE instead of resetting the view. With FLAT they are not touched. The gamepad's B button stays the game's.
+
 ## File
 `skyo_gamepad.ini` beside the settings file (saves folder); only what differs from the defaults. Applied at once. Missing or damaged = defaults, with a `[skyo-padmap]` log line. `SKYO_PAD_FILE` overrides the path.
 
