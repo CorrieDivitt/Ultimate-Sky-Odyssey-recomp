@@ -22,21 +22,31 @@ vec3 to_linear(vec3 c) {
     return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), greaterThan(c, vec3(0.04045)));
 }
 
+#define SKY_SET 1
+#define SKY_BIND 3
+#include "sky_common.glsl"
+#include "ground.glsl"   // B240
+// B234: the colour distant things fade into: the game's one colour, or with the new sky the sky behind the pixel
+vec3 far_fog_colour(vec3 r) {
+    if (skyu.s0.x > 0.5) return sky_behind(r) * 255.0;
+    const uint fc = floatBitsToUint(pc.fog.w);
+    return vec3(float(fc & 255u), float((fc >> 8) & 255u), float((fc >> 16) & 255u));
+}
+
 // B75 (docs\PC_OPTIONS.md, DISTANCE): the PC OPTIONS fog and draw limit for our own passes. pc.fog = (a, b, limit, colour bits r | g << 8 | b << 16): clear share F = clamp(a + b / d) of the game's own fog
 // curve (F = K * Z * S / 255, Z = B + A / w), d = distance from the eye in game metres; limit > 0: a soft fade to the fog colour over the last 20 % and nothing beyond. a = 1, b = 0, limit = 0: no change.
-vec3 own_fog(vec3 c, float d) {
+vec3 own_fog(vec3 c, float d, vec3 fcol) {
     float f = clamp(pc.fog.x + pc.fog.y / max(d, 1.0), 0.0, 1.0);
     const float lim = pc.fog.z;
     if (lim > 0.0) {
         if (d >= lim) discard;
         if ((floatBitsToUint(pc.fog.w) >> 24) == 0u) f *= clamp((lim - d) / (0.2 * lim), 0.0, 1.0);   // B76: bit 24 = the fog function's own end (the share is 0 there): no extra fade
     }
-    const uint fc = floatBitsToUint(pc.fog.w);
-    const vec3 fcol = vec3(float(fc & 255u), float((fc >> 8) & 255u), float((fc >> 16) & 255u));
     return mix(fcol, c, f);
 }
 
 void main() {
+    vec3 gr_t = vec3(128.0);
     vec3 c = col.rgb * 255.0;
     float a = col.a * 255.0;
     if (pc.org.w < 0.0) {   // B191: a mixed water square, one side of a height only (org.w = -split: above it; -(100000 + split): below it)
@@ -47,6 +57,8 @@ void main() {
     }
     if (pc.tint.a > 0.5) {
         vec4 t = texture(sampler2D(tex, smp), uv) * 255.0;
+        t.rgb = ground_texel(frel, uv, t.rgb);
+        gr_t = t.rgb;
         if (pc.q.z <= 0.0) t.a *= pc.tint.g;   // texture pack (BC7): tint.g = 128 / 255 (the pack stores alpha as round(PS2 alpha * 255 / 128)); 1 for the RGBA8 textures
         if (pc.q.z > 0.0) c = c * t.rgb * pc.q.z / 128.0;   // albedo map (stored albedo / scale)
         else {
@@ -68,9 +80,16 @@ void main() {
         c = pc.tint.a < -0.5 ? pc.tint.rgb * 255.0 : c * pc.tint.rgb;   // B191: tint.a -1 = unlit colour (rivers 336 / 337)
         if (pc.tint.a > 0.0) a *= pc.tint.a * 2.0;   // B191: water 339 / 340, blended over the bed (tint.a is 0 everywhere else)
     }
+    // B240: valleys, soft patches and fine detail: land only (not objects, not water)
+    if (pc.q.y <= 0.0 && pc.org.w >= 0.0 && !(pc.tint.a < -0.5 || (pc.tint.a > 0.001 && pc.tint.a < 0.9))) c *= ground_valley(frel) * ground_mul(frel, gr_t, 1.0);
     c = min(c, vec3(255.0));
-    if (pc.fog.x < 1.0 || pc.fog.y > 0.0 || pc.fog.z > 0.0) c = own_fog(c, fdist);
-    { const uint fc = floatBitsToUint(pc.fog.w); c = smart_fog_apply(c, frel, vec3(float(fc & 255u), float((fc >> 8) & 255u), float((fc >> 16) & 255u))); }   // B80: SMART mist
+    if (pc.tint.a > 0.5 && pc.tint.a < 1.5 && pc.tint.r < 0.999) c *= mix(pc.tint.r, 1.0, smoothstep(600.0, 3500.0, length(frel)));   // B232: the forest floor under the near tree crowns (vr_forest.inc)
+    const vec3 fcl = far_fog_colour(frel);
+    // B234: land only (not water, not see-through effects): the lift and the thin haze
+    if (pc.tint.a > -0.5) c = land_lift(c);
+    c = sky_haze(c, frel);
+    if (pc.fog.x < 1.0 || pc.fog.y > 0.0 || pc.fog.z > 0.0) c = own_fog(c, fdist, fcl);
+    c = smart_fog_apply(c, frel, fcl);   // B80: SMART mist
     if (pc.org.w > 0.0) a *= pc.org.w;   // B81: the SMART skirt fade (org.w is 0 everywhere else)
     a = min(a, 255.0);
     vec3 o = clamp(c / 255.0, 0.0, 1.0);

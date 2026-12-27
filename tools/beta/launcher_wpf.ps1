@@ -9,7 +9,7 @@ $script:WLabels = @{
     vrres     = @{ '1.0' = "1.0 (headset's own size)" }
     flatscale = @{ '1.00' = '1.00 (window size)' }
 }
-$script:WCombos = @{ far = 'cmbFar'; lightning = 'cmbLightning'; vrres = 'cmbVrres'; vrmsaa = 'cmbVrmsaa'; vraniso = 'cmbVraniso'; flatmsaa = 'cmbFlatmsaa'; flatscale = 'cmbFlatscale'; flataniso = 'cmbFlataniso'; steamvr = 'cmbRt' }
+$script:WCombos = @{ far = 'cmbFar'; lightning = 'cmbLightning'; clouds = 'cmbClouds'; forest = 'cmbForest'; vrres = 'cmbVrres'; vrmsaa = 'cmbVrmsaa'; vraniso = 'cmbVraniso'; flatmsaa = 'cmbFlatmsaa'; flatscale = 'cmbFlatscale'; flataniso = 'cmbFlataniso'; steamvr = 'cmbRt' }
 $script:WSwitches = @{ smooth = 'swSmooth'; ufo = 'swUfo'; shadows = 'swShadows'; cliff = 'swCliff'; texpack = 'swTexpack'; discram = 'swDiscram' }   # two-value options
 $script:WFlags = @{ hotas = 'swHotas'; skipreplay = 'swSkipreplay'; skipintro = 'swSkipintro'; borderless = 'swBorder' }   # anything but '0' = on
 $script:WFlagOn = @{ skipintro = '2' }   # what "on" is written as when it is not '1' (a 1 in the file stays until the switch is changed)
@@ -129,7 +129,7 @@ function Set-WPreset([string]$name) {
         if ($name -eq 'low') {   # the low-end reset, as in the old window: also the resolution and full screen
             $low = Get-LowEndValues $script:W.Desk @('skipreplay')   # the switches of the Play tab are not Graphics choices
             foreach ($id in @($low.Values.Keys)) { Set-WOption $id $low.Values[$id] }
-            if (-not $script:W.FarOk) { Set-WOption 'shadows' '0'; Set-WOption 'cliff' '0' }
+            if (-not $script:W.FarOk) { Set-WOption 'shadows' '0'; Set-WOption 'cliff' '0'; Set-WOption 'forest' '0' }
             Set-WRes $low.Res
             $e.rbFull.IsChecked = $low.Fullscreen
         }
@@ -196,6 +196,7 @@ function Update-WView {
     $e.tInstalled.Text = $(if ($v.Update) { "Version $($v.Update.Old). Press UPDATE for $($v.Update.New). Your saves, settings and buttons stay." } elseif ($v.AnyBuilt) { "Flat screen: $(& $yn $v.FlatBuilt).  VR: $(& $yn $v.VrBuilt).  Far land: $(if ($v.FarButtonVisible) { 'no (the game runs without it)' } else { 'yes' })." } else { 'Nothing yet. The first install takes 10 to 60 minutes.' })
     $script:W.FarOk = $v.FarLandOk
     $e.swShadows.IsEnabled = $v.FarLandOk
+    $e.cmbForest.IsEnabled = $v.FarLandOk
     $e.swCliff.IsEnabled = $v.FarLandOk
     $e.dShadows.Text = $(if ($v.FarLandOk) { 'Mountains cast shadows.' } else { 'Needs the far land (see Install).' })
     $e.dCliff.Text = $(if ($v.FarLandOk) { 'Detail on far cliffs.' } else { 'Needs the far land (see Install).' })
@@ -587,7 +588,7 @@ function Write-WGuiTest {
     Write-Host ("GUITEST: update: page={0} button={1} play line='{2}' installed='{3}' map='{4}'" -f (Get-WPage), $e.btnInstall.Content, $e.tState.Text, $e.tInstalled.Text, $e.tStep.Text)
     Write-Host ("GUITEST: window sizes: " + (@($e.cmbRes.Items) -join ' '))
     Write-Host ("GUITEST: play switches: skipintro={0} skipreplay={1}" -f (Get-WOption 'skipintro'), (Get-WOption 'skipreplay'))
-    Write-Host ("GUITEST: graphics: " + ((@('far', 'lightning', 'smooth', 'ufo', 'shadows', 'cliff', 'texpack', 'discram', 'vrres', 'vrmsaa', 'vraniso', 'flatmsaa', 'flatscale', 'flataniso') | ForEach-Object { "$_=" + (Get-WOption $_) }) -join ' '))
+    Write-Host ("GUITEST: graphics: " + ((@('far', 'lightning', 'clouds', 'forest', 'smooth', 'ufo', 'shadows', 'cliff', 'texpack', 'discram', 'vrres', 'vrmsaa', 'vraniso', 'flatmsaa', 'flatscale', 'flataniso') | ForEach-Object { "$_=" + (Get-WOption $_) }) -join ' '))
     Set-WSizeToScreen
     $wa = [Windows.Forms.Screen]::FromPoint([Windows.Forms.Cursor]::Position).WorkingArea
     Write-Host ("GUITEST: window {0}x{1} (working area of this screen {2}x{3})" -f $script:W.Win.Width, $script:W.Win.Height, $wa.Width, $wa.Height)

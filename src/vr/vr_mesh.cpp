@@ -2,6 +2,8 @@
 //   x_gs = cx + fx*X/w, y_gs = cy + fy*Y/w (GS pixels, vertex words are 12.4), Q = 1/w for textured prims, Zgs = A/w + B (untextured prims:
 //   Q is stale, w comes from Z). View space is x right, y down, z forward; the mesh is turned into x right, y up, -z forward (OpenXR).
 #include "vr_mesh.h"
+#include "vr_plane.h"   // B241
+#include "vr_river.h"   // B243 (docs\CLUTTER.md)
 #include "vr_briefing.h"   // B193 (docs\BRIEFING_VR.md)
 #include "vr_movie.h"   // B117 (docs\MOVIES.md): the movies woven from their fields
 #include "vr_next.h"
@@ -95,6 +97,10 @@ bool flat_keep_untex() {   // B126 (SKYO_FLAT_KEEP_UNTEX, default 0 since B128 (
 bool moon_sky() {   // B130 (SKYO_MOON_SKY, default 1; 0 = the 0.3.1 behaviour): the night moon (an untextured 32-triangle fan far away) is sky: all its triangles kept, placed by screen direction at infinity, drawn first (land, sea and objects cover it)
     static const bool on = [] { const char *v = std::getenv("SKYO_MOON_SKY"); return !(v && v[0] == '0' && !v[1]); }();
     return on;
+}
+std::uint32_t moon_ztol() {   // B239 (SKYO_MOON_ZTOL, default 128; 16 = as before): how far apart the Z of a moon triangle's corners may be. Away from the middle of the view the disc is tilted in view depth; with 16 some sectors failed and were drawn over our new moon
+    static const std::uint32_t tol = [] { const char *v = std::getenv("SKYO_MOON_ZTOL"); return v && v[0] ? static_cast<std::uint32_t>(std::strtoul(v, nullptr, 0)) : 128u; }();
+    return tol;
 }
 bool sky_equalq() {   // B125 (SKYO_SKY_EQUALQ, default 1; 0 = as before): a textured triangle with all three Z = 0x140 (the sky-layer constant) is sky even when its three Q are equal (moon fan wedges on the horizontal diameter were dropped as "flat")
     static const bool on = [] { const char *v = std::getenv("SKYO_SKY_EQUALQ"); return v && v[0] == '1' && !v[1]; }();   // B126: default 0 (it drew glow quads and the horizon band that were dropped before and did not touch the moon)
@@ -1685,9 +1691,9 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
     }
     const bool own_on = smooth_own_wanted() && smooth::own_enabled();
     // SKYO_VR_SMOOTH_OUTSIDE: in an outside view with the aircraft's pose known, see-through prims close to the aircraft get class 2 (follow its pose) or 3 (shadow: its horizontal move)
-    const bool outside_cls = own_on && smooth::outside_active() && cam && cam->own_valid && cam->far_valid && cam->valid && cam->mode_valid && cam->mode != 2 && cam->mode <= 3;
+    const bool outside_cls = own_on && smooth::available() && smooth::outside_active() && cam && cam->own_valid && cam->far_valid && cam->valid && cam->mode_valid && cam->mode != 2 && cam->mode <= 3;
     // SKYO_VR_OWN_FX: first person, the aircraft's pose and the far data of this field are known (the same data the outside views use)
-    const bool fp_cls = own_on && own_fx_fp() && cam && cam->own_valid && cam->far_valid && cam->valid && cam->mode_valid && cam->mode == 2 && flight;
+    const bool fp_cls = own_on && smooth::available() && own_fx_fp() && cam && cam->own_valid && cam->far_valid && cam->valid && cam->mode_valid && cam->mode == 2 && flight;
     OwnAudit &audit = own_audit();
     const bool aud = audit.on && own_on && cam && cam->own_valid && cam->far_valid && cam->valid && cam->mode_valid && cam->mode == 2 && flight;
     double ow_rel[3] = {0, 0, 0};
@@ -1844,7 +1850,7 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
             const float w0 = A / std::max(static_cast<float>(v[0].z) - B, 1.0f), w1 = A / std::max(static_cast<float>(v[1].z) - B, 1.0f), w2 = A / std::max(static_cast<float>(v[2].z) - B, 1.0f);
             const std::uint32_t zmn = std::min({v[0].z, v[1].z, v[2].z}), zmx = std::max({v[0].z, v[1].z, v[2].z});
             const long long ar2 = (static_cast<long long>(v[1].x) - v[0].x) * (static_cast<long long>(v[2].y) - v[0].y) - (static_cast<long long>(v[2].x) - v[0].x) * (static_cast<long long>(v[1].y) - v[0].y);
-            if (std::min({w0, w1, w2}) > 300.0f && std::max({w0, w1, w2}) < 4000.0f && zmx - zmn <= 0x10 && ar2 != 0) {
+            if (std::min({w0, w1, w2}) > 300.0f && std::max({w0, w1, w2}) < 4000.0f && (zmx - zmn <= 0x10 || (zmx - zmn <= moon_ztol() && v[0].rgba == 0x5fdeffffu)) && ar2 != 0) {
                 std::uint64_t fr8; std::memcpy(&fr8, rec + 8 + 8 * 7, 8);
                 if ((fr8 & 0x1ff) == main_fbp) {
                     moon_hit = true;
@@ -2077,6 +2083,18 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
                 if (lg2) std::fprintf(stderr, "[skyo-sea] WASHKEPT field %llu: kept 0x1A40 tri world y %.2f %.2f %.2f, |cross| %.0f m2, x %.0f %.0f %.0f z %.0f %.0f %.0f\n", static_cast<unsigned long long>(out.field), wy[0], wy[1], wy[2], std::fabs((wx[1] - wx[0]) * (wz[2] - wz[0]) - (wz[1] - wz[0]) * (wx[2] - wx[0])), wx[0], wx[1], wx[2], wz[0], wz[1], wz[2]);
             }
             if (drop) { ++sea2_dropped; continue; }
+        }
+        if (skyo::river::g_on.load(std::memory_order_relaxed) && out.far_valid && tme && skyo::river::is_tbp(static_cast<std::uint32_t>(tex0 & 0x3FFF))) {   // B243: our own river is drawn instead
+            double cx = 0, cz = 0;
+            for (int i = 0; i < 3; ++i) {
+                cx += (out.far_m[0] * px[i] + out.far_m[1] * py[i] + out.far_m[2] * pw[i]) / 3.0;
+                cz += (out.far_m[6] * px[i] + out.far_m[7] * py[i] + out.far_m[8] * pw[i]) / 3.0;
+            }
+            if (skyo::river::is_square(out.far_eye[0] + cx, out.far_eye[2] + cz)) {
+                static std::uint64_t n = 0;
+                if ((n++ % 5000000) == 0) std::fprintf(stderr, "[skyo-river] the game's river triangles are left out (%llu so far)\n", static_cast<unsigned long long>(n));
+                continue;
+            }
         }
         if (!sky) {   // far statistics: max w per drawn prim; "big" (longest edge >= 40 m in view space) is a guess for terrain, the rest for objects
             const float wm = std::max(pw[0], std::max(pw[1], pw[2]));
@@ -2326,6 +2344,11 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
             for (std::size_t i = 0, n = out.verts.size() * sizeof(Vertex); i < n; ++i) h = (h ^ vb[i]) * 1099511628211ull;
             std::fprintf(stderr, "[skyo-landf] field %llu prims %u verts %zu hash %016llx | land prims %u (tagged records %u) world draws %zu land draws %zu land_at %u interleaved %u\n", static_cast<unsigned long long>(out.field), out.st.prims, out.verts.size(), static_cast<unsigned long long>(h), out.st.land_prims, out.st.land_recs, out.world.size(), out.land_game.size(), out.land_at, out.st.land_interleaved);
         }
+    }
+    if (skyo::plane::light() > 0 && flight && out.mode_valid && out.mode != 2) {   // B241: smooth normals for the player's plane
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> pl;
+        for (const Draw &d : out.world) if (d.own == 1 && d.key.blend <= 1) pl.push_back({d.first, d.count});
+        if (!pl.empty()) skyo::plane::normals(out.verts.data(), pl);
     }
     if (aud) { audit.commit(out.st.own_prims > 0); if (++audit.meshes % audit.every == 0) audit.print("running"); }
     if (rain_n_field) { static const bool lg = std::getenv("SKYO_VR_RAIN_LOG") != nullptr; static std::uint64_t last = 0; if (lg && out.field >= last + 100) { last = out.field; std::fprintf(stderr, "[skyo-rain] field %llu: %u ribbons, camera mode %d%s\n", static_cast<unsigned long long>(out.field), rain_n_field, out.mode_valid ? out.mode : -1, out.mode_valid && out.mode == 2 ? " (first person)" : ""); } }

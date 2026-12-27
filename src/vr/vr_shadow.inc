@@ -58,7 +58,317 @@ bool sh_key_last_ = false;
 const char *sh_reason_ = "";
 VkDeviceSize sh_bytes_ = 0;
 bool sh_freed_ = false;   // B94 SKYO_VR_SHADOW_FREE: the shadows were off at start-up, so the three depth maps are 16 x 16 stand-ins (the shadow set needs valid views); turning them ON needs a restart
-static constexpr int kShUboFloats = 136;   // B63: + pl0, pl1 (the UFO's pool, shaders\shadow_common.glsl)
+static constexpr int kShUboFloats = 184;   // B63: + pl0, pl1 (the UFO's pool, shaders\shadow_common.glsl); B229: + the object map (ox, oy, oz, op, ot); B230: + the turning parts' map and contact (mx..mt, ct, ct2)
+// B229 (docs\SCENERY_LOOK.md, SKYO_VR_OBJSHADOW, default 1; 0 = as before): a fourth sun depth map with the placed objects only (our farobj records, drawn whether or not the game draws the object itself),
+// a box SKYO_VR_OBJSHADOW_KM wide (default 3) around the eye, redrawn when the eye has moved 90 m or the land maps were redrawn. Box and texels are fixed to the light frame's grid, so edges do not crawl.
+bool obj_on_ = false;
+bool obj_skipped_ = false, obj_skip_logged_ = false;   // B242: shadows off at start: no object maps until a restart
+void obj_note_skipped() {
+    if (!sh_live_ || !obj_skipped_ || obj_skip_logged_) return;
+    obj_skip_logged_ = true;
+    std::fprintf(stderr, "[skyo-shadow] sun shadows switched on after starting without them: object shadows only after a restart\n");
+}
+float obj_km_ = 3.0f;
+std::uint32_t obj_n_ = 16;
+ShMap obj_map_;
+VkPipeline obj_cut_pipe_ = VK_NULL_HANDLE;
+VkPipelineLayout obj_cut_pl_ = VK_NULL_HANDLE;
+VkShaderModule obj_cut_vs_ = VK_NULL_HANDLE, obj_cut_fs_ = VK_NULL_HANDLE;
+VkQueryPool obj_qp_ = VK_NULL_HANDLE; bool obj_ts_pending_ = false, obj_lay_ = false, obj_valid_ = false;
+double obj_C_[3] = {0, 0, 0};
+std::uint32_t obj_land_redraw_ = ~0u, obj_redraws_ = 0, obj_casters_ = 0, obj_range_q_ = 0;
+Percentiles obj_gpu_, obj_cpu_;
+// B230 (SKYO_VR_OBJSHADOW_BLADES, default 1; 0 = as B229): windmill blades and waterwheels cast turning shadows from their own small map, fitted round the ones in reach and redrawn only when an angle changed
+bool mov_on_ = false, mov_box_ = false, mov_valid_ = false;
+std::uint32_t mov_n_ = 16, mov_redraws_ = 0, mov_copy_ = 0;
+ShMap mov_map_;
+std::vector<std::uint32_t> mov_recs_;
+std::vector<double> mov_ang_;
+VkBuffer mov_vb_ = VK_NULL_HANDLE; VkDeviceMemory mov_mem_ = VK_NULL_HANDLE; FarVertex *mov_ptr_ = nullptr;
+static constexpr std::uint32_t kMovCopies = 4;
+VkQueryPool mov_qp_ = VK_NULL_HANDLE; bool mov_ts_pending_ = false;
+Percentiles mov_gpu_, mov_cpu_;
+void sh_obj_stats() {
+    if (mov_on_) std::fprintf(stderr, "[skyo-shadow] OBJSHADOW blades so far: %u drawings | GPU ms mean %.3f max %.3f (%zu), record CPU ms mean %.3f max %.3f\n", mov_redraws_, mov_gpu_.mean(), mov_gpu_.max(), mov_gpu_.v.size(), mov_cpu_.mean(), mov_cpu_.max());
+    if (obj_on_) std::fprintf(stderr, "[skyo-shadow] OBJSHADOW so far: %u drawings, %u casters last | GPU ms mean %.3f max %.3f (%zu), record CPU ms mean %.3f max %.3f\n", obj_redraws_, obj_casters_, obj_gpu_.mean(), obj_gpu_.max(), obj_gpu_.v.size(), obj_cpu_.mean(), obj_cpu_.max());
+}
+static bool sh_obj_type_casts(int typ) {   // not the set pieces that move or collapse, not the water (52), not the waterwheel (56, the whole actor turns)
+    return !((typ >= 36 && typ <= 44) || typ == 48 || typ == 51 || typ == 52 || typ == 56 || typ == 66 || typ == 169);
+}
+void sh_mov_fit(const double E[3], double R) {   // which turning parts are in reach, and the box round them in the light frame (their shadows fall inside it)
+    mov_recs_.clear(), mov_box_ = false, mov_valid_ = false, mov_ang_.clear();
+    if (!mov_on_) return;
+    double ul = 1e30, uh = -1e30, bl = 1e30, bh = -1e30, dl = 1e30, dh = -1e30;
+    for (const FoChunk &ch : fo_chunks_) for (std::uint32_t ri = ch.r0; ri < ch.r0 + ch.nr; ++ri) {
+        const FoRec &Rc = fo_recs_[ri];
+        if (Rc.dyn < 0) continue;
+        const double p[3] = {ch.x * 4000.0 + Rc.sph[0], Rc.sph[1], ch.z * 4000.0 + Rc.sph[2]};
+        const double hx = p[0] - E[0], hz = p[2] - E[2], r = Rc.sph[3];
+        if (std::sqrt(hx * hx + hz * hz) - r > R) continue;
+        mov_recs_.push_back(ri);
+        const double u = sh_dot(p, sh_fr_.u), v = sh_dot(p, sh_fr_.v), d = sh_dot(p, sh_fr_.w);
+        ul = std::min(ul, u - r), uh = std::max(uh, u + r), bl = std::min(bl, v - r), bh = std::max(bh, v + r), dl = std::min(dl, d - r), dh = std::max(dh, d + r);
+    }
+    if (mov_recs_.empty()) return;
+    ShMap &m = mov_map_;
+    m.tu = (uh - ul) / static_cast<double>(m.n - 2), m.tb = (bh - bl) / static_cast<double>(m.n - 2);
+    m.u0 = std::floor(ul / m.tu) * m.tu, m.b0 = std::floor(bl / m.tb) * m.tb;
+    m.wu = m.tu * m.n, m.wb = m.tb * m.n, m.dmin = dl - 2000.0, m.dmax = dh + 100.0;
+    mov_box_ = true;
+}
+void sh_mov_frame(const Mesh &ms) {   // each picture: the parts at their angles of this field, into the small map
+    if (mov_ts_pending_ && mov_qp_) {
+        std::uint64_t r[2] = {};
+        if (vkGetQueryPoolResults(dev_, mov_qp_, 0, 2, sizeof r, r, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) mov_gpu_.add(static_cast<double>(r[1] - r[0]) * far_ts_period_ * 1e-6), mov_ts_pending_ = false;
+    }
+    if (!mov_on_ || !mov_box_ || !mov_ptr_ || !fo_tex_all_) return;
+    fo_anim_once(ms);
+    const std::uint64_t vbl = ms.field + 1;
+    std::vector<double> ang;
+    for (const std::uint32_t ri : mov_recs_) ang.push_back(fo_angle(fo_recs_[ri], vbl));
+    if (mov_valid_ && ang == mov_ang_) return;   // paused: the map stands
+    const auto t0 = Clock::now();
+    mov_copy_ = (mov_copy_ + 1) % kMovCopies;
+    for (std::size_t i = 0; i < mov_recs_.size(); ++i) { const FoRec &Rc = fo_recs_[mov_recs_[i]]; fo_rebake(Rc, ang[i], mov_ptr_ + mov_copy_ * fo_dtotal_ + Rc.dv0); }
+    ShMap &m = mov_map_;
+    if (mov_qp_ && !mov_ts_pending_) { vkCmdResetQueryPool(cmd_, mov_qp_, 0, 2); vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, mov_qp_, 0); }
+    sh_pass_begin(m, false);
+    const VkDeviceSize zero = 0;
+    vkCmdBindVertexBuffers(cmd_, 0, 1, &mov_vb_, &zero);
+    const double iw = 1.0 / (m.dmax - m.dmin);
+    for (int cut = 0; cut < 2; ++cut) {
+        if (cut) vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, obj_cut_pipe_);
+        const VkPipelineLayout pl = cut ? obj_cut_pl_ : sh_cast_pl_;
+        if (cut) vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 1, 1, &smp_sets_[4], 0, nullptr);
+        for (const std::uint32_t ri : mov_recs_) {
+            const FoRec &Rc = fo_recs_[ri];
+            const FoDyn &D = fo_dyn_[Rc.dyn];
+            const double org[3] = {Rc.cx * 4000.0, 0.0, Rc.cz * 4000.0};
+            float rows[12];
+            for (int i = 0; i < 3; ++i) rows[i] = static_cast<float>(2.0 * sh_fr_.u[i] / m.wu), rows[4 + i] = static_cast<float>(2.0 * sh_fr_.v[i] / m.wb), rows[8 + i] = static_cast<float>(-sh_fr_.w[i] * iw);
+            rows[3] = static_cast<float>(2.0 * (sh_dot(org, sh_fr_.u) - m.u0) / m.wu - 1.0), rows[7] = static_cast<float>(2.0 * (sh_dot(org, sh_fr_.v) - m.b0) / m.wb - 1.0), rows[11] = static_cast<float>((m.dmax - sh_dot(org, sh_fr_.w)) * iw);
+            vkCmdPushConstants(cmd_, pl, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof rows, rows);
+            for (std::uint32_t g = 0; g < D.ng; ++g) {
+                const FoGroup &G2 = fo_dgroups_[D.g0 + g];
+                std::uint32_t tex = G2.tex;
+                if (tex == 0xFFFFFFFEu) continue;
+                if (tex != 0xFFFFFFFFu && Rc.ovr >= 0) tex = static_cast<std::uint32_t>(Rc.ovr);
+                const bool isc = tex != 0xFFFFFFFFu && tex < fo_tex_.size() && !fo_opaque_[tex] && fo_tex_[tex].gpu.set;
+                if (isc != (cut != 0)) continue;
+                if (cut) vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 0, 1, &fo_tex_[tex].gpu.set, 0, nullptr);
+                vkCmdDraw(cmd_, G2.count, 1, mov_copy_ * fo_dtotal_ + Rc.dv0 + G2.first, 0);
+            }
+        }
+    }
+    vkCmdEndRenderPass(cmd_);
+    if (mov_qp_ && !mov_ts_pending_) { vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, mov_qp_, 1); mov_ts_pending_ = true; }
+    mov_ang_ = ang, mov_valid_ = true, ++mov_redraws_;
+    mov_cpu_.add(ms_between(t0, Clock::now()));
+    if (mov_redraws_ == 1 || mov_redraws_ == 100) std::fprintf(stderr, "[skyo-shadow] field %llu: OBJSHADOW blades drawing %u: %zu turning parts in reach, texel %.2f x %.2f m, first angle %.1f deg\n", static_cast<unsigned long long>(ms.field), mov_redraws_, mov_recs_.size(), m.tu, m.tb, ang[0]);
+}
+void sh_obj_frame(const Mesh &ms, const double E[3]) {   // before the eye passes, after the land maps are valid
+    if (obj_ts_pending_ && obj_qp_) {
+        std::uint64_t r[2] = {};
+        if (vkGetQueryPoolResults(dev_, obj_qp_, 0, 2, sizeof r, r, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+            const double t = static_cast<double>(r[1] - r[0]) * far_ts_period_ * 1e-6;
+            obj_gpu_.add(t), obj_ts_pending_ = false;
+            if (obj_gpu_.v.size() <= 20) std::fprintf(stderr, "[skyo-shadow] OBJSHADOW draw GPU time %.3f ms\n", t);
+        }
+    }
+    if (!obj_on_ || !fo_ready_ || !fo_tex_all_) return;
+    const double R = 500.0 * obj_km_;
+    const double dx = E[0] - obj_C_[0], dz = E[2] - obj_C_[2];
+    if (obj_valid_ && obj_land_redraw_ == sh_redraws_ && dx * dx + dz * dz < (0.06 * R) * (0.06 * R)) return;
+    const auto t0 = Clock::now();
+    for (int i = 0; i < 3; ++i) obj_C_[i] = E[i];
+    obj_land_redraw_ = sh_redraws_, obj_valid_ = true, ++obj_redraws_;
+    // casters: the records within reach, and their extent in the light frame (world = chunk-local + chunk * 4000)
+    const double reach = R + 600.0;
+    std::vector<std::uint32_t> pick;
+    double dlo = 1e30, dhi = -1e30, ylo = 1e30, yhi = -1e30, ysum = 0;
+    for (const FoChunk &ch : fo_chunks_) {
+        if (std::fabs(ch.x * 4000.0 + 2000.0 - E[0]) > reach + 2600.0 || std::fabs(ch.z * 4000.0 + 2000.0 - E[2]) > reach + 2600.0) continue;
+        for (std::uint32_t ri = ch.r0; ri < ch.r0 + ch.nr; ++ri) {
+            const FoRec &Rc = fo_recs_[ri];
+            if (!sh_obj_type_casts(Rc.typ)) continue;
+            const double p[3] = {ch.x * 4000.0 + Rc.sph[0], Rc.sph[1], ch.z * 4000.0 + Rc.sph[2]};
+            const double hx = p[0] - E[0], hz = p[2] - E[2];
+            if (std::sqrt(hx * hx + hz * hz) - Rc.sph[3] > reach) continue;
+            pick.push_back(ri);
+            const double d = sh_dot(p, sh_fr_.w);
+            dlo = std::min(dlo, d - Rc.sph[3]), dhi = std::max(dhi, d + Rc.sph[3]);
+            ylo = std::min(ylo, p[1]), yhi = std::max(yhi, p[1]), ysum += p[1];
+        }
+    }
+    obj_casters_ = static_cast<std::uint32_t>(pick.size());
+    sh_mov_fit(E, R);
+    std::size_t nh = pick.size();
+    fr_extent(E, R, dlo, dhi, ylo, yhi, ysum, nh);   // B232: the box holds the trees round the eye too (vr_forest.inc)
+    const double ym = !nh ? E[1] : ysum / static_cast<double>(nh);
+    // the height range the box has to hold, in steps of 250 m so that the texel size seldom changes
+    const std::uint32_t q = !nh ? 1u : static_cast<std::uint32_t>((yhi - ylo + 400.0) / 250.0) + 1u;
+    obj_range_q_ = std::min(q, 8u);
+    ShMap &m = obj_map_;
+    const double wu = 2.0 * R, wb = std::min(2.0 * R, 2.0 * R * std::sin(sh_fr_.el) + 250.0 * obj_range_q_ * std::cos(sh_fr_.el));
+    m.tu = wu / static_cast<double>(m.n), m.tb = wb / static_cast<double>(m.n);
+    const double G[3] = {E[0], ym, E[2]};
+    m.u0 = std::floor((sh_dot(G, sh_fr_.u) - 0.5 * wu) / m.tu) * m.tu, m.b0 = std::floor((sh_dot(G, sh_fr_.v) - 0.5 * wb) / m.tb) * m.tb;
+    m.wu = wu, m.wb = wb;
+    if (!nh) dlo = 0, dhi = 1;
+    m.dmin = dlo - 2000.0, m.dmax = dhi + 100.0;
+    if (obj_qp_ && !obj_ts_pending_) { vkCmdResetQueryPool(cmd_, obj_qp_, 0, 2); vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, obj_qp_, 0); }
+    VkClearValue cv{};
+    cv.depthStencil = {1.0f, 0};
+    VkRenderPassBeginInfo bi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+    bi.renderPass = sh_rp_, bi.framebuffer = m.fb, bi.renderArea.extent = {m.n, m.n}, bi.clearValueCount = 1, bi.pClearValues = &cv;
+    vkCmdBeginRenderPass(cmd_, &bi, VK_SUBPASS_CONTENTS_INLINE);
+    const VkViewport vp{0, 0, float(m.n), float(m.n), 0, 1};
+    const VkRect2D sc{{0, 0}, {m.n, m.n}};
+    vkCmdSetViewport(cmd_, 0, 1, &vp);
+    vkCmdSetScissor(cmd_, 0, 1, &sc);
+    const VkDeviceSize zero = 0;
+    vkCmdBindVertexBuffers(cmd_, 0, 1, &fo_vb_, &zero);
+    vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, sh_cast_pipe_);
+    const double iw = 1.0 / (m.dmax - m.dmin);
+    std::uint64_t tris = 0;
+    for (int cut = 0; cut < 2; ++cut) {   // solid groups first, then the cut-out ones (their own pipeline and texture)
+        if (cut) vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, obj_cut_pipe_);
+        const VkPipelineLayout pl = cut ? obj_cut_pl_ : sh_cast_pl_;
+        if (cut) vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 1, 1, &smp_sets_[4], 0, nullptr);
+        int last_cx = -1, last_cz = -1;
+        VkDescriptorSet cur = VK_NULL_HANDLE;
+        for (const std::uint32_t ri : pick) {
+            const FoRec &Rc = fo_recs_[ri];
+            const FoModel &Md = fo_models_[Rc.model];
+            for (std::uint32_t g = 0; g < Md.ng; ++g) {
+                const FoGroup &G2 = fo_groups_[Md.g0 + g];
+                std::uint32_t tex = G2.tex;
+                if (tex == 0xFFFFFFFEu) continue;
+                if (tex != 0xFFFFFFFFu && Rc.ovr >= 0) tex = static_cast<std::uint32_t>(Rc.ovr);
+                const bool isc = tex != 0xFFFFFFFFu && tex < fo_tex_.size() && !fo_opaque_[tex] && fo_tex_[tex].gpu.set;
+                if (isc != (cut != 0)) continue;
+                if (Rc.cx != last_cx || Rc.cz != last_cz) {
+                    last_cx = Rc.cx, last_cz = Rc.cz;
+                    const double org[3] = {Rc.cx * 4000.0, 0.0, Rc.cz * 4000.0};
+                    float rows[12];
+                    for (int i = 0; i < 3; ++i) rows[i] = static_cast<float>(2.0 * sh_fr_.u[i] / m.wu), rows[4 + i] = static_cast<float>(2.0 * sh_fr_.v[i] / m.wb), rows[8 + i] = static_cast<float>(-sh_fr_.w[i] * iw);
+                    rows[3] = static_cast<float>(2.0 * (sh_dot(org, sh_fr_.u) - m.u0) / m.wu - 1.0), rows[7] = static_cast<float>(2.0 * (sh_dot(org, sh_fr_.v) - m.b0) / m.wb - 1.0), rows[11] = static_cast<float>((m.dmax - sh_dot(org, sh_fr_.w)) * iw);
+                    vkCmdPushConstants(cmd_, pl, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof rows, rows);
+                }
+                if (cut && fo_tex_[tex].gpu.set != cur) { cur = fo_tex_[tex].gpu.set; vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 0, 1, &cur, 0, nullptr); }
+                vkCmdDraw(cmd_, G2.count, 1, Rc.v0 + G2.first, 0);
+                tris += G2.count / 3;
+            }
+        }
+    }
+    fr_cast(m, E, R);   // B232: the trees into the objects' map (vr_forest.inc; nothing without them)
+    vkCmdEndRenderPass(cmd_);
+    if (obj_qp_ && !obj_ts_pending_) { vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, obj_qp_, 1); obj_ts_pending_ = true; }
+    m.drawn = true, m.tris = tris;
+    obj_cpu_.add(ms_between(t0, Clock::now()));
+    if (obj_redraws_ <= 40)
+        std::fprintf(stderr, "[skyo-shadow] field %llu: OBJSHADOW drawing %u: %u objects, %llu triangles, texel %.2f x %.2f m, centre (%.0f, %.0f)\n", static_cast<unsigned long long>(ms.field), obj_redraws_, obj_casters_, static_cast<unsigned long long>(tris), m.tu, m.tb, E[0], E[2]);
+}
+void sh_obj_fill(float *u, const double E[3], float strength) {
+    if (!obj_on_ || !obj_valid_) return;
+    const ShMap &m = obj_map_;
+    const double iw = 1.0 / (m.dmax - m.dmin), R = 500.0 * obj_km_;
+    for (int i = 0; i < 3; ++i) u[136 + i] = static_cast<float>(2.0 * sh_fr_.u[i] / m.wu), u[140 + i] = static_cast<float>(2.0 * sh_fr_.v[i] / m.wb), u[144 + i] = static_cast<float>(-sh_fr_.w[i] * iw);
+    u[139] = static_cast<float>(2.0 * (sh_dot(E, sh_fr_.u) - m.u0) / m.wu - 1.0);
+    u[143] = static_cast<float>(2.0 * (sh_dot(E, sh_fr_.v) - m.b0) / m.wb - 1.0);
+    u[147] = static_cast<float>((m.dmax - sh_dot(E, sh_fr_.w)) * iw);
+    u[148] = static_cast<float>(0.72 * R), u[149] = static_cast<float>(0.92 * R), u[150] = strength, u[151] = 0.15f;
+    u[152] = static_cast<float>(m.tu), u[153] = static_cast<float>(m.tb), u[154] = 1.0f / static_cast<float>(m.n), u[155] = 1.0f;
+    if (!mov_on_ || !mov_valid_) return;
+    const ShMap &b = mov_map_;
+    const double ib = 1.0 / (b.dmax - b.dmin);
+    for (int i = 0; i < 3; ++i) u[156 + i] = static_cast<float>(2.0 * sh_fr_.u[i] / b.wu), u[160 + i] = static_cast<float>(2.0 * sh_fr_.v[i] / b.wb), u[164 + i] = static_cast<float>(-sh_fr_.w[i] * ib);
+    u[159] = static_cast<float>(2.0 * (sh_dot(E, sh_fr_.u) - b.u0) / b.wu - 1.0);
+    u[163] = static_cast<float>(2.0 * (sh_dot(E, sh_fr_.v) - b.b0) / b.wb - 1.0);
+    u[167] = static_cast<float>((b.dmax - sh_dot(E, sh_fr_.w)) * ib);
+    u[170] = strength, u[171] = 1.0f;
+    u[172] = static_cast<float>(b.tu), u[173] = static_cast<float>(b.tb), u[174] = 1.0f / static_cast<float>(b.n);
+}
+void sh_obj_create() {   // from create_shadow: the map (a 16 x 16 stand-in when off: the descriptor needs a view), and the cut-out caster pipeline
+    obj_on_ = env_num("SKYO_VR_OBJSHADOW", 1.0) != 0.0 && fo_ready_ && !sh_freed_ && sh_live_;   // B242: shadows off at start = no object and blade maps
+    obj_skipped_ = !sh_live_ && env_num("SKYO_VR_OBJSHADOW", 1.0) != 0.0 && fo_ready_ && !sh_freed_;
+    if (!sh_live_) std::fprintf(stderr, "[skyo-shadow] shadows are off at start: no object or blade shadow maps (if they are switched on in the game, objects cast shadows after a restart)\n");
+    // B230: the reach follows the land's near shadow map (SKYO_VR_SHADOW_NEAR_SIZE, the one size setting the shadows have): 8192 (default) = 6 km / 8192, 4096 = 3 km / 4096, smaller = 1.5 km / 2048.
+    // SKYO_VR_OBJSHADOW_KM / _SIZE override.
+    const double def_km = sh_.near_n >= 8192 ? 6.0 : sh_.near_n >= 4096 ? 3.0 : 1.5;
+    const int def = sh_.near_n >= 8192 ? 8192 : sh_.near_n >= 4096 ? 4096 : 2048;
+    obj_km_ = static_cast<float>(std::min(8.0, std::max(1.0, env_num("SKYO_VR_OBJSHADOW_KM", def_km))));
+    obj_n_ = obj_on_ ? static_cast<std::uint32_t>(std::min(8192, std::max(512, static_cast<int>(env_num("SKYO_VR_OBJSHADOW_SIZE", def))))) : 16u;
+    const VkDeviceSize before = sh_bytes_;
+    while (!sh_try_depth_image(obj_n_, obj_map_)) {   // the GPU refuses the size or the memory: half the texels per side, and at most 3 km
+        if (obj_n_ <= 1024) { sh_make_depth_image(obj_n_, obj_map_); break; }
+        std::fprintf(stderr, "[skyo-shadow] OBJSHADOW: a %u x %u map was refused: trying %u x %u\n", obj_n_, obj_n_, obj_n_ / 2, obj_n_ / 2);
+        obj_n_ /= 2, obj_km_ = std::min(obj_km_, obj_n_ >= 4096 ? 3.0f : 1.5f);
+    }
+    mov_on_ = obj_on_ && fo_dmap_ && fo_dtotal_ > 0 && env_num("SKYO_VR_OBJSHADOW_BLADES", 1.0) != 0.0;
+    mov_n_ = mov_on_ ? 2048u : 16u;
+    if (mov_on_ && (test_alloc_fail("blades") || !sh_try_depth_image(mov_n_, mov_map_))) {   // B242: without the map only the blade shadows are off
+        std::fprintf(stderr, "[skyo-shadow] OBJSHADOW blades: not enough graphics memory: blade shadows OFF\n");
+        mov_on_ = false, mov_n_ = 16u;
+    }
+    if (!mov_on_) sh_make_depth_image(mov_n_, mov_map_);
+    if (mov_on_) {
+        void *mp = nullptr;
+        if (try_buffer(static_cast<VkDeviceSize>(fo_dtotal_) * kMovCopies * sizeof(FarVertex), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, true, mov_vb_, mov_mem_, &mp)) mov_ptr_ = static_cast<FarVertex *>(mp);
+        else mov_on_ = false, std::fprintf(stderr, "[skyo-shadow] OBJSHADOW blades: no memory for their triangles: blade shadows OFF\n");
+    }
+    std::fprintf(stderr, "[skyo-shadow] OBJSHADOW blades %s (SKYO_VR_OBJSHADOW_BLADES=0 off): turning windmill blades and waterwheels cast shadows from their own %u x %u map\n", mov_on_ ? "ON" : "off", mov_n_, mov_n_);
+    std::fprintf(stderr, "[skyo-shadow] OBJSHADOW %s (SKYO_VR_OBJSHADOW=0 off): placed objects cast sun shadows from a %u x %u map %.1f km wide around the eye (%.2f m per texel across, %.0f MB), fading out %.0f..%.0f m (SKYO_VR_OBJSHADOW_KM, _SIZE)\n", obj_on_ ? "ON" : "off",
+                 obj_n_, obj_n_, static_cast<double>(obj_km_), obj_on_ ? 1000.0 * obj_km_ / obj_n_ : 0.0, static_cast<double>(sh_bytes_ - before) / 1048576.0, 360.0 * obj_km_, 460.0 * obj_km_);
+    if (!obj_on_) return;
+    obj_cut_vs_ = shader(k_shcast_cut_vert_spv, sizeof k_shcast_cut_vert_spv), obj_cut_fs_ = shader(k_shcast_cut_frag_spv, sizeof k_shcast_cut_frag_spv);
+    const VkDescriptorSetLayout sl[2] = {set_tex_, set_smp_};
+    VkPushConstantRange pc{VK_SHADER_STAGE_VERTEX_BIT, 0, 48};
+    VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    pl.setLayoutCount = 2, pl.pSetLayouts = sl, pl.pushConstantRangeCount = 1, pl.pPushConstantRanges = &pc;
+    vk_check(vkCreatePipelineLayout(dev_, &pl, nullptr, &obj_cut_pl_), "vkCreatePipelineLayout(object shadow cast)");
+    VkPipelineShaderStageCreateInfo st[2] = {{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}, {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}};
+    st[0].stage = VK_SHADER_STAGE_VERTEX_BIT, st[0].module = obj_cut_vs_, st[0].pName = "main";
+    st[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT, st[1].module = obj_cut_fs_, st[1].pName = "main";
+    const VkVertexInputBindingDescription bind{0, static_cast<std::uint32_t>(sizeof(FarVertex)), VK_VERTEX_INPUT_RATE_VERTEX};
+    const VkVertexInputAttributeDescription at[2] = {{0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0}, {1, 0, VK_FORMAT_R32G32_SFLOAT, 12}};
+    VkPipelineVertexInputStateCreateInfo vin{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    vin.vertexBindingDescriptionCount = 1, vin.pVertexBindingDescriptions = &bind, vin.vertexAttributeDescriptionCount = 2, vin.pVertexAttributeDescriptions = at;
+    VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+    ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkPipelineViewportStateCreateInfo vps{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+    vps.viewportCount = 1, vps.scissorCount = 1;
+    VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+    rs.polygonMode = VK_POLYGON_MODE_FILL, rs.cullMode = VK_CULL_MODE_NONE, rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE, rs.lineWidth = 1.0f;
+    VkPipelineMultisampleStateCreateInfo mss{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+    mss.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+    ds.depthTestEnable = VK_TRUE, ds.depthWriteEnable = VK_TRUE, ds.depthCompareOp = VK_COMPARE_OP_LESS;
+    VkPipelineColorBlendStateCreateInfo bs{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+    const VkDynamicState dyn[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    VkPipelineDynamicStateCreateInfo dy{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+    dy.dynamicStateCount = 2, dy.pDynamicStates = dyn;
+    VkGraphicsPipelineCreateInfo pi{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+    pi.stageCount = 2, pi.pStages = st, pi.pVertexInputState = &vin, pi.pInputAssemblyState = &ia, pi.pViewportState = &vps, pi.pRasterizationState = &rs;
+    pi.pMultisampleState = &mss, pi.pDepthStencilState = &ds, pi.pColorBlendState = &bs, pi.pDynamicState = &dy, pi.layout = obj_cut_pl_, pi.renderPass = sh_rp_;
+    skyo_diag::timed("vulkan", "pipeline", skyo_diag::fnv_str("object shadow cast"), [&] { vk_check(vkCreateGraphicsPipelines(dev_, pcache_, 1, &pi, nullptr, &obj_cut_pipe_), "vkCreateGraphicsPipelines(object shadow cast)"); return 0; });
+    if (far_qp_) {
+        VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+        qi.queryType = VK_QUERY_TYPE_TIMESTAMP, qi.queryCount = 2;
+        if (vkCreateQueryPool(dev_, &qi, nullptr, &obj_qp_) != VK_SUCCESS) obj_qp_ = VK_NULL_HANDLE;
+        if (mov_on_ && vkCreateQueryPool(dev_, &qi, nullptr, &mov_qp_) != VK_SUCCESS) mov_qp_ = VK_NULL_HANDLE;
+    }
+}
+void sh_obj_layout() {   // once: the object map starts in the layout the descriptor says (its first drawing starts from UNDEFINED anyway)
+    obj_lay_ = true;
+    VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, b.newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, b.image = obj_map_.img, b.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+    b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+    b.image = mov_map_.img;
+    vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+}
 // B58 lightning (docs\LIGHTNING.md): rides on the shadow pipelines (their shaders carry the eye-relative position); with the sun shadows off or faded out it runs them with strength 0 and no maps, only while a flash is on
 bool sh_lt_cfg_ = false, sh_lt_frame_ = false, sh_lay_done_ = false, sh_lt_logged_ = false;
 float sh_lt_R_ = 900.0f, sh_lt_gain_ = 1.3f;
@@ -85,7 +395,8 @@ void sh_fill_game(float *u, const Mesh &ms) {   // the game's prims: mesh -> eye
     for (int j = 0; j < 3; ++j) u[112 + j] = ms.far_light[24 + j];
 }
 void sh_lt_only(const Mesh &ms) {   // a flash while the sun shadows give nothing this picture: the shadow pipelines with strength 0 and no map read
-    if (!sh_lt_active(ms) && !ufo_pool_on_) return;   // B63: also while the UFO's pool needs the shadow pipelines' light
+    const bool rest = sh_lt_active(ms) || ufo_pool_on_;
+    if (!rest && !co_on_) return;   // B63: also while the UFO's pool needs the shadow pipelines' light; B230: and for the contact darkening (night, overcast, SHADOWS off): then only our land takes these pipelines
     float *u = sh_ubo_ptr_;
     std::memset(u, 0, kShUboFloats * 4);
     sh_fill_game(u, ms);
@@ -93,9 +404,10 @@ void sh_lt_only(const Mesh &ms) {   // a flash while the sun shadows give nothin
     u[72] = 0.0f;                                                                   // map mask 0: nothing is sampled
     if (sh_lt_active(ms)) sh_fill_lt(u, ms);
     sh_fill_pool(u);
+    sh_fill_co(u, ms);
     sh_use_ = true, sh_lt_frame_ = sh_lt_active(ms);
-    sh_world_on_ = sh_.obj, sh_sea_on_ = sh_.sea && sea_sh_pipe_ != VK_NULL_HANDLE, sh_farobj_on_ = sh_.farobj;
-    ++sh_lt_frames_;
+    sh_world_on_ = rest && sh_.obj, sh_sea_on_ = rest && sh_.sea && sea_sh_pipe_ != VK_NULL_HANDLE, sh_farobj_on_ = rest && sh_.farobj;
+    if (rest) ++sh_lt_frames_;
 }
 void sh_init_layouts() {   // once: the three depth images start in the layout the descriptors say (their content is never read before a map is drawn)
     sh_lay_done_ = true;
@@ -105,7 +417,7 @@ void sh_init_layouts() {   // once: the three depth images start in the layout t
         b[k].srcQueueFamilyIndex = b[k].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, b[k].image = sh_map_[k].img, b[k].subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
         b[k].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
     }
-    vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 3, b);
+    vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 3, b);
 }
 bool sh_map_used(int k) const { return k < (sh_.maps >= 2 ? 3 : 1) && !(sh_.maps == 2 && k == 1); }
 
@@ -217,6 +529,26 @@ void sea2_make_pipeline(VkPipelineLayout layout, VkShaderModule fs, VkPipeline &
 }
 
 // ---- resources
+bool sh_try_depth_image(std::uint32_t n, ShMap &m) {   // B230: false = the GPU refuses this size or the memory for it (nothing is left allocated)
+    VkPhysicalDeviceProperties pr;
+    vkGetPhysicalDeviceProperties(gpu_, &pr);
+    if (n > pr.limits.maxImageDimension2D || n > pr.limits.maxFramebufferWidth) return false;
+    VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ii.imageType = VK_IMAGE_TYPE_2D, ii.format = VK_FORMAT_D32_SFLOAT, ii.extent = {n, n, 1}, ii.mipLevels = 1, ii.arrayLayers = 1, ii.samples = VK_SAMPLE_COUNT_1_BIT, ii.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ii.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    VkImage img = VK_NULL_HANDLE;
+    if (vkCreateImage(dev_, &ii, nullptr, &img) != VK_SUCCESS) return false;
+    VkMemoryRequirements rq;
+    vkGetImageMemoryRequirements(dev_, img, &rq);
+    VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    ai.allocationSize = rq.size, ai.memoryTypeIndex = mem_type(rq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    VkDeviceMemory probe = VK_NULL_HANDLE;
+    const bool ok = vkAllocateMemory(dev_, &ai, nullptr, &probe) == VK_SUCCESS;
+    if (ok) vkFreeMemory(dev_, probe, nullptr);
+    vkDestroyImage(dev_, img, nullptr);
+    if (ok) sh_make_depth_image(n, m);
+    return ok;
+}
 void sh_make_depth_image(std::uint32_t n, ShMap &m) {
     VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ii.imageType = VK_IMAGE_TYPE_2D, ii.format = VK_FORMAT_D32_SFLOAT, ii.extent = {n, n, 1}, ii.mipLevels = 1, ii.arrayLayers = 1, ii.samples = VK_SAMPLE_COUNT_1_BIT, ii.tiling = VK_IMAGE_TILING_OPTIMAL;
@@ -298,12 +630,12 @@ void create_shadow() {
         VkSubpassDescription sub{};
         sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS, sub.pDepthStencilAttachment = &dref;
         VkSubpassDependency dep[2] = {};
-        dep[0].srcSubpass = VK_SUBPASS_EXTERNAL, dep[0].dstSubpass = 0, dep[0].srcStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, dep[0].dstStageMask = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+        dep[0].srcSubpass = VK_SUBPASS_EXTERNAL, dep[0].dstSubpass = 0, dep[0].srcStageMask = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, dep[0].dstStageMask = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
         dep[0].srcAccessMask = 0, dep[0].dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-        dep[1].srcSubpass = 0, dep[1].dstSubpass = VK_SUBPASS_EXTERNAL, dep[1].srcStageMask = VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT, dep[1].dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+        dep[1].srcSubpass = 0, dep[1].dstSubpass = VK_SUBPASS_EXTERNAL, dep[1].srcStageMask = VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT, dep[1].dstStageMask = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
         dep[1].srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, dep[1].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
         // B62: both passes get the SAME dependencies: the maps' framebuffers are made with sh_rp_ and begun with sh_rp_load_, and the validation layer rejects two passes whose dependencies differ as not compatible (20 messages at the first flight field); the extra source stage and access are harmless on a pass that starts UNDEFINED
-        dep[0].srcStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT, dep[0].srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        dep[0].srcStageMask = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT, dep[0].srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
         dep[0].dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
         VkRenderPassCreateInfo ri{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
         ri.attachmentCount = 1, ri.pAttachments = &d, ri.subpassCount = 1, ri.pSubpasses = &sub, ri.dependencyCount = 2, ri.pDependencies = dep;
@@ -325,26 +657,31 @@ void create_shadow() {
     }
     // descriptors: one set (UBO, three depth images, the two samplers), used as set 3 by the far land, 2 by the game's prims, 1 by the sea
     {
-        const VkDescriptorSetLayoutBinding b[6] = {{0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
-                                                   {1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
-                                                   {2, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
-                                                   {3, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
-                                                   {4, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
-                                                   {5, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
+        sh_obj_create();
+        co_create_buffer();
+        const VkDescriptorSetLayoutBinding b[9] = {{0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+                                                   {1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+                                                   {2, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+                                                   {3, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+                                                   {4, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+                                                   {5, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+                                                   {6, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+                                                   {7, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+                                                   {8, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
         VkDescriptorSetLayoutCreateInfo dl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-        dl.bindingCount = 6, dl.pBindings = b;
+        dl.bindingCount = 9, dl.pBindings = b;
         vk_check(vkCreateDescriptorSetLayout(dev_, &dl, nullptr, &sh_dsl_), "vkCreateDescriptorSetLayout(shadow)");
-        const VkDescriptorPoolSize ps[3] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 3}, {VK_DESCRIPTOR_TYPE_SAMPLER, 2}};
+        const VkDescriptorPoolSize ps[4] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 5}, {VK_DESCRIPTOR_TYPE_SAMPLER, 2}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1}};
         VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-        dpi.maxSets = 1, dpi.poolSizeCount = 3, dpi.pPoolSizes = ps;
+        dpi.maxSets = 1, dpi.poolSizeCount = 4, dpi.pPoolSizes = ps;
         vk_check(vkCreateDescriptorPool(dev_, &dpi, nullptr, &sh_dp_), "vkCreateDescriptorPool(shadow)");
         VkDescriptorSetAllocateInfo a{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
         a.descriptorPool = sh_dp_, a.descriptorSetCount = 1, a.pSetLayouts = &sh_dsl_;
         vk_check(vkAllocateDescriptorSets(dev_, &a, &sh_set_), "vkAllocateDescriptorSets(shadow)");
         void *mp = nullptr;
-        make_buffer(640, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, sh_ubo_, sh_ubo_mem_, &mp);
+        make_buffer(768, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, sh_ubo_, sh_ubo_mem_, &mp);
         sh_ubo_ptr_ = static_cast<float *>(mp);
-        std::memset(sh_ubo_ptr_, 0, 512);
+        std::memset(sh_ubo_ptr_, 0, 768);
         const VkDescriptorBufferInfo bi{sh_ubo_, 0, kShUboFloats * 4};
         const VkDescriptorImageInfo ii[3] = {{VK_NULL_HANDLE, sh_map_[0].view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL}, {VK_NULL_HANDLE, sh_map_[1].view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL}, {VK_NULL_HANDLE, sh_map_[2].view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL}};
         const VkDescriptorImageInfo si1{sh_cmp_smp_, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED}, si2{sh_raw_smp_, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
@@ -355,6 +692,16 @@ void create_shadow() {
         w[4].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER, w[4].pImageInfo = &si1;
         w[5].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER, w[5].pImageInfo = &si2;
         vkUpdateDescriptorSets(dev_, 6, w, 0, nullptr);
+        const VkDescriptorImageInfo oi{VK_NULL_HANDLE, obj_map_.view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
+        VkWriteDescriptorSet ow{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        ow.dstSet = sh_set_, ow.dstBinding = 6, ow.descriptorCount = 1, ow.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, ow.pImageInfo = &oi;
+        vkUpdateDescriptorSets(dev_, 1, &ow, 0, nullptr);
+        const VkDescriptorImageInfo mi{VK_NULL_HANDLE, mov_map_.view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
+        ow.dstBinding = 7, ow.pImageInfo = &mi;
+        vkUpdateDescriptorSets(dev_, 1, &ow, 0, nullptr);
+        const VkDescriptorBufferInfo cbi{co_buf_, 0, VK_WHOLE_SIZE};
+        ow.dstBinding = 8, ow.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, ow.pImageInfo = nullptr, ow.pBufferInfo = &cbi;
+        vkUpdateDescriptorSets(dev_, 1, &ow, 0, nullptr);
     }
     // pipeline layouts: far land (tex, sampler, lights, shadow; push 112), the game's prims (tex, sampler, shadow; push 96), the sea (its set, shadow), the caster pass (48 bytes of rows)
     {
@@ -417,7 +764,7 @@ void create_shadow() {
     if (a2c_on_) pipeline_for(8u | 16u | 32u | (1u << 12) | (1u << 13) | (1u << 14));
     for (std::uint32_t dt = 0; dt < 2; ++dt)
         for (std::uint32_t dw = 0; dw < 2; ++dw) {
-            if (sh_lt_cfg_) pipeline_for(1u | dt << 3 | dw << 4 | 1u << 5 | 1u << 14);   // B58: translucent prims (clouds, rain) get the lightning too
+            if (sh_lt_cfg_ || nf_on_) pipeline_for(1u | dt << 3 | dw << 4 | 1u << 5 | 1u << 14);   // B58: translucent prims (clouds, rain) get the lightning too
             pipeline_for(dt << 3 | dw << 4 | 1u << 5 | 1u << 14);
             if (a2c_on_) pipeline_for(dt << 3 | dw << 4 | 1u << 5 | 1u << 13 | 1u << 14);
         }
@@ -433,6 +780,7 @@ void create_shadow() {
 void sh_toggle(const Mesh &ms, const char *who) {
     if (sh_freed_) { std::fprintf(stderr, "[skyo-shadow] %s: ignored: the shadow memory was freed at start-up (SKYO_VR_SHADOW_FREE); restart with SHADOWS on\n", who); return; }
     sh_live_ = !sh_live_, sh_fade_t0_ = Clock::now(), sh_fade_t0_valid_ = true;
+    obj_note_skipped();
     std::fprintf(stderr, "[skyo-shadow] %s: sun shadows %s at field %llu\n", who, sh_live_ ? "ON" : "OFF", static_cast<unsigned long long>(ms.field));
 }
 bool sh_key_down(int mask) const {   // mask 1 = Shift, 2 = Ctrl, 4 = Alt must be down and no others
@@ -627,7 +975,8 @@ void shadow_frame() {
     sh_use_ = sh_world_on_ = sh_sea_on_ = sh_farobj_on_ = sh_lt_frame_ = false;
     if (!sh_ready_ || !mesh_ || stale_) return;
     const Mesh &ms = *mesh_;
-    if (sh_lt_cfg_ && !sh_lay_done_) sh_init_layouts();
+    if (!sh_lay_done_) sh_init_layouts();   // B242: also without lightning
+    if (!obj_lay_) sh_obj_layout();
     if (!sh_toggle_at_.empty() && ms.field != sh_toggle_last_) {   // TEST ONLY (SKYO_VR_SHADOW_KEY_TEST="field,field,..."): the same toggle as the key, at the first picture at or after each field
         sh_toggle_last_ = ms.field;
         while (!sh_toggle_at_.empty() && ms.field >= sh_toggle_at_.front()) { sh_toggle_at_.erase(sh_toggle_at_.begin()); sh_toggle(ms, "SKYO_VR_SHADOW_KEY_TEST (the key's action)"); }
@@ -691,6 +1040,8 @@ void shadow_frame() {
     }
     if (why) { sh_redraw(ms, sun, why); sh_force_ = false; }
     sh_last_field_ = ms.field;
+    sh_obj_frame(ms, E);   // B229: the objects' map, when due
+    sh_mov_frame(ms);      // B230: the turning parts' map
     // this frame's uniform data
     float *u = sh_ubo_ptr_;
     std::memset(u, 0, kShUboFloats * 4);
@@ -732,6 +1083,8 @@ void shadow_frame() {
     }
     if (sh_lt_active(ms)) { sh_fill_lt(u, ms); sh_lt_frame_ = true; ++sh_lt_frames_; }
     sh_fill_pool(u);   // B63
+    sh_obj_fill(u, E, u[60]);   // B229: same strength and fades as the land's, no roof rule
+    sh_fill_co(u, ms);          // B230
     sh_use_ = true;
     sh_world_on_ = sh_.obj, sh_sea_on_ = sh_.sea && sea_sh_pipe_ != VK_NULL_HANDLE, sh_farobj_on_ = sh_.farobj;
     ++sh_frames_on_;

@@ -35,9 +35,13 @@
 #include "vr_snap.h"   // B80 test only
 #include "vr_sea_spv.h"
 #include "vr_shaders_spv.h"
-#include "vr_shadow_spv.h"   // SKYO_VR_SUN_SHADOWS (docs\SHADOWS.md Gate B)
+#include "vr_shadow_spv.h"
+#include "vr_forest_spv.h"   // SKYO_VR_SUN_SHADOWS (docs\SHADOWS.md Gate B)
 #include "vr_smooth.h"
 #include "vr_sun.h"
+#include "vr_sky.h"   // B234 (docs\SKY.md): the sky by direction
+#include "vr_plane.h"      // B241 (docs\PLANE.md)
+#include "vr_plane_spv.h"
 #include "vr_ufo.h"      // B63: the own UFO (docs\UFO_LOOK.md)
 #include "vr_ufo_spv.h"
 #include "vr_texpack.h"
@@ -46,6 +50,16 @@
 #include "vr_hudcfg.h"   // B116 SKYO_HUD_MENU: the HUD parts the PC OPTIONS page HUD edits
 #include "vr_wind.h"   // B218 SKYO_WIND: the WIND display
 #include "vr_wind_disc.h"   // B221: its alphabet from the disc when the game has not loaded it
+#include "vr_clutter_gen.h"   // B243 (docs\CLUTTER.md)
+#include "vr_clutter_keep.h"
+#include "vr_clutter_spv.h"
+#include "vr_river.h"
+#include "vr_river_spv.h"
+#include <array>
+#include <atomic>
+#include <condition_variable>
+#include <memory>
+#include <mutex>
 #include "vr_speedrun_state.h"   // B112 SKYO_SPEEDRUN_HUD: the timer state the engine publishes (docs\SPEEDRUN.md)
 
 #include <algorithm>
@@ -66,6 +80,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace skyovr {
 namespace {
@@ -140,6 +155,14 @@ struct PushConstants {
 static_assert(sizeof(PushConstants) == 112, "push constants");
 
 [[noreturn]] void fail(const std::string &what) { throw std::runtime_error(what); }
+// TEST (B242): SKYO_VR_TEST_ALLOC_FAIL=clouds,blades,forest_video,forest_stage,forest_read = that feature's allocation or read fails
+bool test_alloc_fail(const char *feature) {
+    const char *v = std::getenv("SKYO_VR_TEST_ALLOC_FAIL");
+    if (!v || !std::strstr(v, feature)) return false;
+    std::fprintf(stderr, "[skyo-test] SKYO_VR_TEST_ALLOC_FAIL: %s fails\n", feature);
+    return true;
+}
+
 void vk_check(VkResult r, const char *what) {
     if (r != VK_SUCCESS) fail(std::string(what) + " failed: VkResult " + std::to_string(int(r)));
 }
@@ -239,6 +262,10 @@ public:
         create_sea2();
         create_ufo();   // B63: SKYO_UFO_LOOK (default 0 here): the own UFO's rounded hull, balls and halo (vr_ufo.inc)
         create_shadow();   // SKYO_VR_SUN_SHADOWS=1 (default 0) with SKYO_VR_LAND_OWN=1: the sun depth maps and the shadow pipelines (vr_shadow.inc); nothing without them
+        create_ground();   // B240: SKYO_VR_GROUND_VARY / _DETAIL, SKYO_VR_VALLEY_SHADE (vr_ground.inc); writes set 1 bindings 6..8 in any case
+        create_forest();   // B232: SKYO_VR_FOREST (default on; needs forest.bin beside the far land file and SKYO_VR_LAND_OWN): tree crowns (vr_forest.inc)
+        create_clutter();   // B243: SKYO_VR_CLUTTER (vr_clutter.inc)
+        create_river();     // B243: SKYO_VR_RIVERS (vr_river.inc)
         if (far_ready_) pipeline_for(1u | 8u | 16u | 32u | (1u << 12)), pipeline_for(8u | 16u | 32u | (1u << 12));
         for (std::uint32_t blend = 0; blend <= 4; ++blend)
             for (std::uint32_t dt = 0; dt < 2; ++dt)
@@ -804,8 +831,8 @@ private:
         dl.pBindings = &b0;
         vk_check(vkCreateDescriptorSetLayout(dev_, &dl, nullptr, &set_tex_), "vkCreateDescriptorSetLayout");
         {   // B80: the sampler set also carries the SMART mist map (binding 1) and its parameters (binding 2): every pipeline that uses set 1 can read them (smartfog.glsl)
-            const VkDescriptorSetLayoutBinding sb[3] = {b1, {1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}, {2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
-            dl.bindingCount = 3, dl.pBindings = sb;
+            const VkDescriptorSetLayoutBinding sb[9] = {b1, {1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}, {2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}, {3, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}, {4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}, {5, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}, {6, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}, {7, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}, {8, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};   // B240: 6, 7, 8 = the ground; B234: 3 = the sky (sky_common.glsl); B236: 4, 5 = clouds
+            dl.bindingCount = 9, dl.pBindings = sb;
             vk_check(vkCreateDescriptorSetLayout(dev_, &dl, nullptr, &set_smp_), "vkCreateDescriptorSetLayout");
             dl.bindingCount = 1;
         }
@@ -838,9 +865,9 @@ private:
                     si.maxAnisotropy = std::max(1.0f, aniso_used_);
                     vk_check(vkCreateSampler(dev_, &si, nullptr, &samplers_[f * 4 + u * 2 + v]), "vkCreateSampler");
                 }
-        const VkDescriptorPoolSize ps[3] = {{VK_DESCRIPTOR_TYPE_SAMPLER, 8}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 8}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 8}};
+        const VkDescriptorPoolSize ps[4] = {{VK_DESCRIPTOR_TYPE_SAMPLER, 8}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 8}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 24}, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 32}};
         VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-        dpi.maxSets = 8, dpi.poolSizeCount = 3, dpi.pPoolSizes = ps;
+        dpi.maxSets = 8, dpi.poolSizeCount = 4, dpi.pPoolSizes = ps;
         vk_check(vkCreateDescriptorPool(dev_, &dpi, nullptr, &smp_pool_), "vkCreateDescriptorPool");
         std::array<VkDescriptorSetLayout, 8> ls;
         ls.fill(set_smp_);
@@ -865,6 +892,7 @@ private:
                 vkUpdateDescriptorSets(dev_, 1, &w, 0, nullptr);
             }
         }
+        create_sky_buffer();   // B234
         // a white 1x1 texture (untextured draws, textures not uploaded yet): uploaded with the first frame's commands
         const std::uint32_t one = 0xFFFFFFFFu;
         white_pending_ = {0, 1, 1, {one}};
@@ -961,6 +989,9 @@ private:
         for (int j = 0; j < 3; ++j) u[12 + 4 * j + 0] = ms.far_m[j * 3 + 0] / sc, u[12 + 4 * j + 1] = -ms.far_m[j * 3 + 1] / sc, u[12 + 4 * j + 2] = -ms.far_m[j * 3 + 2] / sc;
     }
 
+#include "vr_sky.inc"
+#include "vr_plane.inc"   // B241
+
     void create_render_pass() {
         const bool ms = samples_ != VK_SAMPLE_COUNT_1_BIT;
         std::vector<VkAttachmentDescription> att;
@@ -1003,6 +1034,7 @@ private:
         VkRenderPassCreateInfo ri{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
         ri.attachmentCount = static_cast<std::uint32_t>(att.size()), ri.pAttachments = att.data(), ri.subpassCount = 1, ri.pSubpasses = &sub, ri.dependencyCount = 1, ri.pDependencies = &dep;
         vk_check(vkCreateRenderPass(dev_, &ri, nullptr, &rp_), "vkCreateRenderPass");
+        create_sky_pipeline();   // B242: at start, but only once the render pass exists
     }
 
     void create_offscreen_targets() {
@@ -1148,14 +1180,15 @@ private:
         const bool one_sample = (kind & (1u | 2u | 8u)) != 0;
         const bool is_far = ((key >> 12) & 1) != 0;   // the far land's pipeline (far.vert / far.frag, FarVertex, its own layout)
         const bool is_sh = ((key >> 14) & 1) != 0;    // SKYO_VR_SUN_SHADOWS: the shadow variant (far_sh / world_sh shaders, layouts with the shadow set); never asked for with the switch off
+        const bool is_plane = ((key >> 15) & 1) != 0;   // B241: the player's plane, lit
         VkPipelineShaderStageCreateInfo st[2] = {{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}, {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}};
-        st[0].stage = VK_SHADER_STAGE_VERTEX_BIT, st[0].module = is_sh ? (is_far ? sh_far_vs_ : sh_world_vs_) : is_far ? far_vs_ : vs_, st[0].pName = "main";
-        st[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT, st[1].module = is_sh ? (is_far ? sh_far_fs_ : sh_world_fs_) : is_far ? far_fs_ : fs_, st[1].pName = "main";
+        st[0].stage = VK_SHADER_STAGE_VERTEX_BIT, st[0].module = is_plane ? (is_sh ? plane_sh_vs_ : plane_vs_) : is_sh ? (is_far ? sh_far_vs_ : sh_world_vs_) : is_far ? far_vs_ : vs_, st[0].pName = "main";
+        st[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT, st[1].module = is_plane ? (is_sh ? plane_sh_fs_ : plane_fs_) : is_sh ? (is_far ? sh_far_fs_ : sh_world_fs_) : is_far ? far_fs_ : fs_, st[1].pName = "main";
         const VkVertexInputBindingDescription bind{0, static_cast<std::uint32_t>(is_far ? sizeof(FarVertex) : sizeof(Vertex)), VK_VERTEX_INPUT_RATE_VERTEX};
-        const VkVertexInputAttributeDescription attrs[4] = {{0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(Vertex, x)}, {1, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(Vertex, u)},
+        const VkVertexInputAttributeDescription attrs[5] = {{4, 0, VK_FORMAT_R8G8B8A8_SNORM, offsetof(Vertex, nrm)}, {0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(Vertex, x)}, {1, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(Vertex, u)},
                                                             {2, 0, VK_FORMAT_R8G8B8A8_UNORM, offsetof(Vertex, rgba)}, {3, 0, is_far ? VK_FORMAT_R8G8B8A8_SNORM : VK_FORMAT_R32_SFLOAT, static_cast<std::uint32_t>(is_far ? offsetof(FarVertex, nrm) : offsetof(Vertex, fog))}};
         VkPipelineVertexInputStateCreateInfo vin{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
-        vin.vertexBindingDescriptionCount = 1, vin.pVertexBindingDescriptions = &bind, vin.vertexAttributeDescriptionCount = 4, vin.pVertexAttributeDescriptions = attrs;
+        vin.vertexBindingDescriptionCount = 1, vin.pVertexBindingDescriptions = &bind, vin.vertexAttributeDescriptionCount = is_plane ? 5 : 4, vin.pVertexAttributeDescriptions = is_plane ? attrs : attrs + 1;
         VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
         ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
         VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
@@ -1210,7 +1243,7 @@ private:
         dy.dynamicStateCount = 2, dy.pDynamicStates = dyn;
         VkGraphicsPipelineCreateInfo pi{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
         pi.stageCount = 2, pi.pStages = st, pi.pVertexInputState = &vin, pi.pInputAssemblyState = &ia, pi.pViewportState = &vp, pi.pRasterizationState = &rs;
-        pi.pMultisampleState = &ms, pi.pDepthStencilState = (kind & 8u) ? nullptr : &ds, pi.pColorBlendState = &bs, pi.pDynamicState = &dy, pi.layout = is_sh ? (is_far ? far_sh_layout_ : world_sh_layout_) : is_far ? far_layout_ : layout_;
+        pi.pMultisampleState = &ms, pi.pDepthStencilState = (kind & 8u) ? nullptr : &ds, pi.pColorBlendState = &bs, pi.pDynamicState = &dy, pi.layout = is_plane ? (is_sh ? plane_sh_layout_ : plane_layout_) : is_sh ? (is_far ? far_sh_layout_ : world_sh_layout_) : is_far ? far_layout_ : layout_;
         pi.renderPass = (kind & 3u) ? panel_rp_ : (kind & 8u) ? quad_rp_ : rp_;
         VkPipeline p;
         skyo_diag::timed("vulkan", "pipeline", skyo_diag::fnv(&key, sizeof key), [&] { vk_check(vkCreateGraphicsPipelines(dev_, pcache_, 1, &pi, nullptr, &p), "vkCreateGraphicsPipelines"); return 0; });  // B134: key = the pipeline key (blend, depth, kind bits)
@@ -1865,6 +1898,7 @@ private:
         }
         smart_upload(used);   // B80
         movie_step(used);   // B117
+        plane_step(used);   // B241
         if (ev && !reup_.empty()) {   // B127: freed textures that a draw asked for, made again from their host copies
             std::size_t i = 0;
             for (; i < reup_.size(); ++i) {
@@ -1882,6 +1916,7 @@ private:
             reup_.erase(reup_.begin(), reup_.begin() + static_cast<std::ptrdiff_t>(i));
         }
         while (!todo_.empty()) {
+            plane_painter_.note(todo_.front().hash, todo_.front().w, todo_.front().h, todo_.front().px);   // B241
             PendingTexture &t = todo_.front();
             if (tex_.count(t.hash)) { todo_.pop_front(); continue; }
             if (ev) {
@@ -1903,6 +1938,7 @@ private:
             gt.evictable = true, gt.last_used = tex_now_ms_, evictable_bytes_ += gt.bsize;   // (without eviction only the bookkeeping for the usage line)
             tex_[t.hash] = gt;
             tp_.register_near(&tex_[t.hash], t.hash, t.w, t.h, t.px);   // texture pack: exact key, then the crop lookup (worker thread)
+            nf_note_texture(t);   // B229
             if (const char *td = env("SKYO_VR_TEX_DUMP")) {   // B14 debug: every texture up to 512x512 as hash.ppm (rgb) and hash_a.pgm (alpha)
                 if (!t.px.empty() && t.w * t.h <= 512u * 512u) {
                     char nm[512];
@@ -1955,6 +1991,7 @@ private:
         std::memcpy(pc.vp, vp.m, sizeof pc.vp);
         pc.q[0] = srgb_ ? 1.0f : 0.0f;
         const std::size_t iend = std::min(i1, list.size());
+        const bool shadow_ok_or_land_ = shadow_ok || (mesh_ && &list == &mesh_->land_game);   // B234: the world's own lists
         for (std::size_t di = i0; di < iend; ++di) {
             const Draw &d = list[di];
             const DrawKey &k = d.key;
@@ -1962,13 +1999,32 @@ private:
             if (ghost_pass_ && d.own != 1) continue;   // B113: the ghost pass draws the own aircraft's prims only (not its shadow / trails)
             if (!ghost_pass_ && d.own && ghost_hide_own_) continue;   // B122: first person without SKYO_VR_SHOW_PLANE: the aircraft was only let through for the ghost; the player's own copy is not shown
             if (vp_own) std::memcpy(pc.vp, (d.own == 3 && vp_sh ? *vp_sh : d.own == 4 && vp_tr ? *vp_tr : d.own ? *vp_own : vp).m, sizeof pc.vp);
-            const bool shd_sun = shadow_ok && sh_use_ && sh_world_on_ && !sky && k.blend == 0 && k.color_write && !k.alpha_mode && !k.sky && d.own != 3 && d.own != 4 && (sh_.own || !d.own);   // opaque prims of the game's own: the sun's share is taken out by the ratio
+            // B229 NEARFIX: a near draw of a placed object (by its texture), only in the world list, never the aircraft, the sky, effects or the HUD
+            int nf = -1;
+            bool nf_tree = false, nf_solid = false;
+            if (nf_on_ && shadow_ok && !sky && !k.sky && !d.own && !ghost_pass_ && k.tme && k.color_write && !k.alpha_mode && k.blend == 1) {
+                const auto oi = nf_tex_.find(k.tex);
+                if (oi != nf_tex_.end()) {
+                    bool full = true;   // every corner of this draw fully opaque (a fading object stays as before)
+                    for (std::uint32_t v = d.first; v < d.first + d.count && full; ++v) full = (mesh_->verts[v].rgba >> 24) >= 0x80u;
+                    if (full) {
+                        nf = static_cast<int>(oi->second);
+                        nf_tree = fo_tex_[nf].aim == 321 && k.tcc && fo_tex_all_ && !fo_game_filter_ && fo_tex_[nf].gpu.set;
+                        nf_solid = !nf_tree && fo_opaque_[nf];
+                    }
+                }
+            }
+            const bool a2c = nf_tree ? a2c_on_ : a2c_draw(k, sky);
+            const std::uint32_t blend = nf_tree ? 0u : k.blend;
+            const bool shd_sun = shadow_ok && sh_use_ && sh_world_on_ && !sky && (k.blend == 0 || nf_tree || nf_solid) && k.color_write && !k.alpha_mode && !k.sky && d.own != 3 && d.own != 4 && (sh_.own || !d.own);   // opaque prims of the game's own: the sun's share is taken out by the ratio
+            if (shd_sun && nf_solid) ++nf_draws_shadow_;
+            if (nf_tree) ++nf_draws_tree_;
             const bool shd_lt = !shd_sun && shadow_ok && sh_use_ && sh_lt_frame_ && sh_world_on_ && !sky && k.blend == 1 && k.color_write && !k.alpha_mode && !k.sky && d.own != 3 && d.own != 4;   // B58: translucent prims (clouds, rain, haze) get the lightning but no sun ratio
             const bool shd = shd_sun || shd_lt;
             if (pf_world_) pf_mark(k.blend ? kPfSee : kPfOpaque);   // B175
             const bool gfade = ghost_pass_ && ghost_alpha_ < 0.999f;   // B122: the faded ghost: normal alpha blend (blend 1), fixed alpha = the fade, no alpha-to-coverage
             const std::uint32_t pk = gfade ? (1u | ((sky && !flare_depth_ ? 0u : k.depth_test) << 3) | ((sky ? 0u : k.depth_write) << 4) | (std::uint32_t(k.color_write) << 5) | (shd ? 1u << 14 : 0u))
-                                           : (k.blend | ((sky && !flare_depth_ ? 0u : k.depth_test) << 3) | ((sky ? 0u : k.depth_write) << 4) | (std::uint32_t(k.color_write) << 5) | (a2c_draw(k, sky) ? 1u << 13 : 0u) | (shd ? 1u << 14 : 0u));
+                                           : (blend | ((sky && !flare_depth_ ? 0u : k.depth_test) << 3) | ((sky ? 0u : k.depth_write) << 4) | (std::uint32_t(k.color_write) << 5) | (a2c ? 1u << 13 : 0u) | (shd ? 1u << 14 : 0u));
             if (pk != cur_pipe) {
                 vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_for(pk));
                 cur_pipe = pk;
@@ -1978,7 +2034,12 @@ private:
             VkDescriptorSet set = white_.set;
             float tus = 1.0f, tvs = 1.0f;
             bool tpk = false;   // the texture pack's BC7 image is used for this draw (alpha scale in the shader, UV scale for a cropped replacement)
-            if (k.tme) {
+            if (nf_tree) {   // the far copy's own texture (alpha-correct, coverage-preserving mips; or the pack's)
+                set = fo_tex_[nf].gpu.set;
+                tpk = tp_.pick(fo_tex_[nf].gpu, set, tus, tvs, false);
+                auto it = tex_find(k.tex);
+                (void)it;   // the game's texture stays in use (not evicted)
+            } else if (k.tme) {
                 auto it = tex_find(k.tex);
                 if (it != tex_.end()) { set = it->second.set; tpk = tp_.pick(it->second, set, tus, tvs, k.filter == 0); }
                 else tex_miss_draw(k.tex);
@@ -1987,18 +2048,39 @@ private:
                 vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, bl, 0, 1, &set, 0, nullptr);
                 cur_set = set;
             }
-            const std::uint32_t si = std::uint32_t(k.filter) * 4 + std::uint32_t(k.wrap_u) * 2 + k.wrap_v;
+            const std::uint32_t si = std::uint32_t(nf_tree ? 1 : k.filter) * 4 + std::uint32_t(k.wrap_u) * 2 + k.wrap_v;
             if (si != cur_smp) {
                 vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, bl, 1, 1, &smp_sets_[si], 0, nullptr);
                 cur_smp = si;
             }
             if (need_sh) { vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, world_sh_layout_, 2, 1, &sh_set_, 0, nullptr); need_sh = false; }
             pc.p[0] = std::uint32_t(k.tme) | std::uint32_t(k.tfx) << 1 | std::uint32_t(k.tcc) << 3 | std::uint32_t(k.fge) << 4 | std::uint32_t(k.ate) << 5 | std::uint32_t(k.atst) << 6 |
-                      std::uint32_t(k.aref) << 9 | std::uint32_t(k.alpha_mode) << 17 | (a2c_draw(k, sky) ? 1u << 19 : 0u) | (tpk ? 1u << 23 : 0u) | (shd_lt ? 1u << 24 : 0u);
+                      std::uint32_t(k.aref) << 9 | std::uint32_t(k.alpha_mode) << 17 | (a2c ? 1u << 19 : 0u) | (tpk ? 1u << 23 : 0u) | (shd_lt ? 1u << 24 : 0u);
+            if (nf_tree) pc.p[0] = (pc.p[0] & ~((7u << 6) | (255u << 9))) | 1u << 5 | 5u << 6 | 64u << 9 | 1u << 25;   // B229: alpha test ">= half opacity" (the far copy's cut; OBJECT_POPIN.md O5), and bit 25 = a tree card: lit as if facing up (the far copy's normals)
+            if (!sky && !k.sky && shadow_ok_or_land_ && k.color_write && !k.alpha_mode && blend <= 1 && d.own != 3 && d.own != 4) pc.p[0] |= 1u << 26;   // B234 SKYO_VR_LAND_LIFT
+            if (sky || k.sky) pc.p[0] |= 1u << 27;
             pc.p[1] = k.fogcol;
             pc.p[2] = tus != 1.0f ? texpack::float_bits(tus) : 0u, pc.p[3] = tvs != 1.0f ? texpack::float_bits(tvs) : 0u;
             pc.q[1] = static_cast<float>(k.alpha_fix) / 128.0f;
             if (gfade) pc.p[0] = (pc.p[0] | (1u << 17)) & ~(1u << 19), pc.q[1] = ghost_alpha_;
+            if (plane_draw(d, sky)) {   // B241 (also the ghost pass: the ghost looks like the plane)
+                if (skyo::plane::paint() > 0 && k.tme) {
+                    plane_painter_.want(k.tex);
+                    const auto pt = plane_tex_.find(k.tex);
+                    if (pt != plane_tex_.end()) {   // until then the game's own picture
+                        set = pt->second, pc.p[0] &= ~(1u << 23), pc.p[2] = pc.p[3] = 0u;
+                        vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, bl, 0, 1, &set, 0, nullptr);
+                        cur_set = set;
+                    }
+                }
+                const VkPipelineLayout pl = skyo::plane::light() > 0 ? plane_bind(pk, shd, set, si) : VK_NULL_HANDLE;
+                if (pl) {
+                    vkCmdPushConstants(cmd_, pl, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
+                    vkCmdDraw(cmd_, d.count, 1, d.first, 0);
+                    cur_pipe = ~0u, cur_smp = ~0u, cur_set = VK_NULL_HANDLE, cur_shd = false, need_sh = false;   // the next draw binds its own again
+                    continue;
+                }
+            }
             vkCmdPushConstants(cmd_, shd ? world_sh_layout_ : layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
             vkCmdDraw(cmd_, d.count, 1, d.first, 0);
         }
@@ -2332,6 +2414,10 @@ private:
         sun_prepare();   // SKYO_VR_SUN_OCCLUDE / SKYO_VR_FLARE_SIZE / SKYO_VR_FLARE_STRENGTH (nothing when all are at their off values)
         if (sun_use_ && sun_ts_) { vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, sun_ts_, 0); sun_ts_pending_ = true; }
         if (mesh_ && !stale_) { land_ring_watch(*mesh_); land_decide(*mesh_); }   // SKYO_VR_LAND_OWN: ONE land source for both eyes of this frame
+        ground_frame();   // B240: the ground up close (vr_ground.inc)
+        fr_frame();   // B232: the trees' upload and parameters (outside any render pass, before the objects' sun map)
+        clutter_frame();   // B243
+        sky_frame();   // B234: the sky's table and parameters
         shadow_frame();   // SKYO_VR_SUN_SHADOWS: the maps (when due) and this frame's shadow data, for both eyes (outside any render pass)
         const float clear_rgb = static_cast<float>(env_num("SKYO_VR_CLEAR", 0.03));
         for (int e = 0; e < eye_n_; ++e) {   // eye_n_ = 1 in the flat build
@@ -2340,6 +2426,7 @@ private:
             if (mesh_ && mesh_->has_bg && !stale_ && !env("SKYO_VR_BG_DARK") && !(mesh_->hud && !mesh_->flight))   // the game's own clear colour (the sky) behind the world
                 rgb[0] = float(mesh_->bg_rgba & 255) / 255.0f, rgb[1] = float((mesh_->bg_rgba >> 8) & 255) / 255.0f, rgb[2] = float((mesh_->bg_rgba >> 16) & 255) / 255.0f;
             if (br_on_) brief_clear_colour(rgb);   // B193
+            if (sky_now_) for (int k = 0; k < 3; ++k) rgb[k] = sky_horizon_[k];   // B234: the sky is drawn over it; this is the border round a scaled-down eye image
             for (float &x : rgb) x = srgb_ ? std::pow(x, 2.2f) : x;
             cv[0].color = {{rgb[0], rgb[1], rgb[2], 1.0f}};
             cv[1].depthStencil = {0.0f, 0};   // reversed Z
@@ -2354,13 +2441,14 @@ private:
             if (br_on_) brief_record(e);   // B193: the briefing scene in place of the world
             else if (mesh_ && !mesh_->verts.empty() && !stale_) {
                 const VkDeviceSize zero = 0;
+                if (!sm_only_own_) record_sky(proj[e], sky_view[e]);   // B234: behind everything, the game's clouds included
                 vkCmdBindVertexBuffers(cmd_, 0, 1, &vb_, &zero);
-                if (!sm_only_own_) record_list(mesh_->sky, true, mul(proj[e], sky_view[e]));
-                if (!sm_only_own_ && !mesh_->stars.empty()) record_list(mesh_->stars, true, mul(proj[e], sky_view[e]));   // B97 (SKYO_VR_STARS): the night stars, at infinity, before the far land / sea / world so those hide them
+                if (!sm_only_own_) record_game_sky(mul(proj[e], sky_view[e]));
+                if (!sm_only_own_ && !mesh_->stars.empty() && !(sky_now_ && sky_ptr_->wnd[3] > 0.0f)) record_list(mesh_->stars, true, mul(proj[e], sky_view[e]));   // B97 (SKYO_VR_STARS): the night stars, at infinity, before the far land / sea / world so those hide them
                 wash_replaced_ = false, wash_late_n_ = 0;   // B16: set again by the far sea below
                 if (far_ready_ && !sm_only_own_) {   // far land under the game's own world (depth tested against it), then back to the mesh buffer
                     if (far_qp_) vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, far_qp_, 2 * e);
-                    sea2_eye_ = e;
+                    sea2_eye_ = e, fr_eye_ = e;
                     pf_mark(kPfFar);
                     record_farland(proj[e], view[e]);
                     pf_mark(kPfOther);
@@ -2685,9 +2773,11 @@ private:
         sea2_poll();
         ufo_poll();
         sh_poll();
+        cloud_poll();   // B242
         vkResetCommandBuffer(cmd_, 0);
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         vk_check(vkBeginCommandBuffer(cmd_, &bi), "vkBeginCommandBuffer");
+        if (cloud_img_[0]) cloud_images_ready();   // B242: a picture before the first sky frame already has the cloud pictures bound
     }
     void end_submit() {
         vk_check(vkEndCommandBuffer(cmd_), "vkEndCommandBuffer");
@@ -3233,6 +3323,41 @@ private:
     std::uint32_t fo_stat_drawn_ = 0, fo_stat_hidden_ = 0, fo_stat_overlap_ = 0, fo_stat_culled_ = 0, fo_stat_far_ = 0, fo_events_ = 0, fo_stat_draws_ = 0;
     std::uint64_t fo_stat_tris_ = 0;
 
+    // ---- B229 (docs\SCENERY_LOOK.md): the game's NEAR object draws. SKYO_VR_NEARFIX (default 1; 0 = as before): a near draw with a placed-object texture whose texture and corner alpha are fully opaque takes the hill
+    // shadows although the game draws it blended; the tree texture (AIM 321) is drawn like our far copy (linear, mips, coverage cut-out at half opacity). A near texture is known by the content key of its pixels
+    // with the RGB of the alpha-0 texels set to black (farobj.bin stores them like that). SKYO_VR_OBJSHADOW (vr_shadow.inc) uses fo_opaque_ for the cut-out casters.
+    bool nf_on_ = false;
+    std::unordered_map<std::uint64_t, std::uint32_t> nf_key_, nf_tex_;   // blackened-pixel key -> object texture; near texture hash (DrawKey::tex) -> object texture
+    std::unordered_set<std::uint32_t> nf_size_;                         // w << 16 | h of the object textures
+    std::vector<std::uint8_t> fo_opaque_;                               // per object texture: every texel fully opaque
+    std::uint32_t nf_logs_ = 0;
+    std::uint64_t nf_draws_shadow_ = 0, nf_draws_tree_ = 0;
+    void nf_index_textures() {
+        fo_opaque_.assign(fo_tex_.size(), 1);
+        for (std::uint32_t i = 0; i < fo_tex_.size(); ++i) {
+            const FoTex &t = fo_tex_[i];
+            const std::size_t n = static_cast<std::size_t>(t.w) * t.h;
+            std::vector<std::uint32_t> px(n);
+            std::memcpy(px.data(), fo_data_.data() + t.off, n * 4);
+            for (std::uint32_t &c : px) { if ((c >> 24) < 128u) fo_opaque_[i] = 0; if ((c >> 24) == 0u) c = 0u; }
+            nf_key_[texpack::skyo_key(reinterpret_cast<const std::uint8_t *>(px.data()), t.w, t.h)] = i;
+            nf_size_.insert(static_cast<std::uint32_t>(t.w) << 16 | t.h);
+        }
+    }
+    void nf_note_texture(const PendingTexture &t) {   // at a game texture's upload
+        if (!nf_on_ || !nf_size_.count(t.w << 16 | t.h) || t.px.size() != static_cast<std::size_t>(t.w) * t.h) return;
+        std::vector<std::uint32_t> px(t.px.begin(), t.px.end());
+        for (std::uint32_t &c : px) if ((c >> 24) == 0u) c = 0u;
+        const auto it = nf_key_.find(texpack::skyo_key(reinterpret_cast<const std::uint8_t *>(px.data()), t.w, t.h));
+        if (it == nf_key_.end()) return;
+        nf_tex_[t.hash] = it->second;
+        if (nf_logs_ < 60) {
+            ++nf_logs_;
+            std::fprintf(stderr, "[skyo-obj] NEARFIX: near texture %016llx %ux%u = object texture AIM %u (%s)\n", static_cast<unsigned long long>(t.hash), t.w, t.h, fo_tex_[it->second].aim,
+                         fo_tex_[it->second].aim == 321 ? "trees: linear, mips, coverage edge, hill shadows" : fo_opaque_[it->second] ? "opaque: hill shadows" : "cut-out: left as before");
+        }
+    }
+
     void create_farobj() {
         if (!farobj_requested()) { std::fprintf(stderr, "[skyo-obj] SKYO_VR_FAROBJ off (not set or 0): no host-drawn far objects, old behaviour\n"); return; }
         if (!far_ready_) { std::fprintf(stderr, "[skyo-obj] SKYO_VR_FAROBJ needs the far land (SKYO_VR_FARLAND=1 and a farland.bin): far objects OFF\n"); return; }
@@ -3395,6 +3520,7 @@ private:
         }
         if (fo_recs_.empty() || baked.empty()) { std::fprintf(stderr, "[skyo-obj] FAROBJ: no records after the type filter: far objects OFF\n"); fo_data_.clear(); return; }
         void *mp = nullptr;
+        co_build(baked);   // B230 (vr_contact.inc): contact darkening pictures from the same vertices
         make_buffer(baked.size() * sizeof(FarVertex), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, fo_vb_, fo_mem_, &mp);
         std::memcpy(mp, baked.data(), baked.size() * sizeof(FarVertex));
         fo_hid_run_.assign(fo_recs_.size(), 0), fo_hid_prev_.assign(fo_recs_.size(), 0), fo_cut_np_.assign(fo_recs_.size(), 0xFFFFu);
@@ -3431,6 +3557,9 @@ private:
                          fo_sortcut_ ? "ON" : "off", static_cast<double>(fo_cut_m_), static_cast<double>(fo_cut_margin_), nrec, ntri, fo_polys_.size(), sl.empty() ? "" : " | ", sl.c_str());
         }
         fo_ready_ = true;
+        nf_index_textures();
+        nf_on_ = env_num("SKYO_VR_NEARFIX", 1.0) != 0.0;
+        std::fprintf(stderr, "[skyo-obj] NEARFIX %s (SKYO_VR_NEARFIX=0 off): near object draws with fully opaque texture and corners take the hill shadows; near trees (texture 321) get linear filtering, mips and the coverage edge of the far copy\n", nf_on_ ? "ON" : "off");
         fo_phase_ = fo_anim_ && !fo_dyn_.empty() && env_num("SKYO_VR_FAROBJ_PHASE", 1.0) != 0.0;
         if (fo_phase_) fo_phase_init();
         else std::fprintf(stderr, "[skyo-obj] FAROBJ_PHASE off (SKYO_VR_FAROBJ_PHASE=0 or no animation): old windmill angles\n");
@@ -3558,6 +3687,8 @@ private:
         const double a = D.kind == 1 ? R.ang_base - static_cast<double>(R.r8) * steps : R.ang_base + 0.5 * steps;
         return std::fmod(a, 360.0);
     }
+    std::uint64_t fo_anim_field_ = ~0ull;   // B230: the blade shadows need the angles before the eye passes
+    void fo_anim_once(const Mesh &ms) { if (ms.field != fo_anim_field_) fo_anim_field_ = ms.field, fo_anim_update(ms); }
     void fo_anim_update(const Mesh &ms) {   // once per new field: take the game's live angles, keep phase when its actor appears / goes
         if (!fo_anim_ || fo_dyn_.empty()) return;
         if (fo_phase_) { fo_phase_update(ms); return; }   // B222
@@ -3767,7 +3898,7 @@ private:
         std::int32_t slot_of_chunk_hint = 0;
         (void)slot_of_chunk_hint;
         const bool new_field = ms.field != fo_last_field_ && !overlay;
-        if (new_field) fo_last_field_ = ms.field, fo_anim_update(ms);
+        if (new_field) fo_last_field_ = ms.field, fo_anim_once(ms);
         const bool night = fo_night_on_ && ms.far_night;   // B194
         if (new_field && fo_night_on_ && static_cast<int>(night) != fo_night_state_) {
             fo_night_state_ = night ? 1 : 0;
@@ -3849,7 +3980,7 @@ private:
                 bool out = false;
                 for (int p = 0; p < 4; ++p) if (pl[p][0] * ec[0] + pl[p][1] * ec[1] + pl[p][2] * ec[2] + pl[p][3] < -rad) { out = true; break; }
                 if (out) { ++culled; continue; }
-                fpc.q[1] = 0.0f, fpc.q[2] = 0.0f, fpc.q[3] = bias;
+                fpc.q[1] = 1e-6f, fpc.q[2] = 0.0f, fpc.q[3] = bias;   // B230: q.y > 0 marks an object for far_sh.frag (no contact darkening on objects); as a height offset it is nothing
                 // state of one group (pipeline, textures, push constants); false = nothing to draw
                 auto setup_group = [&](const FoGroup &G) -> bool {
                         std::uint32_t tex = G.tex;
@@ -3933,6 +4064,8 @@ private:
     }
     void print_farobj_stats() {
         if (!fo_ready_) return;
+        if (nf_on_) std::fprintf(stderr, "[skyo-obj] NEARFIX so far: %zu near textures known as object textures, draws given the hill shadows %llu, tree draws with the far copy's texture %llu\n", nf_tex_.size(), static_cast<unsigned long long>(nf_draws_shadow_), static_cast<unsigned long long>(nf_draws_tree_));
+        sh_obj_stats();
         std::fprintf(stderr, "[skyo-obj]   far objects per eye (last field): %u records drawn (%llu triangles, %u draw calls), %u game copies active (%u of them still drawn by us during the overlap), %u outside the view, %u beyond %.0f m | textures %s\n",
                      fo_stat_drawn_, static_cast<unsigned long long>(fo_stat_tris_), fo_stat_draws_, fo_stat_hidden_, fo_stat_overlap_, fo_stat_culled_, fo_stat_far_, static_cast<double>(fo_dist_), fo_tex_all_ ? "all resident" : "still uploading (nothing drawn yet)");
         if (fo_sortcut_ && fo_stat_part_) std::fprintf(stderr, "[skyo-obj]   SORTCUT (last field, per eye): %u game-copied see-through records, ours draws %u triangles of their %u polygons\n", fo_stat_part_, fo_stat_part_tris_, fo_stat_part_all_);
@@ -3968,7 +4101,12 @@ private:
 #include "vr_ufo.inc"   // B63: the own UFO
 #include "vr_briefing.inc"   // B193: the 3D mission briefing (VR only)
 #include "vr_sea.inc"   // the new sea (SKYO_VR_SEA=1, docs\NEW_SEA.md)
+#include "vr_contact.inc"  // B230: contact darkening round the placed objects (SKYO_VR_CONTACT)
 #include "vr_shadow.inc"   // sun shadows of the land (SKYO_VR_SUN_SHADOWS=1, docs\SHADOWS.md Gate B)
+#include "vr_forest.inc"   // B232: tree crowns on the forest ground (SKYO_VR_FOREST, docs\FOREST.md)
+#include "vr_ground.inc"   // B240: the ground up close
+#include "vr_clutter.inc"   // B243: bushes, stones, grass tufts
+#include "vr_river.inc"     // B243: the rivers
     void create_sea() {
         sea_on_ = farsea_requested() && far_ready_;
         if (!sea_on_) { std::fprintf(stderr, "[skyo-far] FARSEA off (SKYO_VR_FARSEA=0 or no far land)\n"); return; }
@@ -4417,6 +4555,8 @@ private:
                         set = T.gpu.set, smp = 4 + (G.wrap & 1) * 2 + ((G.wrap >> 1) & 1);
                         fpc.tint[0] = fpc.tint[1] = fpc.tint[2] = 1.0f, fpc.tint[3] = 1.0f;
                         { float tus = 1.0f, tvs = 1.0f; if (tp_.pick(T.gpu, set, tus, tvs, false)) fpc.tint[1] = 128.0f / 255.0f; }   // texture pack: BC7 image, alpha stored x 255 / 128
+                        fpc.tint[0] = fr_floor_of(G.tex);   // B232: forest ground under near tree crowns is darker (1 = no change)
+                        fpc.tint[2] = gr_code_of(G.tex, G.wrap);   // B240
                         ++gtex;
                     } else {
                         for (int k = 0; k < 3; ++k) fpc.tint[k] = static_cast<float>(G.tint[k]) / 128.0f;
@@ -4546,6 +4686,7 @@ private:
                             set = T.gpu.set, smp = 4 + (G.wrap & 1) * 2 + ((G.wrap >> 1) & 1);
                             fpc.tint[0] = fpc.tint[1] = fpc.tint[2] = 1.0f, fpc.tint[3] = 1.0f;
                             { float tus = 1.0f, tvs = 1.0f; if (tp_.pick(T.gpu, set, tus, tvs, false)) fpc.tint[1] = 128.0f / 255.0f; }
+                            fpc.tint[2] = gr_code_of(G.tex, G.wrap);   // B240 (side pieces)
                         } else {
                             for (int q = 0; q < 3; ++q) fpc.tint[q] = static_cast<float>(G.tint[q]) / 128.0f;
                             fpc.tint[3] = 0.0f;
@@ -4570,6 +4711,8 @@ private:
             vkCmdBindIndexBuffer(cmd_, far_ib_, 0, VK_INDEX_TYPE_UINT32);
         }
         record_farobj(proj, view, pl, game_draws, overlay, shf && sh_farobj_on_);   // SKYO_VR_FAROBJ (docs\OBJECT_POPIN.md O6): the host-drawn scenery objects, after the terrain
+        if (!overlay) record_forest(ms, proj, view, pl, shf);   // B232 SKYO_VR_FOREST: the tree crowns, after the land and the objects
+        if (!overlay) record_clutter(ms, proj, view, pl, shf), record_river(ms, proj, view, pl, shf);   // B243
         if (overlay) { far_stat_ring_drawn_ = nch; return; }
         far_stat_chunks_ = nch, far_stat_tris_ = ntri, far_stat_skipped_ring_ = nring, far_stat_culled_ = ncull;
         far_stat_draws_ = ndraw, far_stat_groups_tex_ = gtex, far_stat_groups_tint_ = gtint, far_stat_map_ = gmap, far_stat_flat_ = gflat, far_stat_miss_tex_ = miss_tex, far_stat_miss_alb_ = miss_alb;
@@ -6740,6 +6883,8 @@ private:
                      uses_total_hist_[5] + uses_total_hist_[6] + uses_total_hist_[7] + uses_total_hist_[8], session_ ? (running_ ? "running" : "not running") : "none");
         tp_.log_stats(true);
         tp_.stop();
+        forest_stop();   // B232
+        clutter_stop();   // B243
         if (dev_) vkDeviceWaitIdle(dev_);
         skyo::rpt::shutdown();   // B146
         if (dev_ && pcache_) {   // B9: save the pipeline cache (to a temp file, then rename)

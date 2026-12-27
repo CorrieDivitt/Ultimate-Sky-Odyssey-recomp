@@ -453,6 +453,12 @@
               <StackPanel VerticalAlignment="Center"><TextBlock Style="{StaticResource L}" Text="Lightning"/><TextBlock Style="{StaticResource S}" Text="Lights up land and sea."/></StackPanel>
               <ComboBox x:Name="cmbLightning" Grid.Column="1" Width="230" Style="{StaticResource Drop}"/></Grid>
             <Grid Style="{StaticResource Row}"><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+              <StackPanel VerticalAlignment="Center" Margin="0,0,10,0"><TextBlock Style="{StaticResource L}" Text="Clouds"/><TextBlock Style="{StaticResource S}" Text="In fair weather. Storms stay."/></StackPanel>
+              <ComboBox x:Name="cmbClouds" Grid.Column="1" Width="230" Style="{StaticResource Drop}"/></Grid>
+            <Grid Style="{StaticResource Row}"><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+              <StackPanel VerticalAlignment="Center" Margin="0,0,10,0"><TextBlock Style="{StaticResource L}" Text="Forest"/><TextBlock Style="{StaticResource S}" Text="Tree crowns. Needs graphics memory."/></StackPanel>
+              <ComboBox x:Name="cmbForest" Grid.Column="1" Width="230" Style="{StaticResource Drop}"/></Grid>
+            <Grid Style="{StaticResource Row}"><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
               <StackPanel VerticalAlignment="Center" Margin="0,0,10,0"><TextBlock Style="{StaticResource L}" Text="UFO shine and glow"/><TextBlock x:Name="n_ufo" Style="{StaticResource S}" Visibility="Collapsed"/></StackPanel>
               <CheckBox x:Name="swUfo" Grid.Column="1" Style="{StaticResource Switch}"/></Grid>
             <Grid Style="{StaticResource Row}"><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>

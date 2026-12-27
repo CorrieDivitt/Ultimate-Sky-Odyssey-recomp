@@ -79,6 +79,7 @@ struct Vertex {
     float u, v;
     std::uint32_t rgba;   // r | g<<8 | b<<16 | a<<24, PS2 scale (0x80 = 1.0)
     float fog;            // 0..1 (1 = no fog)
+    std::uint32_t nrm = 0;   // B241: the rebuilt normal of the player's plane (signed bytes x, y, z); 0 elsewhere
 };
 
 // Everything a draw needs besides the vertices: the part of the GS state this renderer reproduces. Plain bytes so that

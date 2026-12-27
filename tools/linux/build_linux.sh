@@ -62,7 +62,25 @@ for p in $PATCHES; do list+=("$ROOT/tools/pnr_patches/$p.patch"); done
 list+=("$ROOT/tools/linux/skyo_linux_mem.patch")
 for f in "${list[@]}"; do [ -f "$f" ] || die "a patch file is missing: $f"; done
 KEY="$BASE $(cat "${list[@]}" | tr -d '\r' | md5sum | cut -d' ' -f1)"
+# B231 (as B227 in tools/beta/build_beta.ps1): the flat game keeps the player's HUD layout (PC OPTIONS, page HUD) and view lock in its working folder, which
+# is the recompiler folder: before you are told to delete it they are copied to saves/, and put back into the new one.
+OWN=(skyo_vr_hud.ini skyo_vr_viewlock.ini)
+save_own() {
+  local n
+  for n in "${OWN[@]}"; do
+    [ -f "$PNR/$n" ] || continue
+    mkdir -p "$ROOT/saves" && cp -f "$PNR/$n" "$ROOT/saves/keep_flat_$n" && say "copied your $n to saves/keep_flat_$n"
+  done
+}
+restore_own() {
+  local n
+  for n in "${OWN[@]}"; do
+    [ -f "$ROOT/saves/keep_flat_$n" ] && [ ! -e "$PNR/$n" ] || continue
+    mv "$ROOT/saves/keep_flat_$n" "$PNR/$n" && say "kept your $n"
+  done
+}
 if [ "$(cat "$PNR/.skyo_linux_patched" 2> /dev/null)" != "$KEY" ]; then
+  [ ! -e "$PNR" ] || save_own
   [ ! -e "$PNR" ] || die "$PNR exists but is not patched for this version: delete or rename it, then run this again"
   say "getting ps2-native-recomp ${BASE:0:7}"
   mkdir -p "$(dirname "$PNR")"
@@ -74,6 +92,8 @@ if [ "$(cat "$PNR/.skyo_linux_patched" 2> /dev/null)" != "$KEY" ]; then
   done
   printf '%s\n' "$KEY" > "$PNR/.skyo_linux_patched"
 fi
+
+restore_own   # also puts back what a run that stopped half way left in saves/
 
 if [ ! -f "$WGPU/lib/libwgpu_native.a" ]; then
   if [ -n "${SKYO_WGPU_DIR:-}" ]; then
@@ -104,4 +124,5 @@ mkdir -p "$PNR/games/$GAME"
 ln -sfn "$ISO" "$PNR/games/$GAME/disc.iso"
 env -u SKYO_RA_SOURCES SKYO_FLAT_GAME="$GAME" SKYO_FLAT_PNR="$PNR" SKYO_FLAT_SEED="$AOT" SKYO_OPENXR_DIR="$XR" bash "$ROOT/tools/build_skyo_flat.sh"
 [ -x "$PNR/build/native-$GAME/ps2run" ] || die "the build made no program"
+say "not made by this script: the far land, and with it the forests (docs/LINUX.md)"
 say "done. Start the game with:  bash tools/linux/play_linux.sh"

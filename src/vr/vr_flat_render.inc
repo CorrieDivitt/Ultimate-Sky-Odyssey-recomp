@@ -691,6 +691,7 @@
             flat_fence_ms_.add(ms_between(t_f0, Clock::now()));
             const auto t_c0 = Clock::now();
             flat_collect();
+            cloud_poll();   // B242
             flat_coll_ms_.add(ms_between(t_c0, Clock::now()));
             std::uint32_t idx = 0;
             const auto t_a0 = Clock::now();

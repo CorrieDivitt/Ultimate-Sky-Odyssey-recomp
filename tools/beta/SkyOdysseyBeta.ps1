@@ -697,8 +697,10 @@ Add-Opt 'shadows' $gG 12 144 84 'Sun shadows:' 130 190
 Add-Opt 'cliff' $gG 350 456 84 'Cliff faces:' 100 190
 Add-Opt 'texpack' $gG 12 144 114 'Texture packs:' 130 190
 Add-Opt 'discram' $gG 350 456 114 'Disc in memory:' 100 190
-$pnVrG = New-Ctl Windows.Forms.Panel $gG 4 146 648 80
-$pnFlatG = New-Ctl Windows.Forms.Panel $gG 4 146 648 80
+Add-Opt 'clouds' $gG 12 144 207 'Clouds:' 130 190   # B239
+Add-Opt 'forest' $gG 350 456 207 'Forest:' 100 190   # B242
+$pnVrG = New-Ctl Windows.Forms.Panel $gG 4 146 648 60
+$pnFlatG = New-Ctl Windows.Forms.Panel $gG 4 146 648 60
 Add-Opt 'vrres' $pnVrG 8 140 4 'VR sharpness:' 130 190
 Add-Opt 'vrmsaa' $pnVrG 8 140 34 'VR edge smoothing:' 130 190
 Add-Opt 'vraniso' $pnVrG 346 452 4 'Texture detail:' 100 190
@@ -810,7 +812,7 @@ function Refresh-Built {
     $btnInstall.Enabled = $v.InstallEnabled
     $btnFar.Visible = $v.FarButtonVisible
     $btnFar.Enabled = $v.FarButtonEnabled
-    $script:Ctl['shadows'].Enabled = $v.FarLandOk; $script:Ctl['cliff'].Enabled = $v.FarLandOk
+    $script:Ctl['shadows'].Enabled = $v.FarLandOk; $script:Ctl['forest'].Enabled = $v.FarLandOk; $script:Ctl['cliff'].Enabled = $v.FarLandOk
     Update-FarList $v.FarLandOk
     $lblGfxHelp.Visible = $true
     $isFlat = $rbPlayFlat.Checked
@@ -975,7 +977,7 @@ if ($env:SKYO_BETA_GUITEST) {   # test hook: the window is built and filled, but
     Write-Host ("GUITEST: form '{0}' built with {1} controls; Play enabled={2}; Install enabled={3}; iso box='{4}'; runtime choices={5}; status='{6}'" -f $form.Text, $form.Controls.Count, $btnPlay.Enabled, $btnInstall.Enabled, $txtIso.Text, $cmbRt.Items.Count, $lblStatus.Text)
     Write-Host ("GUITEST: far land box={0} remove-tools box={1} Build-far-land button visible={2} shadows enabled={3}" -f $chkFar.Checked, $chkTools.Checked, $btnFar.Visible, $script:Ctl['shadows'].Enabled)
     Write-Host ("GUITEST: settings: play={0} fullscreen={1} runtime='{2}' resolution='{3}' hotas={4}" -f (Get-PlayMode), $rbFull.Checked, $cmbRt.Text, $cmbRes.Text, $chkHotas.Checked); Write-Host ('GUITEST: resolution label: ' + $lblDesk.Text)
-    Write-Host ("GUITEST: graphics: " + ((@('far', 'lightning', 'smooth', 'ufo', 'shadows', 'cliff', 'texpack', 'discram', 'vrres', 'vrmsaa', 'vraniso', 'flatmsaa', 'flatscale', 'flataniso') | ForEach-Object { "$_=" + (Get-OptionControlValue $_) }) -join ' '))
+    Write-Host ("GUITEST: graphics: " + ((@('far', 'lightning', 'clouds', 'forest', 'smooth', 'ufo', 'shadows', 'cliff', 'texpack', 'discram', 'vrres', 'vrmsaa', 'vraniso', 'flatmsaa', 'flatscale', 'flataniso') | ForEach-Object { "$_=" + (Get-OptionControlValue $_) }) -join ' '))
     Write-Host ("GUITEST: window {0}x{1} (working area of this screen {2}x{3})" -f $form.Width, $form.Height, $wa0.Width, $wa0.Height)
     if ($env:SKYO_BETA_FAIL -eq 'handler') { Invoke-Handler 'Play' { Do-Play } }
     if ($env:SKYO_BETA_GUITEST_REPORT) {   # test hook (B145): the report dialog and the message after it are built, never shown

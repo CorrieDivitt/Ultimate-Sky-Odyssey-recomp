@@ -3,6 +3,7 @@
 #define SH_SET 2
 // PS2 GS colour / alpha / fog / alpha test, as far as the 3D world of Sky Odyssey needs (docs\SLICE_STEP1.md).
 // flags (p.x): bit0 TME, bits1-2 TFX, bit3 TCC, bit4 FGE, bit5 ATE, bits6-8 ATST, bits9-16 AREF, bit17 fixed alpha (alpha = q.y), bit18 write alpha 1 (HUD panel: opaque draw), bit19 alpha-to-coverage (B9), bit20 (B16) glitter wash: the GS's 8-bit alpha makes a < 1 nothing, so 1 is taken off the alpha (a < 1 -> 0)
+// bit25 (B229) a near tree card (object texture 321): lit as if facing up, like our far copy
 // q.w: 0 = GS colour path; 1 / 2 = show the HUD panel texture (premultiplied gamma-space colour + coverage) as premultiplied (1) / straight (2) linear colour (slice step 3)
 layout(set = 0, binding = 0) uniform texture2D tex;
 layout(set = 1, binding = 0) uniform sampler smp;
@@ -18,6 +19,9 @@ layout(location = 2) in float fog;
 layout(location = 3) in vec3 mpos;
 #include "shadow_common.glsl"
 #include "smartfog.glsl"
+#define SKY_SET 1
+#define SKY_BIND 3
+#include "sky_common.glsl"
 layout(location = 0) out vec4 outc;
 
 vec3 to_linear(vec3 c) {
@@ -63,6 +67,7 @@ void main() {
         const float nl = length(nf);
         nf = nl > 1e-12 ? nf / nl : vec3(0.0, -1.0, 0.0);
         if (dot(nf, -rel) < 0.0) nf = -nf;   // towards the game's eye
+        if (((f >> 25) & 1u) != 0u) nf = vec3(0.0, -1.0, 0.0);   // B229 (SKYO_VR_NEARFIX): the trees' normals point up, as in the far copy (y down)
         const float s0 = dot(SH.lc0.rgb, vec3(0.3333)) * max(0.0, dot(nf, SH.ld0.xyz));
         const float tot = s0 + dot(SH.lc1.rgb, vec3(0.3333)) * max(0.0, dot(nf, SH.ld1.xyz)) + dot(SH.lc2.rgb, vec3(0.3333)) * max(0.0, dot(nf, SH.ld2.xyz)) + dot(SH.lam.rgb, vec3(0.3333));
         if (((f >> 24) & 1u) == 0u) {   // bit 24 (B58): a translucent prim that only the lightning reaches: no sun ratio
@@ -76,6 +81,7 @@ void main() {
     c = min(c, vec3(255.0));
     a = min(a, 255.0);
     if (((f >> 20) & 1u) != 0u) a = max(a - 1.0, 0.0);   // B16: the wash's clamped edge texels (alpha 1 of 255 x the vertex alpha 52/128 = 0.4 -> 0 on the GS) must not add a faint tint in the linear-light blend
+    if (((f >> 26) & 1u) != 0u) c = land_lift(c);   // B234 SKYO_VR_LAND_LIFT
     if (((f >> 4) & 1u) != 0u) {    // FGE: fog 0..1 (1 = clear) towards the fog colour
         const vec3 fc = vec3(float(pc.p.y & 255u), float((pc.p.y >> 8) & 255u), float((pc.p.y >> 16) & 255u));
         float fg = fog;
@@ -87,8 +93,13 @@ void main() {
                 fg = clamp(pc.fm.x + pc.fm.y / max(d, 1.0), 0.0, 1.0);
             }
         }
-        c = c * fg + fc * (1.0 - fg);
+        vec3 fcs = fc;
+        if (skyu.s0.x > 0.5 && pc.q.z < 0.5 && all(lessThan(abs(fc - skyu.old.rgb * 255.0), vec3(10.0)))) {   // B234: fog towards the old sky colour now goes towards the sky behind this pixel (the game's clouds too)
+            fcs = sky_behind(vec3(dot(skyu.w0.xyz, mpos), dot(skyu.w1.xyz, mpos), dot(skyu.w2.xyz, mpos))) * 255.0;
+        }
+        c = c * fg + fcs * (1.0 - fg);
     }
+    if (((f >> 27) & 1u) == 0u && pc.q.z < 0.5) c = sky_haze(c, vec3(dot(skyu.w0.xyz, mpos), dot(skyu.w1.xyz, mpos), dot(skyu.w2.xyz, mpos)));   // B234
     if (((f >> 5) & 1u) != 0u) {    // ATE
         const uint atst = (f >> 6) & 7u;
         const float aref = float((f >> 9) & 255u);

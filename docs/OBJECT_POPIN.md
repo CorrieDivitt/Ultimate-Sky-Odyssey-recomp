@@ -388,3 +388,5 @@ Measured (build\b203, VR offscreen, replay of save f015431): the village plumes 
 Foam (save f009833): there from the first field instead of 10113 (picture: clear). Actors used worst 105 (100 with the switch off) of 400, effects 25 (18) of 512. CPU cost not measured.
 Drawing distance (B203): the added plumes ARE drawn far out (a puff at 2.67 km, field 16620, only with the switch on). The others in that village are not to be seen at 1.8 to 2.2 km with the switch off or on (behind the bridge and the ground), so little changes on that approach.
 STOCK draw distance checked in the flat exe: patch off, boxes 2300 / 2500, mask 0.
+
+`SKYO_FX_SPAWN_TUBES` (B231, default 1; 0 = as before): stage 10's air-current tubes (record type 80, class 0x27) spawn at SKYO_FX_SPAWN metres and are drawn to that depth instead of 2000 m; their moving rings and round-map strips stay at the old 2300 m box. Same conditions as the others (SKYO_FX_SPAWN above 0, not at STOCK). The patched program changed, so quick saves of older builds are refused. Details: `LATE_OBJECTS.md` "Fix (B231)".

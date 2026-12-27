@@ -106,6 +106,7 @@ function Test-IsoImage([string]$path, [switch]$SkipMd5) {
 #   Sec     the section the in-game menu writes it to (and the launcher too)
 #   Low     the LOW-END value: written into a NEW settings file (vanilla look, cheapest)
 #   Built   the value the game uses when an EXISTING file does not have the key (the beta's built-in default); BuiltVr where VR differs
+#   New     what a NEW file gets when it is not Low (B242: clouds and forest); the 'Runs on most PCs' choice still uses Low
 #   Also    a second key that moves with it: name -> @(off value, on value)
 function Get-BetaOptions {
     @(
@@ -115,6 +116,8 @@ function Get-BetaOptions {
         @{ Id = 'shadows';   Key = 'SKYO_VR_SHADOW_START';   Sec = 'common'; Low = '0';      Built = '1' },
         @{ Id = 'cliff';     Key = 'SKYO_FAR_SKIRT_SEA';     Sec = 'common'; Low = '0';      Built = '0' },
         @{ Id = 'lightning'; Key = 'SKYO_LIGHTNING';         Sec = 'common'; Low = '0';      Built = 'full'; BuiltVr = 'reduced' },
+        @{ Id = 'clouds';    Key = 'SKYO_VR_CLOUD_AMOUNT';   Sec = 'common'; Low = '0';      Built = '2'; New = '2' },   # B239: 0 none, 1 few, 2 normal, 3 many (docs\SKY.md); B242: 0 also skips the cloud memory
+        @{ Id = 'forest';    Key = 'SKYO_VR_FOREST_LEVEL';   Sec = 'common'; Low = '0';      Built = '1'; New = '1' },   # B242: tree crowns, 0 off, 1 light, 2 normal, 3 full (docs\FOREST.md)
         @{ Id = 'smooth';    Key = 'SKYO_VR_SMOOTH';         Sec = 'common'; Low = '0';      Built = '1' },
         @{ Id = 'ufo';       Key = 'SKYO_UFO_LOOK';          Sec = 'common'; Low = '0';      Built = '2'; Also = @{ SKYO_UFO_GLOW = @('0', '1') } },
         @{ Id = 'texpack';   Key = 'SKYO_VR_TEXPACK_START';  Sec = 'common'; Low = '0';      Built = '1' },
@@ -189,7 +192,7 @@ function Get-BetaDefaults {
     $d = Get-DesktopSize
     foreach ($o in (Get-BetaOptions)) {
         if ($o.Id -eq 'hotas' -or $o.Id -eq 'steamvr') { continue }
-        $low = $o.Low
+        $low = $(if ($o.Contains('New')) { $o.New } else { $o.Low })
         if ($o.Id -eq 'resw') { $low = [string]$d.W } elseif ($o.Id -eq 'resh') { $low = [string]$d.H }
         $sec = $(if ($o.Sec -eq 'common') { $c } elseif ($o.Sec -eq 'flat') { $f } else { $v })
         $sec[$o.Key] = $low

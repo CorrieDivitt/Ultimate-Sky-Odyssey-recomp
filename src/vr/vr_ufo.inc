@@ -216,7 +216,7 @@
         if (ul > 1e-4f) for (float &x : up) x /= ul;
         float sl = std::sqrt(sun[0] * sun[0] + sun[1] * sun[1] + sun[2] * sun[2]);
         if (sl > 1e-4f) for (float &x : sun) x /= sl;
-        const std::uint32_t bg = ms.has_bg ? ms.bg_rgba : 0xFFD2AA96u;
+        const std::uint32_t bg = sky_now_ ? 0xFF000000u | static_cast<std::uint32_t>(sky_horizon_[0] * 255.0f) | static_cast<std::uint32_t>(sky_horizon_[1] * 255.0f) << 8 | static_cast<std::uint32_t>(sky_horizon_[2] * 255.0f) << 16 : ms.has_bg ? ms.bg_rgba : 0xFFD2AA96u;   // B234
         const float bgc[3] = {lin(static_cast<float>(bg & 255)), lin(static_cast<float>((bg >> 8) & 255)), lin(static_cast<float>((bg >> 16) & 255))};
         float u[92] = {};
         std::memcpy(u, vp.m, 64);

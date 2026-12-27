@@ -1,0 +1,258 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// B237 (docs\SKY.md): the clouds. Own code. mode 0: makes the tiling 3D noise (once). mode 1: one strip of a direction picture of the cloud layer (ray marched).
+// mode 2: the shadow map (what gets through the layer towards the light). mode 3: a slice of the cloud field (which clouds there are, seen from above; one period of ground).
+// skyu here is a copy taken when the picture was begun, so every strip of one picture has the same light. (cloud_b236.comp: the B236 clouds.)
+#define SKY_SET 0
+#define SKY_BIND 3
+#define SKY_NO_CLOUD_SAMPLERS
+#include "sky_common.glsl"
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout(set = 0, binding = 0) uniform sampler3D noise;
+layout(set = 0, binding = 1, rgba8) uniform writeonly image3D noise_out;
+layout(set = 0, binding = 2, rgba16f) uniform writeonly image2DArray pic_out;
+layout(set = 0, binding = 4, rgba8) uniform writeonly image2D map_out;
+layout(set = 0, binding = 5) uniform sampler2D field;   // r: inside-ness of the nearest cloud footprint, g: its top, b: its base above CLOUD_BASE (g, b: parts of the layer's depth)
+layout(set = 0, binding = 6, rgba8) uniform writeonly image2D field_out;
+layout(push_constant) uniform PC {
+    vec4 eye;    // xyz: where the picture is made from (game metres, y up); w: coverage
+    vec4 wind;   // xy: drift in metres; z: layer of the picture; w: mode
+    ivec4 rect;  // x, y: first texel; zw: size of the whole picture
+} pc;
+
+uvec3 pcg(uvec3 v) {
+    v = v * 1664525u + 1013904223u;
+    v.x += v.y * v.z, v.y += v.z * v.x, v.z += v.x * v.y;
+    v ^= v >> 16u;
+    v.x += v.y * v.z, v.y += v.z * v.x, v.z += v.x * v.y;
+    return v;
+}
+vec3 h3(ivec3 p, int period) { return vec3(pcg(uvec3((p % period + period) % period + 1)) & 0xffffu) / 65535.0; }
+float perlin(vec3 p, int period) {   // tiles with `period`
+    const ivec3 i = ivec3(floor(p));
+    const vec3 f = fract(p), s = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    float v[8];
+    for (int k = 0; k < 8; ++k) {
+        const ivec3 o = ivec3(k & 1, (k >> 1) & 1, (k >> 2) & 1);
+        v[k] = dot(normalize(h3(i + o, period) * 2.0 - 1.0), f - vec3(o));
+    }
+    return mix(mix(mix(v[0], v[1], s.x), mix(v[2], v[3], s.x), s.y), mix(mix(v[4], v[5], s.x), mix(v[6], v[7], s.x), s.y), s.z);
+}
+float worley(vec3 p, int period) {   // 1 at a cell's point, falling away
+    const ivec3 i = ivec3(floor(p));
+    const vec3 f = fract(p);
+    float m = 9.0;
+    for (int z = -1; z <= 1; ++z)
+        for (int y = -1; y <= 1; ++y)
+            for (int x = -1; x <= 1; ++x) {
+                const vec3 d = vec3(x, y, z) + h3(i + ivec3(x, y, z), period) - f;
+                m = min(m, dot(d, d));
+            }
+    return 1.0 - clamp(sqrt(m), 0.0, 1.0);
+}
+void make_noise() {
+    const ivec3 t = ivec3(gl_GlobalInvocationID);
+    const vec3 p = (vec3(t) + 0.5) / 128.0;
+    float pf = 0.0, a = 0.55;
+    for (int f = 4; f <= 32; f *= 2) pf += a * perlin(p * float(f), f), a *= 0.55;
+    const float w = 0.6 * worley(p * 4.0, 4) + 0.28 * worley(p * 8.0, 8) + 0.12 * worley(p * 16.0, 16);
+    const float base = clamp((pf * 0.9 + 0.5) * 0.55 + w * 0.75 - 0.18, 0.0, 1.0);
+    const float det = 0.55 * worley(p * 8.0, 8) + 0.3 * worley(p * 16.0, 16) + 0.15 * worley(p * 32.0, 32);
+    const float weather = clamp((perlin(p * 3.0, 3) + 0.5 * perlin(p * 6.0, 6)) * 0.9 + 0.5, 0.0, 1.0);
+    imageStore(noise_out, t, vec4(base, det, weather, w));
+}
+
+const float THICK = CLOUD_TOP - CLOUD_BASE;
+// The cloud field: three grids of cells (small, medium, large clouds) over one period of ground. A cell may hold one cloud made of five round puffs.
+// Push constants in this mode: eye.x = SKYO_VR_CLOUD_SIZE, eye.w = cover, rect = first texel and size of the field.
+void make_field() {
+    const ivec2 t = pc.rect.xy + ivec2(gl_GlobalInvocationID.xy);
+    const vec2 q = (vec2(t) + 0.5) / vec2(pc.rect.zw) * CLOUD_PERIOD;
+    const float size = pc.eye.x, cover = pc.eye.w;
+    const int base_n[3] = int[3](60, 25, 10);
+    const vec2 rad[3] = vec2[3](vec2(0.18, 0.46), vec2(0.22, 0.42), vec2(0.22, 0.34));   // radius, share of the cell
+    const float prob[3] = float[3](1.55, 1.25, 0.55);
+    float prof = 0.0, top = 0.0, off = 0.0;
+    for (int k = 0; k < 3; ++k) {
+        const int n = max(int(round(float(base_n[k]) / size)), 3);
+        const float cell = CLOUD_PERIOD / float(n);
+        const ivec2 at = ivec2(floor(q / cell));
+        for (int dz = -1; dz <= 1; ++dz)
+            for (int dx = -1; dx <= 1; ++dx) {
+                const ivec2 c = at + ivec2(dx, dz), w = (c + n) % n;
+                const vec3 h = h3(ivec3(w, k * 7 + 1), 4096), g = h3(ivec3(w, k * 7 + 2), 4096);
+                const vec2 centre = (vec2(c) + 0.5 + (h.yz - 0.5) * 0.85) * cell;
+                // groups here and open blue there: how likely a cloud is changes over some 10-20 km
+                const vec2 m = fract(centre / CLOUD_PERIOD + vec2(0.13, 0.41));
+                const float weather = perlin(vec3(m * 3.0, 0.37), 3) + 0.6 * perlin(vec3(m * 5.0, 1.7), 5);
+                const float there = prob[k] * cover * 1.45 * smoothstep(-0.26, 0.34, weather);
+                if (h.x >= there) continue;
+                const float R = cell * mix(rad[k].x, rad[k].y, g.x * g.x) * (0.75 + 0.85 * cover);
+                if (distance(q, centre) > 1.5 * R) continue;
+                const float H = min(R * mix(0.70, 1.35, g.y), 1500.0), lift = g.z * 260.0;
+                for (int j = 0; j < 5; ++j) {
+                    vec2 pos = centre;
+                    float r = 0.68 * R;
+                    if (j > 0) {
+                        const vec3 u = h3(ivec3(w, k * 7 + 2 + j), 4096);
+                        const float a = 6.2831853 * u.x;
+                        pos += vec2(cos(a), sin(a)) * R * mix(0.35, 0.85, u.y), r = R * mix(0.30, 0.60, u.z);
+                    }
+                    const vec2 d = (q - pos) / r;
+                    const float pr = 1.0 - dot(d, d);
+                    if (pr <= 0.0) continue;
+                    const float tp = H * min(r / (0.68 * R), 1.0) * sqrt(pr);
+                    if (tp > top) top = tp, off = lift;
+                    prof = max(prof, pr);
+                }
+            }
+    }
+    imageStore(field_out, t, vec4(prof, top / THICK, off / THICK, 0.0));
+}
+
+// extinction per metre at p (y up, game metres, before the drift); -1: nothing anywhere near above this ground (the march may stride)
+float density(vec3 p, float cover, bool detail) {
+    const float h = (p.y - CLOUD_BASE) / THICK;
+    if (h <= 0.0 || h >= 1.0) return 0.0;
+    p.xz -= pc.wind.xy;
+    const float time = skyu.cam.w;
+    // a storm: the closed deck of B236, unchanged
+    float deck = 0.0;
+    const float storm = smoothstep(0.82, 1.0, cover);
+    if (storm > 0.0) {
+        const float shape = 0.72 * textureLod(noise, vec3(p.x, p.y * 2.2, p.z) / 23000.0, 0.0).r + 0.28 * textureLod(noise, vec3(p.x, p.y * 1.6, p.z) / 7600.0 + 0.5, 0.0).r;
+        const float lump = clamp((shape - (0.89 - 0.64 * cover + 0.28 * h * h)) / 0.14, 0.0, 1.0) * smoothstep(0.0, 0.07, h) * (1.0 - smoothstep(0.7, 1.0, h));
+        deck = storm * max(lump, (0.25 + 0.75 * shape) * smoothstep(0.0, 0.2, h) * (1.0 - smoothstep(0.45, 0.9, h)));
+        if (detail && deck > 0.0) {
+            const float e = textureLod(noise, vec3(p.x, p.y * 1.3, p.z) / 3000.0, 0.0).g;
+            deck = clamp(deck - 0.75 * (1.0 - e) * 0.55 * (1.0 - 0.6 * deck), 0.0, 1.0);
+        }
+    }
+    // outlines pushed about, so that no footprint is a circle
+    const vec2 warp = textureLod(noise, vec3(p.x, p.y * 1.5, p.z) / 1600.0 + 0.17, 0.0).gb - 0.5;
+    const vec3 f = textureLod(field, (p.xz + warp * vec2(230.0, 300.0)) / CLOUD_PERIOD, 0.0).rgb;
+    float d = 0.0;
+    if (f.x > 0.004) {
+        const float hm = p.y - CLOUD_BASE - f.z * THICK;
+        if (hm > 0.0) {
+            float depth = min(f.y * THICK - hm, f.x * 300.0 - 35.0);   // metres inside, about
+            if (detail) {   // heaped lumps, then a fine broken edge; both creep, so the shapes slowly change
+                const float a = textureLod(noise, vec3(p.x, p.y - time * 2.5, p.z) / 1900.0, 0.0).a;
+                const float b = textureLod(noise, vec3(p.x + time * 0.8, p.y - time * 3.0, p.z) / 750.0 + 0.3, 0.0).g;
+                // the noise only breaks what is there: far outside (or above) the cloud it adds no loose specks
+                depth += ((a - 0.42) * 300.0 + (b - 0.45) * 120.0) * smoothstep(-45.0, 35.0, depth);
+            }
+            d = clamp(depth / 70.0, 0.0, 1.0) * smoothstep(0.0, 45.0, hm) * smoothstep(0.02, 0.15, f.x);
+        }
+    } else if (deck <= 0.0 && storm <= 0.0) return -1.0;
+    return max(d * 0.026, deck * 0.022);
+}
+float toward_light(vec3 p, float cover, int n, float reach) {   // optical depth
+    float od = 0.0, t0 = 0.0;
+    for (int i = 0; i < n; ++i) {
+        const float a = float(i + 1) / float(n), t1 = reach * a * a;
+        od += max(density(p + skyu.lite.xyz * (0.5 * (t0 + t1)), cover, i < 3), 0.0) * (t1 - t0);
+        t0 = t1;
+    }
+    return od;
+}
+float hg(float c, float g) { return (1.0 - g * g) / pow(1.0 + g * g - 2.0 * g * c, 1.5); }
+vec3 lin(vec3 c) { return pow(max(c, 0.0), vec3(2.2)); }
+
+void make_picture() {
+    const ivec2 t = pc.rect.xy + ivec2(gl_GlobalInvocationID.xy);
+    const vec2 uv = (vec2(t) + 0.5) / vec2(pc.rect.zw);
+    const float az = uv.x * 6.2831853, el = uv.y * uv.y * 1.5707963;
+    const vec3 d = vec3(cos(el) * cos(az), sin(el), cos(el) * sin(az)), o = pc.eye.xyz;
+    const float cover = pc.eye.w;
+    vec4 res = vec4(0.0, 0.0, 0.0, 1.0);
+    const float a = (CLOUD_BASE - o.y) / max(d.y, 0.002), b = min((CLOUD_TOP - o.y) / max(d.y, 0.002), a + 11000.0);
+    const float dk = clamp(skyu.litec.w, 0.0, 1.0);   // by day: whiter tops, softer grey shade
+    if (a > 0.0 && a < 120000.0) {
+        const float jit = fract(52.9829189 * fract(dot(vec2(t), vec2(0.06711056, 0.00583715))));
+        const float c = dot(d, skyu.lite.xyz);
+        const float storm = skyu.lite.w;
+        // light from the sky above and from below the cloud, taken from the sky table
+        const vec3 up = lin(sky_colour(vec3(0.0, 1.0, 0.0))), side = lin(sky_colour(vec3(d.x, 0.12, d.z))), back = lin(sky_colour(vec3(-skyu.lite.x, 0.2, -skyu.lite.z)));
+        vec3 amb_top = up * 0.52 + back * 0.36 + 0.05 * dot(skyu.litec.rgb, vec3(0.3, 0.6, 0.1));
+        vec3 amb_bot = (up * 0.42 + side * 0.10) * 0.62 + 0.012 * skyu.litec.rgb;
+        const vec3 luma = vec3(0.3, 0.6, 0.1);
+        amb_top = mix(amb_top, vec3(dot(amb_top, luma)) * 1.12, 0.45 * dk), amb_bot = mix(amb_bot, vec3(dot(amb_bot, luma)), 0.45 * dk);
+        float T = 1.0, wsum = 0.0, dsum = 0.0, dist = a, stride = 0.0;
+        vec3 L = vec3(0.0);
+        for (int i = 0; i < 340 && T > 0.012 && dist < b; ++i) {
+            const float dt = clamp(6.0 + dist * 0.0045, 15.0, 140.0);
+            const float at = dist + (0.2 + 0.6 * jit) * dt;
+            const vec3 p = o + d * at;
+            const float s = density(p, cover, true);
+            if (s <= 0.0) {
+                dist += s < 0.0 ? dt * 2.0 : dt;
+                continue;
+            }
+            dist += dt;
+            const float od = toward_light(p, cover, 6, 700.0);
+            const float h = clamp((p.y - CLOUD_BASE) / 900.0, 0.0, 1.0);
+            float sun = 0.0, amp = 1.0, att = 1.0, ecc = 1.0;
+            for (int k = 0; k < 3; ++k) {   // light scattered several times: weaker, deeper, flatter
+                const float ph = 0.72 * hg(c, 0.66 * ecc) + 0.28 * hg(c, -0.2 * ecc);
+                sun += amp * min(ph, 9.0) * exp(-od * att);
+                amp *= 0.45, att *= 0.40, ecc *= 0.5;
+            }
+            const float powder = 1.0 - 0.55 * exp(-s * 200.0) * clamp(0.5 - 0.5 * c, 0.0, 1.0);
+            const vec3 S = skyu.litec.rgb * (sun * mix(0.82, 1.35, dk) * powder) + mix(amb_bot, amb_top, h) * mix(1.0, 0.55 + 0.45 * h, storm);
+            const float e = exp(-s * dt);
+            const float w = T * (1.0 - e);
+            // the underside of a storm deck is not one grey: heavier and thinner masses
+            const float mass = mix(1.0, 0.35 + 2.1 * smoothstep(0.25, 0.8, textureLod(noise, vec3(p.x - pc.wind.x, 900.0, p.z - pc.wind.y) / 11000.0 + 0.19, 0.0).r) * (0.6 + 0.8 * textureLod(noise, vec3(p.x - pc.wind.x, 300.0, p.z - pc.wind.y) / 4300.0, 0.0).g), storm);
+            L += S * mass * w, dsum += w * at, wsum += w;
+            T *= e;
+        }
+        if (wsum > 0.0) {
+            vec3 col = L / max(1.0 - T, 1e-4);   // the cloud's own colour
+            const float knee = mix(0.78, 0.86, dk);
+            col = mix(col, knee + (1.0 - knee) * (1.0 - exp(-(col - knee) / (1.0 - knee))), greaterThan(col, vec3(knee)));
+            vec3 g = pow(clamp(col, 0.0, 1.0), vec3(1.0 / 2.2));
+            const float far = 1.0 - exp(-max(dsum / wsum - 6000.0, 0.0) / mix(48000.0, 30000.0, storm));   // distance takes the sky's colour
+            g = mix(g, sky_colour(vec3(d.x, max(d.y, 0.0), d.z)), far);
+            const float edge = 1.0 - smoothstep(80000.0, 120000.0, a);
+            const float alpha = (1.0 - T) * edge;
+            res = vec4(g * alpha, 1.0 - alpha);
+        }
+    }
+    // a few thin high streaks, far above, behind the heaped clouds; not at night, not under a grey sky
+    const float high = dk * (1.0 - skyu.lite.w) * smoothstep(0.02, 0.2, cover);
+    if (high > 0.0 && d.y > 0.02 && o.y < 8000.0) {
+        const float reach = (9000.0 - o.y) / d.y;
+        if (reach < 110000.0) {
+            const vec2 q = o.xz + d.xz * reach - pc.wind.xy * 2.5;
+            const vec2 r = vec2(dot(q, vec2(0.8, 0.6)), dot(q, vec2(-0.6, 0.8)));   // the direction the streaks lie
+            const float bend = textureLod(noise, vec3(q / 16000.0, 0.63), 0.0).b - 0.5;
+            const float streak = smoothstep(0.52, 0.86, textureLod(noise, vec3(r.x / 26000.0, (r.y + bend * 3500.0) / 3600.0, 0.21), 0.0).b);
+            const float grain = textureLod(noise, vec3(r.x / 4200.0, (r.y + bend * 3500.0) / 620.0, 0.77), 0.0).g;
+            const float patchy = smoothstep(0.45, 0.72, textureLod(noise, vec3(q / 38000.0 + 0.4, 0.11), 0.0).b);
+            const float alpha = 0.30 * high * streak * patchy * smoothstep(0.2, 0.8, grain) * smoothstep(0.02, 0.12, d.y) * (1.0 - smoothstep(60000.0, 110000.0, reach));
+            const vec3 col = pow(clamp(skyu.litec.rgb * 0.75 + lin(sky_colour(vec3(0.0, 1.0, 0.0))) * 0.35, 0.0, 1.0), vec3(1.0 / 2.2));
+            res = vec4(res.rgb + col * alpha * res.a, res.a * (1.0 - alpha));
+        }
+    }
+    imageStore(pic_out, ivec3(t, int(pc.wind.z)), res);
+}
+
+void make_map() {
+    const ivec2 t = pc.rect.xy + ivec2(gl_GlobalInvocationID.xy);
+    const vec2 q = (vec2(t) + 0.5) / vec2(pc.rect.zw) * CLOUD_PERIOD;
+    const vec3 p0 = vec3(q.x + pc.wind.x, CLOUD_BASE, q.y + pc.wind.y);
+    const float ly = max(pc.eye.y, 0.12);
+    const float len = min(1700.0 / ly, 6000.0);
+    float od = 0.0;
+    for (int i = 0; i < 24; ++i) od += max(density(p0 + pc.eye.xyz * (len * (float(i) + 0.5) / 24.0), pc.eye.w, false), 0.0) * len / 24.0;
+    imageStore(map_out, t, vec4(exp(-od * 0.7), 0.0, 0.0, 1.0));
+}
+
+void main() {
+    const int mode = int(pc.wind.w);
+    if (mode == 0) make_noise();
+    else if (mode == 1) make_picture();
+    else if (mode == 2) make_map();
+    else make_field();
+}

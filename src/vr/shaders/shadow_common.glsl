@@ -28,12 +28,26 @@ layout(set = SH_SET, binding = 0, std140) uniform ShU {
     vec4 lt1;      // x: intensity 0..1 (0 = no light), y: falloff radius (m), z: gain, w: 1 = vertical bolt (a line), 2 = horizontal (a point at the top)
     vec4 pl0;      // B63 (docs\UFO_LOOK.md): the UFO's propulsion pool: xyz: the UFO relative to the eye (game axes, y down)
     vec4 pl1;      // x: strength (0 = none), y: radius at the UFO (m), z: height (m) at which the pool is gone, w: unused
+    vec4 ox;       // B229 (SKYO_VR_OBJSHADOW): the object map, as rx / ry / rz
+    vec4 oy;
+    vec4 oz;
+    vec4 op;       // x, y: the fade out starts / ends at this distance from the eye (m), z: strength (0 = no object map), w: receiver bias (m)
+    vec4 ot;       // x: texel width (m), y: texel height (m), z: 1 / size, w: receiver offset factor (texels)
+    vec4 mx;       // B230: the map of the turning parts (windmill blades, waterwheels), as ox / oy / oz / op / ot
+    vec4 my;
+    vec4 mz;
+    vec4 mp;
+    vec4 mt;
+    vec4 ct;       // B230 contact darkening: x: strength (0 = none), y, z: the eye's world x and z
+    vec4 ct2;      // x, y: its fade out starts / ends at this distance from the eye (m)
 } SH;
 layout(set = SH_SET, binding = 1) uniform texture2D shm0;
 layout(set = SH_SET, binding = 2) uniform texture2D shm1;
 layout(set = SH_SET, binding = 3) uniform texture2D shm2;
 layout(set = SH_SET, binding = 4) uniform samplerShadow shcmp;
 layout(set = SH_SET, binding = 5) uniform sampler shraw;
+layout(set = SH_SET, binding = 6) uniform texture2D shmo;   // B229: the sun depth map of the placed objects
+layout(set = SH_SET, binding = 7) uniform texture2D shmm;   // B230: the sun depth map of the turning parts
 
 vec3 sh_ndc(int k, vec3 rel) {
     const vec4 r = vec4(rel, 1.0);
@@ -109,6 +123,59 @@ float sh_strength_disc(int k, vec3 rel, vec3 n) {
     }
     return mix(SH.p0.y, SH.p0.x, w > 0.0 ? a / w : 1.0);
 }
+// B229 (docs\SCENERY_LOOK.md): lit share from the object map (1 = no object in the way). Five probe taps first: most points are wholly lit or wholly shadowed.
+float sh_obj_cmp(vec2 uv, float z) { return textureLod(sampler2DShadow(shmo, shcmp), vec3(uv, z), 0.0); }
+float sh_obj_lit(vec3 rel, vec3 n) {
+    if (SH.op.z <= 0.0) return 1.0;
+    const float fade = 1.0 - smoothstep(SH.op.x, SH.op.y, length(rel.xz));
+    if (fade <= 0.0) return 1.0;
+    const float nw = max(dot(n, SH.sun.xyz), 0.05);
+    const float off = SH.ot.w * (abs(dot(n, SH.ax.xyz)) * SH.ot.x + abs(dot(n, SH.ay.xyz)) * SH.ot.y) / max(nw, 0.15) + SH.op.w;
+    const vec4 r = vec4(rel + SH.sun.xyz * off, 1.0);
+    vec3 q = vec3(dot(SH.ox, r), dot(SH.oy, r), dot(SH.oz, r));
+    if (max(abs(q.x), abs(q.y)) >= 1.0) return 1.0;
+    q.z = min(q.z, 1.0);
+    const vec2 uv = q.xy * 0.5 + 0.5;
+    const vec2 t = vec2(SH.ot.z) * SH.p0.z * 1.5;
+    const float rng = 1.0 / length(SH.oz.xyz);
+    const vec2 gz = vec2(dot(n, SH.ax.xyz), dot(n, SH.ay.xyz)) * (SH.ot.xy * (1.0 / SH.ot.z)) / (nw * rng);
+    float a = sh_obj_cmp(uv, q.z);
+    for (int i = 0; i < 4; ++i) {
+        const vec2 o = vec2((i & 1) != 0 ? 0.75 : -0.75, (i & 2) != 0 ? 0.75 : -0.75) * t;
+        a += sh_obj_cmp(uv + o, q.z + dot(gz, o));
+    }
+    a *= 0.2;
+    if (a > 0.001 && a < 0.999) {
+        float b = 0.0;
+        for (int i = 0; i < 12; ++i) {
+            const float rr = sqrt((float(i) + 0.5) * (1.0 / 12.0)), ang = float(i) * 2.399963;
+            const vec2 o = vec2(cos(ang), sin(ang)) * rr * t;
+            b += sh_obj_cmp(uv + o, q.z + dot(gz, o));
+        }
+        a = b * (1.0 / 12.0);
+    }
+    return mix(1.0, a, fade);
+}
+// B230: the same for the turning parts, from their own small map (redrawn as they turn)
+float sh_mov_lit(vec3 rel, vec3 n) {
+    if (SH.mp.z <= 0.0) return 1.0;
+    const float fade = 1.0 - smoothstep(SH.op.x, SH.op.y, length(rel.xz));
+    if (fade <= 0.0) return 1.0;
+    const float nw = max(dot(n, SH.sun.xyz), 0.05);
+    const float off = SH.ot.w * (abs(dot(n, SH.ax.xyz)) * SH.mt.x + abs(dot(n, SH.ay.xyz)) * SH.mt.y) / max(nw, 0.15) + SH.mp.w;
+    const vec4 r = vec4(rel + SH.sun.xyz * off, 1.0);
+    vec3 q = vec3(dot(SH.mx, r), dot(SH.my, r), dot(SH.mz, r));
+    if (max(abs(q.x), abs(q.y)) >= 1.0) return 1.0;
+    q.z = min(q.z, 1.0);
+    const vec2 uv = q.xy * 0.5 + 0.5;
+    const vec2 t = vec2(SH.mt.z) * SH.p0.z * max(1.0, 0.7 / max(SH.mt.x, 0.01));   // at least about 0.7 m of softness
+    float a = textureLod(sampler2DShadow(shmm, shcmp), vec3(uv, q.z), 0.0);
+    for (int i = 0; i < 8; ++i) {
+        const float rr = sqrt((float(i) + 0.5) * (1.0 / 8.0)), ang = float(i) * 2.399963;
+        a += textureLod(sampler2DShadow(shmm, shcmp), vec3(uv + vec2(cos(ang), sin(ang)) * rr * t, q.z), 0.0);
+    }
+    return mix(1.0, a * (1.0 / 9.0), fade);
+}
 // lit fraction (1 = full sun) over the three maps with the blend zones; kk = the strength to apply (roof strength where the blocker is close above); dbg = tint for the debug views
 void sh_eval(vec3 rel, vec3 nsun, out float lit, out float kk, out vec3 dbg) {
     const int mask = int(SH.p3.x + 0.5);
@@ -136,6 +203,11 @@ void sh_eval(vec3 rel, vec3 nsun, out float lit, out float kk, out vec3 dbg) {
         kk = mix(ks, kd, wd);
     }
     dbg = vec3(wn, wm, ww);
+    // B229: the objects' shadows: their own map, always at full strength (no roof rule); the darker of the two wins
+    if (SH.op.z > 0.0 && kk * (1.0 - lit) < SH.op.z) {
+        const float lo = min(sh_obj_lit(rel, nsun), sh_mov_lit(rel, nsun));
+        if (SH.op.z * (1.0 - lo) > kk * (1.0 - lit)) { kk = SH.op.z; lit = lo; }
+    }
 }
 // the debug views: 1 = the maps tinted (near red, middle green, world blue, none = grey), 2 = the shadow factor alone (white = sun, black = shadow), 3 = the strength used (red = roof strength)
 vec3 sh_debug(vec3 c, float lit, float kk, vec3 w) {
@@ -146,12 +218,14 @@ vec3 sh_debug(vec3 c, float lit, float kk, vec3 w) {
     return c;
 }
 // a flat facet normal from the screen derivatives of the eye-relative position, turned towards the sun
+#ifndef SH_NO_DERIV
 vec3 sh_facet_sun(vec3 rel) {
     vec3 n = cross(dFdx(rel), dFdy(rel));
     const float l = length(n);
     n = l > 1e-12 ? n / l : vec3(0.0, -1.0, 0.0);
     return dot(n, SH.sun.xyz) < 0.0 ? -n : n;
 }
+#endif
 
 // B58 (docs\LIGHTNING.md): the light of the lightning at an eye-relative point: the bolt's colour (80, 100, 200) / 255 times intensity, gain and a fall-off with the distance to the bolt (vertical: the nearest point of the line)
 vec3 pool_light(vec3 rel) {   // B63: the blue light of the UFO's balls on what lies under it: gone by pl1.z metres of height, wider the higher it is

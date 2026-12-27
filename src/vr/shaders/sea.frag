@@ -65,8 +65,12 @@ float vnoise(vec2 p) {
     const vec2 i = floor(p), f = fract(p), s = f * f * (3.0 - 2.0 * f);
     return mix(mix(hash21(i), hash21(i + vec2(1, 0)), s.x), mix(hash21(i + vec2(0, 1)), hash21(i + vec2(1, 1)), s.x), s.y);
 }
+#define SKY_SET 0
+#define SKY_BIND 5
+#include "sky_common.glsl"
 // the sky as seen in direction d (y up): the game's clear colour at the horizon, darker and bluer overhead, plus a soft glow round the sun
 vec3 sky(vec3 d, vec3 sundir, vec3 sunc, float sunk) {
+    if (skyu.s0.x > 0.5) return to_linear(sky_full(d));   // B234: the one sky function
     const float el = max(d.y, 0.0);
     vec3 c = mix(u.skyh.rgb, u.skyz.rgb, 1.0 - exp(-3.2 * el));
     const float s = max(dot(d, sundir), 0.0);
@@ -191,6 +195,14 @@ void main() {
     }
     col = max(col, vec3(0.0));
     col = mix(col, vec3(0.8) + 0.2 * (1.0 - exp(-(col - 0.8) / 0.2)), greaterThan(col, vec3(0.8)));   // soft knee above 0.8
+    // B234: the far sea goes over into the sky behind it (no line and no ring at the horizon), and the thin haze
+    col *= pow(cloud_shade(vec3(-V.x, V.y, -V.z) * dist), 2.2);   // B236
+    const vec3 behind = skyu.s0.x > 0.5 ? sky_colour(vec3(-V.x, 0.0, -V.z)) : vec3(0.0);
+    if (skyu.s0.x > 0.5) {
+        const float hz = skyu.s0.y * (1.0 - exp(-max(dist - 800.0, 0.0) / 14000.0));
+        const float far_t = smoothstep(9000.0, 60000.0, dist);
+        col = mix(col, to_linear(behind), 1.0 - (1.0 - hz) * (1.0 - far_t));
+    }
     if (u.fogp.x < 1.0 || u.fogp.y > 0.0 || u.fogp.z > 0.0) {   // B75: the PC OPTIONS fog and draw limit (game metres from the eye; colour = the game's fog colour, converted to linear light)
         float f = clamp(u.fogp.x + u.fogp.y / max(dist, 1.0), 0.0, 1.0);
         if (u.fogp.z > 0.0) {
@@ -198,7 +210,7 @@ void main() {
             if ((floatBitsToUint(u.fogp.w) >> 24) == 0u) f *= clamp((u.fogp.z - dist) / (0.2 * u.fogp.z), 0.0, 1.0);   // B76: bit 24 = the fog function's own end: no extra fade
         }
         const uint fc = floatBitsToUint(u.fogp.w);
-        const vec3 fcl = vec3(float(fc & 255u), float((fc >> 8) & 255u), float((fc >> 16) & 255u)) / 255.0;
+        const vec3 fcl = skyu.s0.x > 0.5 ? behind : vec3(float(fc & 255u), float((fc >> 8) & 255u), float((fc >> 16) & 255u)) / 255.0;
         if ((fc >> 24) != 0u) col = to_linear(mix(fcl, to_srgb(clamp(col, 0.0, 1.0)), f));   // B76: the fog function blends in gamma space like the GS and the game's meshes (world.frag), so land and sea fog match
         else col = mix(to_linear(fcl), col, f);
     }
@@ -206,7 +218,7 @@ void main() {
         const float sa = smart_sea_amount(lp.xz + u.smart0.xz);
         if (sa > 0.0) {
             const uint fc3 = floatBitsToUint(u.fogp.w);
-            const vec3 fcl3 = vec3(float(fc3 & 255u), float((fc3 >> 8) & 255u), float((fc3 >> 16) & 255u)) / 255.0;
+            const vec3 fcl3 = skyu.s0.x > 0.5 ? behind : vec3(float(fc3 & 255u), float((fc3 >> 8) & 255u), float((fc3 >> 16) & 255u)) / 255.0;
             col = to_linear(mix(to_srgb(clamp(col, 0.0, 1.0)), fcl3, sa));
         }
     }

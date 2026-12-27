@@ -14,6 +14,7 @@
     std::uint64_t br_edge_key_ = 0;   // the land (its serial number) the edge was measured for
     // per eye and part: 0 land, 1 sea beyond the model, 2 slot 2, 3 plane, 4 trail, 5 the fade in front of the eye, 6 slot 3
     const void *br_key_[5] = {};
+    int br_key_mission_ = -2;
     struct BrPart { int matrix; std::uint32_t first, count; skyo::brief::Learned how; bool white; std::vector<float> tri; };   // B203: the parts drawn as the game draws them (tri: the corners, white parts only)
     std::vector<BrPart> br_parts_;
     std::uint32_t br_parts_rev_ = 0;
@@ -152,8 +153,9 @@
             if (rev != br_parts_rev_) br_known_ = ps.parts;
         }
         const void *key[5] = {br_land_.get(), s.obj[0].get(), s.plane.get(), br_tex_.get(), s.obj[1].get()};
-        if (std::memcmp(key, br_key_, sizeof key) == 0 && rev == br_parts_rev_) return;
+        if (std::memcmp(key, br_key_, sizeof key) == 0 && rev == br_parts_rev_ && s.mission == br_key_mission_) return;   // B231: the mission too (mission 8's grey rings, when its number comes after the land)
         std::memcpy(br_key_, key, sizeof key);
+        br_key_mission_ = s.mission;
         br_parts_rev_ = rev;
         br_parts_.clear();
         br_hold_[0] = br_land_, br_hold_[1] = s.obj[0], br_hold_[2] = s.plane, br_hold_[3] = s.obj[1];

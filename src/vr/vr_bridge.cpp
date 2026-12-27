@@ -1,6 +1,8 @@
 // Sky Odyssey VR: the runtime-facing side of the VR renderer (see vr_bridge.h). Cheap copies on the calling thread; a builder thread turns
 // a field's records into a mesh; the renderer thread (vr_render.cpp) draws the newest mesh at the headset's rate.
+#include "vr_sky.h"   // B234
 #include "vr_bridge.h"
+#include "vr_plane.h"   // B241
 #include "vr_probe.h"    // B150 SKYO_INPUT_PROBE
 #include "vr_padmap.h"   // B151 SKYO_PAD_MAP: the gamepad bindings
 #include "vr_hotasmap.h"  // B152 SKYO_HOTAS_MAP: the joystick bindings
@@ -546,7 +548,7 @@ void builder_main() {
 }
 
 }  // namespace
-bool smooth_own_wanted() { return smooth::available(); }
+bool smooth_own_wanted() { return smooth::available() || skyo::plane::wanted(); }
 namespace smooth {
 bool exe_is_hfr() {
     char b[1024] = {};
@@ -3273,6 +3275,31 @@ void far_vblank(std::uint64_t frame, std::uint8_t *ram) {
                       static_cast<double>(fx_m), mist ? 1 : 0, surf ? 1 : 0, cave ? "YES" : "NO", stock ? "yes" : "no", on ? "ON" : "OFF", mist ? ", 110 (mist)" : "", surf ? ", 126 (surf)" : "", static_cast<double>(spawn_m), static_cast<double>(despawn_m),
                       static_cast<unsigned>(mask >> 32), static_cast<unsigned>(mask), (fx_m > 0.0f && !cave) ? "; SKYO_FX_SPAWN has NO effect on this build" : "");
         if (last_fxs != buf) { last_fxs = buf; std::fprintf(stderr, "[skyo-fx] field %llu: %s\n", static_cast<unsigned long long>(frame), buf); }
+        // B231 SKYO_FX_SPAWN_TUBES (default 1; 0 = as before): stage 10's air-current tubes (record type 80, class 0x27) get their actor at SKYO_FX_SPAWN metres (despawn 200 m beyond) and are drawn to that depth
+        // instead of 2000 m. Their moving rings and their strip on the round map stay limited to tubes within the old 2300 m box, so the near tubes keep all of the 20 shared rings. Push and sound are
+        // the game's own inside test (a tube is at most 1900 m long, so the plane can only be inside one whose actor existed before too). Only in stage 10 (stage word 0x282EA4): the tube draw
+        // routine 0x1A36B0 is shared with other effect classes. Needs the far_cave pnach (B231 words). Follows SKYO_FX_SPAWN and draw distance STOCK. Docs LATE_OBJECTS.md "Fix (B231)".
+        {
+            static const bool tubes = env_on("SKYO_FX_SPAWN_TUBES", true);
+            const bool tcave = cave && rd<std::uint32_t>(ram, 0x1CD9D8) == 0x08073466u && rd<std::uint32_t>(ram, 0x1CDA24) == 0x08073471u && rd<std::uint32_t>(ram, 0x1CD198) == 0x24030050u &&
+                               rd<std::uint32_t>(ram, 0x1CD204) == 0x0043102Au && rd<std::uint32_t>(ram, 0x1A3704) == 0x3C01001Du && rd<std::uint32_t>(ram, 0x1A3708) == 0xC420D188u &&
+                               rd<std::uint32_t>(ram, 0x1A37C8) == 0x0C07347Du && rd<std::uint32_t>(ram, 0x174700) == 0x0C07349Au && rd<std::uint32_t>(ram, 0x17478C) == 0x0C073481u;
+            const std::uint32_t stage = rd<std::uint32_t>(ram, 0x282EA4);
+            const bool ton = tcave && tubes && !stock && fx_m > 2300.0f && stage == 10;
+            if (tcave) {
+                wr<std::uint32_t>(ram, 0x1CD180, ton ? static_cast<std::uint32_t>(fx_m) : 2300u);
+                wr<std::uint32_t>(ram, 0x1CD184, (ton ? static_cast<std::uint32_t>(std::max(2500.0f, fx_m + 200.0f)) : 2500u) << 15);
+                wr<float>(ram, 0x1CD188, ton ? fx_m : 2000.0f);
+                wr<float>(ram, 0x1CD18C, ton ? 1992.0f : 1.0e30f);
+                wr<std::uint32_t>(ram, 0x1CD190, ton ? 2300u << 15 : 0x7FFFFFFFu);
+            }
+            static std::string last_tube;
+            char tb[400];
+            std::snprintf(tb, sizeof tb, "SKYO_FX_SPAWN_TUBES=%d, tube patch installed: %s, stage %u -> %s: air-current tubes (type 80) spawn at %u m, drawn to %.0f m; rings and map strips %s%s",
+                          tubes ? 1 : 0, tcave ? "YES" : "NO", stage, ton ? "ON" : "OFF", ton ? static_cast<std::uint32_t>(fx_m) : 2300u, static_cast<double>(ton ? fx_m : 2000.0f),
+                          ton ? "only within 2300 m" : "as the game", (tubes && fx_m > 0.0f && !tcave) ? "; SKYO_FX_SPAWN_TUBES has NO effect on this build" : "");
+            if (last_tube != tb) { last_tube = tb; std::fprintf(stderr, "[skyo-tube] field %llu: %s\n", static_cast<unsigned long long>(frame), tb); }
+        }
         // counts (log only): actors used of 400 (free count 0x284074) and effects used of 512 (free count 0x283ED0), worst of every field. SKYO_FX_LOG=1 (default 0, test): a line for every actor that appears (type, distance)
         // and the aircraft position every 100 fields.
         static int worst_a = 0, worst_e = 0;
@@ -3797,6 +3824,15 @@ extern "C" void skyo_vr_vblank(uint64_t frame, uint8_t *ram) {
             std::memcpy(&vis, ram + 0x284310, 4);
             g_fog_vis.store(vis >= 0.0f && vis <= 100.0f ? vis : 0.0f);
         }
+        {   // B234 (docs\SKY.md): the weather words the sky follows: overcast, "dim", haze (0..100)
+            const std::uint32_t at[3] = {0x284350u, 0x284338u, 0x284310u};
+            std::atomic<float> *to[3] = {&skyo::sky::g_overcast, &skyo::sky::g_dim, &skyo::sky::g_haze};
+            for (int i = 0; i < 3; ++i) {
+                float x = 0.0f;
+                std::memcpy(&x, ram + at[i], 4);
+                to[i]->store(x >= 0.0f && x <= 100.0f ? x : 0.0f);
+            }
+        }
         static bool fl = false;
         if (!fl) {
             fl = true;
@@ -4044,7 +4080,7 @@ extern "C" void skyo_vr_fill_steer(SkyoVrCamera *cam) {
 
 extern "C" {
 
-int skyo_vr_smooth_available(void) { return skyovr::smooth::available() ? 1 : 0; }
+int skyo_vr_smooth_available(void) { return skyovr::smooth::available() || skyo::plane::wanted() ? 1 : 0; }   // B241: also the own-aircraft tag
 
 int skyo_vr_land_available(void) { const char *v = std::getenv("SKYO_VR_LAND_OWN"); return (v && v[0] == '1' && !v[1]) ? 1 : 0; }
 

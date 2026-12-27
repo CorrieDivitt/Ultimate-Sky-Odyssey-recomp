@@ -62,9 +62,19 @@ inline void vblank(const std::uint8_t *ram) {
     b.s.live = demo == 0 && end == 0;
 }
 
+// B232 (vr_forest.inc): the horizontal wind for the trees' sway, stored whether or not the WIND display is on (read only)
+inline std::atomic<float> &sway_wx() { static std::atomic<float> v{0.0f}; return v; }
+inline std::atomic<float> &sway_wz() { static std::atomic<float> v{0.0f}; return v; }
+
 // at the camera hook: once per game step (the step counter 0x283FA0 stands still in the pause)
 inline void tick(const std::uint8_t *ram, std::uint64_t frame) {
-    if (!on() || !ram) return;
+    if (!ram) return;
+    {
+        float sw[3];
+        std::memcpy(sw, ram + 0x579E40, 12);
+        if (std::fabs(sw[0]) < 2000.0f && std::fabs(sw[2]) < 2000.0f) sway_wx().store(sw[0]), sway_wz().store(sw[2]);
+    }
+    if (!on()) return;
     std::uint64_t step = 0;
     float w[3], hdg = 0.0f;
     std::uint32_t units = 0;

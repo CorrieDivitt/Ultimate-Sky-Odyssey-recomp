@@ -56,6 +56,8 @@ function Convert-SetText([string]$text) {   # "far=4000,smooth=1" -> id -> value
 $script:Choices = @{
     far       = @(@('0', 'STOCK (the game''s own, 2 km)'), @('4000', '4 km'), @('8000', '8 km'), @('12000', '12 km'), @('20000', '20 km'), @('30000', '30 km'), @('smart', 'SMART (needs far land)'), @('max', 'MAX'))
     lightning = @(@('0', 'Off'), @('reduced', 'Low'), @('full', 'Full'))
+    clouds    = @(@('0', 'None'), @('1', 'Few'), @('2', 'Normal'), @('3', 'Many'))
+    forest    = @(@('0', 'Off'), @('1', 'Light'), @('2', 'Normal'), @('3', 'Full'))
     smooth    = @(@('0', 'Off'), @('1', 'On'))
     ufo       = @(@('0', 'Off (the game''s own UFO)'), @('2', 'On'))
     shadows   = @(@('0', 'Off'), @('1', 'On'))
@@ -152,10 +154,10 @@ function Get-WindowNote([string]$resText, [bool]$borderless) {
 }
 
 # ------------------------------------------------------------------ Quick choice (new window). 'low' = the low-end reset (Get-LowEndValues)
-$script:PresetIds = @('far', 'lightning', 'smooth', 'ufo', 'shadows', 'cliff', 'texpack', 'discram', 'vrres', 'vrmsaa', 'vraniso', 'flatmsaa', 'flatscale', 'flataniso')
+$script:PresetIds = @('far', 'lightning', 'clouds', 'forest', 'smooth', 'ufo', 'shadows', 'cliff', 'texpack', 'discram', 'vrres', 'vrmsaa', 'vraniso', 'flatmsaa', 'flatscale', 'flataniso')
 $script:Presets = @{
-    balanced = @{ far = '8000'; lightning = 'reduced'; smooth = '1'; ufo = '2'; shadows = '0'; cliff = '0'; texpack = '0'; discram = '0'; vrres = '1.0'; vrmsaa = '2'; vraniso = '4'; flatmsaa = '4'; flatscale = '1.00'; flataniso = '8' }
-    best     = @{ far = 'max'; lightning = 'full'; smooth = '1'; ufo = '2'; shadows = '1'; cliff = '1'; texpack = '1'; discram = '1'; vrres = '1.4'; vrmsaa = '4'; vraniso = '16'; flatmsaa = '8'; flatscale = '1.50'; flataniso = '16' }
+    balanced = @{ clouds = '2'; forest = '2'; far = '8000'; lightning = 'reduced'; smooth = '1'; ufo = '2'; shadows = '0'; cliff = '0'; texpack = '0'; discram = '0'; vrres = '1.0'; vrmsaa = '2'; vraniso = '4'; flatmsaa = '4'; flatscale = '1.00'; flataniso = '8' }
+    best     = @{ clouds = '2'; forest = '3'; far = 'max'; lightning = 'full'; smooth = '1'; ufo = '2'; shadows = '1'; cliff = '1'; texpack = '1'; discram = '1'; vrres = '1.4'; vrmsaa = '4'; vraniso = '16'; flatmsaa = '8'; flatscale = '1.50'; flataniso = '16' }
 }
 # id -> value of preset 'low' | 'balanced' | 'best'; without the far land the steps that need it are held back
 function Get-PresetValues([string]$name, [bool]$farOk) {
@@ -165,11 +167,11 @@ function Get-PresetValues([string]$name, [bool]$farOk) {
         foreach ($o in (Get-BetaOptions)) {
             if ($script:PresetIds -notcontains $o.Id) { continue }
             $sec = $(if ($o.Sec -eq 'common') { $low.common } elseif ($o.Sec -eq 'flat') { $low.flat } else { $low.vr })
-            $v[$o.Id] = [string]$sec[$o.Key]
+            $v[$o.Id] = [string]$(if ($o.Contains('New')) { $o.Low } else { $sec[$o.Key] })
         }
     }
     else { foreach ($k in $script:PresetIds) { $v[$k] = $script:Presets[$name][$k] } }
-    if (-not $farOk) { $v.shadows = '0'; $v.cliff = '0' }
+    if (-not $farOk) { $v.shadows = '0'; $v.cliff = '0'; $v.forest = '0' }
     $v
 }
 # which preset the values are ('mine' = none)
@@ -178,7 +180,7 @@ function Get-PresetName($values, [bool]$farOk) {
         $p = Get-PresetValues $name $farOk
         $same = $true
         foreach ($k in $script:PresetIds) {
-            if (-not $farOk -and ($k -eq 'shadows' -or $k -eq 'cliff')) { continue }   # switched off on screen: the file's value has no effect
+            if (-not $farOk -and ($k -eq 'shadows' -or $k -eq 'cliff' -or $k -eq 'forest')) { continue }   # switched off on screen: the file's value has no effect
             if ([string]$values[$k] -ne [string]$p[$k]) { $same = $false; break }
         }
         if ($same) { return $name }

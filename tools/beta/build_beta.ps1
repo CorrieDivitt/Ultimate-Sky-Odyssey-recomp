@@ -7,7 +7,7 @@
 # -Build <b>     both (default), vr or flat: which programs to build
 # -Root <dir>    the install folder (default: the folder that holds tools\)
 # -NoSelfTest    skip the hidden start at the end
-# -Redo <id>     forget one step and do it again (ids are printed in the log: iso portable extract pnr vulkan openxr numpy setup aot synth farland smartmist heights farobj build-vr build-flat)
+# -Redo <id>     forget one step and do it again (ids are printed in the log: iso portable extract pnr vulkan openxr numpy setup aot synth farland smartmist heights farobj landdata build-vr build-flat)
 # -Force         do every step again
 # -ForApp        also print "@beta ..." lines for the launcher window
 # -NoFarLand     B88: skip the far land (about 0.7 GB, a few minutes: far terrain, scenery, sea-level cliffs). The game still runs without it; only the
@@ -599,6 +599,31 @@ Add-Step 'farobj' 'Far scenery file is up to date (farobj.bin)' {
         $now = Get-FarObjRev $f
         if ($now -lt $want) { Fail "farobj.bin was rebuilt but reads revision $now, expected $want." }
         Say "  farobj.bin rebuilt (revision $now)"
+    }
+}
+
+# B242: data made from the disc's land that the game can do without: the trees of the forests (and, later, the ground). One entry per builder:
+# Script (tools\farland), Args after the script, Out (files in build\farland), Lost (what the player misses without it).
+$LandData = @(
+    @{ Script = 'build_forest.py'; Args = @('--ring', (Join-Path $FarDir 'farland_ring.bin'), '--mpd', (Join-Path $Disc 'SO.MPD'), '--farobj', (Join-Path $FarDir 'farobj.bin'), '--out-dir', $FarDir)
+       Out = @('forest.bin', 'ground.bin'); Lost = 'no tree crowns' }
+)
+function Test-LandData { foreach ($d in $LandData) { foreach ($o in $d.Out) { if (-not (Test-FilesNonEmpty @((Join-Path $FarDir $o)))) { return $false } } } $true }
+if (-not $NoFarLand) {
+    Add-Step 'landdata' 'Forests (numpy; about 0.5 GB more disk space, 4 to 15 minutes)' {
+        (Get-FilesHash @((Join-Path $Root 'tools\farland'))) + "|farobj $(Get-FarObjWantRev)"
+    } {
+        Test-LandData
+    } {
+        Ensure-Disc
+        $free = (Get-DriveFacts $FarDir).Free
+        foreach ($d in $LandData) {
+            if ($free -ge 0 -and $free -lt 1.5GB) { Say "  WARNING: less than 1.5 GB free on this drive: $($d.Script) skipped, $($d.Lost). Free some space and run Install / update again."; continue }
+            $t = Get-Date
+            $rc = Invoke-Tool "$Tools\python\python.exe" (@((Join-Path $Root "tools\farland\$($d.Script)")) + $d.Args) $Root -Quiet
+            if ($rc -ne 0) { Say "  WARNING: $($d.Script) failed (exit code $rc, see the log): $($d.Lost). The game works without it."; foreach ($o in $d.Out) { Remove-Item -LiteralPath (Join-Path $FarDir $o) -Force -ErrorAction SilentlyContinue } }
+            else { Say ("  {0}: {1} s" -f $d.Script, [int]((Get-Date) - $t).TotalSeconds) }
+        }
     }
 }
 

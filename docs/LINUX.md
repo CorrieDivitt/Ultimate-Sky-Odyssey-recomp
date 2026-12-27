@@ -46,7 +46,7 @@ The script does this:
 4. Records the game's vector programs from your disc. This builds a plain version first and runs it once without a window. The recording comes from the game, so it cannot be shipped.
 5. Builds the flat version.
 
-Your disc image is linked, not copied, so leave it where it is. Run the script again after a failure: finished parts are kept. If it says that the recompiler folder is not patched for this version (after an update, or after a failed patch), delete `external/ps2-native-recomp` and run it again.
+Your disc image is linked, not copied, so leave it where it is. Run the script again after a failure: finished parts are kept. If it says that the recompiler folder is not patched for this version (after an update, or after a failed patch), delete `external/ps2-native-recomp` and run it again. Your flat-screen HUD layout and view lock are kept in that folder: the script copies them to `saves/` before it tells you to delete it, and puts them back afterwards.
 
 If the computer runs out of memory while compiling, run it with fewer jobs: `PS2_JOBS=4 bash tools/linux/build_linux.sh ...`
 
