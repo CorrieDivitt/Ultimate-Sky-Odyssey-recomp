@@ -26,6 +26,10 @@ inline float strength(const char *name) {
 }
 inline float paint() { static const float s = strength("SKYO_VR_PLANE_PAINT"); return s; }
 inline float light() { static const float s = strength("SKYO_VR_PLANE_LIGHT"); return s; }
+// B244 (the plane was flat): which look (1 = as B243, 2 = natural, 3 = stronger; key N changes it), and for looks 2 and 3 the strength of the light-and-shade and of the highlights (0 = the game's own shading / none).
+inline int &look() { static int n = [] { const char *v = std::getenv("SKYO_VR_PLANE_LOOK"); const int k = v && *v ? std::atoi(v) : 2; return k < 1 || k > 3 ? 2 : k; }(); return n; }
+inline float shade() { static const float s = strength("SKYO_VR_PLANE_SHADE"); return s; }
+inline float shine() { static const float s = strength("SKYO_VR_PLANE_SHINE"); return s; }
 inline bool wanted() { return paint() > 0 || light() > 0; }   // the runtime must tag the plane's prims for either
 
 // ---- smooth normals: V has x, y, z, nrm. list = (first, count) triangle lists of the plane. Same rule as tested offline (normals.py): weld corners within 2 mm, average the face normals
@@ -134,12 +138,17 @@ struct Block {
     float gndAmb[4];             // rgb: light from below; w: 1 = the new sky is on
     float sunCol[4];             // rgb: the highlight's colour; w: evening 0..1
     float up[4];                 // world up, mesh frame
+    float sunDir[4];             // xyz: the sun the sky shows, mesh frame; w: how much of it gets through (0 at night, under a full overcast, in a storm)
+    float par[4];                // x: look, y: shade strength, z: highlight strength, w: night 0..1
+    float sm[16];                // the plane's own shadow map (vr_plane.inc plane_shadow)
+    float shp[4];                // x: self-shadow strength (0 = none), y: one texel, z: depth bias, w: relief strength
+    float ctr[4];                // the plane's middle, mesh frame
 };
 inline float sstep(float a, float b, float x) { const float t = std::fmin(1.0f, std::fmax(0.0f, (x - a) / (b - a))); return t * t * (3 - 2 * t); }
 struct In {
     float light[28];             // Mesh::far_light
     float far_m[9];              // Mesh::far_m (mesh frame -> game world, y down)
-    bool sky_on; float sky_up[3], sky_low[3], sun_y, night, overcast;   // from the new sky's block
+    bool sky_on; float sky_up[3], sky_low[3], sun_y, night, overcast, sun[3], storm;   // from the new sky's block
 };
 inline void fill(const In &in, Block &b) {
     b = Block{};
@@ -169,6 +178,10 @@ inline void fill(const In &in, Block &b) {
         b.gndAmb[j] = ground[j] * (1 + (b.c0[j] / c0l - 1) * 0.5f) * (0.055f + 0.21f * day);
         b.sunCol[j] = b.c0[j] * (0.45f + 0.55f * day) / 0.64f;
     }
+    if (in.sky_on) to_mesh(in.sun[0], -in.sun[1], in.sun[2], b.sunDir);   // sky frame is y up, the game's y down
+    else for (int j = 0; j < 3; ++j) b.sunDir[j] = b.l0[j];
+    b.sunDir[3] = sstep(-0.03f, 0.06f, sy) * (1 - night) * (in.sky_on ? (1 - sstep(0.2f, 0.8f, in.overcast)) * (1 - std::fmin(1.0f, std::fmax(0.0f, in.storm))) : 1.0f);
+    b.par[0] = static_cast<float>(look()), b.par[1] = shade(), b.par[2] = shine(), b.par[3] = night;
     b.skyAmb[3] = light(), b.gndAmb[3] = in.sky_on ? 1.0f : 0.0f;
     b.sunCol[3] = in.sky_on ? (1 - sstep(0.17f, 0.45f, el)) * sstep(-0.09f, 0.0f, el) * (1 - night) * (1 - in.overcast) : 0.0f;
 }

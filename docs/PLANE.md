@@ -22,6 +22,27 @@ Expected log lines: `[skyo-plane] SKYO_VR_PLANE_PAINT 1.0 | SKYO_VR_PLANE_LIGHT 
 - Cost, flat 4K, one pair, hidden window: 87 presents/s and GPU fence wait 9.4 ms both off and on. No longer frame when the sharp paint arrives.
 - Not checked: the speedrun ghost, a headset.
 
+## B244: form on the plane (2026-12-26)
+- Owner on b243: planes look flat (no light, shadow or highlights), and a little too bright in full sun.
+- Looks, key N in flight (name shown on screen), `-PlaneLook 1|2|3` / `SKYO_VR_PLANE_LOOK`: 1 = the game's own light, 2 = natural (default), 3 = strong (replaced in B245). b243's version is gone.
+- Switches (each 0..1, default 1): `SKYO_VR_PLANE_SHADE` light and shade, `SKYO_VR_PLANE_SHINE` highlights and sky sheen, `SKYO_VR_PLANE_SELFSHADOW` shadows of the plane on itself (own 2048 map, works with object shadows off), `SKYO_VR_PLANE_RELIEF` panel lines from the paint. `SKYO_VR_PLANE_LIGHT=0` = all off.
+- The game's colour stays the level; per pixel: smooth normals, gradient sky to ground, sun, own shadows, highlight, sky mirror. No sun under overcast, in a storm, or below the horizon.
+- Why the first version showed no highlights: the view direction was taken from the mesh frame's origin, not the camera (wrong whenever the view is orbited); the camera is now worked out from the projection (`pl_eye`).
+- A true mirror highlight is out of sight from a chase camera with the sun behind, so the sheen is placed by art: the half vector is kept across the view line, and the point's view direction is counted three times so that it makes a patch on a flat wing.
+- The disc models' vertex colours are one grey (178; a few parts 200 / 255) on three planes read: the baked colour is light only, the paint is in the texture.
+- The plane's own light in the game is NOT `far_light` (a try built on those numbers came out too dark).
+- Cost: +0.3 ms per frame at 3840x2160 (one pair of runs, PC not quiet: 3.4 -> 3.7 ms).
+- Validation layer (flat and VR offscreen): only the timestamp-query messages, no others.
+- Not done: contact darkening at the wing roots, biplane, speedrun ghost, cave and cloud-shadow pictures, key N press itself, headset.
+- Pictures: `build\b244\pics\v3`.
+
+## B245: light paint in full sun (2026-12-26)
+- Owner on b244: natural is best; light planes (the camouflage one, the fabric biplane) look washed out in direct sun.
+- Causes measured (brightest tenth of the plane): the game's own lit result on light paint is at or over 1.0 (fabric biplane, white floats 312,340,277 of 255; it clips in the game's own look on up to half the plane); on the camouflage wing the added highlight was a near-white film (+68 of 255) and the sky's blue tint greyed it further. The mirror term was not a cause.
+- Look 2 now: soft shoulder on the brightest channel (knee 0.68; top 0.87, strong colours and white 0.94) instead of per-channel clipping; highlight fades on light lit paint and is added in the paint's own proportions there; less sky blue on light paint. Dark paint takes the same path as before.
+- Looks, key N: 1 = the game's own light, 2 = natural (default), 3 = natural as in B244, for comparison (the strong look is gone).
+- Pictures and runs: `build\b245\pics` (`sf`, `bf`, `pj`: rows off / 3 / 2).
+
 ## What the game delivers (read from our renderer's input, wt_forest)
 - **No normals.** A vertex in a primitive record is 40 bytes: x, y, z, s, t, q, u, v, colour, fog; all used (`vr_mesh.cpp` `read_vert`). The renderer's `Vertex` is position, uv, colour, fog (`vr_mesh.h`). The colour is already lit.
 - **Substitute:** smooth normals rebuilt from the plane's own triangles (weld corners, average neighbours within 60 degrees, winding does not matter). Against the normals in the disc's model: median error 3 to 4 degrees; 90 % of the surface within 10 to 15 degrees on two planes, within 42 on a third. `src\normals.py`, `src\probe.py`.

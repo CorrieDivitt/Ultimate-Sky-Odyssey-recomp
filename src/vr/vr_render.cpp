@@ -2418,6 +2418,7 @@ private:
         fr_frame();   // B232: the trees' upload and parameters (outside any render pass, before the objects' sun map)
         clutter_frame();   // B243
         sky_frame();   // B234: the sky's table and parameters
+        plane_shadow();   // B244: the player's plane seen from the sun (outside any render pass)
         shadow_frame();   // SKYO_VR_SUN_SHADOWS: the maps (when due) and this frame's shadow data, for both eyes (outside any render pass)
         const float clear_rgb = static_cast<float>(env_num("SKYO_VR_CLEAR", 0.03));
         for (int e = 0; e < eye_n_; ++e) {   // eye_n_ = 1 in the flat build
@@ -2681,7 +2682,19 @@ private:
         // the disc (a fan of 24 triangles, 100 m ahead, radius for 1.5 deg), then the flare, then the fade
         std::uint32_t n = 0;
         auto put = [&](const Vertex &v) -> Vertex * { return n < kSunVerts ? &(sun_ptr_[n++] = v) : nullptr; };
-        const float sx = mesh_->sun_valid ? mesh_->sun_x : 0.0f, sy = mesh_->sun_valid ? mesh_->sun_y : 0.0f, rad = 100.0f * std::tan(1.5f * 3.14159265f / 180.0f);
+        // I245 (SKYO_VR_SUN_ALIGN, default 0; 1 = on): the game places its sun about 48 km from the sea-level point under the plane, so the higher the plane, the lower its star stands (1 deg at 900 m, 11 deg at 9 km).
+        // The whole flare is moved to the light's own direction, where our sky's sun, the glitter and the shadows are.
+        float alx = 0.0f, aly = 0.0f;
+        static const bool sun_align = env_num("SKYO_VR_SUN_ALIGN", 0.0) != 0.0;
+        if (sun_align && mesh_->sun_valid && mesh_->far_valid) {
+            const float *fl = mesh_->far_light, *m = mesh_->far_m, l[3] = {fl[0], fl[4], fl[8]};
+            const float dx = l[0] * m[0] + l[1] * m[3] + l[2] * m[6], dy = -(l[0] * m[1] + l[1] * m[4] + l[2] * m[7]), dz = -(l[0] * m[2] + l[1] * m[5] + l[2] * m[8]);
+            if (dz < -0.2f) {
+                const float ox = -100.0f * dx / dz - mesh_->sun_x, oy = -100.0f * dy / dz - mesh_->sun_y;
+                if (ox * ox + oy * oy < 60.0f * 60.0f) alx = ox, aly = oy;   // a larger step is not the height error: leave the game's place
+            }
+        }
+        const float sx = mesh_->sun_valid ? mesh_->sun_x + alx : 0.0f, sy = mesh_->sun_valid ? mesh_->sun_y + aly : 0.0f, rad = 100.0f * std::tan(1.5f * 3.14159265f / 180.0f);
         for (int i = 0; i < 24; ++i) {
             const float a0 = 6.2831853f * i / 24.0f, a1 = 6.2831853f * (i + 1) / 24.0f;
             Vertex c{sx, sy, -100.0f, 0, 0, 0xFFFFFFFFu, 1.0f}, p0{sx + rad * std::cos(a0), sy + rad * std::sin(a0), -100.0f, 0, 0, 0xFFFFFFFFu, 1.0f}, p1{sx + rad * std::cos(a1), sy + rad * std::sin(a1), -100.0f, 0, 0, 0xFFFFFFFFu, 1.0f};
@@ -2694,6 +2707,7 @@ private:
             nd.first = n;
             for (std::uint32_t i = 0; i < d.count && n < kSunVerts; ++i) {
                 Vertex v = mesh_->verts[d.first + i];
+                v.x += alx, v.y += aly;
                 if (mesh_->sun_valid && S != 1.0f) v.x = ctrx + S * (v.x - ctrx), v.y = ctry + S * (v.y - ctry);
                 v.rgba = sun_alpha(v.rgba, f);
                 sun_ptr_[n++] = v;
