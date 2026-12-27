@@ -241,6 +241,7 @@ struct Model {
     std::vector<Page> pages;
     std::vector<std::string> val;
     bool flat = false;
+    int hide_all_item = -1;
     bool quit_row = true;           // B107: QUIT GAME sits in the top list between the last page and EXIT (SKYO_QUIT_ITEM=0 hides it)
     Model() {
         flat = flat_mode();
@@ -284,6 +285,8 @@ struct Model {
             C("SKYO_VR_SMOOTH", "common", "SMOOTH MOTION", offon, "0", kLive, "The picture is drawn at your screen's rate, not the game's 60 fields a second."),
             C("SKYO_UFO_LOOK", "common", "UFO LOOK", {{"0", "OFF"}, {"2", "ON"}}, "0", kOnResume, "Round shiny silver and gold UFOs (OFF: the game's own UFO)."),
             C("SKYO_UFO_GLOW", "common", "UFO GLOW", offon, "0", kLive, "The blue glow under the UFOs' engines."),
+            C("SKYO_VR_CAVE", "common", "CAVE LIGHT", offon, "1", kAfterRestart, "Caves and tunnels get dark inside, and the aircraft has a lamp (H, or left stick click + Y)."),   // B276
+            C("SKYO_VR_CAVE_LAMP_AUTO", "common", "LAMP AUTOMATIC", offon, "1", kLive, "The lamp comes on by itself in the dark. OFF: only when you switch it on."),
         };
         view.items = {
             N("SKYO_FLAT_FOV", "flat", "FIELD OF VIEW", 0.60, 1.80, 0.05, 2, "1.00", kLive, "Width of the view. 1.00 is the game's own angle."),
@@ -342,6 +345,7 @@ struct Model {
         }
         Page ctl{"CONTROLS", {}};
         ctl.ctl = true;   // B151: its rows are made by rows_of (GAMEPAD, reset, the actions)
+        hide_all_item = C("SKYO_HUD_HIDE_ALL", "common", "HIDE ALL", offon, "0", kLive, "Hides every HUD part, the wind display and the speedrun timer. Your parts' own ON / OFF stay as they are.");   // on no page's list: the HUD page draws its row
         pages = {aids, pic, hudp, dist, view, vrp, tod, ctl, game, speed};   // B105: GAME; B114: SPEEDRUN after it (before QUIT GAME); B116: HUD after PICTURE
 #ifdef SKYO_RA_BUILD
         { Page ach{"ACHIEVEMENTS", {}}; ach.ra = true; pages.push_back(ach); }   // B169: its rows are made by rows_of
@@ -532,9 +536,10 @@ inline void toast_clear(int kind) {   // B102: take the message away at once, on
 inline bool toast_active() { return enabled() && g_toast_until.load() > steady_ms(); }
 constexpr int kToastReport = 6;   // B146: REPORT SAVED; unlike the quick save messages it also shows where the pause / menu hint is
 constexpr int kToastCheat = 7;    // B149: SPORTS MODEL (the Adventure cheat), shown on the Select Aircraft screen, where the menu hint is
+constexpr int kToastCave = 9;     // B275: LOW BEAM / HIGH BEAM / LAMP OFF / LAMP AUTO, shown also while the menu hint is up
 constexpr int kToastRa = 8;       // B166: a RetroAchievements message, two lines ("\n"), shown wherever the player is (menus, results)
 inline int toast_kind() { std::lock_guard<std::mutex> l(g_toast_m); return g_toast_kind; }
-inline bool toast_over_hint() { if (!toast_active()) return false; std::lock_guard<std::mutex> l(g_toast_m); return g_toast_kind == kToastReport || g_toast_kind == kToastCheat || g_toast_kind == kToastRa; }
+inline bool toast_over_hint() { if (!toast_active()) return false; std::lock_guard<std::mutex> l(g_toast_m); return g_toast_kind == kToastReport || g_toast_kind == kToastCheat || g_toast_kind == kToastRa || g_toast_kind == kToastCave; }
 inline bool wanted() { return enabled() && (g_open.load() || hint_wanted() || toast_active()); }
 
 // ---- writing the file ------------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -729,6 +734,7 @@ inline std::vector<int> rows_of(State &s) {
         hudcfg::Table &t = hudcfg::tb();
         int n;
         { std::lock_guard<std::mutex> l(t.m); n = t.n; }
+        r.push_back(5103);   // HIDE ALL
         for (int i = 0; i < n; ++i) r.push_back(5000 + i);
         r.push_back(-6), r.push_back(-3);
         return r;
@@ -852,7 +858,7 @@ constexpr std::uint16_t kL1 = 0x400, kR1 = 0x800;
 inline void hud_bump(State &s) { hudcfg::tb().ver.fetch_add(1); g_version.fetch_add(1); (void)s; }
 inline void hud_set_cur(State &s, int cur) { s.cur = cur, s.top = cur >= nrows(s.gv) ? cur - nrows(s.gv) + 1 : 0; }
 inline void hud_back(State &s) {   // part menu -> list, the cursor on the part
-    if (s.hv == 1) { s.hv = 0; s.hmsg.clear(); hud_set_cur(s, s.hpart); g_version.fetch_add(1); }
+    if (s.hv == 1) { s.hv = 0; s.hmsg.clear(); hud_set_cur(s, s.hpart + 1); g_version.fetch_add(1); }
 }
 inline void hud_log_part(const char *what, int i) {
     hudcfg::Table &t = hudcfg::tb();
@@ -917,6 +923,17 @@ inline void hud_act(State &s, int row, std::uint16_t act, int frame_ctx_pause) {
             s.hmsg = "Every HUD part is back as the game has it.";
             hud_bump(s);
             std::fprintf(stderr, "[skyo-hud] RESET ALL (%d parts) | %s\n", n, where_text().c_str());
+        }
+        return;
+    }
+    if (row == 5103) {
+        const int idx = s.model.hide_all_item;
+        const bool was = hudcfg::hide_all();
+        const bool want = (act & kLeft) ? false : (act & kRight) ? true : (act & kCross) ? !was : was;
+        if (idx >= 0 && want != was) {
+            s.model.val[static_cast<size_t>(idx)] = was ? "1" : "0";
+            hudcfg::g_hide_all.store(want ? 1 : 0);
+            change_value(s, idx, +1);
         }
         return;
     }
@@ -1511,6 +1528,7 @@ inline void hud_draw(Canvas &cv, State &s, const std::vector<int> &rows) {
         bool on = true, moved = false;
         if (row == -3) label = "BACK";
         else if (row == -6) label = "RESET ALL";
+        else if (row == 5103) label = "HIDE ALL", on = hudcfg::hide_all();
         else if (row == 5100) { label = "SHOWN"; if (hudcfg::menu_fix()) { std::lock_guard<std::mutex> l(t.m); if (s.hpart >= 0 && s.hpart < t.n) on = t.cur[s.hpart].on; } }   // B120: the lit word is the part's real value
         else if (row == 5101) label = "EDIT";
         else if (row == 5102) label = "RESET";
@@ -1524,7 +1542,7 @@ inline void hud_draw(Canvas &cv, State &s, const std::vector<int> &rows) {
         if (row >= 5000 && row < 5100) {
             cv.text(kFontBold, on ? "ON" : "OFF", 860, base, 0.9f, 0.97f, on ? (sel ? 190 : 150) : dim(104), on ? (sel ? 255 : 235) : dim(104), on ? (sel ? 190 : 150) : dim(108), 1.0f);
             if (moved) cv.text(kFontBold, "MOVED", 980, base, 0.6f, 0.66f, 255, 200, 110, 1.0f);
-        } else if (row == 5100) {
+        } else if (row == 5100 || row == 5103) {
             int x = 860;
             for (int k = 0; k < 2; ++k) { const char *c = k ? "ON" : "OFF"; const bool cur = (k == 1) == on; cv.text(kFontBold, c, x, base, 0.92f, 0.97f, cur ? 244 : 78, cur ? 244 : 78, cur ? 244 : 82, 1.0f); x += cv.width(kFontBold, c, 0.92f) + 30; }
         } else if (row == 5101 || row == 5102 || row == -6) {
@@ -2010,6 +2028,7 @@ inline bool compose(Canvas &cv, bool full) {
                 if (pi >= 0 && pi < t.n) phelp = hudcfg::info(t.name[pi])->help, std::snprintf(pnm, sizeof pnm, "%s", t.name[pi]);
             }
             if (row >= 5000 && row < 5100) l1 = phelp, l2 = "Press CROSS: show or hide, edit, reset.";
+            else if (row == 5103) l1 = s.model.items[static_cast<size_t>(s.model.hide_all_item)].help, l2 = "LEFT / RIGHT: off or on.";
             else if (row == -6) l1 = "Put every HUD part back as the game has it: all shown, none moved or resized.", l2 = "Press CROSS.";
             else if (row == 5100) l1 = phelp, l2 = hudcfg::cross_back() ? "LEFT / RIGHT: ON or OFF. CROSS: done." : "LEFT / RIGHT or CROSS. Saved at once.";
             else if (row == 5101) { l1 = "Move and resize this part with the flight shown behind. D-pad or left stick moves, L1 / R1 sizes."; l2 = s.ctx_at_open != kCtxPause ? "Open PC OPTIONS from the pause screen of a flight to edit with a preview." : (!std::strcmp(pnm, "speedrun") && !spd::on()) ? "Press CROSS. TIMER is OFF: switch it on (SPEEDRUN page) to see the panel while you edit." : "Press CROSS."; }

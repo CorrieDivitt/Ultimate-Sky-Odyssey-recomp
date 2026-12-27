@@ -26,6 +26,10 @@ vec3 to_linear(vec3 c) {
 #define SKY_BIND 3
 #include "sky_common.glsl"
 #include "ground.glsl"   // B240
+#define CAVE_FRAGMENT
+#include "cave.glsl"   // B274
+layout(location = 4) in float caveS;
+layout(location = 5) in vec3 camb;
 // B234: the colour distant things fade into: the game's one colour, or with the new sky the sky behind the pixel
 vec3 far_fog_colour(vec3 r) {
     if (skyu.s0.x > 0.5) return sky_behind(r) * 255.0;
@@ -55,6 +59,7 @@ void main() {
         if (low) s -= 100000.0;
         if ((pc.org.y - frel.y > s) == low) discard;
     }
+    if (caveS < 1.0) c = mix(min(camb * 255.0, c), c, cave_w(caveS));   // B275 (far_sh.frag)
     if (pc.tint.a > 0.5) {
         vec4 t = texture(sampler2D(tex, smp), uv) * 255.0;
         t.rgb = ground_texel(frel, uv, t.rgb);
@@ -84,14 +89,24 @@ void main() {
     if (pc.q.y <= 0.0 && pc.org.w >= 0.0 && !(pc.tint.a < -0.5 || (pc.tint.a > 0.001 && pc.tint.a < 0.9))) c *= ground_valley(frel) * ground_mul(frel, gr_t, 1.0);
     c = min(c, vec3(255.0));
     if (pc.tint.a > 0.5 && pc.tint.a < 1.5 && pc.tint.r < 0.999) c *= mix(pc.tint.r, 1.0, smoothstep(600.0, 3500.0, length(frel)));   // B232: the forest floor under the near tree crowns (vr_forest.inc)
-    const vec3 fcl = far_fog_colour(frel);
+    const float cw = cave_w(caveS);
+    if (cave.lp.w > 0.0) {   // B274: the lamp
+        vec3 la = vec3(0.5);
+        if (pc.tint.a > 0.5) la = pc.q.z > 0.0 ? gr_t * pc.q.z / 256.0 : gr_t / 256.0;
+        else if (pc.tint.a < -0.5 || pc.tint.a > 0.0) la = vec3(0.12, 0.16, 0.18);   // water
+        else la = pc.tint.rgb * 0.5;
+        c = min(c + cave_lamp_lit(la, frel, cave_face(frel)) * 255.0, vec3(255.0));
+    }
+    cave_hz = cave_haze(caveS);
+    const vec3 fcl = far_fog_colour(frel) * cave_hz;
     // B234: land only (not water, not see-through effects): the lift and the thin haze
-    if (pc.tint.a > -0.5) c = land_lift(c);
+    if (pc.tint.a > -0.5) c = mix(c, land_lift(c), cw);
     c = sky_haze(c, frel);
     if (pc.fog.x < 1.0 || pc.fog.y > 0.0 || pc.fog.z > 0.0) c = own_fog(c, fdist, fcl);
     c = smart_fog_apply(c, frel, fcl);   // B80: SMART mist
     if (pc.org.w > 0.0) a *= pc.org.w;   // B81: the SMART skirt fade (org.w is 0 everywhere else)
     a = min(a, 255.0);
+    if (cave.c0.w > 0.5) c = vec3(caveS * 255.0);
     vec3 o = clamp(c / 255.0, 0.0, 1.0);
     if (pc.q.x > 0.5) o = to_linear(o);
     outc = vec4(o, clamp(a / 128.0, 0.0, 1.0));

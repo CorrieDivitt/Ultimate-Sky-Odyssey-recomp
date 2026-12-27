@@ -12,6 +12,8 @@ layout(push_constant) uniform PC {
 layout(set = 2, binding = 0) uniform Lights {
     vec4 q0, q1, q2, c0, c1, c2, amb;
 } L;
+#define CAVE_NOMAP
+#include "cave.glsl"
 layout(location = 0) in vec3 in_pos;
 layout(location = 1) in vec2 in_uv;
 layout(location = 2) in vec4 in_base;
@@ -20,6 +22,8 @@ layout(location = 0) out vec2 uv;
 layout(location = 1) out vec4 col;
 layout(location = 2) out float fdist;
 layout(location = 3) out vec3 frel;   // B80: position relative to the eye (game metres), for the SMART mist   // B75: distance from the game's eye (game metres), for the PC OPTIONS fog and draw limit
+layout(location = 4) out float caveS;   // B274: daylight at the vertex
+layout(location = 5) out vec3 camb;     // B275: the colour in the cave's own light (the same scale as col)
 void main() {
     vec3 p = in_pos;
     p.y += pc.q.y;
@@ -32,6 +36,8 @@ void main() {
     const float d1 = max(0.0, dot(n, vec3(L.q0.y, L.q1.y, L.q2.y)));
     const float d2 = max(0.0, dot(n, vec3(L.q0.z, L.q1.z, L.q2.z)));
     const vec3 lit = L.c0.rgb * d0 + L.c1.rgb * d1 + L.c2.rgb * d2 + L.amb.rgb;
+    caveS = cave.c0.x > 0.5 && pc.q.z >= 0.0 ? 1.0 - clamp(in_nrm.w, 0.0, 1.0) : 1.0;   // the byte build_cavelight writes: darkness, 0 = open
+    camb = (pc.q.z > 0.0 ? vec3(128.0) : in_base.rgb * 255.0) * cave_light(caveS) / 255.0;
     vec3 vc;
     if (pc.q.z > 0.0) vc = 128.0 * lit;
     else if (pc.q.z < 0.0) vc = floor(in_base.rgb * 255.0 + 0.5);   // B194 (SKYO_VR_FAROBJ_NIGHT): unlit, the vertex colour as the game draws its night walls

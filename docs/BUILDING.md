@@ -40,7 +40,7 @@ BASE=b33a00b495a58476b037090f9ff30070fd18a61c
 P="$PWD/tools/pnr_patches"
 git clone https://github.com/exoteric33/ps2-native-recomp.git external/ps2-native-recomp
 ( cd external/ps2-native-recomp && git checkout $BASE &&
-  for p in skyo_trial_and_tap skyo_flat skyo_hitch skyo_f9 skyo_flat6 skyo_own_range skyo_flat8 skyo_land_tag skyo_minimap_clamp skyo_speed_cap skyo_hotas_recentre skyo_halt_guard skyo_pad_menu skyo_pause_step skyo_exfat skyo_quicksave skyo_qol skyo_speedrun_search skyo_rumble skyo_diag skyo_report skyo_input_probe skyo_pad_map skyo_hotas_map skyo_listen skyo_borderless skyo_ra_game skyo_linux skyo_vu0_calls skyo_log_lock; do git apply "$P/$p.patch"; done )
+  for p in skyo_trial_and_tap skyo_flat skyo_hitch skyo_f9 skyo_flat6 skyo_own_range skyo_flat8 skyo_land_tag skyo_minimap_clamp skyo_speed_cap skyo_hotas_recentre skyo_halt_guard skyo_pad_menu skyo_pause_step skyo_exfat skyo_quicksave skyo_qol skyo_speedrun_search skyo_rumble skyo_diag skyo_report skyo_input_probe skyo_pad_map skyo_hotas_map skyo_listen skyo_borderless skyo_ra_game skyo_linux skyo_vu0_calls skyo_log_lock skyo_night_blend; do git apply "$P/$p.patch"; done )
 ```
 
 Then run `scripts/setup.sh --native-only` with `bash` inside that copy.
@@ -76,9 +76,11 @@ python tools\farland\build_farland.py
 python tools\farland\build_farland.py --split-skirts --out build\farland\farland_ring.bin
 python tools\farland\build_farobj.py
 python tools\farland\build_heightmap.py
+python tools\farland\build_forest.py
+python tools\farland\build_ground.py --ring build\farland\farland_ring.bin --ground build\farland\ground.bin --heightmap build\farland\heightmap.bin --out-dir build\farland
 ```
 
-`farobj.bin` carries the builder's revision; after an update, run `build_farobj.py` again if the builder changed (the beta set-up does this by itself). They write the far land, the land with sun shadows, the scenery and the terrain heights for the landing guide to `build\farland`, from your extracted disc files. The landing guide in caves needs one more file, which is made from a memory dump; without it, cave runways have no guide ([LANDING_GUIDE.md](LANDING_GUIDE.md)).
+`farobj.bin` carries the builder's revision; after an update, run `build_farobj.py` again if the builder changed (the beta set-up does this by itself). They write the far land, the land with sun shadows, the scenery, the terrain heights for the landing guide, the forests and the ground detail (bushes, stones and river water need it) to `build\farland`, from your extracted disc files. The landing guide in caves needs one more file, which is made from a memory dump; without it, cave runways have no guide ([LANDING_GUIDE.md](LANDING_GUIDE.md)).
 
 ## 7. Build
 

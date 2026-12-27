@@ -44,6 +44,7 @@ void main() {
     const vec3 d = normalize(vec3(dir.x, -dir.y, dir.z));   // y up
     const float pix = max(length(fwidth(d)), 1e-4) * 0.7;
     vec3 c = sky_colour(d);
+    vec3 st = vec3(0.0);   // the stars and the Milky Way
     if (skyu.wnd.w > 0.0 && d.y > 0.0) {   // the night: Milky Way and stars (ours replace the game's points)
         const float up = smoothstep(0.0, 0.14, d.y) * skyu.wnd.w;
         const vec3 n = normalize(vec3(0.55, 0.42, 0.72));
@@ -51,18 +52,24 @@ void main() {
         const float cloudy = vnoise3(d * 9.0) * 0.55 + vnoise3(d * 23.0) * 0.3 + vnoise3(d * 57.0) * 0.15;
         const float band = exp(-h * h / 0.035);
         const float lane = 1.0 - 0.6 * exp(-h * h / 0.0022) * smoothstep(0.35, 0.65, vnoise3(d * 14.0 + 7.0));
-        c += vec3(0.16, 0.17, 0.25) * (band * smoothstep(0.25, 0.85, cloudy) * lane * up);
+        st += vec3(0.16, 0.17, 0.25) * (band * smoothstep(0.25, 0.85, cloudy) * lane * up);
         float s = stars(d, 38.0, 0.32, pix) + 0.55 * stars(d, 90.0, 0.30, pix) + band * 0.45 * stars(d, 210.0, 0.45, pix);
         const float tint = hash31(floor(d * 300.0));
-        c += mix(vec3(0.8, 0.87, 1.0), vec3(1.0, 0.92, 0.8), tint) * min(s, 1.0) * up;
+        st += mix(vec3(0.8, 0.87, 1.0), vec3(1.0, 0.92, 0.8), tint) * min(s, 1.0) * up;
     }
-    float mdisc = 0.0;
+    float mdisc = 0.0, ma = 4.0;
     vec3 mcol = vec3(0.0);
     if (skyu.moon.w > 0.5) {   // the game's moon, where the game has it: ours, with a glow
         const float ca = clamp(dot(d, normalize(skyu.moon.xyz)), -1.0, 1.0), a = acos(ca);
-        c += vec3(0.30, 0.36, 0.50) * (0.5 * exp(-a / 0.05) + 0.18 * exp(-a / 0.28));
+        ma = a;
         mdisc = 1.0 - smoothstep(0.0165, 0.0165 + 2.0 * pix, a);
         mcol = vec3(1.0, 0.98, 0.90) * (0.80 + 0.28 * vnoise3((d - skyu.moon.xyz) * 210.0 + 3.0));
+        if (skyu.w0.w > 0.0) {   // B246: rises out of the sea (cut just below eye level, so that it comes up from behind the water and the hills); low: warmer, dimmer
+            mcol *= mix(vec3(1.0), vec3(0.95, 0.68, 0.44), skyu.w1.w);
+            mdisc *= smoothstep(-0.022, -0.018, d.y) * skyu.w0.w;
+        } else {
+            c += vec3(0.30, 0.36, 0.50) * (0.5 * exp(-a / 0.05) + 0.18 * exp(-a / 0.28));
+        }
         c = mix(c, mcol, mdisc);
     }
     float sdisc = 0.0;
@@ -72,8 +79,15 @@ void main() {
         sdisc = disc;
     }
     const vec4 cl = clouds_at(d);
+    // B262 (cl.x 2, by the night value: days are as before): stars glimmer through thin cloud only, thick cloud hides them and the moon's disc
+    const float nc = skyu.cl.x > 1.5 ? clamp(skyu.old.w, 0.0, 1.0) : 0.0;
+    c += st * mix(1.0, smoothstep(0.03, 0.55, cl.a), nc);
     c = c * cl.a + cl.rgb;
-    c = mix(c, mcol, mdisc * max(smoothstep(0.02, 0.6, cl.a), 0.4));   // the moon shows through thin cloud
+    c = mix(c, mcol, mdisc * max(smoothstep(0.02, 0.6, cl.a), 0.4 * (1.0 - nc)));   // the moon shows through thin cloud
+    if (nc > 0.0 && skyu.moon.w > 0.5) {   // a soft glow in the cloud that stands before the moon
+        const float up = skyu.w0.w > 0.0 ? skyu.w0.w * smoothstep(-0.022, -0.018, d.y) : 1.0;
+        c += (vec3(1.0) - clamp(c, 0.0, 1.0)) * mcol * vec3(0.85, 0.92, 1.0) * ((0.16 * exp(-ma / 0.035) + 0.06 * exp(-ma / 0.14)) * (1.0 - cl.a) * nc * up);
+    }
     // the sun burns through thin cloud
     c = mix(c, min(skyu.sunc.rgb * 0.16 + vec3(0.90), vec3(1.0)), sdisc * max(smoothstep(0.02, 0.6, cl.a), 0.3));
     if (skyu.sun.w > 0.0) {   // a little light spilling round the sun over clouds and land edge

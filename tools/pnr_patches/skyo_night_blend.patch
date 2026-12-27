@@ -1,0 +1,70 @@
+diff --git a/runtime/src/dmac.cpp b/runtime/src/dmac.cpp
+index 4924795..c94f20f 100644
+--- a/runtime/src/dmac.cpp
++++ b/runtime/src/dmac.cpp
+@@ -20,6 +20,10 @@
+ #include <cstring>
+ #include <vector>
+ 
++#ifdef SKYO_VR_BUILD
++#include "vr_bridge.h"   // SKYO_VR_NIGHT_BLEND: skyo_vr_light1_blend
++#endif
++
+ namespace ps2::gs::skyo_tap { extern const bool g_own_on, g_land_on; void own_dma(std::uint32_t qwc); void land_gif_dma(); }   // SKYO_VR_SMOOTH own-aircraft tag (gs.cpp)
+ 
+ namespace ps2::dmac {
+@@ -89,6 +93,43 @@ std::uint8_t *target(std::uint32_t address) {
+     return g_ram + (address & (kRamSize - 16));
+ }
+ 
++#ifdef SKYO_VR_BUILD
++// Sky Odyssey B252, B256 (SKYO_VR_NIGHT_BLEND, docs\LIGHT_STEP.md, tools\pnr_patches\skyo_night_blend.patch): the game sends its lights to VU1 in packets of 15 quadwords
++// (STCYCL 4,4; UNPACK V4-32 of 13 rows; MSCAL of a loader). Rows 9..12 at +0x90 = the three light colours and the ambient, copied unchanged from main memory
++// 0x57A050..0x57A08F; rows 5..7 at +0x50 = the light directions in the object's own frame, one light per column. Near 18:00 and 06:00 light 1 (column y of rows 5..7
++// and the row at +0xA0) goes over from the day light to the moonlight in a COPY that goes to the VIF; main memory and the scratchpad are only read. A packet with other
++// colours (the hangar has its own) or other directions goes through unchanged and is counted. Outside the window `data` itself is returned: no copy, no change.
++const std::uint8_t *night_blend(const std::uint8_t *data, std::uint8_t *copy) {
++    static constexpr std::uint32_t kHead[2] = {0x01000404u, 0x6C0D8000u};
++    if (std::memcmp(data + 8, kHead, 8) != 0) return data;
++    static std::uint32_t good[5] = {}, bad[5] = {}, odd[5] = {};   // per upload routine: changed, other colours, other directions
++    static std::uint64_t first = 0;
++    static bool logged = false;
++    const float *f = skyo_vr_light1_blend(g_ram);
++    if (!f && (logged || !first)) return data;
++    if (!logged && (!f || (first && frame_count() - first >= 600))) {   // once per run: after 600 fields of the window, or at its end
++        logged = true;
++        static constexpr const char *kName[5] = {"land 1D9DC0", "models 1B8C88", "models 1B8D10", "effects 19ED60", "other"};
++        for (int i = 0; i < 5; ++i)
++            if (good[i] | bad[i] | odd[i]) std::fprintf(stderr, "[skyo-blend] light packets in the window, %s: %u changed, unchanged %u (other colours) + %u (other directions)\n", kName[i], good[i], bad[i], odd[i]);
++    }
++    if (!f) return data;
++    if (!first) first = frame_count();
++    std::uint32_t call;
++    std::memcpy(&call, data + 0xE0, 4);
++    const int who = call == 0x1400043Fu ? 0 : call == 0x14000000u ? (g_cpu.r[31].w[0] == 0x12A2D0u ? 2 : 1) : call == 0x140003E7u ? 3 : 4;
++    if (std::memcmp(data + 0x90, g_ram + 0x57A050u, 64) != 0) { ++bad[who]; return data; }
++    float row[12];
++    std::memcpy(row, data + 0x50, 48);
++    if (!skyo_vr_light1_turn(row, g_ram)) { ++odd[who]; return data; }
++    ++good[who];
++    std::memcpy(copy, data, 240);
++    std::memcpy(copy + 0x50, row, 48);
++    std::memcpy(copy + 0xA0, f, 12);
++    return copy;
++}
++#endif
++
+ void deliver(int ch, std::uint32_t address, std::uint32_t qwc) {
+     if (!qwc) return;
+     static std::vector<std::uint8_t> buffer;
+@@ -100,6 +141,10 @@ void deliver(int ch, std::uint32_t address, std::uint32_t qwc) {
+         for (std::uint32_t i = 0; i < qwc; ++i) std::memcpy(buffer.data() + i * 16, source(address + i * 16), 16);
+         data = buffer.data();
+     }
++#ifdef SKYO_VR_BUILD
++    alignas(16) std::uint8_t blended[240];
++    if (ch == 1 && qwc == 15) data = night_blend(data, blended);
++#endif
+     switch (ch) {
+     case 0: vif::transfer(0, data, qwc); break;
+     case 1: vif::transfer(1, data, qwc); break;

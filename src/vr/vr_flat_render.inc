@@ -406,6 +406,7 @@
         pc.q[0] = srgb_ ? 1.0f : 0.0f, pc.q[3] = 1.0f;
         if (!sphere_layout_ || fullscreen_now() || !tiles_valid_) {   // one panel in the 4:3 box (also the panel layout without tiles)
             if (sphere_layout_ && !fullscreen_now()) return;           // tiles not drawn yet: nothing rather than the wrong picture
+            if (skyo::hudcfg::hide_all() && mesh_->flight && !fullscreen_now()) return;   // HIDE ALL in the panel layout
             const flat::Rect r = flat::fit_rect(static_cast<int>(W), static_cast<int>(H), 4.0 / 3.0);
             const double sc = fset_.hud_scale;
             const float w = static_cast<float>(r.w * sc), h = static_cast<float>(r.h * sc);
@@ -416,7 +417,7 @@
         }
         static const bool hm = skyo::hudcfg::menu_on();   // B116 SKYO_HUD_MENU
         for (std::size_t i = 0; i < gauges_.size() && i < static_cast<std::size_t>(kMaxGauges); ++i) {
-            if (!gauges_[i].on) continue;
+            if (!gauges_[i].on || skyo::hudcfg::hide_all()) continue;
             if (new_tile(gauges_[i].name) && !((mesh_->owner_mask >> i) & 1u)) continue;   // HUD2: the mission / checkpoint / catch-all tile has no pass (and no picture) in a field where the game draws nothing for it
             if (i < tile_set_.size()) vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, 1, &tile_set_[i], 0, nullptr);
             Gauge gm = gauges_[i];
@@ -472,7 +473,7 @@
     void flat_remainder(PushConstants pc) {
         static const bool on = !std::getenv("SKYO_FLAT_REMAINDER") || std::getenv("SKYO_FLAT_REMAINDER")[0] != '0';
         const std::size_t ng = std::min<std::size_t>(gauges_.size(), static_cast<std::size_t>(kMaxGauges));
-        if (!on || tile_set_.size() <= ng) return;
+        if (!on || tile_set_.size() <= ng || skyo::hudcfg::hide_all()) return;
         const float W = static_cast<float>(eyes_[0].w), H = static_cast<float>(eyes_[0].h);
         const flat::Rect r = flat::fit_rect(static_cast<int>(W), static_cast<int>(H), 4.0 / 3.0);
         flat_quad_vp(W * 0.5f, H * 0.5f, static_cast<float>(r.w * fset_.hud_scale), static_cast<float>(r.h * fset_.hud_scale), pc.vp);

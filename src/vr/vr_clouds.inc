@@ -7,6 +7,10 @@
     bool cloud_have_ = false, cloud_burst_ = true, cloud_begun_ = false;   // a picture can be shown; catching up after a jump; the one being made has its light and place
     int cloud_amount_ = 2, cloud_hurry_ = 0;
     int cloud_variant_ = 1;
+    // B249: 1 = loose groups (B239), 2 = large joined groups (default since B262, owner's choice), 3 = medium groups; SKYO_VR_CLOUD_LOOK sets the start, key N steps through them
+    int cloud_look_ = 2, cloud_look_field_ = 1, cloud_look_bake_ = 1;
+    bool cloud_key_was_ = false;
+    static float cloud_base_off(int look) { return look > 1 ? -300.0f : 0.0f; }   // as LOOK2_BASE / LOOK3_BASE in cloud.comp
     bool cloud_storm_ = false, cloud_paused_ = false;
     bool cloud_full_img_ = false, cloud_want_full_ = false;   // B242: the large pictures exist (else 8 x 8 stand-ins); a grey sky asks for them
     VkPipeline cloud_storm_pipe_ = VK_NULL_HANDLE;
@@ -31,7 +35,9 @@
     float cloud_wind_[2] = {}, cloud_cover_now_ = 0.0f, cloud_map_lite_[3] = {}, cloud_map_cover_ = -1.0f, cloud_lite_at_[3] = {};
     bool cloud_no_old_ = true;
     std::uint64_t cloud_field_ = 0;
+    double cloud_t_ = 0.0;   // B264: the time of the drift, in fields (between two fields while the camera smoothing is on)
     float cloud_time_ = 0.0f;
+    float cloud_speed_ = 1.0f;   // B262: how much faster than 1x the drift runs just now
     float moon_dir_[3] = {};   // game world, y UP
     bool moon_known_ = false;
 
@@ -100,6 +106,9 @@
         cloud_amount_ = std::min(3, std::max(0, static_cast<int>(skyo::sky::env_f("SKYO_VR_CLOUD_AMOUNT", 2.0f) + 0.5f)));
         cloud_cover_ = kAmount[cloud_amount_];
         cloud_variant_ = std::min(2, std::max(0, static_cast<int>(skyo::sky::env_f("SKYO_VR_CLOUD_VARIANT", 1.0f) + 0.5f)));
+        cloud_look_ = std::min(3, std::max(1, static_cast<int>(skyo::sky::env_f("SKYO_VR_CLOUD_LOOK", 2.0f) + 0.5f)));
+        cloud_look_field_ = cloud_look_bake_ = cloud_look_;
+        std::fprintf(stderr, "[skyo-cloud] SKYO_VR_CLOUD_LOOK %d (key N: 1 loose groups, 2 large groups, 3 medium groups)\n", cloud_look_);
         // B242: with "Clouds: None" the large pictures are only made when a grey sky first needs them (cloud_poll)
         cloud_full_img_ = cloud_on_ && cloud_amount_ > 0 && cloud_images(true);
         if (cloud_on_ && cloud_amount_ > 0 && !cloud_full_img_) cloud_no_memory();
@@ -194,7 +203,7 @@
         vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 1, &m, 0, nullptr, 0, nullptr);
     }
     void cloud_dispatch(float mode, int layer, const CloudShot &s, float cover, int x0, int y0, int sw, int sh, std::uint32_t gx, std::uint32_t gy, std::uint32_t gz) {
-        struct { float eye[4], wind[4]; std::int32_t rect[4]; } pc{{static_cast<float>(s.p[0]), static_cast<float>(s.p[1]), static_cast<float>(s.p[2]), cover}, {s.wind[0], s.wind[1], static_cast<float>(layer), mode + (cloud_storm_ ? 0.0f : 8.0f * static_cast<float>(cloud_variant_))}, {x0, y0, sw, sh}};
+        struct { float eye[4], wind[4]; std::int32_t rect[4]; } pc{{static_cast<float>(s.p[0]), static_cast<float>(s.p[1]), static_cast<float>(s.p[2]), cover}, {s.wind[0], s.wind[1], static_cast<float>(layer), mode + (cloud_storm_ ? 0.0f : 8.0f * static_cast<float>(cloud_variant_) + 64.0f * static_cast<float>(cloud_look_field_))}, {x0, y0, sw, sh}};
         vkCmdPushConstants(cmd_, cloud_pl_, VK_SHADER_STAGE_COMPUTE_BIT, 0, 48, &pc);
         vkCmdDispatch(cmd_, gx, gy, gz);
     }
@@ -246,12 +255,12 @@
     // once per frame after the sky table: stars, moon, the light on the clouds, the next strip of the next picture
     void cloud_frame(skyo::sky::Block &B, const float *sun, float el, float overcast, float lift) {
         (void)lift;
-        const float deg = 57.29578f, eld = (el >= 0.0f ? el : 0.5f * el) * deg;
+        const float deg = 57.29578f, eld = skyo::sky::dusk_el(el) * deg;
         const float night = skyo::sky::smooth(-2.0f, -7.0f, eld), ov = skyo::sky::smooth(0.1f, 0.7f, overcast);
         // stars: ours at night, unless the game's stars are switched off
         const bool stars_wanted = !(env("SKYO_VR_STARS") && std::atoi(env("SKYO_VR_STARS")) == 0);
         B.wnd[3] = stars_wanted ? night * (1.0f - ov) : 0.0f;
-        if (cloud_paused_) cloud_paused_ = false, cloud_field_ = mesh_->field;
+        if (cloud_paused_) cloud_paused_ = false, cloud_field_ = mesh_->field, cloud_t_ = static_cast<double>(mesh_->field);
         // (our pause holds a picture a few fields older than the last one drawn: a short step back is not a new place)
         if (mesh_->field + 60 < cloud_field_ || mesh_->field > cloud_field_ + 600) cloud_no_old_ = true, moon_known_ = false, cloud_full_ = true;
         if (night > 0.0f) cloud_find_moon();
@@ -269,7 +278,14 @@
             const float m[3] = {0.030f, 0.043f, 0.075f};
             for (int k = 0; k < 3; ++k) col[k] += (m[k] - col[k]) * night;
             const float md[3] = {moon ? moon_dir_[0] : 0.4f, moon ? std::max(moon_dir_[1], 0.25f) : 0.6f, moon ? moon_dir_[2] : -0.6f};
-            for (int k = 0; k < 3; ++k) lite[k] += (md[k] - lite[k]) * night;
+            float m2[3] = {md[0], md[1], md[2]};
+            if (nm_on_) {   // B246: lit from the drawn moon's side; before it has risen and after it has set, from the side away from the sun (where it rises and sets)
+                const float h = std::max(1e-6f, std::sqrt(sun[0] * sun[0] + sun[2] * sun[2]));
+                const float away[3] = {-sun[0] / h, 0.25f, -sun[2] / h};
+                const float up[3] = {nm_dir_[0], std::max(nm_dir_[1], 0.25f), nm_dir_[2]};
+                for (int k = 0; k < 3; ++k) m2[k] = away[k] + (up[k] - away[k]) * nm_k_;
+            }
+            for (int k = 0; k < 3; ++k) lite[k] += (m2[k] - lite[k]) * night;
         }
         const float l = std::max(1e-6f, std::sqrt(lite[0] * lite[0] + lite[1] * lite[1] + lite[2] * lite[2]));
         for (int k = 0; k < 3; ++k) lite[k] /= l, col[k] *= 1.0f - 0.82f * ov;
@@ -280,16 +296,37 @@
         if (cloud_on_ && !cloud_full_img_ && ov > 0.0f) cloud_want_full_ = true;   // made before the next picture
         if (!cloud_on_ || !cloud_full_img_) {
             B.cl[0] = B.cl[1] = 0.0f, B.wnd[2] = 0.0f;
-            cloud_field_ = mesh_->field;
+            cloud_field_ = mesh_->field, cloud_t_ = static_cast<double>(mesh_->field);
             return;
         }
         // drift: the game's wind, plus a gentle breeze so that calm missions move too; by the game's field count, so a replay shows the same sky
-        const std::uint64_t df = mesh_->field > cloud_field_ && mesh_->field < cloud_field_ + 600 ? mesh_->field - cloud_field_ : 0;
+        // B264: while the camera smoothing is on (SKYO_VR_SMOOTH), the drift is taken at the same sample time, so it moves at every displayed frame and not only
+        // at every game field (SKYO_VR_CLOUD_SMOOTH=0: by fields). A small step back (smoothing going on or off) holds the clouds until the time has caught up.
+        static const bool smooth_drift = skyo::sky::env_on("SKYO_VR_CLOUD_SMOOTH");
+        double t = static_cast<double>(mesh_->field);
+        if (smooth_drift && sm_active_ && std::fabs(sm_phi_ - t) < 30.0) t = sm_phi_;
+        double df = 0.0;
+        if (t > cloud_t_ && t < cloud_t_ + 600.0) df = t - cloud_t_, cloud_t_ = t;
+        else if (t >= cloud_t_ + 600.0 || t < cloud_t_ - 30.0) cloud_t_ = t;
         cloud_field_ = mesh_->field;
-        const float dt = static_cast<float>(df) / 59.94f;
+        const float dt = static_cast<float>(df / 59.94);
         cloud_time_ += dt;
-        cloud_wind_[0] += (skyo::wind::sway_wx().load(std::memory_order_relaxed) + 6.0f) * dt;
-        cloud_wind_[1] += (skyo::wind::sway_wz().load(std::memory_order_relaxed) + 3.0f) * dt;
+        // B262: the drift runs with the clock control (Page Up / Page Down, PC OPTIONS), up to SKYO_VR_CLOUD_DRIFT_MAX times (0 = as before): faster and the
+        // pictures, made over several frames, would smear. "stop" and the mission's own clock drift as 1x. A change of speed is taken over about two seconds.
+        // Only the drift (which the cloud shadows share) is faster; the slow change of the clouds' shape (cloud_time_) is not.
+        static const float drift_max = std::min(60.0f, std::max(0.0f, skyo::sky::env_f("SKYO_VR_CLOUD_DRIFT_MAX", 20.0f)));
+        float want = 1.0f;
+        if (drift_max > 1.0f && skyo::opt::g_clk_on.load() && skyo::opt::g_clk_active.load()) {
+            const int i = skyo::opt::g_clk_idx.load();
+            want = std::min(drift_max, i >= 4 ? 3600.0f : i == 3 ? 600.0f : i == 2 ? 60.0f : 1.0f);
+        }
+        const float was = cloud_speed_;
+        cloud_speed_ += (want - cloud_speed_) * std::min(1.0f, dt / 0.7f);
+        if (std::fabs(want - cloud_speed_) < 0.02f) cloud_speed_ = want;
+        if (was == 1.0f && cloud_speed_ != 1.0f) std::fprintf(stderr, "[skyo-cloud] drift follows the clock at field %llu: up to %.0fx (SKYO_VR_CLOUD_DRIFT_MAX=%.0f, 0 = off)\n", static_cast<unsigned long long>(mesh_->field), want, drift_max);
+        const float ddt = dt * cloud_speed_;
+        cloud_wind_[0] += (skyo::wind::sway_wx().load(std::memory_order_relaxed) + 6.0f) * ddt;
+        cloud_wind_[1] += (skyo::wind::sway_wz().load(std::memory_order_relaxed) + 3.0f) * ddt;
         const double eye[3] = {mesh_->far_eye[0], -mesh_->far_eye[1], mesh_->far_eye[2]};
         // under a grey sky the game's weather says how much cloud there is, whatever the player chose
         const float cover = std::max(cloud_cover_, ov);
@@ -303,10 +340,41 @@
             if (++cloud_bursts_ <= 40 || cloud_bursts_ % 20 == 0)
                 std::fprintf(stderr, "[skyo-cloud] new place, clouds caught up (%u) at field %llu: eye %.0f %.0f %.0f, cover %.2f\n", cloud_bursts_, static_cast<unsigned long long>(mesh_->field), eye[0], eye[1], eye[2], cover);
         }
-        B.cl[0] = 1.0f, B.cl[3] = cover;
+        // cl.x 2 = B262, at night thick cloud hides the moon and the stars (cloud.comp, sky.frag); 1 = as before (SKYO_VR_CLOUD_NIGHT=0)
+        static const bool night_opaque = skyo::sky::env_on("SKYO_VR_CLOUD_NIGHT");
+        B.cl[0] = night_opaque ? 2.0f : 1.0f, B.cl[3] = cover;
         B.cam[0] = static_cast<float>(eye[0]), B.cam[1] = static_cast<float>(eye[1]), B.cam[2] = static_cast<float>(eye[2]), B.cam[3] = cloud_time_;
         B.wnd[0] = cloud_wind_[0], B.wnd[1] = cloud_wind_[1];
-        const float share = 1.0f - skyo::sky::smooth(2950.0f, 3280.0f, static_cast<float>(eye[1]));   // near the layer the clouds thin away: nothing is ever hidden from a climbing plane
+        {   // TEST ONLY: SKYO_VR_CLOUD_TRACE=<file> = one line for each picture drawn: time ms, field, drift time, smoothing on, drift x, drift z
+            static const char *const path = std::getenv("SKYO_VR_CLOUD_TRACE");
+            static std::FILE *const tf = path && *path ? std::fopen(path, "w") : nullptr;
+            if (tf) std::fprintf(tf, "%.3f %llu %.4f %d %.4f %.4f\n", static_cast<double>(now_ns()) / 1e6, static_cast<unsigned long long>(mesh_->field), cloud_t_, sm_active_ ? 1 : 0, cloud_wind_[0], cloud_wind_[1]);
+        }
+#ifdef _WIN32
+        {   // B249: key N = the next cloud look, its name over the picture (only when our window is in front)
+            DWORD front = 0;
+            GetWindowThreadProcessId(GetForegroundWindow(), &front);
+            const bool k = front == GetCurrentProcessId() && (GetAsyncKeyState('N') & 0x8000) != 0;
+            if (k && !cloud_key_was_) {
+                static const char *const kName[3] = {"1: LOOSE GROUPS", "2: LARGE GROUPS", "3: MEDIUM GROUPS"};
+                cloud_look_ = cloud_look_ % 3 + 1;
+                skyo::opt::toast(std::string("CLOUDS ") + kName[cloud_look_ - 1], 9, 3000);
+                std::fprintf(stderr, "[skyo-cloud] key N: look %d at field %llu\n", cloud_look_, static_cast<unsigned long long>(mesh_->field));
+            }
+            cloud_key_was_ = k;
+        }
+#endif
+        {   // TEST ONLY (hidden runs cannot press keys): SKYO_VR_CLOUD_LOOK_CYCLE=<fields> steps the look as key N does; never set by a launcher
+            static const int cyc = static_cast<int>(skyo::sky::env_f("SKYO_VR_CLOUD_LOOK_CYCLE", 0.0f));
+            static std::uint64_t at = 0;
+            if (cyc > 0 && mesh_->flight) {
+                if (!at) at = mesh_->field;
+                else if (mesh_->field - at >= static_cast<std::uint64_t>(cyc)) at = mesh_->field, cloud_look_ = cloud_look_ % 3 + 1, std::fprintf(stderr, "[skyo-cloud] test cycle: look %d at field %llu\n", cloud_look_, static_cast<unsigned long long>(mesh_->field));
+            }
+        }
+        B.w2[3] = cover > 0.82f ? 0.0f : cloud_base_off(cloud_look_field_);
+        const float base_off = B.w2[3];
+        const float share = 1.0f - skyo::sky::smooth(2950.0f + base_off, 3280.0f + base_off, static_cast<float>(eye[1]));   // near the layer the clouds thin away: nothing is ever hidden from a climbing plane
         const float by_day = skyo::sky::smooth(2.0f, 14.0f, eld) * (1.0f - skyo::sky::smooth(0.3f, 0.8f, overcast));
         B.litec[3] = skyo::sky::smooth(6.0f, 22.0f, eld);
 
@@ -335,9 +403,12 @@
         if (cloud_hurry_ > 0) todo = std::max(todo, 4u);
         bool baking = false;
         {
-            if (cloud_bake_ == 0 && !cloud_begun_ && std::fabs(cover - cloud_field_cover_) > 0.015f) cloud_bake_ = 1, cloud_bake_cover_ = cover;
+            const int want_look = cover > 0.82f || ov > 0.05f ? 1 : cloud_look_;   // B249: overcast and storm skies stay as they were
+            if (cloud_bake_ == 0 && !cloud_begun_ && (std::fabs(cover - cloud_field_cover_) > 0.015f || want_look != cloud_look_field_)) cloud_bake_ = 1, cloud_bake_cover_ = cover, cloud_look_bake_ = want_look;
             if (cloud_bake_ > 0) {
                 baking = true;
+                const int shown = cloud_look_field_;
+                cloud_look_field_ = cloud_look_bake_;   // the field's dispatches carry the look being made
                 for (std::uint32_t n = 0; n < (cloud_burst_ ? 4u : 1u) && cloud_bake_ <= kFieldSlices; ++n, ++cloud_bake_) {
                     CloudShot o{};
                     o.p[0] = 1.0f;   // cloud size
@@ -345,6 +416,7 @@
                     cloud_dispatch(3.0f, 0, o, cloud_bake_cover_, 0, static_cast<int>((cloud_bake_ - 1) * rows), kCloudField, kCloudField, kCloudField / 8, rows / 8, 1);
                 }
                 if (cloud_bake_ > kFieldSlices) cloud_bake_ = 0, cloud_field_cover_ = cloud_bake_cover_, cloud_map_cover_ = -1.0f;
+                else cloud_look_field_ = shown;
                 cloud_barrier();
             }
         }

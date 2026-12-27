@@ -607,10 +607,16 @@ Add-Step 'farobj' 'Far scenery file is up to date (farobj.bin)' {
 $LandData = @(
     @{ Script = 'build_forest.py'; Args = @('--ring', (Join-Path $FarDir 'farland_ring.bin'), '--mpd', (Join-Path $Disc 'SO.MPD'), '--farobj', (Join-Path $FarDir 'farobj.bin'), '--out-dir', $FarDir)
        Out = @('forest.bin', 'ground.bin'); Lost = 'no tree crowns' }
+    # B258: B240/B243's ground data (docs\GROUND.md); needs ground.bin of build_forest.py above
+    @{ Script = 'build_ground.py'; Args = @('--ring', (Join-Path $FarDir 'farland_ring.bin'), '--ground', (Join-Path $FarDir 'ground.bin'), '--heightmap', (Join-Path $FarDir 'heightmap.bin'), '--out-dir', $FarDir)
+       Out = @('ground_tex.bin', 'ground_detail.bin', 'valley.bin'); Lost = 'no ground detail, valley shading, bushes, stones or river water' }
+    # B274: daylight under rock for the caves (docs\CAVES.md); compiled from C++ by the wrapper
+    @{ Script = 'build_cavelight.py'; Args = @('--ring', (Join-Path $FarDir 'farland_ring.bin'), '--out', (Join-Path $FarDir 'cavelight.bin'))
+       Out = @('cavelight.bin'); Lost = 'no natural light in caves and no lamp' }
 )
 function Test-LandData { foreach ($d in $LandData) { foreach ($o in $d.Out) { if (-not (Test-FilesNonEmpty @((Join-Path $FarDir $o)))) { return $false } } } $true }
 if (-not $NoFarLand) {
-    Add-Step 'landdata' 'Forests (numpy; about 0.5 GB more disk space, 4 to 15 minutes)' {
+    Add-Step 'landdata' 'Forests and ground detail (numpy; about 0.5 GB more disk space, 4 to 15 minutes)' {
         (Get-FilesHash @((Join-Path $Root 'tools\farland'))) + "|farobj $(Get-FarObjWantRev)"
     } {
         Test-LandData

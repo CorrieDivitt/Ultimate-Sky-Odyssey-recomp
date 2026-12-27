@@ -463,3 +463,11 @@ Both are on by default, follow the SHADOWS row / Shift+F10 for everything that i
 
 ## Sky and land lift (B234), VR and flat
 See `docs\SKY.md`. Switches: `SKYO_VR_SKY` (default 1; 0 = as before), `SKYO_VR_SKY_HAZE` (0.12), `SKYO_VR_LAND_LIFT` (0.4; 0 = off), `SKYO_VR_STORM_GLITTER` (1 = sun glitter under a grey sky as before), `SKYO_VR_SKY_EXPOSURE` (1). The sea, far land, far objects, forests and the game's fog colour follow the sky.
+
+## B259: the depth maps are allocated when the shadows are first switched on
+
+- Shadows off at start (`SKYO_VR_SHADOW_START=0`, or lightning light without sun shadows): the three maps are 16 x 16 stand-ins; about 768 MB of graphics memory is not used.
+- First switch on (PC OPTIONS or Shift+F10): the full maps are allocated at the start of a picture, after the device is idle. They are kept after switching off again.
+- Not enough memory: the shadows stay off and the log says so; switching them on again retries.
+- `SKYO_VR_SHADOW_LAZY=0` = allocate at start as before. `SKYO_VR_SHADOW_FREE=1` (B94) is unchanged.
+- Object and windmill-blade shadow maps are as before: with shadows off at start they exist only after a restart (B242).

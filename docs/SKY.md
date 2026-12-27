@@ -69,3 +69,28 @@ Clouds off 3.3-3.5 ms; loose groups as they are now (B239, polished) 3.86 ms (p9
 
 ## Pictures
 `build\b239\pics\`. Scripts: `build\b239\tools\`, `build\b239\final\tools\`.
+
+## B246: the moon follows the game's moonlight (2026-12-27)
+With `SKYO_VR_NIGHT_MOON` on (default) the fixed north-north-east moon and the game's own moon fan are replaced by one moon that rises in the east at 18:00 and sets in the west at 06:00. Details and limits: `NIGHT.md`, section 7. Block fields used: `w0.w` = the new moon's strength (0 = old behaviour), `w1.w` = warmth near the horizon.
+
+## B249: three cloud looks on key N (2026-12-27)
+
+- 1 today's loose groups (B239, default, unchanged), 2 large joined groups with wide clear sky, 3 medium groups. `SKYO_VR_CLOUD_LOOK=1|2|3` sets the start; key N steps through them without restarting the clouds.
+- Looks 2 and 3: groups from a tiling noise (cloud.comp `groups_of`), flat bases at 3000 m (highest land 2828 m), grey self-shadowed undersides with a bright rim, seen further to the horizon, far off broken into rows.
+- Sky obscured at Normal, mean of nine places, offline: 1 = 0.14 (0.05 to 0.24), 2 = 0.21 (0.09 to 0.59), 3 = 0.21 (0.12 to 0.35).
+- Overcast and storm skies always use look 1. Key N no longer changes the plane light (`SKYO_VR_PLANE_LOOK` still does).
+- Window glow (docs/NIGHT.md): close by the glow is now about a third as strong and wider; far off as before (nightwin.vert / .frag).
+
+## B259: how long dusk and dawn last (`SKYO_VR_SKY_DUSK`, default 0.5; script option `-LongDusk` = 0.33)
+- Below the horizon our sky's sun sinks at this share of the real rate (`sky::dusk_el`, used by the sky table, the clouds, the stars and the night value the sea and the plane follow). 0.5 = the look approved so far; 0.33 keeps the evening (and, mirrored, the morning) brighter for longer. Continuous at the horizon.
+
+## B262: large groups by default, drift with the clock, opaque clouds at night
+- Default cloud look is 2 (large groups, owner's choice). Key N and `SKYO_VR_CLOUD_LOOK` / `-CloudLook` as before.
+- **Drift follows the clock control** (`SKYO_VR_CLOUD_DRIFT_MAX`, default 20 = the cap; 0 = off; `-NoCloudDrift`). Clouds and their shadows share the one drift value. 60x, 600x and 3600x all run at 20x: the direction pictures are made over 32 frames and much faster drift would ghost between them. Stop and the mission's clock drift as 1x. Speed changes ease over about two seconds. The slow change of shape is not faster.
+- **Night opacity** (`SKYO_VR_CLOUD_NIGHT`, default 1; 0 = off; `-OldNightClouds`). Cause: the cloud picture cut every cloud's cover by a quarter at night (`cloud.comp`, `1 - 0.25 * night`), so even thick cores let 25% through, and `sky.frag` always mixed at least 40% of the moon disc back. Now the cut is off, stars and the Milky Way glimmer through thin cloud only, the disc is hidden by thick cloud and a soft glow shows where it is. By the night value, so days are unchanged.
+- Not done: the moon's glitter path on the sea is not dimmed when cloud stands before the moon (it was not before).
+
+## B264: drift per displayed frame, land lift 0.2
+- **Smooth drift** (`SKYO_VR_CLOUD_SMOOTH`, default 1; 0 = by game fields): while the camera smoothing is on, the drift (clouds and their shadows share it; one value for both eyes) is taken at the smoothing's sample time (`sm_phi_`). The smoothing is off in the outside views by default, and there the whole world moves at the game's field rate, the clouds with it.
+- **Land lift** default is 0.2 (was 0.4), owner approved. Under a fully grey sky it is 0.2 as before. `-LandLift 0.4` is the old curve exactly; `-LandLift 0` is off.
+- Test only: `SKYO_VR_CLOUD_TRACE=<file>` writes one line per drawn picture (time, field, drift time, smoothing, drift x, z).

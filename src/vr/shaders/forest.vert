@@ -24,7 +24,10 @@ layout(location = 3) flat out vec4 info;   // x: fade in, y: fade out (the cross
 
 void gone() { gl_Position = vec4(0.0); uv = vec2(0.0); col = vec4(0.0); rel = vec3(0.0); info = vec4(0.0); }
 
+#include "cave.glsl"   // B274
+layout(location = 5) out float caveS;
 void main() {
+    caveS = 1.0;
     const Tree t = forest_tree(in_tree);
     const uint lod = pc.draw.x;
     const bool wall = t.kind >= 5u;
@@ -126,5 +129,6 @@ void main() {
     uv = v.uv;
     rel = p;
     info = vec4(fin, fout, v.bark, float(lod));
+    caveS = cave_air(rel);
     gl_Position = pc.vp * vec4(p, 1.0);
 }

@@ -105,6 +105,10 @@ void skyo_vr_get_dash(SkyoVrDash *out);
 
 // SKYO_VR_SMOOTH (docs\SMOOTH_MOTION.md): 1 when the smooth-motion feature exists in this run (the skyo_hfr exe, or SKYO_VR_SMOOTH set to something other than 0). The runtime's own-aircraft hook runs only then.
 int skyo_vr_smooth_available(void);
+// SKYO_VR_NIGHT_BLEND (B252, B256, vr_nightblend.h): light 1's new colour (3 floats) from the light words at 0x57A640 and 0x57A050; null = leave the packet alone. Read only.
+const float *skyo_vr_light1_blend(const uint8_t *ram);
+// after a non-null answer: turns light 1 in the 3 direction rows (12 floats) of a packet; 0 = not the directions of the light words, rows unchanged
+int skyo_vr_light1_turn(float *rows, const uint8_t *ram);
 // SKYO_VR_LAND_OWN=1 (docs\SHADOWS.md Gate A): 1 when the runtime should tag the game's land prims (bit 1 of the record word at +124, tools\pnr_patches\skyo_land_tag.patch). Reads the variable itself: callable during static initialisation.
 int skyo_vr_land_available(void);
 

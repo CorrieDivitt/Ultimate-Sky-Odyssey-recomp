@@ -159,6 +159,7 @@ void plane_shadow() {
         m[14] = 0.5f + (z[0] * c[0] + z[1] * c[1] + z[2] * c[2]) / (2 * R), m[15] = 1.0f;
         std::memcpy(b.sm, m, sizeof m);
         b.shp[0] = std::fmin(1.0f, plane_self_), b.shp[2] = 0.03f / (2 * R);
+        if (night && b.up[3] > 0.0f) b.shp[0] *= 0.45f * b.up[3];   // B246: the moon's self-shadow is weak
     }
     if (!plane_cast_) {
         try { plane_cast_init(); }
@@ -239,7 +240,7 @@ void plane_init() {
 }
 // once per frame, while the commands are recorded (beside movie_step): upload a finished paint; write the light's numbers
 void plane_step(VkDeviceSize &used) {
-    if (!plane_said_) plane_said_ = true, std::fprintf(stderr, "[skyo-plane] SKYO_VR_PLANE_PAINT %.2f | SKYO_VR_PLANE_LIGHT %.2f | SKYO_VR_PLANE_LOOK %d (key N) | SKYO_VR_PLANE_SHADE %.2f | SKYO_VR_PLANE_SHINE %.2f\n", static_cast<double>(skyo::plane::paint()), static_cast<double>(skyo::plane::light()), skyo::plane::look(), static_cast<double>(skyo::plane::shade()), static_cast<double>(skyo::plane::shine()));
+    if (!plane_said_) plane_said_ = true, std::fprintf(stderr, "[skyo-plane] SKYO_VR_PLANE_PAINT %.2f | SKYO_VR_PLANE_LIGHT %.2f | SKYO_VR_PLANE_LOOK %d | SKYO_VR_PLANE_SHADE %.2f | SKYO_VR_PLANE_SHINE %.2f\n", static_cast<double>(skyo::plane::paint()), static_cast<double>(skyo::plane::light()), skyo::plane::look(), static_cast<double>(skyo::plane::shade()), static_cast<double>(skyo::plane::shine()));
     skyo::plane::Painter::Done d;
     while (!plane_no_paint_ && plane_painter_.take(d)) {
         PendingTexture t{d.hash ^ 0x504C414E45000000ull, d.w, d.h, std::move(d.px)};
@@ -258,20 +259,7 @@ void plane_step(VkDeviceSize &used) {
         std::fprintf(stderr, "[skyo-plane] paint %016llx 512x256 enlarged in %.0f ms, in use\n", static_cast<unsigned long long>(d.hash), static_cast<double>(d.ms));
     }
     if (skyo::plane::light() <= 0 || plane_no_light_ || !mesh_) return;
-#ifdef _WIN32
-    {   // B244: key N = the next look, its name over the picture (only when our window is in front)
-        DWORD front = 0;
-        GetWindowThreadProcessId(GetForegroundWindow(), &front);
-        const bool k = front == GetCurrentProcessId() && (GetAsyncKeyState('N') & 0x8000) != 0;
-        if (k && !plane_key_was_) {
-            static const char *const kName[3] = {"1: GAME'S OWN", "2: NATURAL", "3: NATURAL (B244)"};
-            skyo::plane::look() = skyo::plane::look() % 3 + 1;
-            skyo::opt::toast(std::string("PLANE LIGHT ") + kName[skyo::plane::look() - 1], 9, 3000);
-            std::fprintf(stderr, "[skyo-plane] key N: look %d\n", skyo::plane::look());
-        }
-        plane_key_was_ = k;
-    }
-#endif
+    // B249: key N now steps through the cloud looks (vr_clouds.inc); the plane look stays at Natural, SKYO_VR_PLANE_LOOK changes it
     if (!plane_layout_) {
         try { plane_init(); }
         catch (const std::exception &e) { plane_layout_ = VK_NULL_HANDLE; plane_fail(plane_no_light_, "SKYO_VR_PLANE_LIGHT", e.what()); return; }
@@ -292,6 +280,14 @@ void plane_step(VkDeviceSize &used) {
     }
     skyo::plane::Block b;
     skyo::plane::fill(in, b);
+    if (nm_on_ && b.par[3] > 0.5f) {   // B246: by night the plane is lit from the drawn moon (light 0, used before, is below the horizon); up.w = how much (tiny: no moon, no direction)
+        const float r[3] = {nm_dir_[0], -nm_dir_[1], nm_dir_[2]}, sg[3] = {1, -1, -1};
+        float v[3], len = 0.0f;
+        for (int k = 0; k < 3; ++k) v[k] = sg[k] * (in.far_m[k] * r[0] + in.far_m[3 + k] * r[1] + in.far_m[6 + k] * r[2]), len += v[k] * v[k];
+        len = std::sqrt(len);
+        if (len > 1e-9f) for (int k = 0; k < 3; ++k) b.l0[k] = v[k] / len;
+        b.up[3] = std::max(0.001f, nm_k_);
+    }
     std::memcpy(plane_ptr_, &b, sizeof b);
 }
 // a draw of the player's plane (the game blends it, opaque by its alpha; the shader leaves see-through pixels alone) in an outside view (never first person, menus, hangar, or an aircraft our renderer draws its own way)

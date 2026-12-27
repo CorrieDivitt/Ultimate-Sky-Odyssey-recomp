@@ -194,7 +194,7 @@
         vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 1, 1, &smp_sets_[7], 0, nullptr);
         PushConstants pc{};
         std::memcpy(pc.vp, vp16, sizeof pc.vp);
-        pc.p[0] = 1u | (1u << 3);   // TME, MODULATE, TCC
+        pc.p[0] = 1u | (1u << 3) | (1u << 27);   // TME, MODULATE, TCC; bit 27: a screen overlay, no cave shade and no sky haze (B275)
         pc.q[0] = srgb_ ? 1.0f : 0.0f;
         vkCmdPushConstants(cmd_, layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
         vkCmdDraw(cmd_, 6, 1, 3, 0);
@@ -204,7 +204,7 @@
         if (!spd_have_ || !flat_) return;
         const float W = static_cast<float>(eyes_[0].w), H = static_cast<float>(eyes_[0].h), k = H / 672.0f;
         const bool hm = skyo::hudcfg::menu_on();   // B116: the HUD page's part "speedrun": on / offset (picture px) / size factor about its centre
-        if (hm && !spd_part_.on) return;
+        if ((hm && !spd_part_.on) || skyo::hudcfg::hide_all()) return;
         const float qw0 = 200.0f * skyo::spd::hud_scale_pct() / 100.0f, qh0 = qw0 * kSpdH / kSpdW;
         const float qw = hm ? qw0 * spd_part_.fs : qw0, qh = hm ? qh0 * spd_part_.fs : qh0;
         float x0, y0;
@@ -233,7 +233,7 @@
         if (!hud_.on) return;
         const float f = 0.92f;   // the board is at 0.92 of the panel's distance (as the PC OPTIONS board): sizes and offsets scale with it so the picture keeps its angular place
         const bool hm = skyo::hudcfg::menu_on();   // B116: the HUD page's part "speedrun": on / yaw, pitch = offset from its place (degrees at the board's distance) / size factor
-        if (hm && !spd_part_.on) return;
+        if ((hm && !spd_part_.on) || skyo::hudcfg::hide_all()) return;
         const float qw0 = 200.0f * skyo::spd::hud_scale_pct() / 100.0f, qh0 = qw0 * kSpdH / kSpdW;
         const float qw = hm ? qw0 * spd_part_.scale : qw0, qh = hm ? qh0 * spd_part_.scale : qh0;
         float x0, y0;

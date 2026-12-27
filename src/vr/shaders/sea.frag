@@ -68,6 +68,10 @@ float vnoise(vec2 p) {
 #define SKY_SET 0
 #define SKY_BIND 5
 #include "sky_common.glsl"
+#define CAVE_SET 0
+#define CAVE_BIND 8
+#define CAVE_FRAGMENT
+#include "cave.glsl"   // B274
 // the sky as seen in direction d (y up): the game's clear colour at the horizon, darker and bluer overhead, plus a soft glow round the sun
 vec3 sky(vec3 d, vec3 sundir, vec3 sunc, float sunk) {
     if (skyu.s0.x > 0.5) return to_linear(sky_full(d));   // B234: the one sky function
@@ -128,24 +132,64 @@ void main() {
     float wd = bi.x;
     const float enc = st1 ? 1.0 - smoothstep(0.0, 3.0, bi.z) : 0.0;   // the plane seen where the map says land all round: a cave, under a roof
     const float shal_calm = st1 ? mix(0.55, 1.0, smoothstep(0.3, 4.0, wd)) : 1.0;
+    // B248 (SKYO_VR_SEA_LOOK; u.lay_r[0].z = strength, 0 = exactly as before): calmer close up, long waves further out, sky in the water
+    const float b248on = u.lay_r[0].z;
+    float b248lk = 0.0, b248q = 0.0, b248bias = 0.0;
+    vec2 b248dx = vec2(0.0), b248dy = vec2(0.0), b248a = vec2(0.0), b248b = vec2(0.0);
+    vec4 b248k = vec4(1.0);
+    float b248extra = 0.0, b248nr = 0.0;
+    if (b248on > 0.0) {   // uniform branch: the derivatives below are defined
+        b248dx = dFdx(p), b248dy = dFdy(p);
+        const float pa = max(length(dFdx(V)), length(dFdy(V)));   // angle per pixel
+        b248lk = b248on * (1.0 - enc);
+        if (st1 && hi) b248lk *= smoothstep(0.03, 0.22, bi.y);                    // open water only: lakes and ponds as before
+        if (hi && u.lake.x > 0.0) b248lk *= 1.0 - lake_tint(p);                   // the lake edge band as before
+        const float eh = u.eye.w - u.eye.y;                                       // camera height over the sea
+        const float hf = smoothstep(250.0, 900.0, eh), lo = 1.0 - smoothstep(20.0, 150.0, eh), nr = 1.0 - smoothstep(60.0, 400.0, dist);
+        b248k = vec4(mix(mix(2.2, 1.15, hf), 1.7, lo), mix(mix(0.6, 0.9, hf), 0.85, nr), mix(0.25, 0.7, nr), mix(0.12, 0.6, nr));
+        b248extra = b248lk * mix(mix(2.4, 0.45, hf), 1.3, lo);
+        // less anisotropy far off (no grain): a filter footprint that is at least this share as wide as it is long
+        b248q = 0.4 * min(b248lk, 1.0) * (1.0 - 0.5 * hf) * (1.0 - nr);
+        b248bias = b248lk * (1.0 - nr);
+        b248nr = nr;
+        const vec2 along = normalize(p - u.eye.xz + vec2(1e-4, 0.0));
+        const float la = dist * pa / max(V.y, 0.02);
+        b248a = along * la, b248b = vec2(-along.y, along.x) * max(dist * pa, la * b248q);
+    }
     // wave layers: world position -> layer space (rotated, scaled), the moments, summed over the layers
     float gust = 1.0;
-    if (hi) gust = 0.7 + 0.6 * vnoise(p * u.misc.y + vec2(u.misc.x * 0.01, 0.0));   // slow patches of rougher / calmer water: hides repeats of the big layers
+    if (hi) gust = 0.7 + 0.6 * vnoise(p * u.misc.y + (u.lay_r[3].z > 0.5 ? u.lay_r[2].zw : vec2(u.misc.x * 0.01, 0.0)));   // slow patches of rougher / calmer water: hides repeats of the big layers
     vec2 mean = vec2(0.0);
     float var = 0.0;
     for (int i = 0; i < 4; ++i) {
-        const float amp = u.lay_a[i].w * wave * gust * shal_calm * (1.0 - 0.3 * enc);
+        float amp = u.lay_a[i].w * wave * gust * shal_calm * (1.0 - 0.3 * enc);
+        if (b248lk > 0.0) amp *= max(mix(1.0, b248k[i], b248lk), 0.0);   // B248
         if (amp <= 0.0) continue;
         const float c = u.lay_r[i].x, s = u.lay_r[i].y;
         const vec2 uv = vec2(c * p.x - s * p.y, s * p.x + c * p.y) * u.lay_a[i].z + u.lay_a[i].xy;
-        const vec4 t = texture(waves, vec3(uv, float(i)));
+        vec4 t;
+        if (b248on > 0.0) {   // B248
+            const mat2 rm = mat2(c, s, -s, c) * (u.lay_a[i].z * exp2(b248bias * (i > 0 ? 0.4 : 0.12)));
+            const bool iso = b248q > 0.001;
+            t = textureGrad(waves, vec3(uv, float(i)), rm * (iso ? b248a : b248dx), rm * (iso ? b248b : b248dy));
+        } else t = texture(waves, vec3(uv, float(i)));
         const vec2 m = vec2(c * t.x + s * t.y, -s * t.x + c * t.y);   // slope back to world axes
         mean += amp * m;
         var += amp * amp * max(0.5 * (t.z + t.w) - dot(t.xy, t.xy) * 0.5, 0.0);
     }
+    if (b248lk > 0.0) {   // B248: one more tap of the swell layer (tile 300 m, turned 19 degrees): long calm waves, and the 640 m repeat is broken up
+        const float c = 0.945519, s = 0.325568;
+        const float amp = u.lay_a[0].w * wave * gust * shal_calm * (1.0 - 0.3 * enc) * b248extra;
+        const vec2 uv = vec2(c * p.x - s * p.y, s * p.x + c * p.y) / 300.0 + u.lay_r[1].zw;
+        const mat2 rm = mat2(c, s, -s, c) * (1.0 / 300.0);
+        const bool iso = b248q > 0.001;
+        const vec4 t = textureGrad(waves, vec3(uv, 0.0), rm * (iso ? b248a : b248dx), rm * (iso ? b248b : b248dy));
+        mean += amp * vec2(c * t.x + s * t.y, -s * t.x + c * t.y);
+        var += amp * amp * max(0.5 * (t.z + t.w) - dot(t.xy, t.xy) * 0.5, 0.0);
+    }
     const vec3 n = normalize(vec3(-mean.x, 1.0, -mean.y));
     const float ca = clamp(dot(n, V), 0.02, 1.0);
-    const float a2 = u.misc.z + 2.0 * var;               // GGX alpha^2: base + twice the slope variance that the mips averaged away
+    const float a2 = u.misc.z + 2.0 * var + 0.0006 * b248lk;               // GGX alpha^2: base + twice the slope variance that the mips averaged away
     const float rg = var;
     const vec3 sundir = normalize(u.sun.xyz);
     const float sunk = u.sun.w;
@@ -156,26 +200,56 @@ void main() {
     r = normalize(r);
     const float F0 = 0.02;
     const float fr = (F0 + (1.0 - F0) * pow(1.0 - ca, 5.0)) / (1.0 + 6.0 * rg) * (1.0 - 0.3 * enc);
-    const vec3 sk = sky(r, sundir, u.sunc.rgb, sunk);
+    vec3 sk = sky(r, sundir, u.sunc.rgb, sunk);
+    // B274: water under rock: the map's daylight at sea level
+    const vec3 crel = vec3(-V.x, V.y, -V.z) * dist;
+    // B275: also 40 m nearer the eye: under the foot of a wall the map has no value and the water there would mirror the open sky
+    const float caveS = min(cave_day(crel, 0.0), cave_day(crel - vec3(crel.x, 0.0, crel.z) * min(40.0 / max(length(crel.xz), 1.0), 0.5), 0.0)), c2 = caveS < 1.0 ? pow(caveS, 6.0) : 1.0;
+    if (caveS < 1.0) sk = mix(to_linear(cave_light(caveS) * vec3(0.80, 0.62, 0.46)), sk, c2);   // the dim rock it mirrors instead of the sky
     // water body: deep colour, turquoise over a shallow bed
     float shallow = exp(-wd / 9.0);
     if (hi && u.lake.x > 0.0) shallow += (1.0 - shallow) * lake_tint(p) * (1.0 - enc);   // B225: colour only; depth, foam, waves and glitter are untouched
-    const vec3 body = mix(u.deep.rgb, u.shal.rgb, shallow) * (1.0 - 0.2 * enc);
+    const vec3 body = mix(u.deep.rgb, u.shal.rgb, shallow) * (1.0 - 0.2 * enc) * (caveS < 1.0 ? 0.012 + 0.988 * caveS * caveS * caveS : 1.0);
     // sun glitter: GGX of the microfacet normal, Fresnel at the half vector, no glitter without sun
     const vec3 H = normalize(L + V);
     const float nh = max(dot(n, H), 0.0);
     const float D = a2 / (PI * pow(nh * nh * (a2 - 1.0) + 1.0, 2.0));
     const float vh = max(dot(V, H), 0.0);
     const float Fh = F0 + (1.0 - F0) * pow(1.0 - vh, 5.0);
-    const float spec = min(30.0, D * Fh * 0.25 / max(0.15, ca)) * step(0.0, dot(n, L)) * smoothstep(0.0, 0.04, L.y) * (1.0 - 0.85 * enc);
+    const float spec = min(30.0, D * Fh * 0.25 / max(0.15, ca)) * step(0.0, dot(n, L)) * smoothstep(0.0, 0.04, L.y) * (1.0 - 0.85 * enc) * c2;
     vec3 col = mix(body, sk, fr) + u.sunc.rgb * (spec * sunk * 2.2);
+    if (b248lk > 0.0) {   // B248: warmer reflected sky, darker water body, peach sun path. Additions only; nothing here at night.
+        const bool sk_on = skyu.s0.x > 0.5;
+        const float gold = sk_on ? clamp((1.0 - skyu.sunc.b) * 1.6, 0.0, 1.0) * (1.0 - skyu.old.w) * (1.0 - skyu.s0.z) : 0.0;
+        vec3 sk2 = sk;   // rough water far off averages the clouds with the sky round them (less speckle)
+        if (sk_on) sk2 = mix(sk2, to_linear(sky_colour(r)), min(0.5 * b248lk * (1.0 - b248nr), 1.0));
+        sk2 *= mix(vec3(1.0), vec3(1.18, 1.05, 0.86), gold * b248lk);
+        col += (sk2 - sk) * fr * c2;   // B274
+        const float dk = min(b248lk * (0.1 * u.shal.w + 0.65 * gold), 0.9) * (1.0 - min(shallow, 1.0));
+        col -= body * (dk * (1.0 - fr) * 1.0);
+        // the sun path: only when the glitter light IS the sun (u.lay_r[0].w, set by the program; the moon keeps its own path) and the sun is warm (noon: as before)
+        const float w = sk_on && caveS >= 1.0 ? clamp((0.88 - skyu.sunc.b) / 0.08, 0.0, 1.0) * u.lay_r[0].w * min(b248lk, 1.0) : 0.0;
+        if (w > 0.0) {
+            // soft at dot(n, L) = 0: a hard cut there drew dark slits across the path
+            const float gs = min(30.0, D * Fh * 0.25 / max(0.15, ca)) * smoothstep(-0.1, 0.04, dot(n, L)) * smoothstep(0.0, 0.04, L.y) * (1.0 - 0.85 * enc) * 1.0 * sunk * 2.2;
+            vec3 low = to_linear(sky_colour(vec3(skyu.sun.x, length(skyu.sun.xz) * 0.05, skyu.sun.z)));   // the sky low under the sun
+            low /= max(max(low.r, low.g), max(low.b, 0.001));
+            const vec3 core = mix(mix(to_linear(skyu.sunc.rgb), low, 0.3), vec3(1.0), 0.25) * vec3(1.0, 0.70, 0.80);
+            const float cov = gs / (0.28 + gs);
+            const vec3 bright = mix(core * vec3(1.0, 0.85, 0.75), core, cov) * 1.65;   // never pure white
+            const vec3 tgt = mix(low * 1.1, bright, smoothstep(0.5, 0.85, cov));          // the dim glints: the colour of the sky under the sun
+            const vec3 was = u.sunc.rgb * (spec * 1.0 * sunk * 2.2);
+            const vec3 water = col - was;
+            col = water + mix(was, max(tgt - water, vec3(0.0)) * cov, w);
+        }
+    }
     if (hi && u.deep.w > 0.0 && !st1) {   // shore foam, style 0 (the old one): a band where the sea bed comes up, broken by noise, with slow rolling stripes
         const float t = u.misc.x;
         const float n1 = vnoise(p * 0.35 + vec2(t * 0.15, 0.0)), n2 = vnoise(p * 0.9 - vec2(0.0, t * 0.25));
         const float band = smoothstep(1.6, 0.0, wd) * smoothstep(0.15, 0.7, 0.35 + 0.8 * n1 + 0.5 * n2 - 0.4);
         const float stripe = smoothstep(7.0, 0.5, wd) * smoothstep(0.55, 0.95, 0.5 + 0.5 * sin(wd * 1.7 - t * 1.3 + n1 * 4.0)) * n2 * 0.45;
         const float fo = clamp((band + stripe) * u.deep.w, 0.0, 1.0);
-        col = mix(col, vec3(0.75, 0.78, 0.8) * (0.3 + 0.7 * u.shal.w) * (0.5 + 0.5 * dot(u.sunc.rgb, vec3(0.33))) , fo * 0.75);
+        col = mix(col, vec3(0.75, 0.78, 0.8) * (0.3 + 0.7 * u.shal.w) * (0.5 + 0.5 * dot(u.sunc.rgb, vec3(0.33))) , fo * 0.75 * c2);
     }
     if (hi && u.deep.w > 0.0 && st1) {   // shore foam, style 1: a narrow soft line that laps slowly, only on open water; detail only where the pixel is small and the water far
         const float t = u.misc.x;
@@ -191,15 +265,23 @@ void main() {
         const float phs = wd * 0.9 - t * 0.5 + n1 * 2.5;
         const float stripe = smoothstep(6.0, 0.5, wd) * smoothstep(0.55, 0.95, 0.5 + 0.5 * sin(phs)) * (1.0 - smoothstep(0.4, 1.2, fwidth(phs))) * (0.25 + 0.75 * kd) * 0.35;
         const float fo = clamp((line * mix(0.3, 1.0, fopen) + stripe * fopen) * (1.0 - enc) * u.deep.w, 0.0, 1.0);
-        col = mix(col, vec3(0.75, 0.78, 0.8) * (0.3 + 0.7 * u.shal.w) * (0.5 + 0.5 * dot(u.sunc.rgb, vec3(0.33))), fo * 0.7);
+        col = mix(col, vec3(0.75, 0.78, 0.8) * (0.3 + 0.7 * u.shal.w) * (0.5 + 0.5 * dot(u.sunc.rgb, vec3(0.33))), fo * 0.7 * c2);
     }
     col = max(col, vec3(0.0));
     col = mix(col, vec3(0.8) + 0.2 * (1.0 - exp(-(col - 0.8) / 0.2)), greaterThan(col, vec3(0.8)));   // soft knee above 0.8
     // B234: the far sea goes over into the sky behind it (no line and no ring at the horizon), and the thin haze
+    if (cave.lp.w > 0.0) {   // B274: the lamp on the water: a soft body light and its narrow reflection
+        const vec3 ll = cave_lamp(crel, vec3(0.0, -1.0, 0.0));
+        if (ll.r > 0.0) {
+            const vec3 tl = normalize(cave.lp.xyz - crel);
+            const float sp = pow(max(dot(r, vec3(tl.x, -tl.y, tl.z)), 0.0), 60.0);
+            col += to_linear(min(vec3(0.15, 0.19, 0.20) * ll, vec3(0.6))) + to_linear(min(vec3(1.0, 0.93, 0.8) * (sp * ll.r * 1.2), vec3(0.9)));
+        }
+    }
     col *= pow(cloud_shade(vec3(-V.x, V.y, -V.z) * dist), 2.2);   // B236
     const vec3 behind = skyu.s0.x > 0.5 ? sky_colour(vec3(-V.x, 0.0, -V.z)) : vec3(0.0);
     if (skyu.s0.x > 0.5) {
-        const float hz = skyu.s0.y * (1.0 - exp(-max(dist - 800.0, 0.0) / 14000.0));
+        const float hz = cave_haze(caveS) * skyu.s0.y * (1.0 - exp(-max(dist - 800.0, 0.0) / 14000.0));
         const float far_t = smoothstep(9000.0, 60000.0, dist);
         col = mix(col, to_linear(behind), 1.0 - (1.0 - hz) * (1.0 - far_t));
     }

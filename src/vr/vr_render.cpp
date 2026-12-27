@@ -28,6 +28,7 @@
 #include "vr_dash.h"
 #include "vr_dash_default_planes.h"
 #include "vr_internal.h"
+#include "vr_nightblend.h"   // B256: the drawn moon keeps the game's own direction
 #include "vr_briefing.h"
 #include "vr_brief_smooth.h"   // B193 (docs\BRIEFING_VR.md)
 #include "vr_landing.h"   // SKYO_LANDING_GUIDE: the trial's landing guide (docs\LANDING_GUIDE.md)
@@ -40,6 +41,7 @@
 #include "vr_smooth.h"
 #include "vr_sun.h"
 #include "vr_sky.h"   // B234 (docs\SKY.md): the sky by direction
+#include "vr_cave.h"   // B273
 #include "vr_plane.h"      // B241 (docs\PLANE.md)
 #include "vr_plane_spv.h"
 #include "vr_ufo.h"      // B63: the own UFO (docs\UFO_LOOK.md)
@@ -54,6 +56,7 @@
 #include "vr_clutter_keep.h"
 #include "vr_clutter_spv.h"
 #include "vr_river.h"
+#include "vr_trails.h"   // B247
 #include "vr_river_spv.h"
 #include <array>
 #include <atomic>
@@ -260,6 +263,7 @@ public:
         create_farobj();
         create_sea();
         create_sea2();
+        create_nightwin();   // B246: SKYO_VR_NIGHT_WINDOWS (vr_nightwin.inc)
         create_ufo();   // B63: SKYO_UFO_LOOK (default 0 here): the own UFO's rounded hull, balls and halo (vr_ufo.inc)
         create_shadow();   // SKYO_VR_SUN_SHADOWS=1 (default 0) with SKYO_VR_LAND_OWN=1: the sun depth maps and the shadow pipelines (vr_shadow.inc); nothing without them
         create_ground();   // B240: SKYO_VR_GROUND_VARY / _DETAIL, SKYO_VR_VALLEY_SHADE (vr_ground.inc); writes set 1 bindings 6..8 in any case
@@ -831,8 +835,8 @@ private:
         dl.pBindings = &b0;
         vk_check(vkCreateDescriptorSetLayout(dev_, &dl, nullptr, &set_tex_), "vkCreateDescriptorSetLayout");
         {   // B80: the sampler set also carries the SMART mist map (binding 1) and its parameters (binding 2): every pipeline that uses set 1 can read them (smartfog.glsl)
-            const VkDescriptorSetLayoutBinding sb[9] = {b1, {1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}, {2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}, {3, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}, {4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}, {5, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}, {6, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}, {7, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}, {8, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};   // B240: 6, 7, 8 = the ground; B234: 3 = the sky (sky_common.glsl); B236: 4, 5 = clouds
-            dl.bindingCount = 9, dl.pBindings = sb;
+            const VkDescriptorSetLayoutBinding sb[11] = {b1, {1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}, {2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}, {3, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}, {4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}, {5, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}, {6, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}, {7, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}, {8, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}, {9, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}, {10, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};   // B274: 9, 10 = caves (cave.glsl)   // B240: 6, 7, 8 = the ground; B234: 3 = the sky (sky_common.glsl); B236: 4, 5 = clouds
+            dl.bindingCount = 11, dl.pBindings = sb;
             vk_check(vkCreateDescriptorSetLayout(dev_, &dl, nullptr, &set_smp_), "vkCreateDescriptorSetLayout");
             dl.bindingCount = 1;
         }
@@ -865,9 +869,9 @@ private:
                     si.maxAnisotropy = std::max(1.0f, aniso_used_);
                     vk_check(vkCreateSampler(dev_, &si, nullptr, &samplers_[f * 4 + u * 2 + v]), "vkCreateSampler");
                 }
-        const VkDescriptorPoolSize ps[4] = {{VK_DESCRIPTOR_TYPE_SAMPLER, 8}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 8}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 24}, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 32}};
+        const VkDescriptorPoolSize ps[5] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8}, {VK_DESCRIPTOR_TYPE_SAMPLER, 8}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 8}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 32}, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 32}};
         VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-        dpi.maxSets = 8, dpi.poolSizeCount = 4, dpi.pPoolSizes = ps;
+        dpi.maxSets = 8, dpi.poolSizeCount = 5, dpi.pPoolSizes = ps;
         vk_check(vkCreateDescriptorPool(dev_, &dpi, nullptr, &smp_pool_), "vkCreateDescriptorPool");
         std::array<VkDescriptorSetLayout, 8> ls;
         ls.fill(set_smp_);
@@ -893,6 +897,7 @@ private:
             }
         }
         create_sky_buffer();   // B234
+        create_cave();   // B274
         // a white 1x1 texture (untextured draws, textures not uploaded yet): uploaded with the first frame's commands
         const std::uint32_t one = 0xFFFFFFFFu;
         white_pending_ = {0, 1, 1, {one}};
@@ -1975,6 +1980,7 @@ private:
             make_buffer(vb_cap_, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, vb_, vb_mem_, reinterpret_cast<void **>(&vb_ptr_));
         }
         if (need) std::memcpy(vb_ptr_, mesh_->verts.data(), need);
+        nn_mesh();   // B260
         ufo_upload();   // B63
         ++mesh_swaps_;
     }
@@ -2081,6 +2087,7 @@ private:
                     continue;
                 }
             }
+            if (!sky && !ghost_pass_ && nn_draw(d, bl, set, pc, k.filter == 0)) { cur_set = VK_NULL_HANDLE; continue; }   // B260
             vkCmdPushConstants(cmd_, shd ? world_sh_layout_ : layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
             vkCmdDraw(cmd_, d.count, 1, d.first, 0);
         }
@@ -2418,6 +2425,7 @@ private:
         fr_frame();   // B232: the trees' upload and parameters (outside any render pass, before the objects' sun map)
         clutter_frame();   // B243
         sky_frame();   // B234: the sky's table and parameters
+        cave_frame();   // B274: caves and the lamp, once for both eyes
         plane_shadow();   // B244: the player's plane seen from the sun (outside any render pass)
         shadow_frame();   // SKYO_VR_SUN_SHADOWS: the maps (when due) and this frame's shadow data, for both eyes (outside any render pass)
         const float clear_rgb = static_cast<float>(env_num("SKYO_VR_CLEAR", 0.03));
@@ -2425,7 +2433,7 @@ private:
             VkClearValue cv[2] = {};
             float rgb[3] = {clear_rgb, clear_rgb, clear_rgb * 1.4f};
             if (mesh_ && mesh_->has_bg && !stale_ && !env("SKYO_VR_BG_DARK") && !(mesh_->hud && !mesh_->flight))   // the game's own clear colour (the sky) behind the world
-                rgb[0] = float(mesh_->bg_rgba & 255) / 255.0f, rgb[1] = float((mesh_->bg_rgba >> 8) & 255) / 255.0f, rgb[2] = float((mesh_->bg_rgba >> 16) & 255) / 255.0f;
+                { const std::uint32_t c = cave_bg(*mesh_); rgb[0] = float(c & 255) / 255.0f, rgb[1] = float((c >> 8) & 255) / 255.0f, rgb[2] = float((c >> 16) & 255) / 255.0f; }   // B273
             if (br_on_) brief_clear_colour(rgb);   // B193
             if (sky_now_) for (int k = 0; k < 3; ++k) rgb[k] = sky_horizon_[k];   // B234: the sky is drawn over it; this is the border round a scaled-down eye image
             for (float &x : rgb) x = srgb_ ? std::pow(x, 2.2f) : x;
@@ -2484,12 +2492,14 @@ private:
                 }
                 if (wash_replaced_) record_wash_late();   // B16: the whole glitter wash in place of the game's own prims
                 else if (!mesh_->wash_game.empty() && !sm_only_own_) record_list(mesh_->wash_game, false, mul(proj[e], view[e]));   // the game's own wash prims (held back by the mesh), as the game drew them
+                if (!sm_only_own_) record_nightwin(proj[e], view[e]);   // B246: after the world, so hills, trees and houses hide it
                 if (ghost_ok_) record_ghost(e, proj[e]);   // B113 SKYO_GHOST: the player's plane again at the ghost's pose (B122: both eyes, every view; ghost_ok_ is cleared after the last eye)
                 if (far_ready_ && far_ring_ && !land_use_own_) {   // SKYO_VR_FARLAND_RING=1 (test): our L0 over the game's own chunks, for the comparison pictures
                     record_farland(proj[e], view[e], true);
                     vkCmdBindVertexBuffers(cmd_, 0, 1, &vb_, &zero);
                 }
                 draws_last_ = static_cast<std::uint32_t>(mesh_->world.size() + mesh_->sky.size());
+                record_trails(e, proj[e], view[e]);   // B247 SKYO_VR_TRAILS
                 record_landing(e, proj[e], view[e]);   // SKYO_LANDING_GUIDE (vr_landing_render.inc): nothing unless the switch is on and the guide has plates
                 if (cockpit_now_) {   // slice step 4: the placeholder cockpit, depth-tested against the world, before the fade so that the fade covers it too
                     const VkDeviceSize zc = 0;
@@ -3078,6 +3088,7 @@ private:
                 const std::uint32_t nv = rd32(e + 20 + 24 * l), ni = rd32(e + 24 + 24 * l);
                 tv += nv, ti += ni, tris_all += ni / 3;
                 if (l == 0) tris0 += ni / 3;
+                if (l == 0 && skyo::cave::land_on()) if (const auto it = cave_land_.find(i); it != cave_land_.end() && it->second.nv >= nv) tv += it->second.nv - nv, ti += static_cast<std::int64_t>(it->second.ni) - ni;   // B274
             }
             ngr += rd32(e + 92);
         }
@@ -3106,7 +3117,8 @@ private:
             vk_check(vkQueueWaitIdle(queue_), "vkQueueWaitIdle(far upload)");
             cv.clear(), ci2.clear(), cursor = 0, began = false;
         };
-        auto blob = [&](std::uint64_t file_off, std::uint64_t bytes, std::uint64_t dst, bool vtx) {
+        auto blob = [&](std::uint64_t file_off, std::uint64_t bytes, std::uint64_t dst, bool vtx, std::FILE *from = nullptr) {
+            if (!from) from = far_file_;
             if (!bytes) return;
             if (cursor + bytes > kStagingBytes) flush();
             if (!began) {
@@ -3117,11 +3129,11 @@ private:
                 began = true;
             }
 #ifdef _WIN32
-            _fseeki64(far_file_, static_cast<__int64>(file_off), SEEK_SET);
+            _fseeki64(from, static_cast<__int64>(file_off), SEEK_SET);
 #else
-            fseeko(far_file_, static_cast<off_t>(file_off), SEEK_SET);
+            fseeko(from, static_cast<off_t>(file_off), SEEK_SET);
 #endif
-            if (std::fread(staging_ptr_ + cursor, 1, bytes, far_file_) != bytes) std::fprintf(stderr, "[skyo-far] FARLAND: short read in %s\n", path.c_str());
+            if (std::fread(staging_ptr_ + cursor, 1, bytes, from) != bytes) std::fprintf(stderr, "[skyo-far] FARLAND: short read in %s\n", path.c_str());
             (vtx ? cv : ci2).push_back(VkBufferCopy{cursor, dst, bytes});
             cursor += (bytes + 15) & ~std::uint64_t(15);
         };
@@ -3141,10 +3153,13 @@ private:
                 const std::uint64_t vo = rd64(e + 28 + 24 * l), io = rd64(e + 36 + 24 * l);
                 FarLod &Lo = c.lod[l];
                 if (l == 0) c.vo0 = vo, c.io0 = io, c.nv0 = nv, c.ni0 = ni;
-                Lo.nidx = ni, Lo.first = icur, Lo.voff = vcur;
-                blob(vo, static_cast<std::uint64_t>(nv) * sizeof(FarVertex), static_cast<std::uint64_t>(vcur) * sizeof(FarVertex), true);
-                blob(io, 4ull * ni, 4ull * icur, false);
-                vcur += static_cast<std::int32_t>(nv), icur += ni;
+                const CaveLand *cl = nullptr;   // B274: the split copy with the darkness byte
+                if (l == 0 && skyo::cave::land_on()) if (const auto it = cave_land_.find(i); it != cave_land_.end() && it->second.nv >= nv) cl = &it->second;
+                const std::uint32_t nvu = cl ? cl->nv : nv, niu = cl ? cl->ni : ni;
+                Lo.nidx = niu, Lo.first = icur, Lo.voff = vcur;
+                blob(cl ? cl->vo : vo, static_cast<std::uint64_t>(nvu) * sizeof(FarVertex), static_cast<std::uint64_t>(vcur) * sizeof(FarVertex), true, cl ? cave_file_ : far_file_);
+                blob(cl ? cl->io : io, 4ull * niu, 4ull * icur, false, cl ? cave_file_ : far_file_);
+                vcur += static_cast<std::int32_t>(nvu), icur += niu;
             }
             c.grp0 = static_cast<std::uint32_t>(far_groups_.size()), c.ngrp = rd32(e + 92);
             if (far_ver_ == 3) c.odd = rd32(oddt.data() + 4ull * i);
@@ -3156,6 +3171,10 @@ private:
             fseeko(far_file_, static_cast<off_t>(rd64(e + 96)), SEEK_SET);
 #endif
             if (c.ngrp && std::fread(gb.data(), 1, gb.size(), far_file_) != gb.size()) std::fprintf(stderr, "[skyo-far] FARLAND: short read of the draw groups\n");
+            if (skyo::cave::land_on() && far_ver_ == 3) if (const auto it = cave_land_.find(i); it != cave_land_.end() && it->second.ng == c.ngrp && c.lod[0].nidx == it->second.ni) {   // B274: the groups of the split copy
+                cave_seek(cave_file_, it->second.go);
+                if (std::fread(gb.data(), 1, gb.size(), cave_file_) != gb.size()) std::fprintf(stderr, "[skyo-cave] short read of the draw groups\n");
+            }
             for (std::uint32_t k = 0; k < c.ngrp; ++k) {
                 FarGroup g2;
                 const std::uint8_t *gp = gb.data() + static_cast<std::size_t>(gsz) * k;
@@ -3305,7 +3324,9 @@ private:
         f[0] = 1.0f, f[1] = 0.0f, f[2] = 0.0f;
         if (ms.own_fog_col_ok) ov_col_ = ms.own_fog_col & 0xFFFFFFu, ov_col_seen_ = true;
         else if (!ov_col_seen_ && ms.has_bg) ov_col_ = ms.bg_rgba & 0xFFFFFFu;
-        if (skyo::opt::smart_fog_on() && ms.has_bg && skyo::opt::smart_bgcol_on()) ov_col_ = ms.bg_rgba & 0xFFFFFFu;   // B82: the SMART mist takes the colour of the sky's clear fill of THIS field (= the fog colour of the hour: noon 160,180,255, dusk 150,90,50, night 5,5,25); the game's fog colour is only seen when a fog prim is in view (stale at altitude). SKYO_FOG_SMART_BGCOL=0: as B81
+        if (skyo::opt::smart_fog_on() && ms.has_bg && skyo::opt::smart_bgcol_on()) ov_col_ = ms.bg_rgba & 0xFFFFFFu;
+        cave_note(ms);   // B273
+        if (float k; cave_kept(k)) ov_col_ = skyo::cave::mix_rgb(ov_col_, cave_kept_.fog, k);   // B82: the SMART mist takes the colour of the sky's clear fill of THIS field (= the fog colour of the hour: noon 160,180,255, dusk 150,90,50, night 5,5,25); the game's fog colour is only seen when a fog prim is in view (stale at altitude). SKYO_FOG_SMART_BGCOL=0: as B81
         const bool on = skyo::opt::view_on() && skyo::opt::view_own_on();
         if (on && ms.own_fog_b > 0.0f && !(skyo::opt::fog_model_on() && skyo::opt::fog_own_live_on())) f[0] = ms.own_fog_a, f[1] = ms.own_fog_b;   // B77: SKYO_FOG_OWN_LIVE: with the fog model the baked curve of a held mesh is ignored (FOG = OFF acts at once)
         if (on) f[2] = own_limit_m();
@@ -3359,7 +3380,7 @@ private:
         }
     }
     void nf_note_texture(const PendingTexture &t) {   // at a game texture's upload
-        if (!nf_on_ || !nf_size_.count(t.w << 16 | t.h) || t.px.size() != static_cast<std::size_t>(t.w) * t.h) return;
+        if (!(nf_on_ || nn_on_) || !nf_size_.count(t.w << 16 | t.h) || t.px.size() != static_cast<std::size_t>(t.w) * t.h) return;
         std::vector<std::uint32_t> px(t.px.begin(), t.px.end());
         for (std::uint32_t &c : px) if ((c >> 24) == 0u) c = 0u;
         const auto it = nf_key_.find(texpack::skyo_key(reinterpret_cast<const std::uint8_t *>(px.data()), t.w, t.h));
@@ -3534,6 +3555,8 @@ private:
         }
         if (fo_recs_.empty() || baked.empty()) { std::fprintf(stderr, "[skyo-obj] FAROBJ: no records after the type filter: far objects OFF\n"); fo_data_.clear(); return; }
         void *mp = nullptr;
+        nn_build(baked);   // B260 (vr_nightnear.inc)
+        nw_build(baked);   // B246 (vr_nightwin.inc): the lit windows of the stone houses
         co_build(baked);   // B230 (vr_contact.inc): contact darkening pictures from the same vertices
         make_buffer(baked.size() * sizeof(FarVertex), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, fo_vb_, fo_mem_, &mp);
         std::memcpy(mp, baked.data(), baked.size() * sizeof(FarVertex));
@@ -4115,8 +4138,11 @@ private:
 #include "vr_ufo.inc"   // B63: the own UFO
 #include "vr_briefing.inc"   // B193: the 3D mission briefing (VR only)
 #include "vr_sea.inc"   // the new sea (SKYO_VR_SEA=1, docs\NEW_SEA.md)
+#include "vr_nightnear.inc"  // B260: near houses and windmills change their walls by the clock (SKYO_VR_NIGHT_NEAR)
+#include "vr_nightwin.inc"  // B246: the glow round the lit windows (SKYO_VR_NIGHT_WINDOWS)
 #include "vr_contact.inc"  // B230: contact darkening round the placed objects (SKYO_VR_CONTACT)
 #include "vr_shadow.inc"   // sun shadows of the land (SKYO_VR_SUN_SHADOWS=1, docs\SHADOWS.md Gate B)
+#include "vr_cave.inc"   // B273: the sky and fog colour of a cave hold (SKYO_VR_CAVE_SKY)
 #include "vr_forest.inc"   // B232: tree crowns on the forest ground (SKYO_VR_FOREST, docs\FOREST.md)
 #include "vr_ground.inc"   // B240: the ground up close
 #include "vr_clutter.inc"   // B243: bushes, stones, grass tufts
@@ -5222,7 +5248,7 @@ private:
         vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, 1, &panel_set_, 0, nullptr);
         vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 1, 1, &smp_sets_[7], 0, nullptr);   // linear, clamp
         for (std::size_t i = 0; i < gauges_.size() && i < static_cast<std::size_t>(kMaxGauges); ++i) {
-            if (!gauges_[i].on) continue;
+            if (!gauges_[i].on || skyo::hudcfg::hide_all()) continue;
             if (tiles_valid_ && i < tile_set_.size()) vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, 1, &tile_set_[i], 0, nullptr);   // B22: this tile's own picture
             if (dash_now_ && dash_tile(gauges_[i].name)) continue;   // B10: this tile is on the dashboard now
             if (!std::strcmp(gauges_[i].name, "thrbar") && thrbar_fp_hidden()) continue;   // B20: the bar beside the throttle is hidden in first person (SKYO_VR_THRBAR_FP=1 = shown there too)
@@ -5569,7 +5595,7 @@ private:
             vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, 1, &panel_set_, 0, nullptr);
             vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 1, 1, &smp_sets_[7], 0, nullptr);
             for (std::size_t i = 0; i < gauges_.size() && i < static_cast<std::size_t>(kMaxGauges); ++i) {
-                if (!gauges_[i].on || !dash_tile(gauges_[i].name)) continue;
+                if (!gauges_[i].on || skyo::hudcfg::hide_all() || !dash_tile(gauges_[i].name)) continue;
                 if (tiles_valid_ && i < tile_set_.size()) vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, 1, &tile_set_[i], 0, nullptr);   // B22: this tile's own picture
                 PushConstants pc{};
                 const Mat4 vp = mul(hud_eye_vp_[e], dash_tile_model(gauges_[i], a));
@@ -6690,6 +6716,7 @@ private:
     }
 
 #include "vr_flat_render.inc"   // SKYO_FLAT members: window swapchain, flat camera, HUD placement, hand-over, test output
+#include "vr_trails.inc"   // B247: our wing-tip trails
 #include "vr_landing_render.inc"   // SKYO_LANDING_GUIDE: the landing guide's plates
 #include "vr_options_gpu.inc"   // B69: the PC OPTIONS menu: picture, draw calls, live settings (docs\PC_OPTIONS.md)
 #include "vr_scene.inc"   // B131 (VR): the map-piece scene and the crash view

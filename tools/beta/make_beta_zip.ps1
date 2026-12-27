@@ -23,6 +23,43 @@ $Root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
+# ---- B259: nothing the build needs may be left out of the commit: every patch of the patch list, and every file of ours that the sources or the patches #include
+function Get-MissingFromZip($za) {
+    $have = @{}
+    foreach ($e in $za.Entries) { $have[$e.FullName.Substring($e.FullName.IndexOf('/') + 1)] = $e }
+    $missing = @{}
+    foreach ($p in $Beta.Patches) { if (-not $have.ContainsKey("tools/pnr_patches/$p.patch")) { $missing["missing from the commit (patch list): tools/pnr_patches/$p.patch"] = 1 } }
+    foreach ($rel in @($have.Keys)) {
+        $isPatch = $rel -like 'tools/pnr_patches/*.patch'
+        if (-not $isPatch -and -not ($rel -like 'src/*' -and $rel -match '\.(c|cpp|h|inc|glsl|vert|frag|comp)$')) { continue }
+        $r = New-Object IO.StreamReader($have[$rel].Open())
+        try { $text = $r.ReadToEnd() } finally { $r.Dispose() }
+        $pattern = $(if ($isPatch) { '(?m)^\+\s*#\s*include\s+"([^"]+)"' } else { '(?m)^\s*#\s*include\s+"([^"]+)"' })
+        foreach ($m in [regex]::Matches($text, $pattern)) {
+            $inc = $m.Groups[1].Value
+            $ours = $inc -match '^(\.\./)*(ra/|shaders/)?(vr_|skyo_ra)'
+            if ($isPatch -and -not $ours) { continue }   # the recompiler's own headers, and files the patches themselves add
+            $dir = $(if ($isPatch) { 'src/vr' } else { $rel.Substring(0, $rel.LastIndexOf('/')) })
+            $found = $false; $onDisk = ''
+            foreach ($base in @($dir, 'src/vr', 'src/ra', 'src')) {
+                $c = [IO.Path]::GetFullPath((Join-Path $Root "$base/$inc"))
+                if (-not $c.StartsWith($Root, [StringComparison]::OrdinalIgnoreCase)) { continue }
+                $crel = $c.Substring($Root.Length).TrimStart('\').Replace('\', '/')
+                if ($have.ContainsKey($crel)) { $found = $true; break }
+                if (-not $onDisk -and (Test-Path -LiteralPath $c)) { $onDisk = $crel }
+            }
+            if ($found) { continue }
+            if ($onDisk) {
+                & git -C $Root check-ignore -q -- $onDisk 2>$null
+                if ($LASTEXITCODE -eq 0) { continue }   # git ignores it: written by the build itself (vr_build_flags.h)
+                $missing["missing from the commit (#included by $rel): $onDisk"] = 1
+            }
+            elseif ($ours -and $inc -notmatch 'vr_build_flags\.h') { $missing["missing from the commit (#included by $rel): $inc"] = 1 }
+        }
+    }
+    @($missing.Keys | Sort-Object)
+}
+
 # ---- the check: read the zip back (returns the list of problems)
 function Test-BetaZip([string]$zip, [bool]$withEntries) {
 $badExt = @('.iso', '.elf', '.bin', '.ps2', '.mcd', '.mc2', '.dat', '.mpd', '.aim', '.amd', '.cxm', '.exe', '.dll', '.lib', '.a', '.o', '.obj', '.so', '.ppm', '.png', '.jpg', '.jpeg',
@@ -30,6 +67,7 @@ $badExt = @('.iso', '.elf', '.bin', '.ps2', '.mcd', '.mc2', '.dat', '.mpd', '.ai
 $okTop = @('config', 'docs', 'src', 'tools')
 $badName = '(?i)(^|/)(generated|extracted|gamefiles|texpack|saves|games|build|external|pydeps|portable)(/|$)|SLUS_|SO\.MPD|disc\.iso|(^|/)(farland|farland_ring|farobj|heightmap|cavemap)\.bin$'
 $maxBytes = 1MB
+$maxSpvBytes = 4MB
 $problems = New-Object 'Collections.Generic.List[string]'
 $script:count = 0; $script:total = 0
 $za = [IO.Compression.ZipFile]::OpenRead($zip)
@@ -43,7 +81,9 @@ try {
         if ($parts.Count -gt 1 -and $okTop -notcontains $parts[0]) { $problems.Add("outside the allowed folders: $rel") }
         if ($ext -in $badExt) { $problems.Add("forbidden file type ($ext): $rel") }
         if ($rel -match $badName) { $problems.Add("forbidden name: $rel") }
-        if ($e.Length -gt $maxBytes) { $problems.Add("larger than 1 MB ($([int]($e.Length / 1KB)) KB): $rel") }
+        $limit = $maxBytes
+        if ($rel -like 'src/vr/*_spv.h') { $limit = $maxSpvBytes }   # B259: the generated shader headers are our own compiled shaders, large by nature (vr_shaders_spv.h is just under 1 MB)
+        if ($e.Length -gt $limit) { $problems.Add("larger than 1 MB ($([int]($e.Length / 1KB)) KB): $rel") }
         if ($e.Length -ge 4) {
             $s = $e.Open(); $buf = New-Object byte[] 4
             try { [void]$s.Read($buf, 0, 4) } finally { $s.Dispose() }
@@ -60,6 +100,7 @@ try {
     foreach ($need in @('VERSION.txt', 'tools/beta/build_beta.ps1', 'tools/beta/SkyOdysseyBeta.ps1', 'tools/beta/launcher_core.ps1', 'tools/beta/beta_common.ps1', 'tools/beta/launcher_wpf.ps1', 'tools/beta/launcher_window.xaml', 'tools/beta/launcher_controls.ps1', 'tools/beta/launcher_dialogs.ps1', 'tools/beta/render_plane.ps1', 'tools/beta/SkyoPlane.cs', 'tools/beta/launcher_ra.ps1', 'tools/beta/build_ra.ps1', 'src/ra/skyo_ra.c', 'src/ra/skyo_ra_game.c', 'src/ra/skyo_ra_game.h', 'tools/pnr_patches/skyo_ra_game.patch', 'tools/beta/vendor/portable.ps1', 'LICENSE', 'THIRD_PARTY_NOTICES.md')) {
         if (-not ($za.Entries | Where-Object { $_.FullName -eq "SkyOdysseyBeta/$need" })) { $problems.Add("missing from the zip: $need") }
     }
+    foreach ($m in (Get-MissingFromZip $za)) { $problems.Add($m) }
     if (-not $withEntries -and ($za.Entries | Where-Object { $_.FullName -like '*vu_aot_entries*' })) { $problems.Add('vu_aot_entries.txt is in the zip but was not asked for') }
 }
 finally { $za.Dispose() }
@@ -123,7 +164,7 @@ finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyCon
 $problems = Test-BetaZip $zip ([bool]$IncludeEntries)
 if ($problems.Count -gt 0) {
     Remove-Item -LiteralPath $zip -Force
-    Write-Host 'THE ZIP WAS NOT KEPT. It would contain files that must not be shipped:' -ForegroundColor Red
+    Write-Host 'THE ZIP WAS NOT KEPT. It holds files that must not be shipped, or files it needs are missing from the commit:' -ForegroundColor Red
     $problems | Select-Object -First 40 | ForEach-Object { Write-Host "  $_" -ForegroundColor Red }
     exit 1
 }

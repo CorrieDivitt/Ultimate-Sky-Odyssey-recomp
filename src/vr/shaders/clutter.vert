@@ -19,7 +19,10 @@ layout(location = 2) out vec3 rel;
 
 void gone() { gl_Position = vec4(0.0); uv = vec2(-1.0); col = vec4(0.0); rel = vec3(0.0); }
 
+#include "cave.glsl"   // B274
+layout(location = 5) out float caveS;
 void main() {
+    caveS = 1.0;
     const uint kind = pc.draw.x, lod = pc.draw.y;
     const vec3 foot0 = in_a.xyz - pc.org.xyz;
     const float d = length(foot0), seed = in_b.z;
@@ -88,5 +91,6 @@ void main() {
     col = vec4(vec3(in_c.rgb) / 255.0 * light * v0.w * C.tune.x, 1.0);
     uv = v2.xy;
     rel = p;
+    caveS = cave_air(rel);
     gl_Position = pc.vp * vec4(p, 1.0);
 }

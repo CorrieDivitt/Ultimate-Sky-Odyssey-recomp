@@ -27,6 +27,14 @@ inline bool menu_on() { static const bool v = [] { const char *e = std::getenv("
 inline bool menu_fix() { static const bool v = [] { const char *e = std::getenv("SKYO_HUD_MENU_FIX"); return !(e && e[0] == '0' && !e[1]); }(); return v; }   // B120: the part page lights the real ON / OFF of SHOWN (0 = as B119)
 inline bool cross_back() { static const bool v = [] { const char *e = std::getenv("SKYO_HUD_CROSS_BACK"); return !(e && e[0] == '0' && !e[1]); }(); return v; }   // B121: CROSS on the SHOWN row goes back to the HUD list (0 = as B120, CROSS toggles)
 
+// HIDE ALL (PC OPTIONS page HUD, saved as SKYO_HUD_HIDE_ALL, default off): a switch on top of the parts' own on / off, which it never writes. While on, the game's flight HUD
+// (every part, and the 2D things no part owns), the wind display and the speedrun timer are not drawn. Menus, the pause screen, results, briefings and our short messages stay.
+inline std::atomic<int> g_hide_all{-1};   // -1 = not read yet
+inline bool hide_all() {
+    int v = g_hide_all.load();
+    if (v < 0) { const char *e = std::getenv("SKYO_HUD_HIDE_ALL"); v = e && e[0] == '1' ? 1 : 0; g_hide_all.store(v); }
+    return v != 0;
+}
 constexpr int kMax = 20;
 struct V { bool on = true; float fx = 0, fy = 0, fs = 1, yaw = 0, pitch = 0, scale = 1; };
 inline bool same(float a, float b) { return std::fabs(a - b) < 1e-3f; }

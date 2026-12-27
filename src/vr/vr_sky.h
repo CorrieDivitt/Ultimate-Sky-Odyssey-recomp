@@ -66,12 +66,19 @@ struct Out {
     float horizon[3];      // mean horizon colour (clear colour of the frame, the UFO's reflection)
 };
 
+// The game keeps lighting the land well after its sun has set, so below the horizon the sky's sun sinks more slowly and the evening keeps its glow: the elevation
+// it uses is the real one times SKYO_VR_SKY_DUSK (B259; default 0.5 = the look so far, 0.33 = a longer dusk; dawn is the same by construction). Sky colours, clouds,
+// stars and the night value the sea and the plane follow all take it from here. Continuous at the horizon (0 both ways).
+inline float dusk_el(float sun_el) {
+    static const float k = std::min(1.0f, std::max(0.1f, env_f("SKYO_VR_SKY_DUSK", 0.5f)));
+    return sun_el >= 0.0f ? sun_el : k * sun_el;
+}
+
 // fills lut (kAz x kEl, gamma colour 0..1). Elevation row j: el = (j / (kEl-1))^2 * 90 deg. Azimuth column i: angle from the sun = i / (kAz-1) * 180 deg.
 inline Out build(const In &in, float (*lut)[4]) {
     Out o{};
     const float deg = kPi / 180.0f;
-    // the game keeps lighting the land well after its sun has set: below the horizon the sky's sun sinks at half the rate, so that the evening keeps its glow
-    const float el = in.sun_el >= 0.0f ? in.sun_el : 0.5f * in.sun_el;
+    const float el = dusk_el(in.sun_el);
     const float eld = el / deg;
     o.night = smooth(-3.0f, -8.0f, eld);
     const float day = smooth(6.0f, 24.0f, eld);        // golden -> day

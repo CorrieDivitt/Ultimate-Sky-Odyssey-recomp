@@ -5,9 +5,9 @@ layout(set = SKY_SET, binding = SKY_BIND, std140) uniform SkyU {
     vec4 sun;    // xyz: direction to the sun (y up), w: glow strength
     vec4 sunc;   // rgb: the sun's colour, w: disc visibility
     vec4 old;    // rgb: the game's clear colour, w: night
-    vec4 w0;     // rows: mesh frame -> game world axes (y down), game metres
-    vec4 w1;
-    vec4 w2;
+    vec4 w0;     // rows: mesh frame -> game world axes (y down), game metres. B246: w > 0 = the moon that follows the game's moonlight, its strength
+    vec4 w1;     // B246: w = how near the horizon that moon is, 0..1
+    vec4 w2;     // w: B249, how much lower the cloud base of the chosen look is, metres (0 or negative)
     vec4 cl;     // B236 clouds. x: on, y: shadow strength, z: cross-fade old -> current picture, w: coverage 0..1
     vec4 cam;    // xyz: camera, game world metres, y UP; w: seconds
     vec4 ra;     // xyz: parallax shift of the current cloud picture; w: its layer
@@ -35,6 +35,10 @@ vec3 sky_colour(vec3 d) {
         const float g = skyu.sun.w * (0.07 * pow(s, 8.0) + 0.17 * pow(s, 60.0) + 0.34 * pow(s, 900.0));
         c += (vec3(1.0) - c) * skyu.sunc.rgb * min(g, 1.0);
     }
+    if (skyu.w0.w > 0.0) {   // B246: the glow round the moon (here, so that the sea mirrors it); warmer and dimmer at the horizon
+        const float a = acos(clamp(dot(d, skyu.moon.xyz), -1.0, 1.0));
+        c += mix(vec3(0.30, 0.36, 0.50), vec3(0.42, 0.30, 0.24), skyu.w1.w) * ((0.5 * exp(-a / 0.05) + 0.18 * exp(-a / 0.28)) * skyu.w0.w * (1.0 - 0.25 * skyu.w1.w));
+    }
     return c;
 }
 // B236: the cloud layer, metres above the sea. The highest land is 2828 m and the game's own ceiling 3000 m, so missions stay under it
@@ -43,7 +47,7 @@ const float CLOUD_BASE = 3300.0, CLOUD_TOP = 5200.0, CLOUD_MID = 3900.0, CLOUD_P
 layout(set = SKY_SET, binding = SKY_BIND + 1) uniform sampler2DArray cloud_pic;   // direction pictures of the clouds (cloud.comp): rgb premultiplied, a = what gets through
 layout(set = SKY_SET, binding = SKY_BIND + 2) uniform sampler2D cloud_map;       // what gets through the layer towards the light, over one period of ground
 vec4 cloud_tap(vec3 d, vec4 r) {
-    const vec3 q = d * ((CLOUD_MID - skyu.cam.y) / max(d.y, 0.02)) + r.xyz;   // the point of the layer seen now, as seen from where the picture was made
+    const vec3 q = d * ((CLOUD_MID + skyu.w2.w - skyu.cam.y) / max(d.y, 0.02)) + r.xyz;   // the point of the layer seen now, as seen from where the picture was made
     const vec3 p = normalize(q);
     const vec2 uv = vec2(atan(p.z, p.x) / 6.2831853, sqrt(asin(clamp(p.y, 0.0, 1.0)) / 1.5707963));
     const vec2 h = 0.45 / vec2(textureSize(cloud_pic, 0).xy);   // four taps a little apart take the march's grain out
@@ -69,11 +73,13 @@ vec3 sky_full(vec3 d) {
 float cloud_shade(vec3 rel) {
     if (skyu.cl.x < 0.5 || skyu.cl.y <= 0.0) return 1.0;
     const vec3 p = skyu.cam.xyz + vec3(rel.x, -rel.y, rel.z);
-    const vec2 q = p.xz + skyu.lite.xz * (max(CLOUD_BASE - p.y, 0.0) / max(skyu.lite.y, 0.12)) - skyu.wnd.xy;
+    const vec2 q = p.xz + skyu.lite.xz * (max(CLOUD_BASE + skyu.w2.w - p.y, 0.0) / max(skyu.lite.y, 0.12)) - skyu.wnd.xy;
     return 1.0 - skyu.cl.y * (1.0 - textureLod(cloud_map, q / CLOUD_PERIOD, 0.0).r);
 }
 #endif
 
+// B274 (cave.glsl): at a place under rock, 0 = no cloud shadow and no bright haze
+float cave_cw = 1.0, cave_hz = 1.0;
 // the colour distant things fade into: the sky behind them. rel: from the eye, world axes, y DOWN
 vec3 sky_behind(vec3 rel) {
     return sky_colour(vec3(rel.x, max(-rel.y, 0.0), rel.z));
@@ -81,10 +87,10 @@ vec3 sky_behind(vec3 rel) {
 // the thin haze (SKYO_VR_SKY_HAZE): c and the result 0..255; rel as above, in game metres
 vec3 sky_haze(vec3 c, vec3 rel) {
 #ifndef SKY_NO_CLOUD_SAMPLERS
-    c *= cloud_shade(rel);
+    c *= mix(1.0, cloud_shade(rel), cave_cw);
 #endif
     if (skyu.s0.x < 0.5 || skyu.s0.y <= 0.0) return c;
-    const float a = skyu.s0.y * (1.0 - exp(-max(length(rel) - 800.0, 0.0) / 14000.0));
+    const float a = cave_hz * skyu.s0.y * (1.0 - exp(-max(length(rel) - 800.0, 0.0) / 14000.0));
     return a > 0.0 ? mix(c, sky_behind(vec3(rel.x, 0.0, rel.z)) * 255.0, a) : c;
 }
 // SKYO_VR_LAND_LIFT: the dark tones of land and objects a little brighter by day (s0.w is already 0 at dusk and night). c 0..255

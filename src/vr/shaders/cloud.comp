@@ -63,8 +63,14 @@ void make_noise() {
 }
 
 const float THICK = CLOUD_TOP - CLOUD_BASE;
+// B249 numbers (measured offline with build\b249\sim): base below CLOUD_BASE, noise level for the Normal amount, change of the level per amount
+const float LOOK2_BASE = -300.0, LOOK3_BASE = -300.0, LOOK2_LEVEL = 0.175, LOOK3_LEVEL = 0.145, LOOK_PER = 0.16;
 const vec2 ALONG = vec2(0.894, 0.447);   // the way the wind draws things out
-int variant_no() { return int(pc.wind.w) / 8; }   // 0 = as first chosen, 1 = polished (default), 2 = polished + faint high streaks
+int variant_no() { return (int(pc.wind.w) / 8) % 8; }
+// B249: the look the player chose (key N): 1 = loose groups (B239), 2 = large joined groups with wide clear sky between, 3 = medium groups. wind.w = mode + 8 * variant + 64 * look
+int look_no() { return max(int(pc.wind.w) / 64, 1); }
+float base_y() { const int l = look_no(); return CLOUD_BASE + (l == 2 ? LOOK2_BASE : l == 3 ? LOOK3_BASE : 0.0); }   // 0 = as first chosen, 1 = polished (default), 2 = polished + faint high streaks
+float g_above = 0.0, g_far = 0.0;   // B249: cloud above the last sample, metres; 0..1 how far the sample is (picture only)
 float g_polish = 0.0;   // 0 while the field and the shadow map are made: those are not changed by the polish
 // one grid of clouds. n cells across a period; group: threshold pair of the weather that gathers them; inside/outside: how likely a cell holds one
 void clouds_of(vec2 q, int seed, int n, vec2 rad, float freq, vec2 group, float inside, float outside, inout vec4 best) {
@@ -104,31 +110,61 @@ void clouds_of(vec2 q, int seed, int n, vec2 rad, float freq, vec2 group, float 
             }
         }
 }
+// B249 looks 2 and 3: the clouds are where a tiling noise is above a level, so that they join into large groups; flat bases, heaped tops
+float tile(vec2 m, int f, float z) { return perlin(vec3(m * float(f), z), f); }
+void groups_of(vec2 q, inout vec4 best) {
+    const int l = look_no();
+    const float k = pc.eye.w / 0.40;
+    vec2 m = q / CLOUD_PERIOD;
+    m += 0.035 * vec2(tile(m, 7, 3.3), tile(m, 7, 5.7));
+    const int f = l == 2 ? 3 : 4;
+    const float big = tile(m, 3, 0.9);
+    const float n = tile(m, f, 0.37) + 0.42 * tile(m, 2 * f + 1, 1.7) + (l == 2 ? 0.30 : 0.24) * tile(m, 4 * f + 3, 2.9) + (l == 2 ? 0.20 : 0.13) * tile(m, 9 * f + 2, 4.1) + (l == 2 ? 0.46 : 0.32) * big;
+    const float level = (l == 2 ? LOOK2_LEVEL : LOOK3_LEVEL) - LOOK_PER * (k - 1.0);
+    const float in_ = clamp((n - level) / 0.16, 0.0, 1.0) * smoothstep(0.0, 0.1, k);
+    if (in_ <= 0.0) return;
+    const float heap = clamp(0.5 + 2.0 * tile(m, 9 * f + 1, 6.3) + 1.2 * tile(m, 21 * f + 1, 7.1), 0.0, 1.0);
+    const float core = clamp((n - level) / 0.55, 0.0, 1.0);
+    const float top = 260.0 + 1600.0 * sqrt(core) * (0.2 + 0.8 * heap);
+    if (top > best.y) best.y = top, best.z = 0.0, best.w = 1.0;
+    best.x = max(best.x, in_);
+}
 void make_field() {
     const ivec2 t = pc.rect.xy + ivec2(gl_GlobalInvocationID.xy);
     const vec2 q = (vec2(t) + 0.5) / vec2(pc.rect.zw) * CLOUD_PERIOD;
     vec4 best = vec4(0.0);   // inside-ness, top, base, density
     // loose groups of middling and large clouds with wide gaps
    // loose groups of middling and large clouds with wide gaps
-    clouds_of(q, 71, 13, vec2(0.22, 0.40), 3.0, vec2(-0.12, 0.18), 0.72, 0.0, best);
-    clouds_of(q, 101, 8, vec2(0.20, 0.30), 3.0, vec2(-0.08, 0.22), 0.60, 0.0, best);
+    const int l = look_no();
+    if (l == 1) {
+        clouds_of(q, 71, 13, vec2(0.22, 0.40), 3.0, vec2(-0.12, 0.18), 0.72, 0.0, best);
+        clouds_of(q, 101, 8, vec2(0.20, 0.30), 3.0, vec2(-0.08, 0.22), 0.60, 0.0, best);
+    } else {
+        groups_of(q, best);
+        // a few stray ones (look 2), some middling ones in groups (look 3)
+        if (l == 2) clouds_of(q, 71, 13, vec2(0.16, 0.30), 3.0, vec2(-0.05, 0.25), 0.10, 0.015, best);
+        else clouds_of(q, 71, 13, vec2(0.20, 0.34), 3.0, vec2(-0.05, 0.25), 0.12, 0.05, best);
+    }
     imageStore(field_out, t, vec4(best.x, best.y / THICK, best.z / THICK, best.w));
 }
 
 float g_soft = 0.0;   // 0 near .. 1 far: the fine breaking is left out far away, so that nothing is sharp there
 
 float density(vec3 p, float cover, bool detail) {
-    const float h = (p.y - CLOUD_BASE) / THICK;
+    const float base = base_y();
+    const bool flat_ = look_no() > 1;   // B249: flat undersides, less lean
+    const float h = (p.y - base) / THICK;
     if (h <= 0.0 || h >= 1.0) return 0.0;
     p.xz -= pc.wind.xy;
     const float time = skyu.cam.w;
     const vec2 warp = (textureLod(noise, vec3(p.x, p.y * 1.5, p.z) / 2600.0 + 0.17, 0.0).gb - 0.5) * vec2(430.0, 520.0) +
                       (textureLod(noise, vec3(p.x, p.y * 1.5, p.z) / 910.0 + 0.55, 0.0).gb - 0.5) * 190.0;
     // the wind leans the clouds over: higher up they stand further along
-    const vec4 f = textureLod(field, (p.xz + warp - ALONG * max(p.y - CLOUD_BASE - 150.0, 0.0) * 0.45) / CLOUD_PERIOD, 0.0);
+    const vec4 f = textureLod(field, (p.xz + warp - ALONG * max(p.y - base - 150.0, 0.0) * (flat_ ? 0.22 : 0.45)) / CLOUD_PERIOD, 0.0);
     if (f.x <= 0.004) return -1.0;
-    const float hm = p.y - CLOUD_BASE - f.z * THICK;
+    const float hm = p.y - base - f.z * THICK;
     if (hm <= -60.0) return 0.0;
+    g_above = f.y * THICK - hm;
     float depth = min(f.y * THICK - hm, f.x * 520.0 - 55.0);
     float grain = 0.5;
     if (detail) {
@@ -136,10 +172,11 @@ float density(vec3 p, float cover, bool detail) {
         const float a = textureLod(noise, vec3(p.x, p.y - time * 2.0, p.z) / 2100.0, 0.0).a;
         grain = textureLod(noise, ps / 730.0 + 0.3, 0.0).g;
         const float fine = textureLod(noise, ps / 260.0 + 0.62, 0.0).g;
-        depth += ((a - 0.42) * 430.0 + ((grain - 0.45) * 250.0 + (fine - 0.45) * 90.0) * (1.0 - g_soft)) * smoothstep(-90.0, 90.0, depth);
+        depth += ((a - 0.42) * 430.0 + ((grain - 0.45) * 250.0 + (fine - 0.45) * 90.0) * (1.0 - g_soft)) * smoothstep(-90.0, 90.0, depth) * (flat_ ? mix(0.35, 1.0, smoothstep(0.0, 350.0, hm)) : 1.0);
     }
     float x = clamp(depth / (240.0 + 120.0 * g_soft * g_polish), 0.0, 1.0);
-    float d = x * x * (3.0 - 2.0 * x) * smoothstep(-20.0, 110.0, hm + (grain - 0.5) * mix(120.0, 40.0, g_polish)) * smoothstep(0.02, 0.2, f.x);
+    float d = x * x * (3.0 - 2.0 * x) * (flat_ ? smoothstep(-10.0, 60.0, hm + (grain - 0.5) * 35.0) : smoothstep(-20.0, 110.0, hm + (grain - 0.5) * mix(120.0, 40.0, g_polish))) * smoothstep(0.02, 0.2, f.x);
+    if (flat_ && g_far > 0.0 && d > 0.0) d *= mix(1.0, smoothstep(0.40, 0.56, textureLod(noise, vec3(p.xz / 11000.0, 0.83), 0.0).g), g_far * (1.0 - smoothstep(0.35, 0.80, f.x)));   // far off: long masses break into rows; their thick middles stay whole
     return d * 0.028 * f.a;
 }
 float toward_light(vec3 p, float cover, int n, float reach) {   // optical depth
@@ -161,12 +198,13 @@ void make_picture() {
     const vec3 d = vec3(cos(el) * cos(az), sin(el), cos(el) * sin(az)), o = pc.eye.xyz;
     const float cover = pc.eye.w;
     vec4 res = vec4(0.0, 0.0, 0.0, 1.0);
-    const float a = (CLOUD_BASE - o.y) / max(d.y, 0.002), b = min((CLOUD_TOP - o.y) / max(d.y, 0.002), a + 11000.0);
+    const float a = (base_y() - o.y) / max(d.y, 0.002), b = min((base_y() + THICK - o.y) / max(d.y, 0.002), a + 11000.0);
+    const float far_ = look_no() > 1 ? 1.7 : 1.0;   // B249: the groups are seen further towards the horizon
     const float dk = clamp(skyu.litec.w, 0.0, 1.0);
     float night = skyu.old.w;
     const float P = variant_no() > 0 ? 1.0 - clamp(night, 0.0, 1.0) : 0.0;
     g_polish = P;
-    if (a > 0.0 && a < 34000.0) {
+    if (a > 0.0 && a < 34000.0 * far_) {
         const float jit = fract(52.9829189 * fract(dot(vec2(t), vec2(0.06711056, 0.00583715))));
         const float c = dot(d, skyu.lite.xyz);
         const vec3 up = lin(sky_colour(vec3(0.0, 1.0, 0.0))), side = lin(sky_colour(vec3(d.x, 0.12, d.z))), back = lin(sky_colour(vec3(-skyu.lite.x, 0.2, -skyu.lite.z)));
@@ -176,19 +214,22 @@ void make_picture() {
         amb_top = mix(amb_top, vec3(dot(amb_top, luma)) * 1.12, 0.45 * dk), amb_bot = mix(amb_bot, vec3(dot(amb_bot, luma)) * 1.08, 0.45 * dk);
         float T = 1.0, wsum = 0.0, dsum = 0.0, dist = a;
         vec3 L = vec3(0.0);
-        for (int i = 0; i < 320 && T > 0.012 && dist < b && dist < 34000.0; ++i) {
+        for (int i = 0; i < 320 && T > 0.012 && dist < b && dist < 34000.0 * far_; ++i) {
             const float dt = clamp(8.0 + dist * 0.0045, 18.0, 140.0);
             const float at = dist + jit * dt;
             const vec3 p = o + d * at;
-            g_soft = smoothstep(6000.0, 20000.0, at);
+            g_soft = look_no() > 1 ? smoothstep(11000.0, 34000.0, at) : smoothstep(6000.0, 20000.0, at);
+            g_far = smoothstep(9000.0, 20000.0, at);
             const float s = density(p, cover, true);
             if (s <= 0.0) {
                 dist += s < 0.0 ? dt * 2.0 : dt;
                 continue;
             }
             dist += dt;
+            // B249: thick cloud overhead shades what is under it (grey, not black); the thin rim and the lining stay bright
+            const float K = look_no() > 1 ? mix(smoothstep(60.0, 800.0, g_above), 1.0 - smoothstep(100.0, 800.0, p.y - base_y()), g_far) * (1.0 - clamp(night, 0.0, 1.0)) : 0.0;
             const float od = toward_light(p, cover, 6, 700.0);
-            const float h = clamp((p.y - CLOUD_BASE) / 900.0, 0.0, 1.0);
+            const float h = clamp((p.y - base_y()) / 900.0, 0.0, 1.0);
             float sun = 0.0, amp = 1.0, att = 0.50, ecc = 1.0;
             // a gentle forward glow; the bright lining only close round the sun, so no ring elsewhere
             const float lining = 0.18 * min(hg(c, 0.78), 9.0) * smoothstep(0.75, 0.98, c);
@@ -197,13 +238,15 @@ void make_picture() {
                 sun += amp * ph * exp(-od * att);
                 amp *= 0.55, att *= 0.45, ecc *= 0.5;
             }
-            sun += lining * exp(-od * 0.8);
+            sun *= 1.0 - 0.78 * K;
+            sun += lining * exp(-od * 0.8) * (look_no() > 1 ? 1.5 : 1.0);
             vec3 amb = mix(amb_bot * 1.18, amb_top, h);
             if (P > 0.0) {
                 const float above = clamp(max(density(p + vec3(0.0, 230.0, 0.0), cover, false), 0.0) * 260.0 / 3.5, 0.0, 1.0);
                 const float mottle = textureLod(noise, p / 1700.0 + 0.21, 0.0).g;
-                amb *= mix(1.0, (1.17 - 0.31 * above) * (0.80 + 0.43 * mottle), P);
+                amb *= mix(1.0, (1.17 - 0.31 * above) * (0.80 + 0.43 * mottle), P * (look_no() > 1 ? 1.0 - g_far : 1.0));
             }
+            amb = mix(amb, vec3(dot(amb, luma)) * vec3(0.92, 0.98, 1.10), 0.75 * K) * (1.0 - 0.42 * K);
             const vec3 S = skyu.litec.rgb * (sun * mix(0.75, 1.12, dk)) + amb;
             const float e = exp(-s * dt);
             const float w = T * (1.0 - e);
@@ -217,17 +260,17 @@ void make_picture() {
             vec3 g = pow(clamp(col, 0.0, 1.0), vec3(1.0 / 2.2));
             const float away = dsum / wsum;
             const vec3 behind = sky_colour(vec3(d.x, max(d.y, 0.0), d.z));
-            vec3 g0 = mix(g, behind, 0.92 * (1.0 - exp(-max(away - 5000.0, 0.0) / 17000.0)));   // air between
-            float cover_a = (1.0 - T) * (1.0 - 0.94 * smoothstep(12000.0, 30000.0, away));
+            vec3 g0 = mix(g, behind, (look_no() > 1 ? 0.78 : 0.92) * (1.0 - exp(-max(away - 5000.0 * far_, 0.0) / (17000.0 * far_))));   // air between
+            float cover_a = (1.0 - T) * (1.0 - 0.94 * smoothstep(12000.0 * far_, 30000.0 * far_, away));
             if (P > 0.0) {
-                const vec3 tone = pow(clamp(amb_top * 0.55 + amb_bot * 0.45 + skyu.litec.rgb * 0.30, 0.0, 1.0), vec3(1.0 / 2.2));
-                vec3 g1 = mix(g, tone, 0.65 * smoothstep(6000.0, 19000.0, away));   // the light and shade even out first
-                g1 = mix(g1, mix(behind, tone, 0.22), 0.80 * (1.0 - exp(-max(away - 7000.0, 0.0) / 17000.0)));   // towards a pale haze, not clear sky
+                const vec3 tone = pow(clamp(amb_top * 0.55 + amb_bot * 0.45 + skyu.litec.rgb * (look_no() > 1 ? 0.12 : 0.30), 0.0, 1.0), vec3(1.0 / 2.2));
+                vec3 g1 = mix(g, tone, (look_no() > 1 ? 0.30 : 0.65) * smoothstep(6000.0, 19000.0, away));   // the light and shade even out first
+                g1 = mix(g1, mix(behind, tone, 0.22), (look_no() > 1 ? 0.60 : 0.80) * (1.0 - exp(-max(away - 7000.0 * far_, 0.0) / (17000.0 * far_))));   // towards a pale haze, not clear sky
                 g0 = mix(g0, g1, P);
-                cover_a = mix(cover_a, mix(1.0 - T, 1.0 - T * T, smoothstep(5000.0, 14000.0, away)) * (1.0 - 0.92 * smoothstep(20000.0, 32000.0, away)), P);
+                cover_a = mix(cover_a, mix(1.0 - T, 1.0 - T * T, smoothstep(5000.0, 14000.0, away)) * (1.0 - 0.92 * smoothstep(20000.0 * far_, 32000.0 * far_, away)), P);
             }
             g = g0;
-            const float alpha = cover_a * (1.0 - smoothstep(26000.0, 34000.0, a)) * (1.0 - 0.25 * night);
+            const float alpha = cover_a * (1.0 - smoothstep(26000.0 * far_, 34000.0 * far_, a)) * (1.0 - (skyu.cl.x > 1.5 ? 0.0 : 0.25) * night);   // B262: thick cloud is opaque at night too
             res = vec4(g * alpha, 1.0 - alpha);
         }
     }
@@ -254,7 +297,7 @@ void make_picture() {
 void make_map() {
     const ivec2 t = pc.rect.xy + ivec2(gl_GlobalInvocationID.xy);
     const vec2 q = (vec2(t) + 0.5) / vec2(pc.rect.zw) * CLOUD_PERIOD;
-    const vec3 p0 = vec3(q.x + pc.wind.x, CLOUD_BASE, q.y + pc.wind.y);
+    const vec3 p0 = vec3(q.x + pc.wind.x, base_y(), q.y + pc.wind.y);
     const float ly = max(pc.eye.y, 0.12);
     const float len = min(1700.0 / ly, 6000.0);
     float od = 0.0;

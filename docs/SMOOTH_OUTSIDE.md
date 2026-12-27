@@ -69,3 +69,6 @@ $env:SKYO_FLAT_PNR="F:\Sky Odyssey\build\wt_flat_pnr"; $env:SKYO_FLAT_GAME="skyo
 powershell -ExecutionPolicy Bypass -File "F:\Sky Odyssey\build\wt_flat\tools\play_skyo_flat.ps1" flat03 -Build skyo_flat3
 ```
 Log when active: `[skyo-smooth] outside views ON ... at start`, `mode INTERPOLATE ... (1) at start`, and each second `[skyo-smooth] mode 1 | display frames N: corrected N ... own prims in the newest mesh 1645 (+ attached ..., shadow ..., trails ...) | margin .. ms ADAPTIVE`.
+
+## B265: on by default in the VR build
+`SKYO_VR_SMOOTH_OUTSIDE` now defaults to 1 in the VR beta build too (`SKYO_VR_SMOOTH_OUTSIDE=0` or `-NoSmoothOutside` = off; Shift + F6 toggles). The start log says which (`[skyo-vr] effective settings`, `[skyo-smooth] live toggle`). Flat is unchanged.

@@ -28,6 +28,10 @@ vec3 to_linear(vec3 c) {
 #define SKY_BIND 3
 #include "sky_common.glsl"
 #include "ground.glsl"   // B240
+#define CAVE_FRAGMENT
+#include "cave.glsl"   // B274
+layout(location = 4) in float caveS;
+layout(location = 5) in vec3 camb;
 // B234: the colour distant things fade into: the game's one colour, or with the new sky the sky behind the pixel
 vec3 far_fog_colour(vec3 r) {
     if (skyu.s0.x > 0.5) return sky_behind(r) * 255.0;
@@ -97,6 +101,12 @@ void main() {
     float shl, shk; vec3 shw;
     sh_eval(rel, sh_facet_sun(rel), shl, shk, shw);
     c = max(c - shk * (1.0 - shl) * col0 * 255.0, vec3(0.0));   // the first light's share is taken out where the sun is blocked
+    if (caveS < 1.0) {   // B275: under rock the cave's own light (and the sun where it gets in), never more than the picture without the caves
+        const float k = cave.c1.z;
+        const vec3 capped = max(c - (1.0 - k) * shl * col0 * 255.0, vec3(0.0));
+        const vec3 cv = camb * 255.0 + col0 * 255.0 * (shl * k * smoothstep(0.35, 0.8, caveS));
+        c = mix(min(cv, capped), c, cave_w(caveS));
+    }
     vec3 alb = vec3(0.5);
     if (pc.tint.a > 0.5) {
         vec4 t = texture(sampler2D(tex, smp), uv) * 255.0;
@@ -135,18 +145,28 @@ void main() {
         c *= vf >= 1.0 ? (1.0 - co) * vf : min(1.0 - co, vf);
         c *= ground_mul(rel, gr_t, shl);
     }
-    c += alb * lt_light(rel) * 255.0;   // B58: the lightning
+    c += alb * lt_light(rel) * 255.0 * caveS;   // B58: the lightning
     if (SH.p2.w > 0.5) { c = sh_debug(c, shl, shk, shw); if (int(SH.p2.w + 0.5) == 2 && dot(col0, vec3(1.0)) < 0.03) c = vec3(70.0, 70.0, 150.0); }   // view 2: blue = this face gets no sun from the game's light anyway
     c = min(c, vec3(255.0));
     if (pc.tint.a > 0.5 && pc.tint.a < 1.5 && pc.tint.r < 0.999) c *= mix(pc.tint.r, 1.0, smoothstep(600.0, 3500.0, length(rel)));   // B232: the forest floor under the near tree crowns (vr_forest.inc)
-    const vec3 fcl = far_fog_colour(rel);
+    const float cw = cave_w(caveS);
+    if (cave.lp.w > 0.0) {   // B274: the lamp
+        vec3 la = vec3(0.5);
+        if (pc.tint.a > 0.5) la = pc.q.z > 0.0 ? gr_t * pc.q.z / 256.0 : gr_t / 256.0;
+        else if (pc.tint.a < -0.5 || pc.tint.a > 0.0) la = vec3(0.12, 0.16, 0.18);   // water
+        else la = pc.tint.rgb * 0.5;
+        c = min(c + cave_lamp_lit(la, rel, cave_face(rel)) * 255.0, vec3(255.0));
+    }
+    cave_hz = cave_haze(caveS);
+    const vec3 fcl = far_fog_colour(rel) * cave_hz;
     // B234: land only (not water, not see-through effects): the lift and the thin haze
-    if (pc.tint.a > -0.5) c = land_lift(c);
+    if (pc.tint.a > -0.5) c = mix(c, land_lift(c), cw);
     c = sky_haze(c, rel);
     if (pc.fog.x < 1.0 || pc.fog.y > 0.0 || pc.fog.z > 0.0) c = own_fog(c, length(rel), fcl);
     c = smart_fog_apply(c, rel, fcl);   // B80: SMART mist
     if (pc.org.w > 0.0) a *= pc.org.w;   // B81: the SMART skirt fade (org.w is 0 everywhere else)
     a = min(a, 255.0);
+    if (cave.c0.w > 0.5) c = vec3(caveS * 255.0);
     vec3 o = clamp(c / 255.0, 0.0, 1.0);
     if (pc.q.x > 0.5) o = to_linear(o);
     outc = vec4(o, clamp(a / 128.0, 0.0, 1.0));

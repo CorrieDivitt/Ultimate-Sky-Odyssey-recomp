@@ -226,7 +226,7 @@
         vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 1, 1, &smp_sets_[7], 0, nullptr);
         PushConstants pc{};
         std::memcpy(pc.vp, vp16, sizeof pc.vp);
-        pc.p[0] = 1u | (1u << 3);   // TME, MODULATE, TCC
+        pc.p[0] = 1u | (1u << 3) | (1u << 27);   // TME, MODULATE, TCC; bit 27: a screen overlay, no cave shade and no sky haze (B275)
         pc.q[0] = srgb_ ? 1.0f : 0.0f;
         vkCmdPushConstants(cmd_, layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
         vkCmdDraw(cmd_, 6, 1, 0, 0);
@@ -240,7 +240,7 @@
                 float tus = 1.0f, tvs = 1.0f;
                 const bool tpk = tp_.pick(it->second, set, tus, tvs, false);   // the texture pack's picture, when the game's own words use it
                 vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, 1, &set, 0, nullptr);
-                pc.p[0] = 1u | (1u << 3) | (tpk ? 1u << 23 : 0u);
+                pc.p[0] = 1u | (1u << 3) | (1u << 27) | (tpk ? 1u << 23 : 0u);
                 pc.p[2] = tus != 1.0f ? texpack::float_bits(tus) : 0u, pc.p[3] = tvs != 1.0f ? texpack::float_bits(tvs) : 0u;
                 vkCmdPushConstants(cmd_, layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
             }
@@ -248,7 +248,7 @@
         }
     }
     void wnd_record_eye(int e) {
-        if (!wnd_have_ || !wnd_part_.on) return;
+        if (!wnd_have_ || !wnd_part_.on || skyo::hudcfg::hide_all()) return;
         const bool hm = skyo::hudcfg::menu_on();
         float m[16];
         if (flat_) {

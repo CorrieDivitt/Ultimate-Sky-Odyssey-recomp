@@ -12,6 +12,10 @@ layout(set = 1, binding = 0) uniform sampler smp;
 #define SKY_SET 1
 #define SKY_BIND 3
 #include "sky_common.glsl"
+#define CAVE_NOMAP
+#define CAVE_FRAGMENT
+#include "cave.glsl"   // B274
+layout(location = 5) in float caveS;
 layout(location = 0) in vec2 uv;
 layout(location = 1) in vec4 col;
 layout(location = 2) in vec3 rel;
@@ -44,10 +48,14 @@ void main() {
     c += col.rgb * m * lt_light(rel) * 255.0;
 #endif
     c = min(c, vec3(255.0));
+    if (caveS < 1.0) c *= cave_factor(caveS);   // B274
+    if (cave.lp.w > 0.0) c += cave_lamp_lit(col.rgb * m * 0.5, rel, cave_face(rel)) * 255.0;
+    c = min(c, vec3(255.0));
+    cave_hz = cave_haze(caveS);
     vec3 fcl;
-    if (skyu.s0.x > 0.5) fcl = sky_behind(rel) * 255.0;
+    if (skyu.s0.x > 0.5) fcl = sky_behind(rel) * 255.0 * cave_hz;
     else { const uint fc = floatBitsToUint(pc.fog.w); fcl = vec3(float(fc & 255u), float((fc >> 8) & 255u), float((fc >> 16) & 255u)); }
-    c = sky_haze(land_lift(c), rel);   // B234
+    c = sky_haze(mix(c, land_lift(c), cave_w(caveS)), rel);   // B234
     if (pc.fog.x < 1.0 || pc.fog.y > 0.0 || pc.fog.z > 0.0) c = own_fog(c, d, fcl);
     c = smart_fog_apply(c, rel, fcl);
     vec3 o = clamp(c / 255.0, 0.0, 1.0);

@@ -58,6 +58,8 @@ bool sh_key_last_ = false;
 const char *sh_reason_ = "";
 VkDeviceSize sh_bytes_ = 0;
 bool sh_freed_ = false;   // B94 SKYO_VR_SHADOW_FREE: the shadows were off at start-up, so the three depth maps are 16 x 16 stand-ins (the shadow set needs valid views); turning them ON needs a restart
+bool sh_lazy_ = false;   // B259: the shadows were off at start: 16 x 16 stand-ins; the full maps are allocated when the shadows are first switched on (SKYO_VR_SHADOW_LAZY=0 = allocate at start)
+std::uint32_t sh_full_n_[3] = {};   // B259: the sizes to allocate then
 static constexpr int kShUboFloats = 184;   // B63: + pl0, pl1 (the UFO's pool, shaders\shadow_common.glsl); B229: + the object map (ox, oy, oz, op, ot); B230: + the turning parts' map and contact (mx..mt, ct, ct2)
 // B229 (docs\SCENERY_LOOK.md, SKYO_VR_OBJSHADOW, default 1; 0 = as before): a fourth sun depth map with the placed objects only (our farobj records, drawn whether or not the game draws the object itself),
 // a box SKYO_VR_OBJSHADOW_KM wide (default 3) around the eye, redrawn when the eye has moved 90 m or the land maps were redrawn. Box and texels are fixed to the light frame's grid, so edges do not crawl.
@@ -612,6 +614,10 @@ void create_shadow() {
             sh_freed_ = true, nn[0] = nn[1] = nn[2] = 16;
             skyo::opt::g_shadow_freed = true;
             std::fprintf(stderr, "[skyo-shadow] SKYO_VR_SHADOW_FREE: the shadows are OFF at start-up: the three depth maps are NOT allocated (skipped about %.0f MB of D32 images, 3 x 16 x 16 texel stand-ins instead); turning SHADOWS on later needs a restart\n", static_cast<double>(full) / 1048576.0);
+        } else if (!sh_live_ && env_num("SKYO_VR_SHADOW_LAZY", 1) != 0) {
+            sh_lazy_ = true;
+            for (int k = 0; k < 3; ++k) sh_full_n_[k] = nn[k], nn[k] = 16;
+            std::fprintf(stderr, "[skyo-shadow] the shadows are OFF at start: the three depth maps (about %.0f MB) are allocated when they are first switched on (SKYO_VR_SHADOW_LAZY=0 = at start)\n", static_cast<double>(full) / 1048576.0);
         }
     }
     { VkFormatProperties fp; vkGetPhysicalDeviceFormatProperties(gpu_, VK_FORMAT_D32_SFLOAT, &fp); if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT)) std::fprintf(stderr, "[skyo-shadow] WARNING: D32 has no linear filtering with depth compare on this device: the shadow edges will be hard\n"); }
@@ -774,6 +780,40 @@ void create_shadow() {
     std::fprintf(stderr, "[skyo-shadow]   sun clamped to at least %.1f deg, strength fades from full at %.1f deg to 0 at the horizon | redraw after %.0f m or %.3f deg | the game's prims %s (_OBJ), far objects %s (_FAROBJ), the new sea %s (_SEA), own aircraft %s (_OWN) | debug view %d (_DEBUG: 1 maps, 2 factor, 3 roof)%s\n",
                  static_cast<double>(sh_.min_el), static_cast<double>(sh_.full_el), sh_.redraw_m, sh_.redraw_deg, sh_.obj ? "ON" : "off", sh_.farobj ? "ON" : "off", sh_.sea && sea_sh_pipe_ ? "ON" : "off", sh_.own ? "ON" : "off", sh_.dbg, sh_.test_sun ? " | TEST sun override (SKYO_VR_SHADOW_SUN)" : "");
     std::fprintf(stderr, "[skyo-shadow]   keys: Shift+F10 shadows on / off (now %s), Ctrl+Shift+F10 debug view cycle, Ctrl+Alt+Shift+F10 force a redraw (SKYO_VR_SHADOW_KEY = virtual-key code, 0 = none); every press is logged\n", sh_live_ ? "ON" : "OFF");
+}
+
+// B259: the full depth maps, when the shadows are first switched on. Called at the start of shadow_frame: outside a render pass, the shadow set not yet bound in this
+// command buffer; the device is waited idle, so no submitted frame still reads the stand-ins. Not enough memory: the shadows stay off (switching them on again retries).
+void sh_lazy_alloc() {
+    ShMap tmp[3];
+    const VkDeviceSize before = sh_bytes_;
+    bool ok = !test_alloc_fail("shadow_maps");
+    for (int k = 0; ok && k < 3; ++k) ok = sh_try_depth_image(sh_full_n_[k], tmp[k]);
+    auto drop = [&](ShMap &m) {
+        if (m.fb) vkDestroyFramebuffer(dev_, m.fb, nullptr);
+        if (m.view) vkDestroyImageView(dev_, m.view, nullptr);
+        if (m.img) vkDestroyImage(dev_, m.img, nullptr);
+        if (m.mem) vkFreeMemory(dev_, m.mem, nullptr);
+    };
+    if (!ok) {
+        for (ShMap &m : tmp) drop(m);
+        sh_bytes_ = before, sh_live_ = false, sh_fade_t0_valid_ = false;
+        std::fprintf(stderr, "[skyo-shadow] not enough graphics memory for the shadow maps: the shadows stay OFF\n");
+        return;
+    }
+    vkDeviceWaitIdle(dev_);
+    VkDescriptorImageInfo ii[3];
+    VkWriteDescriptorSet w[3] = {};
+    for (int k = 0; k < 3; ++k) {
+        drop(sh_map_[k]);
+        sh_map_[k] = tmp[k];
+        ii[k] = {VK_NULL_HANDLE, sh_map_[k].view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
+        w[k].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, w[k].dstSet = sh_set_, w[k].dstBinding = static_cast<std::uint32_t>(1 + k), w[k].descriptorCount = 1;
+        w[k].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, w[k].pImageInfo = &ii[k];
+    }
+    vkUpdateDescriptorSets(dev_, 3, w, 0, nullptr);
+    sh_lazy_ = false, sh_lay_done_ = false, sh_maps_valid_ = false, sh_stage_ = -1;
+    std::fprintf(stderr, "[skyo-shadow] shadows switched on: depth maps allocated, %.0f MB (kept from now on)\n", static_cast<double>(sh_bytes_ - before) / 1048576.0);
 }
 
 // the Shift+F10 action (also called by the test switch SKYO_VR_SHADOW_KEY_TEST)
@@ -975,6 +1015,7 @@ void shadow_frame() {
     sh_use_ = sh_world_on_ = sh_sea_on_ = sh_farobj_on_ = sh_lt_frame_ = false;
     if (!sh_ready_ || !mesh_ || stale_) return;
     const Mesh &ms = *mesh_;
+    if (sh_lazy_ && sh_live_) sh_lazy_alloc();   // B259
     if (!sh_lay_done_) sh_init_layouts();   // B242: also without lightning
     if (!obj_lay_) sh_obj_layout();
     if (!sh_toggle_at_.empty() && ms.field != sh_toggle_last_) {   // TEST ONLY (SKYO_VR_SHADOW_KEY_TEST="field,field,..."): the same toggle as the key, at the first picture at or after each field
@@ -990,6 +1031,7 @@ void shadow_frame() {
         }
         sh_key_last_ = which != 0;
     }
+    if (sh_lazy_ && sh_live_) return;   // B259: switched on by the key in this picture: the maps are allocated at the start of the next one
     if (ms.field == sh_last_field_ && !sh_force_) { /* same field again (display frame between fields): the same state, but the uniform data is rewritten below */ }
     const bool flight = ms.far_valid && !(ms.hud && !ms.flight);
     if (sh_lt_cfg_ && ms.far_lt[0] > 0.0f) {   // B58: one line per picture of a flash (the first 60)

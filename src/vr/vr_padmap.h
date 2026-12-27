@@ -46,7 +46,7 @@ constexpr std::uint16_t pSelect = 0x1, pL3 = 0x2, pR3 = 0x4, pStart = 0x8, pUp =
 enum Act {
     kThrUp = 0, kThrDown, kRudL, kRudR, kBrake, kGear, kAction, kCamera, kPause, kRadar, kInstr, kDUp, kDDown, kDLeft, kDRight,   // the game's own
     kModifier, kViewReset, kHideParts, kHorizon, kPitch, kSmooth, kPicture, kQSave, kQLoad, kRecentre, kQuickMenu, kReport, kSeaNew, kSmoothOut,   // ours
-    kClockFast, kClockSlow, kClockHour, kClockMission, kLightning, kSrStart, kSrReset, kFullScreen, kLook, kActCount
+    kClockFast, kClockSlow, kClockHour, kClockMission, kLightning, kSrStart, kSrReset, kFullScreen, kLook, kCaveLamp, kActCount
 };
 constexpr int kNativeCount = kModifier;
 enum Kind {
@@ -104,6 +104,7 @@ inline const ActDef &def(int i) {
         {"speedrun_reset", "SPEEDRUN: RESET", kOwn, 0, 0, 0, 0, 0},
         {"full_screen", "FULL SCREEN", kOwn, 0, 0, 0, 0, 2},
         {"picture_look", "PICTURE LOOK", kOwn, 0, 0, 0, 0, 2},
+        {"cave_lamp", "CAVE LAMP (LOW / HIGH / OFF; HOLD: AUTO)", kChord, 0, 0, kModifier, kGear, 0},
     };
     return d[i];
 }

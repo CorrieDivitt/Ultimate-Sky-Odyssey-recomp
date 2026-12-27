@@ -2,6 +2,7 @@
 //   x_gs = cx + fx*X/w, y_gs = cy + fy*Y/w (GS pixels, vertex words are 12.4), Q = 1/w for textured prims, Zgs = A/w + B (untextured prims:
 //   Q is stale, w comes from Z). View space is x right, y down, z forward; the mesh is turned into x right, y up, -z forward (OpenXR).
 #include "vr_mesh.h"
+#include "vr_nightblend.h"   // B257 / B259: the sun wash at 06:00 / 18:00
 #include "vr_plane.h"   // B241
 #include "vr_river.h"   // B243 (docs\CLUTTER.md)
 #include "vr_briefing.h"   // B193 (docs\BRIEFING_VR.md)
@@ -1126,8 +1127,24 @@ void settle_popup(Mesh &out) {
 
 // the game's fade (full-screen additive / subtractive sprite with a non-zero alpha) as NDC triangles: drawn over the world in each eye and over the panel
 void add_fade_draws(Mesh &out) {
+    // B257 / B259 / B261 SKYO_VR_NIGHT_BLEND: the sun's glow wash (the grey additive sprite drawn with the lens flare). The game steps it on with the day light at 06:00 and
+    // keeps drawing it after sunset whenever the view is towards the sun below the horizon, which leaves a pale veil on the evening. Here it goes one way only: out over the
+    // blend minutes before 18:00, off all night, in over the minutes after 06:00. Done once, for every user of out.fade (eyes, HUD panel, tiles, banner). The additive sprites
+    // arrive already summed, so only a faint grey sum is taken for the wash (0.055 to 0.14 seen) and nothing is scaled while the game's flash word 0x28432C is set (far_lt[11]).
+    float wash = 1.0f;
+    const bool grey = out.fade_add[0] == out.fade_add[1] && out.fade_add[1] == out.fade_add[2] && out.fade_add[0] <= 0.16f;
+    if (grey && !out.flare.empty() && out.far_valid && out.far_lt[11] == 0.0f && skyo::nightblend::minutes() > 0.0f) {
+        const double h = skyo::nightblend::hour(out.far_light);   // -1 = not the game's sun: left alone
+        if (h > -0.5) {
+            const float t = std::min(1.0f, std::max(0.0f, static_cast<float>(std::fmin(18.0 - h, h - 6.0) * 60.0) / skyo::nightblend::minutes()));
+            wash = t * t * (3.0f - 2.0f * t);
+        }
+    }
+    static const bool wash_log = std::getenv("SKYO_VR_SUN_LOG") != nullptr;
+    if (wash_log && (out.fade_add[0] > 0.0f || out.fade_add[1] > 0.0f || out.fade_add[2] > 0.0f))
+        std::fprintf(stderr, "[skyo-sun] wash field %llu: add %.3f %.3f %.3f x %.3f (flash word %s)\n", static_cast<unsigned long long>(out.field), out.fade_add[0], out.fade_add[1], out.fade_add[2], wash, out.far_lt[11] != 0.0f ? "set" : "0");
     for (int sub = 0; sub < 2; ++sub) {
-        const float cap = !sub && out.far_lt[7] > 0.0f ? out.far_lt[7] : 1.0f;   // B58: SKYO_LIGHTNING=reduced scales the game's own full-screen flash
+        const float cap = (!sub && out.far_lt[7] > 0.0f ? out.far_lt[7] : 1.0f) * (sub ? 1.0f : wash);   // B58: SKYO_LIGHTNING=reduced scales the game's own full-screen flash
         const float a[3] = {(sub ? out.fade_sub : out.fade_add)[0] * cap, (sub ? out.fade_sub : out.fade_add)[1] * cap, (sub ? out.fade_sub : out.fade_add)[2] * cap};
         if (a[0] <= 0.0f && a[1] <= 0.0f && a[2] <= 0.0f) continue;
         DrawKey k;
@@ -1583,6 +1600,7 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
         for (int r = 0; r < 3; ++r) for (int k = 0; k < 3; ++k) out.far_m[r * 3 + k] = cam->view[r * 4 + k];
         std::memcpy(out.far_obj, cam->far_obj, sizeof out.far_obj), std::memcpy(out.far_wanted, cam->far_wanted, sizeof out.far_wanted), std::memcpy(out.far_resident, cam->far_resident, sizeof out.far_resident), std::memcpy(out.far_light, cam->far_light, sizeof out.far_light), std::memcpy(out.far_lt, cam->far_lt, sizeof out.far_lt);
         out.far_night = cam->far_night != 0;
+        out.trail = skyo::trails::take(cam->cam_frame ? cam->cam_frame : cam->field + 1);   // B247
         out.far_step_ok = cam->far_step_ok != 0, out.far_step = cam->far_step, out.far_ppos[0] = cam->far_ppos[0], out.far_ppos[1] = cam->far_ppos[1];
     }
     out.water_light[0] = out.water_light[1] = out.water_light[2] = 1.0f;
@@ -2096,6 +2114,7 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
                 continue;
             }
         }
+        if (out.trail && out.far_valid && tme && (tex0 & 0x3FFF) == 0x2EEF && (alpha & 0xFF) == 0x48) continue;   // B247: our own trail ribbons are drawn instead (vr_trails.inc)
         if (!sky) {   // far statistics: max w per drawn prim; "big" (longest edge >= 40 m in view space) is a guess for terrain, the rest for objects
             const float wm = std::max(pw[0], std::max(pw[1], pw[2]));
             auto e2 = [&](int a, int b) { const float dx = px[a] - px[b], dy = py[a] - py[b], dz = pw[a] - pw[b]; return dx * dx + dy * dy + dz * dz; };

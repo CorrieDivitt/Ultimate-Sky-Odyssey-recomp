@@ -188,7 +188,7 @@
         vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 1, 1, &smp_sets_[7], 0, nullptr);
         PushConstants pc{};
         std::memcpy(pc.vp, vp16, sizeof pc.vp);
-        pc.p[0] = 1u | (1u << 3);   // TME, MODULATE, TCC
+        pc.p[0] = 1u | (1u << 3) | (1u << 27);   // TME, MODULATE, TCC; bit 27: a screen overlay, no cave shade and no sky haze (B275)
         pc.q[0] = (!panel_pass && srgb_) ? 1.0f : 0.0f;
         vkCmdPushConstants(cmd_, layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
         vkCmdDraw(cmd_, 6, 1, 3, 0);

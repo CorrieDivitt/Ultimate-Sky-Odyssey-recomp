@@ -37,8 +37,10 @@ vec3 plane_form(vec3 c, bool textured, vec3 alb0, vec3 n, vec3 v, vec3 mpos, flo
     const float up = 0.5 + 0.5 * dot(n, U);
     float sunny = tvis;
     if (PL.gndAmb.w > 0.5) sunny *= smoothstep(0.55, 0.95, cloud_shade(vec3(dot(skyu.w0.xyz, mpos), dot(skyu.w1.xyz, mpos), dot(skyu.w2.xyz, mpos))));
+    if (cave.c1.y > 0.5) sunny *= cave.eye.w;   // B274
     const vec3 sd = night > 0.5 ? PL.l0.xyz : PL.sunDir.xyz;   // at night the game's own light is the moon
-    const float direct = (night > 0.5 ? 0.5 : PL.sunDir.w) * sunny;
+    const float moon = PL.up.w;   // B246: > 0 by night with the new moon (l0 is then the moon)
+    const float direct = (night > 0.5 ? (moon > 0.0 ? 0.36 * moon : 0.5) : PL.sunDir.w) * sunny;
     const float nl = dot(n, sd);
     const float own = direct > 0.0 ? mix(1.0, pl_shadow(mpos, n), PL.shp.x) : 1.0;
     const float d = smoothstep(-0.10, 0.90, nl) * own;
@@ -63,7 +65,7 @@ vec3 plane_form(vec3 c, bool textured, vec3 alb0, vec3 n, vec3 v, vec3 mpos, flo
     const float mx = max(alb.r, max(alb.g, alb.b)), mn = min(alb.r, min(alb.g, alb.b));
     const float metal = (1.0 - smoothstep(0.08, 0.30, (mx - mn) / max(mx, 0.05))) * smoothstep(0.30, 0.65, pl_lum(alb));
     const float shine = PL.par.z * s;
-    const float sunSpec = (1.0 - night) * PL.sunDir.w * sunny * own * smoothstep(-0.25, 0.15, nl);
+    const float sunSpec = (night > 0.5 && moon > 0.0 ? 0.16 * moon : (1.0 - night) * PL.sunDir.w) * sunny * own * smoothstep(-0.25, 0.15, nl);
     vec3 spec = vec3(0.0);
     if (sunSpec > 0.0) {
         // a chase camera behind the plane never stands in the true mirror direction when the sun is behind it too, so the highlight is placed, not computed exactly:
@@ -96,6 +98,7 @@ vec3 plane_form(vec3 c, bool textured, vec3 alb0, vec3 n, vec3 v, vec3 mpos, flo
             o *= mix(vec3(1.0), t, 0.55 * s * PL.sunCol.w * smoothstep(0.0, 0.5, nl) * sunny * own);
         }
     }
+    if (cave.c1.y > 0.5) env *= cave.eye.w;   // B274: the mirrored sky
     const float g = 1.0 - min(1.0, abs(dot(n, v)));
     const float fr = (0.02 + 0.98 * g * g * g) * mix(0.20, 0.32, metal) * mix(1.0, 1.6, strong);
     const vec3 refl = env * min(fr * shine * mix(0.35, 1.0, tvis), 0.6) * wide;

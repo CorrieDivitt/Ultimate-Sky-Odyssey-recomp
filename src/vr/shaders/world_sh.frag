@@ -22,6 +22,8 @@ layout(location = 3) in vec3 mpos;
 #define SKY_SET 1
 #define SKY_BIND 3
 #include "sky_common.glsl"
+#define CAVE_FRAGMENT
+#include "cave.glsl"   // B274
 layout(location = 0) out vec4 outc;
 
 vec3 to_linear(vec3 c) {
@@ -81,7 +83,24 @@ void main() {
     c = min(c, vec3(255.0));
     a = min(a, 255.0);
     if (((f >> 20) & 1u) != 0u) a = max(a - 1.0, 0.0);   // B16: the wash's clamped edge texels (alpha 1 of 255 x the vertex alpha 52/128 = 0.4 -> 0 on the GS) must not add a faint tint in the linear-light blend
-    if (((f >> 26) & 1u) != 0u) c = land_lift(c);   // B234 SKYO_VR_LAND_LIFT
+    float cw = 1.0;
+    if (cave.c1.y > 0.5 && pc.q.z < 0.5 && ((f >> 27) & 1u) == 0u) {   // B274: things that arrive already lit take the daylight where they are; glowing effects, HUD and panel do not
+        const vec3 crel = vec3(dot(skyu.w0.xyz, mpos), dot(skyu.w1.xyz, mpos), dot(skyu.w2.xyz, mpos));
+#ifdef PL_SET
+        const float S = cave.eye.w;   // the player's plane: one value, smoothed
+#else
+        const float S = cave_air(crel);
+#endif
+        if (S < 1.0) c *= cave_factor(S);
+        cw = cave_w(S);
+        cave_hz = cave_haze(S);
+#ifdef PL_SET
+        if (cave.lp.w > 0.0) c = min(c + alb * cave.lc.rgb * (255.0 * 0.5 * 0.34 * (1.0 - cw)), vec3(255.0));   // B275: a little of the lamp comes back to the plane
+#else
+        if (cave.lp.w > 0.0) c = min(c + cave_lamp_lit(alb * 0.5, crel, cave_face(crel)) * 255.0, vec3(255.0));
+#endif
+    }
+    if (((f >> 26) & 1u) != 0u) c = mix(c, land_lift(c), cw);   // B234 SKYO_VR_LAND_LIFT
     if (((f >> 4) & 1u) != 0u) {    // FGE: fog 0..1 (1 = clear) towards the fog colour
         const vec3 fc = vec3(float(pc.p.y & 255u), float((pc.p.y >> 8) & 255u), float((pc.p.y >> 16) & 255u));
         float fg = fog;
@@ -97,7 +116,7 @@ void main() {
         if (skyu.s0.x > 0.5 && pc.q.z < 0.5 && all(lessThan(abs(fc - skyu.old.rgb * 255.0), vec3(10.0)))) {   // B234: fog towards the old sky colour now goes towards the sky behind this pixel (the game's clouds too)
             fcs = sky_behind(vec3(dot(skyu.w0.xyz, mpos), dot(skyu.w1.xyz, mpos), dot(skyu.w2.xyz, mpos))) * 255.0;
         }
-        c = c * fg + fcs * (1.0 - fg);
+        c = c * fg + fcs * cave_hz * (1.0 - fg);
     }
     if (((f >> 27) & 1u) == 0u && pc.q.z < 0.5) c = sky_haze(c, vec3(dot(skyu.w0.xyz, mpos), dot(skyu.w1.xyz, mpos), dot(skyu.w2.xyz, mpos)));   // B234
     if (((f >> 5) & 1u) != 0u) {    // ATE

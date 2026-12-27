@@ -2,6 +2,8 @@
 // a field's records into a mesh; the renderer thread (vr_render.cpp) draws the newest mesh at the headset's rate.
 #include "vr_sky.h"   // B234
 #include "vr_bridge.h"
+#include "vr_nightblend.h"   // B252 SKYO_VR_NIGHT_BLEND
+#include "vr_cave.h"   // B273 SKYO_VR_CAVE_SKY
 #include "vr_plane.h"   // B241
 #include "vr_probe.h"    // B150 SKYO_INPUT_PROBE
 #include "vr_padmap.h"   // B151 SKYO_PAD_MAP: the gamepad bindings
@@ -169,6 +171,13 @@ __attribute__((constructor(101))) void apply_default_env() {
         if (!set && table_on && (!std::strcmp(d.name, "SKYO_VR_SEAT_Z") || !std::strcmp(d.name, "SKYO_VR_SEAT_Y"))) { line += std::string(" ") + d.name + "=0(trim, table on)"; continue; }
         if (!set) put_env(d.name, d.value);
         line += std::string(" ") + d.name + "=" + (set ? cur : d.value) + (set ? skyo::opt::src_tag(d.name) : "(default)");
+    }
+    // B265: in the VR build the smooth motion reaches the outside views by default (owner: better with it; flat has its own default below). SKYO_VR_SMOOTH_OUTSIDE=0 = off, Shift + F6 toggles.
+    if (!flat && SKYO_BETA_BUILD == 1) {
+        const char *cur = std::getenv("SKYO_VR_SMOOTH_OUTSIDE");
+        const bool set = cur && *cur;
+        if (!set) put_env("SKYO_VR_SMOOTH_OUTSIDE", "1");
+        line += std::string(" SKYO_VR_SMOOTH_OUTSIDE=") + (set ? cur : "1") + (set ? skyo::opt::src_tag("SKYO_VR_SMOOTH_OUTSIDE") : "(default beta VR)");
     }
     if (SKYO_NEXT_BUILD_ON) for (const DefEnv &d : kNextDefaults) {
         const char *cur = std::getenv(d.name);
@@ -2775,6 +2784,7 @@ void pad_actions(std::uint64_t frame) {
     const auto pressed = [&](int a) { return ((edge & (1ull << a)) != 0); };
     const bool was_load = ((last >> pm::kQLoad) & 1u) != 0;
     last = now;
+    skyo::cave::g_pad_lamp_own.store(held(pm::kCaveLamp));   // B274: a button of its own
     if (held(pm::kQLoad) && qs_env_on()) {   // held 30 fields, as the chord
         if (!was_load) { load_from = frame, load_fired = false; if (qs_hint_on()) skyo::opt::toast("HOLD TO LOAD...", 5, 700); }
         else if (!load_fired && frame - load_from >= 30) { load_fired = true; std::fprintf(stderr, "[skyo-padmap] field %llu: quick load (its button, held 0.5 s)\n", static_cast<unsigned long long>(frame)); skyo_quick_request(1); }
@@ -2875,6 +2885,11 @@ extern "C" int skyo_vr_pad_filter(uint16_t *buttons, uint8_t *axes, uint64_t fra
     vl_sw |= smooth_pad(buttons, frame);   // SKYO_VR_SMOOTH: F6 / L3 + D-pad up
     vl_sw |= pic_pad(buttons, frame);   // docs\NEXT_BUILD.md: Home / End / L3 + D-pad down
     vl_sw |= quick_pad(buttons, frame);   // B101: L3 + L1 = quick save, L3 + R1 held 0.5 s = quick load; F5 / F8 polled in VR
+    if (skyo::cave::lamp_on()) {   // B274: LS held + Y (Triangle) works the lamp; the game does not see Triangle (landing gear) meanwhile
+        const bool chord = (*buttons & 2u) != 0 && (*buttons & 0x1000u) != 0 && !pad_moved(skyo::padmap::kCaveLamp, 0x1002u);
+        skyo::cave::g_pad_lamp.store(chord);
+        if (chord) g_vl_combo = true, *buttons = static_cast<std::uint16_t>(*buttons & ~0x1000u), vl_sw |= 1;
+    }
     vl_sw |= skyo::sports::pad(buttons, axes, frame);   // B65 SKYO_SPORTS_MODEL: the list entry, R2 / L2 and the stick for the Sports Model
     if (!hp_on()) { const int r0 = pad_filter_inner(buttons, axes, frame); return r0 | vl_sw; }
     static bool l3_last = false, moved = false, key_last = false, init = false;
@@ -2941,6 +2956,8 @@ float own_limit_m() {
 // Z = 16777000 * (far_s - w) / (w * (far_s - 1)) (near 1), clear share = clamp(K * Z / 255), w = distance. Here w = d * 2000 / D (D = the chosen draw distance, 30000 for MAX), so every distance of the
 // original is stretched by D / 2000; the share is 0 at d = D * far_s / 2000 = the limit. K * Z = K * (B + A / w): share = clamp(kk * B + kk * A * (D / 2000) / d), kk = K / 255.
 std::atomic<float> g_fog_vis{0.0f};
+std::atomic<float> g_night_glow{0.0f};   // B254
+float night_glow_k() { return g_night_glow.load(); }
 namespace {
 float fog_vis_now() {
     static const float test = [] { const char *e = std::getenv("SKYO_FOG_TEST_VIS"); return e && *e ? static_cast<float>(std::atof(e)) : -1.0f; }();   // TEST ONLY (build checks): a fixed vis instead of the game's; never set in a shipped launcher
@@ -3497,6 +3514,7 @@ void lightning_vblank(std::uint64_t frame, std::uint8_t *ram) {
     LtState &L = g_lt;
     if (g_lt_button.exchange(false) && L.cfg_mode != 0) { L.mode = L.mode ? 0 : L.cfg_mode; L.cur_valid = false; std::fprintf(stderr, "[skyo-lightning] gamepad button: lightning light %s at vblank %llu\n", L.mode ? "ON" : "OFF", static_cast<unsigned long long>(frame)); }
     std::memset(L.out, 0, sizeof L.out);
+    if (rd<std::uint32_t>(ram, 0x28432Cu) != 0u) L.out[11] = 1.0f;   // B259: the game's full-screen flash is on (also with our lightning off): add_fade_draws leaves it unscaled
     if (!L.log && L.cfg_mode == 0) return;
     if (L.key && L.cfg_mode != 0) {
         const bool d = (GetAsyncKeyState(0x10) & 0x8000) && (GetAsyncKeyState(L.key) & 0x8000);
@@ -3552,6 +3570,7 @@ std::uint64_t g_far_reuse = 0;
 void far_land_vblank(std::uint64_t frame, std::uint8_t *ram) {
     lightning_vblank(frame, ram);
     if (!farland_requested()) return;
+    skyo::trails::capture(frame, ram);   // B247: the wing-tip points of this vblank (read only)
     FarRec r;
     r.frame = frame;
     std::memcpy(r.lt, g_lt.out, sizeof r.lt);
@@ -3570,13 +3589,23 @@ void far_land_vblank(std::uint64_t frame, std::uint8_t *ram) {
     for (int i = 0; i < 12; ++i) r.light[i] = rd<float>(ram, 0x57A640u + 4u * i);   // SKYO_VR_FARLAND_LIGHT (docs\FAR_TEX.md): L matrix rows q0..q2 (+ the discarded 4th row words of q3 are not read)
     for (int i = 0; i < 12; ++i) r.light[12 + i] = rd<float>(ram, 0x57A050u + 4u * i);
     for (int i = 0; i < 4; ++i) r.light[24 + i] = rd<float>(ram, 0x57A080u + 4u * i);
+    skyo::cave::hold_light(r.light + 12);   // B273: nothing unless the game is dimming a cave
+    if (skyo::nightblend::Light1 b; skyo::nightblend::blend(r.light, r.light + 12, b))   // B256 SKYO_VR_NIGHT_BLEND: light 1 in our copy; the same function changes the game's own light packets (dmac.cpp)
+        for (int i = 0; i < 3; ++i) r.light[4 * i + 1] = b.d[i], r.light[16 + i] = b.c[i];
     r.aircraft = rd<std::int32_t>(ram, 0x283F24u), r.gmode = rd<std::uint32_t>(ram, 0x283F7Cu), r.rpm = rd<float>(ram, 0x3765C4u), r.sports = skyo::sports::g_look.load() ? 1u : 0u;   // B63 (docs\UFO_LOOK.md): read only; B65: the Sports Model look
     r.step = rd<std::uint64_t>(ram, 0x283FA0u);   // B222: stands still in the pause
     r.ppos[0] = static_cast<double>(rd<std::int64_t>(ram, 0x457240u)) / 32768.0, r.ppos[1] = static_cast<double>(rd<std::int64_t>(ram, 0x457250u)) / 32768.0;
     if (farobj_requested()) {   // SKYO_VR_FAROBJ: the spawn flags and the actors holding them, in the SAME vblank as the ring words (docs\OBJECT_POPIN.md O6)
         {   // B194 (SKYO_VR_FAROBJ_NIGHT): the game clock, the same window as its own choice of the wall texture at spawn (0x16A178.., 0x17DE34..: day = 21600..64800, both ends); not a time of day = day
-            const float t = rd<float>(ram, kClock);
+            // B259: with the clock control on (Page Up / Page Down / Insert, PC OPTIONS) the word holds the mission's own time here and the shown time is the control's: take that one, or
+            // walls and window lights never change (SKYO_VR_NIGHT_CLOCK=0 = the word, as before)
+            static const bool shown = [] { const char *v = std::getenv("SKYO_VR_NIGHT_CLOCK"); return !(v && v[0] == '0'); }();
+            const float t = shown && g_ck.active ? static_cast<float>(g_ck.T) : rd<float>(ram, kClock);
             r.night = std::isfinite(t) && t >= 0.0f && t < 86400.0f && !(t >= 21600.0f && t <= 64800.0f);
+            // B254: 0 by day; up over 1200 s from 18:00; 1 through the night; down over 1200 s from 06:00
+            float k = 0.0f;
+            if (std::isfinite(t) && t >= 0.0f && t < 86400.0f) k = t > 64800.0f ? (t - 64800.0f) / 1200.0f : t <= 21600.0f ? 1.0f : 1.0f - (t - 21600.0f) / 1200.0f;
+            g_night_glow.store(k < 0.0f ? 0.0f : k > 1.0f ? 1.0f : k);
         }
         for (int s = 0; s < 9; ++s) {
             if (r.wanted[s] < 0 || r.wanted[s] != r.resident[s]) continue;
@@ -3678,6 +3707,7 @@ void opt_bridge_apply(const char *k, const char *v) {
         }
     }
     else if (is("SKYO_VR_BRIEFING")) skyo::brief::set_option(iv);   // B210
+    else if (is("SKYO_VR_CAVE_LAMP_AUTO")) skyo::cave::g_lamp_auto.store(iv != 0 ? 1 : 0);   // B276
     else if (is("SKYO_VR_SMOOTH")) { if (smooth::available()) smooth::mode_atomic().store(iv != 0 ? 1 : 0); }
     else if (is("SKYO_VR_HIDE_PARTS")) { if (hp_on()) g_hp_mod = iv == 1; }
     else if (is("SKYO_VR_HORIZON_LOCK")) { if (vl_enabled()) { g_vl_h = iv != 0; vl_save(); } }
@@ -3819,19 +3849,30 @@ extern "C" void skyo_vr_vblank(uint64_t frame, uint8_t *ram) {
         std::memcpy(&k, ram + 0x26E21C, 4);
         if (!(k >= 0.0005f && k <= 1.0f)) k = 0.03f;
         g_fog_k.store(k), g_fog_near.store(near_m);
-        {   // B76: the weather word (0 clear .. 100), read for the fog function
-            float vis = 0.0f;
-            std::memcpy(&vis, ram + 0x284310, 4);
-            g_fog_vis.store(vis >= 0.0f && vis <= 100.0f ? vis : 0.0f);
-        }
-        {   // B234 (docs\SKY.md): the weather words the sky follows: overcast, "dim", haze (0..100)
+        {   // B76: the weather word 0x284310 (0 clear .. 100) for the fog function; B234 (docs\SKY.md): the words the sky follows: overcast, "dim", haze (0..100)
             const std::uint32_t at[3] = {0x284350u, 0x284338u, 0x284310u};
-            std::atomic<float> *to[3] = {&skyo::sky::g_overcast, &skyo::sky::g_dim, &skyo::sky::g_haze};
+            float x[3] = {};
             for (int i = 0; i < 3; ++i) {
-                float x = 0.0f;
-                std::memcpy(&x, ram + at[i], 4);
-                to[i]->store(x >= 0.0f && x <= 100.0f ? x : 0.0f);
+                std::memcpy(&x[i], ram + at[i], 4);
+                if (!(x[i] >= 0.0f && x[i] <= 100.0f)) x[i] = 0.0f;
             }
+            skyo::cave::Words cw{x[0], x[1], x[2], x[2]};
+            skyo::cave::vblank(frame, ram, cw);   // B273: while the game dims a cave, the numbers from before (vr_cave.h)
+            {   // B274: the lamp. Its key (H; SKYO_VR_CAVE_LAMP_KEY, 0 = none) counts only with a window of ours in front or the headset focused
+                static const int key = static_cast<int>(skyo::cave::env_f("SKYO_VR_CAVE_LAMP_KEY", 72.0f));
+                bool ours = false;
+#ifdef _WIN32
+                unsigned long front = 0;
+                if (void *wnd = GetForegroundWindow()) GetWindowThreadProcessId(wnd, &front);
+                ours = front == GetCurrentProcessId();
+#else
+                ours = skyo_window_focused() != 0;
+#endif
+                skyo::cave::g_key_lamp.store(key && (ours || skyo::brief::g_xr_focused.load()) && (GetAsyncKeyState(key) & 0x8000));
+                if (const char *say = skyo::cave::craft_vblank(frame, ram)) skyo::opt::toast(say, skyo::opt::kToastCave, 1500);
+            }
+            g_fog_vis.store(cw.vis);
+            skyo::sky::g_overcast.store(cw.overcast), skyo::sky::g_dim.store(cw.dim), skyo::sky::g_haze.store(cw.haze);
         }
         static bool fl = false;
         if (!fl) {
@@ -4079,6 +4120,21 @@ extern "C" void skyo_vr_fill_steer(SkyoVrCamera *cam) {
 }
 
 extern "C" {
+
+// B252 SKYO_VR_NIGHT_BLEND: called by the runtime for every light packet (emulation thread); read only
+static skyo::nightblend::Light1 g_light1;   // of the last call
+const float *skyo_vr_light1_blend(const uint8_t *ram) {
+    static float l[12] = {}, c[12] = {};
+    static bool on = false;
+    if (std::memcmp(l, ram + 0x57A640u, sizeof l) != 0 || std::memcmp(c, ram + 0x57A050u, sizeof c) != 0)
+        std::memcpy(l, ram + 0x57A640u, sizeof l), std::memcpy(c, ram + 0x57A050u, sizeof c), on = skyo::nightblend::blend(l, c, g_light1);
+    return on ? g_light1.c : nullptr;
+}
+int skyo_vr_light1_turn(float *rows, const uint8_t *ram) {
+    float l[12];
+    std::memcpy(l, ram + 0x57A640u, sizeof l);
+    return skyo::nightblend::turn_rows(rows, l, g_light1.k) ? 1 : 0;
+}
 
 int skyo_vr_smooth_available(void) { return skyovr::smooth::available() || skyo::plane::wanted() ? 1 : 0; }   // B241: also the own-aircraft tag
 

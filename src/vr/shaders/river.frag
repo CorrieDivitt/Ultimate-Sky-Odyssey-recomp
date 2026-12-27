@@ -11,6 +11,10 @@ layout(set = 1, binding = 0) uniform sampler smp;
 #define SKY_SET 1
 #define SKY_BIND 3
 #include "sky_common.glsl"
+#define CAVE_NOMAP
+#define CAVE_FRAGMENT
+#include "cave.glsl"   // B274
+layout(location = 5) in float caveS;
 layout(location = 0) in vec3 rel;
 layout(location = 1) in vec4 flow;
 layout(location = 2) in float kind;
@@ -80,8 +84,12 @@ void main() {
     col += body * lt_light(rel);
 #endif
     col = min(col, vec3(255.0));
+    if (caveS < 1.0) col *= cave_factor(caveS);   // B274
+    if (cave.lp.w > 0.0) col += cave_lamp(rel, vec3(0.0, -1.0, 0.0)) * vec3(36.0, 46.0, 46.0);
+    col = min(col, vec3(255.0));
+    cave_hz = cave_haze(caveS);
     vec3 fcl;
-    if (skyu.s0.x > 0.5) fcl = sky_behind(rel) * 255.0;
+    if (skyu.s0.x > 0.5) fcl = sky_behind(rel) * 255.0 * cave_hz;
     else { const uint fc = floatBitsToUint(pc.fog.w); fcl = vec3(float(fc & 255u), float((fc >> 8) & 255u), float((fc >> 16) & 255u)); }
     col = sky_haze(col, rel);   // haze and the clouds' shadows, as the land
     if (pc.fog.x < 1.0 || pc.fog.y > 0.0 || pc.fog.z > 0.0) col = own_fog(col, d, fcl);

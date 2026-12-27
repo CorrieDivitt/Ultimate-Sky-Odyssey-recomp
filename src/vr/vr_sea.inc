@@ -5,6 +5,7 @@
 
     bool sea2_on_ = false;
     int sea2_quality_ = 1;
+    float sea2_look_ = 0.0f;   // B248 SKYO_VR_SEA_LOOK x SKYO_VR_SEA_LOOK_STRENGTH
     VkShaderModule sea2_vs_ = VK_NULL_HANDLE, sea2_fs_ = VK_NULL_HANDLE;
     VkDescriptorSetLayout sea2_dsl_ = VK_NULL_HANDLE;
     VkPipelineLayout sea2_pl_ = VK_NULL_HANDLE;
@@ -247,6 +248,8 @@
         sea2_wave_ = static_cast<float>(env_num("SKYO_VR_SEA_WAVE", 1.0));
         sea2_foam_style_ = env_num("SKYO_VR_SEA_FOAM_STYLE", 0.0) != 0.0 ? 1 : 0;
         sea2_subfield_ = env_num("SKYO_VR_SEA_SUBFIELD", 1.0) != 0.0;
+        sea2_look_ = (env_num("SKYO_VR_SEA_LOOK", 1.0) != 0.0 && sea2_quality_) ? static_cast<float>(std::clamp(env_num("SKYO_VR_SEA_LOOK_STRENGTH", 1.0), 0.0, 1.25)) : 0.0f;
+        std::fprintf(stderr, "[skyo-sea] SKYO_VR_SEA_LOOK=%d (B248, strength %.2f, SKYO_VR_SEA_LOOK_STRENGTH): %s\n", sea2_look_ > 0.0f ? 1 : 0, static_cast<double>(sea2_look_), sea2_look_ > 0.0f ? "longer calm waves, fewer ripples far off, sky and golden sun path in the water" : (sea2_quality_ ? "the sea as before" : "off at SKYO_VR_SEA_QUALITY=low"));
         sea2_lake_blink_ = static_cast<unsigned>(std::clamp(env_num("SKYO_VR_SEA_LAKE_BLINK", 0.0), 0.0, 100000.0));
         const auto t0 = Clock::now();
         sea2_vs_ = shader(k_sea_vert_spv, sizeof k_sea_vert_spv);
@@ -328,23 +331,25 @@
         }
         // descriptors
         {
-            const VkDescriptorSetLayoutBinding b[8] = {{0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            const VkDescriptorSetLayoutBinding b[10] = {{0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
                                                        {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
                                                        {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
                                                        {3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},   // B80: 3 = the SMART mist map
                                                        {4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},   // B225: the lake atlas
                                                        {5, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},   // B234: the sky
                                                        {6, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},   // B236: clouds
-                                                       {7, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
+                                                       {7, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+                                                       {8, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},   // B274: caves
+                                                       {9, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
             VkDescriptorSetLayoutCreateInfo dl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-            dl.bindingCount = 8, dl.pBindings = b;
+            dl.bindingCount = 10, dl.pBindings = b;
             vk_check(vkCreateDescriptorSetLayout(dev_, &dl, nullptr, &sea2_dsl_), "vkCreateDescriptorSetLayout(sea)");
             VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
             pl.setLayoutCount = 1, pl.pSetLayouts = &sea2_dsl_;
             vk_check(vkCreatePipelineLayout(dev_, &pl, nullptr, &sea2_pl_), "vkCreatePipelineLayout(sea)");
-            const VkDescriptorPoolSize ps[3] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1}, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 6}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1}};
+            const VkDescriptorPoolSize ps[4] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1}, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 6}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1}};
             VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-            dpi.maxSets = 1, dpi.poolSizeCount = 3, dpi.pPoolSizes = ps;
+            dpi.maxSets = 1, dpi.poolSizeCount = 4, dpi.pPoolSizes = ps;
             vk_check(vkCreateDescriptorPool(dev_, &dpi, nullptr, &sea2_dp_), "vkCreateDescriptorPool(sea)");
             VkDescriptorSetAllocateInfo a{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
             a.descriptorPool = sea2_dp_, a.descriptorSetCount = 1, a.pSetLayouts = &sea2_dsl_;
@@ -371,6 +376,7 @@
             skw.dstSet = sea2_set_, skw.dstBinding = 5, skw.descriptorCount = 1, skw.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, skw.pBufferInfo = &ski;
             vkUpdateDescriptorSets(dev_, 1, &skw, 0, nullptr);
             cloud_bind(sea2_set_, 6);   // B236
+            cave_bind(sea2_set_, 8);   // B274
         }
         // pipeline: opaque, depth test + write (reversed Z), no vertex input (the polar grid comes from gl_VertexIndex)
         {
@@ -471,7 +477,7 @@
         }
         // light, sky, colours from the game's own live words
         auto lin = [](float c) { c /= 255.0f; return c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f); };
-        if (ms.has_bg) sea2_bg_ = ms.bg_rgba;
+        if (ms.has_bg) sea2_bg_ = cave_bg(ms);
         if (env("SKYO_VR_SEA_DEBUG_NOON")) sea2_bg_ = 0xFFFAB4A0u;
         const float bgc[3] = {lin(static_cast<float>(sea2_bg_ & 255)), lin(static_cast<float>((sea2_bg_ >> 8) & 255)), lin(static_cast<float>((sea2_bg_ >> 16) & 255))};
         const float *fl = ms.far_light;
@@ -501,13 +507,25 @@
         }
         const float x = std::min(1.0f, std::max(0.0f, (el - fade_lo_s) / std::max(1e-4f, fade_hi_s - fade_lo_s)));
         const float fade = x * x * (3.0f - 2.0f * x);
+        const float b248_sun[3] = {sdir[0], sdir[1], sdir[2]};   // B248: the SUN direction of the glitter, taken before anything else (the moon) may put another light into sdir
         const float c0max = std::max(C0[0], std::max(C0[1], C0[2])), c0min = std::min(C0[0], std::min(C0[1], C0[2]));
         float scol[3] = {C0[0] / c0max, C0[1] / c0max, C0[2] / c0max};
         if (c0max - c0min < 0.1f) scol[0] *= 1.06f, scol[2] *= 0.9f; else for (float &v : scol) v = std::max(v, 0.12f);
         // B234 (docs\SKY.md): no sun glitter under a grey sky (the game's overcast word); SKYO_VR_STORM_GLITTER=1 = as before
         static const bool storm_glitter = skyo::sky::env_f("SKYO_VR_STORM_GLITTER", 0.0f) > 0.0f;
         const float grey_k = storm_glitter ? 1.0f : 1.0f - skyo::sky::smooth(20.0f, 80.0f, skyo::sky::g_overcast.load());
-        const float sunk = grey_k * fade * std::min(1.25f, std::max(0.4f, c0max / 0.6f)) * static_cast<float>(env_num("SKYO_VR_SEA_GLITTER", 1.0));
+        float sunk = grey_k * fade * std::min(1.25f, std::max(0.4f, c0max / 0.6f)) * static_cast<float>(env_num("SKYO_VR_SEA_GLITTER", 1.0));
+        // ---- B246 moon path on the sea (SKYO_VR_NIGHT_MOON; strength SKYO_VR_MOON_GLITTER): the glitter term takes the moon when there is no sun on the water. Cool, far weaker, gone with the moon or under a grey sky
+        if (nm_on_ && nm_k_ > 0.0f && sunk < 0.01f) {
+            static const float mg = static_cast<float>(env_num("SKYO_VR_MOON_GLITTER", 1.0));
+            const float hl = std::sqrt(nm_dir_[0] * nm_dir_[0] + nm_dir_[2] * nm_dir_[2]), my = std::max(nm_dir_[1], std::sin(min_el));
+            const float kk = hl > 1e-4f ? std::sqrt(std::max(0.0f, 1.0f - my * my)) / hl : 0.0f;
+            sdir[0] = nm_dir_[0] * kk, sdir[1] = my, sdir[2] = nm_dir_[2] * kk;
+            sunk = 0.016f * nm_k_ * (1.0f - 0.45f * nm_warm_) * mg;
+            const float cool[3] = {0.60f, 0.72f, 1.0f}, low[3] = {0.95f, 0.74f, 0.55f};
+            for (int k = 0; k < 3; ++k) scol[k] = cool[k] + (low[k] - cool[k]) * nm_warm_;
+        }
+        // ---- end B246
         const float dayl = std::min(1.0f, std::max(0.0f, std::sin(el) * 2.2f + 0.25f));
         // the game's sea colour: its texture's mean colour x its vertex colour (which follows the time of day)
         float mean[3] = {25.5f, 49.6f, 83.0f};
@@ -561,6 +579,14 @@
             if (!sea2_quality_) amp = (i == 1 || i == 2) ? amp * 1.35f : 0.0f;   // low: two layers
             u[44 + i * 4 + 3] = amp;
             u[60 + i * 4 + 0] = static_cast<float>(c), u[60 + i * 4 + 1] = static_cast<float>(s);
+        }
+        if (sea2_look_ > 0.0f) {   // B248: off under a grey sky (storm look unchanged); lay_r[0].z = strength, lay_r[1].zw = the extra tap's phase
+            u[62] = sea2_look_ * (1.0f - skyo::sky::smooth(20.0f, 80.0f, skyo::sky::g_overcast.load()));
+            u[74] = 1.0f;   // B254: lay_r[3].z = the look is switched on
+            const double c = 0.945519, s = 0.325568, q0 = (c * ms.far_eye[0] - s * ms.far_eye[2] + 5.0 * tsec) / 300.0, q1 = (s * ms.far_eye[0] + c * ms.far_eye[2] + 1.5 * tsec) / 300.0;
+            u[66] = static_cast<float>(q0 - std::floor(q0)), u[67] = static_cast<float>(q1 - std::floor(q1));
+            u[63] = (sdir[0] == b248_sun[0] && sdir[1] == b248_sun[1] && sdir[2] == b248_sun[2]) ? 1.0f : 0.0f;   // lay_r[0].w: the glitter light is the sun
+            u[70] = static_cast<float>(ms.far_eye[0] / 1100.0 + tsec * 0.01), u[71] = static_cast<float>(ms.far_eye[2] / 1100.0);   // lay_r[2].zw: the gust noise at the eye (misc.y = 1 / 1100)
         }
         if (sea2_quality_ && sea2_bed_ok_) {
             u[76] = static_cast<float>(sea2_bed_.x0 - ms.far_eye[0]), u[77] = static_cast<float>(sea2_bed_.z0 - ms.far_eye[2]);

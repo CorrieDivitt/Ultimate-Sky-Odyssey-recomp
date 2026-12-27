@@ -44,9 +44,7 @@ Kind (grass, rock, sand, snow, wood) from the mean colour and the disc's ground 
 - Log: `[skyo-ground] ON: vary 1.00 ... | 1699 textures listed, valley map 3200 x 5600`, in flight `[skyo-ground] drawn from field N`.
 - Vulkan validation: the same messages as B239 (push constant range, image layout, query reset; none from the ground).
 
-## Installer step (described, not changed, not tested)
-After the forest data step (`docs\FOREST.md`, which makes `ground.bin`) in `tools\beta\build_beta.ps1`: step `ground`, skipped with `-NoFarLand`; input hash = `build_ground.py`, `build_forest.py` (imported), the ring file, `ground.bin`, `heightmap.bin`; outputs `build\farland\ground_tex.bin`, `ground_detail.bin`, `valley.bin`:
-```
-python tools\farland\build_ground.py --ring build\farland\farland_ring.bin --ground build\farland\ground.bin --heightmap build\farland\heightmap.bin --out-dir build\farland
-```
-Only numpy, like the other farland tools. `-NoFarLand` and the id list at the top of the script need the new id. The launcher needs no setting: the game looks beside the far land file.
+## Installer step (B258)
+Until B258 the installer did not build these files: an installed game had no ground detail, and no bushes, stones or river water either (`[skyo-clutter] OFF: ground_tex.bin of this far land not found`).
+Now `build_ground.py` is the second entry of `$LandData` in `tools\beta\build_beta.ps1` (step `landdata`, after `build_forest.py`, which makes `ground.bin`; skipped with `-NoFarLand`). On the owner's PC: 10 s.
+
