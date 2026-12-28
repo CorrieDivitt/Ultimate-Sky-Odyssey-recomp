@@ -139,6 +139,7 @@ struct Pose {
     double scale = 1.0;
     float seat_fwd = 0, seat_up = 0;
     M3 O = m3_identity();        // anchor frame (OpenXR axes, lock applied) -> game world axes
+    M3 GP = m3_identity();       // B303: the same without the view lock (the plane camera's frame -> game world axes)
     bool own_ok = false;         // the own aircraft's pose of this field
     double apos[3] = {};         // game metres, world axes (Y down)
     M3 Ra = m3_identity();       // aircraft body -> world axes (columns: side, down, nose)
@@ -146,7 +147,7 @@ struct Pose {
 };
 // B66: a bigger "cut" distance while the Sports Model flies (set by vr_sports.h; 0 = none): at 800 m/s one field moves 13.3 m, over the 8 m cut. Other aircraft never set it.
 inline std::atomic<double> &jump_extra() { static std::atomic<double> a{0.0}; return a; }
-inline M3 o_from(const PoseIn &in) {
+inline M3 gp_from(const PoseIn &in) {   // the un-steered camera without the view lock: G * P
     M3 G;
     for (int i = 0; i < 3; ++i)
         for (int j = 0; j < 3; ++j) G.m[i * 3 + j] = in.view_pre[i * 4 + j];
@@ -154,6 +155,10 @@ inline M3 o_from(const PoseIn &in) {
     M3 GP = G;
     for (int i = 0; i < 3; ++i)
         for (int j = 0; j < 3; ++j) GP.m[i * 3 + j] = G.m[i * 3 + j] * p[j];
+    return GP;
+}
+inline M3 o_from(const PoseIn &in) {
+    const M3 GP = gp_from(in);
     if (!in.lock_on) return GP;
     M3 lk;
     for (int i = 0; i < 9; ++i) lk.m[i] = in.lock_r[i];
@@ -181,6 +186,9 @@ struct Stats {                  // per second, read and cleared by the renderer'
 inline const char *env_str0(const char *n) { const char *v = std::getenv(n); return v && *v ? v : nullptr; }
 inline bool adapt_on_fn() { static const bool on = [] { const char *v = env_str0("SKYO_VR_SMOOTH_ADAPT"); return v && !(v[0] == '0' && !v[1]); }(); return on; }
 
+// B303 SKYO_VR_SMOOTH_LOCK (default on; 0 = the cockpit is turned by the newest game field's lock, as before)
+inline bool lock_turn_on() { static const bool on = [] { const char *v = env_str0("SKYO_VR_SMOOTH_LOCK"); return !(v && v[0] == '0' && !v[1]); }(); return on; }
+
 // ---- SKYO_VR_SMOOTH_TRACE=<file> (test only): one line per pushed field pose (P ...) and one per presented picture (F ...); the evenness proof is computed from it (docs\SMOOTH_OUTSIDE.md)
 inline std::FILE *trace_file() {
     static std::FILE *f = [] { const char *p = std::getenv("SKYO_VR_SMOOTH_TRACE"); return p && *p ? std::fopen(p, "w") : nullptr; }();
@@ -206,7 +214,7 @@ public:
         Pose p;
         p.field = field, p.ok = in.ok, p.mode = in.mode, p.flight = in.flight, p.lock_on = in.lock_on, p.reused = in.eye_reused, p.arrival_ns = arrival_ns;
         p.eye[0] = in.eye[0], p.eye[1] = in.eye[1], p.eye[2] = in.eye[2], p.scale = in.scale, p.seat_fwd = in.seat_fwd, p.seat_up = in.seat_up;
-        if (in.ok) p.O = o_from(in);
+        if (in.ok) p.O = o_from(in), p.GP = gp_from(in);
         if (in.own_ok) {
             p.own_ok = true;
             for (int i = 0; i < 3; ++i) p.apos[i] = in.own_pos[i];
@@ -326,11 +334,15 @@ struct Result {
     double tsh[3] = {};
     double ttr[3] = {};          // the wing-tip trails: the camera's correction plus the aircraft's whole move, no rotation
     double ang_own_deg = 0;     // rotation angle of Rown against the world's R (diagnostic)
+    // B303 (SKYO_VR_SMOOTH_LOCK): first person with the view lock: the cockpit and the dash are turned by the lock of the sample time, not of the mesh's field
+    bool lock_pose = false;     // Rlock is valid
+    M3 Rlock = m3_identity();   // anchor frame: the mesh field's lock -> the lock at the sample time (rotation about the eye)
 };
 
 // One sample of the camera and of the own aircraft at a field coordinate
 struct Samp {
     M3 O = m3_identity();
+    M3 GP = m3_identity();
     double eye[3] = {};
     bool aok = false;
     double apos[3] = {};
@@ -338,6 +350,7 @@ struct Samp {
 };
 inline void mix_pose(const Pose &pa, const Pose &pb, double r, Samp &o) {   // r = 0 -> pa, 1 -> pb, > 1 extrapolates
     o.O = m3_from_q(q_step(q_from_m3(pa.O), q_from_m3(pb.O), r));
+    o.GP = m3_from_q(q_step(q_from_m3(pa.GP), q_from_m3(pb.GP), r));
     for (int i = 0; i < 3; ++i) o.eye[i] = pa.eye[i] + r * (pb.eye[i] - pa.eye[i]);
     o.aok = pa.own_ok && pb.own_ok;
     if (o.aok) {
@@ -347,6 +360,7 @@ inline void mix_pose(const Pose &pa, const Pose &pb, double r, Samp &o) {   // r
 }
 inline void pose_samp(const Pose &p, Samp &o) {
     o.O = p.O;
+    o.GP = p.GP;
     std::memcpy(o.eye, p.eye, sizeof o.eye);
     o.aok = p.own_ok;
     if (p.own_ok) o.Ra = p.Ra, std::memcpy(o.apos, p.apos, sizeof o.apos);
@@ -402,6 +416,10 @@ inline Result solve_at(const History &h, int mode, std::uint64_t mesh_field, dou
     res.R = m3_mul(Ost, B.O);
     const double d[3] = {(B.eye[0] - S.eye[0]) * B.scale, (B.eye[1] - S.eye[1]) * B.scale, (B.eye[2] - S.eye[2]) * B.scale};
     m3_vec(Ost, d, res.t);
+    if (B.mode == 2 && B.lock_on && lock_turn_on()) {   // B303: O_s^T GP_s GP_B^T O_B (the outside views' formula with the camera's attitude in place of the aircraft's)
+        res.Rlock = m3_mul(m3_mul(Ost, S.GP), m3_mul(m3_t(B.GP), B.O));
+        res.lock_pose = true;
+    }
     if (B.mode != 2) {   // outside views: the aircraft moves by its own pose, the shadow by its horizontal move
         if (!S.aok || !B.own_ok) { res.reason = kSnapNoOwn; return res; }
         const M3 Rrel = m3_mul(S.Ra, m3_t(B.Ra));   // R_s R_B^T

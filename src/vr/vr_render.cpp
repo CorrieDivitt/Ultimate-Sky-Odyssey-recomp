@@ -1454,6 +1454,11 @@ private:
     Mat4 sm_D_ = identity(), sm_Drot_ = identity();
     Mat4 sm_Down_ = identity(), sm_Dsh_ = identity(), sm_Dtr_ = identity();   // SKYO_VR_SMOOTH_OUTSIDE: the own aircraft (and what is attached to it) / its shadow; sm_own_pose_ = they are valid (outside views)
     bool sm_own_pose_ = false;
+    // B303 (SKYO_VR_SMOOTH_LOCK): first person with the view lock: the cockpit and the dash at the world's sample time. Applied only while sm_lock_now(); else the newest field's lock as before
+    Mat4 sm_Dlock_ = identity();
+    bool sm_lock_ = false;
+    bool sm_lock_now() const { return sm_active_ && sm_lock_ && mesh_ && mesh_->lock_on; }
+    Mat4 lock_shown() const { return sm_lock_now() ? mul(sm_Dlock_, lock4()) : lock4(); }
     int sm_outside_last_ = -1;
     std::uint32_t sm_last_reason_ = 0, sm_prev_active_ = 2;
     std::uint64_t sm_snap_lines_ = 0;
@@ -1471,6 +1476,8 @@ private:
     // Once per display frame, before the eye matrices are built. t_display_ns: the predicted display time in the steady clock (ns). Sets sm_active_ / sm_D_ / sm_Drot_.
     void smooth_frame(double t_display_ns) {
         sm_active_ = false, sm_own_pose_ = false, sm_D_ = sm_Drot_ = sm_Down_ = sm_Dsh_ = sm_Dtr_ = identity();
+        sm_lock_ = false, sm_Dlock_ = identity();
+        { static bool said = false; if (!said && !flat_) { said = true; std::fprintf(stderr, "[skyo-smooth] cockpit with the horizon / pitch lock (first person, VR): %s (SKYO_VR_SMOOTH_LOCK; 0 = as before)\n", smooth::lock_turn_on() ? "ON: turned at the world's smoothed sample time" : "off: turned by the newest game field"); } }
         if (!smooth::available()) return;
         const int mode = smooth::mode_atomic().load();
         {   // SKYO_VR_SMOOTH_OUTSIDE: log the switch at the start and at every change (Shift + F6)
@@ -1526,6 +1533,7 @@ private:
         sm_D_ = sm_mat(r.R, r.t);
         sm_Drot_ = sm_mat(r.R, nullptr);
         if (r.own_pose) sm_Down_ = sm_mat(r.Rown, r.town), sm_Dsh_ = sm_mat(r.R, r.tsh), sm_Dtr_ = sm_mat(r.R, r.ttr), sm_own_pose_ = true;
+        if (r.lock_pose && !flat_) sm_Dlock_ = sm_mat(r.Rlock, nullptr), sm_lock_ = true;   // B303
         sm_active_ = true;
     }
     void print_smooth_stats() {
@@ -5553,7 +5561,7 @@ private:
     // the dashboard panel frame (the eye is the seat; the stick's move of the eye along the view direction is taken out, as for the placeholder cockpit)
     // B21: the numbers of the ini are for world size 1.25; the aircraft is drawn world_scale x its model, so the whole dash (panel, tiles, stick, lever, pedals: everything in the seated-eye frame) is scaled about the eye by world_scale / 1.25 (the trim translations are already in real metres)
     float dash_world_k() const { return dash_world_ ? std::fmax(0.2f, std::fmin(8.0f, world_scale() / 1.25f)) : 1.0f; }
-    Mat4 dash_base() const { const float k = dash_world_k(); return mul(panel_base_, mul(lock4(), mul(translation(0.0f, mesh_ ? -(mesh_->eye_up_m - mesh_->seat_up_m) : 0.0f, mesh_ ? mesh_->eye_fwd_m - mesh_->seat_fwd_m : 0.0f), scale_xyz(k, k, k)))); }   // B25: the dash and the controls follow the plane (lock4); B12: and the camera trim up/down (eye raised by u: the controls sit u lower in the eye frame)   // B11: the seated eye is the frame (SKYO_VR_CTL_SEAT=0: the old frame, the stock eye)
+    Mat4 dash_base(bool newest_lock = false) const { const float k = dash_world_k(); return mul(panel_base_, mul(newest_lock ? lock4() : lock_shown(), mul(translation(0.0f, mesh_ ? -(mesh_->eye_up_m - mesh_->seat_up_m) : 0.0f, mesh_ ? mesh_->eye_fwd_m - mesh_->seat_fwd_m : 0.0f), scale_xyz(k, k, k)))); }   // B25: the dash and the controls follow the plane (lock4); B12: and the camera trim up/down (eye raised by u: the controls sit u lower in the eye frame)   // B11: the seated eye is the frame (SKYO_VR_CTL_SEAT=0: the old frame, the stock eye)
     Mat4 dash_tile_model(const Gauge &g, int plane) const {
         const float d2r = 3.14159265358979f / 180.0f, px = 0.0005f * dash_get(plane, "scale");
         const std::string n = g.name;
@@ -6354,10 +6362,10 @@ private:
                 const float far_z = host_far_plane();   // SKYO_FAR raises it (docs\FAR_BUILD.md)
                 { static bool fl = false; if (!fl) { fl = true; std::fprintf(stderr, "[skyo-far] host far plane %.0f (game m x world scale; SKYO_FAR %.0f; far land %s, depth D32F reversed-Z)\n", far_z, skyo_far_m(), far_ready_ ? "ON: at least 350 km" : "off"); } }
                 cockpit_frame_begin();
-                const Mat4 cock_model = cockpit_now_ ? cockpit_model(mul(local_from_mesh_, lock4())) : identity();
                 const Mat4 a4 = anchor4();   // the mesh's vertices are in the STEERED game camera's frame; a4 takes them to the un-steered (anchor) frame
                 smooth_frame(static_cast<double>(now_ns()) + sm_dpred_ms_ * 1e6);   // SKYO_VR_SMOOTH: sm_active_ + the correction D for this display frame
                 if (ovl_preview_now() || pzv_active_ || (sc_on_ && sc_cv_still_)) sm_active_ = false;   // B69: the frozen preview picture is not predicted (B79: nor the held pause picture); B131: nor the still crash view
+                const Mat4 cock_model = cockpit_now_ ? cockpit_model(mul(local_from_mesh_, lock_shown())) : identity();   // B303: after smooth_frame
                 std::array<Mat4, 2> view_own, view_sh, view_tr, gpre;
                 double hole = 0;
                 for (int e = 0; e < 2; ++e) {
@@ -6368,6 +6376,7 @@ private:
                     gpre[e] = mul(eye_from_world, local_from_mesh_);   // B122: the ghost's eye-from-mesh-space prefix (the same chain as the world's)
                     view_own[e] = view_sh[e] = view_tr[e] = view[e];
                     if (sm_active_) view[e] = mul(eye_from_world, mul(local_from_mesh_, mul(sm_D_, a4)));
+                    if (sm_lock_now()) view_own[e] = mul(eye_from_world, mul(local_from_mesh_, mul(sm_Dlock_, a4)));   // B303: the cockpit, with the dash (dash_base)
                     if (sm_active_ && sm_own_pose_) view_own[e] = mul(eye_from_world, mul(local_from_mesh_, mul(sm_Down_, a4))), view_sh[e] = mul(eye_from_world, mul(local_from_mesh_, mul(sm_Dsh_, a4))), view_tr[e] = mul(eye_from_world, mul(local_from_mesh_, mul(sm_Dtr_, a4)));
                     if (cockpit_now_) cock_vp_[e] = mul(proj[e], mul(eye_from_world, cock_model));
                     sky[e] = mul(inverse_rigid(rotation_only(world_from_eye)), mul(sky_from_mesh_, sm_active_ ? mul(sm_Drot_, a4) : a4));
@@ -6658,7 +6667,7 @@ private:
             smooth_frame(static_cast<double>(now_ns()) + sm_dpred_ms_ * 1e6);   // SKYO_VR_SMOOTH (offscreen: the display time is now + SKYO_VR_SMOOTH_DPRED_MS)
             if (ovl_preview_now() || pzv_active_ || (sc_on_ && sc_cv_still_)) sm_active_ = false;   // B69 (B79: the held pause picture); B131: the still crash view
             cockpit_frame_begin();
-            const Mat4 cock_model = cockpit_now_ ? cockpit_model(lock4()) : identity();
+            const Mat4 cock_model = cockpit_now_ ? cockpit_model(lock_shown()) : identity();
             std::array<Mat4, 2> proj, view, sky, view_own, view_sh, view_tr, gpre;
             double hole = 0;
             if (hud_.on) set_panel_world(hud_.seat ? identity() : head);
@@ -6671,6 +6680,7 @@ private:
                 gpre[e] = inverse_rigid(world_from_eye);   // B122
                 view_own[e] = view_sh[e] = view_tr[e] = view[e];
                 if (sm_active_) view[e] = mul(inverse_rigid(world_from_eye), mul(sm_D_, a4));
+                if (sm_lock_now()) view_own[e] = mul(inverse_rigid(world_from_eye), mul(sm_Dlock_, a4));   // B303
                 if (sm_active_ && sm_own_pose_) view_own[e] = mul(inverse_rigid(world_from_eye), mul(sm_Down_, a4)), view_sh[e] = mul(inverse_rigid(world_from_eye), mul(sm_Dsh_, a4)), view_tr[e] = mul(inverse_rigid(world_from_eye), mul(sm_Dtr_, a4));
                 if (cockpit_now_) cock_vp_[e] = mul(proj[e], mul(inverse_rigid(world_from_eye), cock_model));
                 sky[e] = mul(inverse_rigid(rotation_only(world_from_eye)), sm_active_ ? mul(sm_Drot_, a4) : a4);
@@ -6678,6 +6688,17 @@ private:
                 hole += uncovered_fraction(view[e], fov) * 0.5;
             }
             note_hole(hole);
+            if (std::FILE *tf = smooth::trace_file()) {   // B303, SKYO_VR_SMOOTH_TRACE (test): per picture the cockpit's orientation to the seat: C <picture> <ms> <mesh field> <sample> <smoothed> <lock turned> <9: as shown> <9: the newest field's>
+                if (mesh_) {
+                    std::lock_guard<std::mutex> l(smooth::trace_mutex());
+                    const Mat4 shown = lock_shown(), newest = lock4();
+                    std::fprintf(tf, "C %llu %.3f %llu %.5f %d %d", static_cast<unsigned long long>(frame_no), static_cast<double>(now_ns()) / 1e6, static_cast<unsigned long long>(mesh_->field), sm_phi_, sm_active_ ? 1 : 0, sm_lock_now() ? 1 : 0);
+                    for (const Mat4 *m : {&shown, &newest})
+                        for (int i = 0; i < 3; ++i)
+                            for (int j = 0; j < 3; ++j) std::fprintf(tf, " %.9g", static_cast<double>(m->m[j * 4 + i]));
+                    std::fprintf(tf, "\n");
+                }
+            }
             head_yaw_deg_ = -cur_yaw, head_pitch_deg_ = cur_pitch;
             if (mesh_) age_fields_.add(static_cast<double>(g.newest_field.load() - mesh_->field));
             const std::uint64_t ovl_dump_ver = skyo::opt::g_version.load();
@@ -6927,6 +6948,7 @@ private:
     }
     void smooth_test_step(float yaw, float pitch, float px, float py, float pz, float hfov, float vfov, float ipd) {
         if (g_test_fields.empty() || dump_dir_.empty()) return;
+        sm_lock_ = false;   // B303: this test builds its own correction: the cockpit and the dash at the newest field
         for (std::uint64_t A : g_test_fields) {
             if (std::find(sm_test_done_.begin(), sm_test_done_.end(), A) != sm_test_done_.end()) continue;
             smooth_pair_test(A, yaw, pitch, px, py, pz, hfov, vfov, ipd);
