@@ -106,8 +106,11 @@ void create_clutter() {
             }
         }
     void *mp = nullptr;
-    bool ok = !test_alloc_fail("clutter") && try_buffer(sv.size() * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true, cl_shape_, cl_shape_mem_, &mp);
-    if (ok) std::memcpy(mp, sv.data(), sv.size() * 4);
+    bool ok = !test_alloc_fail("clutter");
+    if (ok && !try_local_buffer("clutter shapes", sv.data(), sv.size() * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, cl_shape_, cl_shape_mem_)) {   // B282
+        ok = try_buffer(sv.size() * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true, cl_shape_, cl_shape_mem_, &mp);
+        if (ok) std::memcpy(mp, sv.data(), sv.size() * 4);
+    }
     ok = ok && try_buffer(sizeof(ClParams), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, true, cl_ubo_, cl_ubo_mem_, &mp);
     if (ok) cl_ubo_ptr_ = static_cast<ClParams *>(mp), *cl_ubo_ptr_ = P;
     for (int i = 0; ok && i < 3; ++i) ok = try_buffer(sizeof(ClInst) * kClMax, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, true, cl_vb_[i], cl_vb_mem_[i], reinterpret_cast<void **>(&cl_vb_ptr_[i]));

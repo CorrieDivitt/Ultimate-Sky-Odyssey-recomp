@@ -39,6 +39,7 @@
 #include "vr_shadow_spv.h"
 #include "vr_forest_spv.h"   // SKYO_VR_SUN_SHADOWS (docs\SHADOWS.md Gate B)
 #include "vr_smooth.h"
+#include "vr_evenclock.h"   // B279 SKYO_FLAT_EVEN_CLOCK
 #include "vr_sun.h"
 #include "vr_sky.h"   // B234 (docs\SKY.md): the sky by direction
 #include "vr_cave.h"   // B273
@@ -215,6 +216,7 @@ struct Eye {
 };
 
 class Renderer {
+#include "vr_flight.inc"   // B280 SKYO_FLAT_FRAMES: two frames in flight (flat); first, so that every Vulkan call below goes through it
 public:
     bool run() {
         const bool force_off = env("SKYO_VR_OFFSCREEN") != nullptr;
@@ -1304,7 +1306,7 @@ private:
         VkDescriptorImageInfo di{VK_NULL_HANDLE, out.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
         VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
         w.dstSet = out.set, w.descriptorCount = 1, w.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, w.pImageInfo = &di;
-        vkUpdateDescriptorSets(dev_, 1, &w, 0, nullptr);
+        ::vkUpdateDescriptorSets(dev_, 1, &w, 0, nullptr);   // B280: a set no frame in flight uses (new, or of an evicted texture): no wait for the frames
         out.w = t.w, out.h = t.h, out.levels = levels;
         tex_bytes_ += rq.size;
 
@@ -3558,8 +3560,10 @@ private:
         nn_build(baked);   // B260 (vr_nightnear.inc)
         nw_build(baked);   // B246 (vr_nightwin.inc): the lit windows of the stone houses
         co_build(baked);   // B230 (vr_contact.inc): contact darkening pictures from the same vertices
-        make_buffer(baked.size() * sizeof(FarVertex), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, fo_vb_, fo_mem_, &mp);
-        std::memcpy(mp, baked.data(), baked.size() * sizeof(FarVertex));
+        if (!try_local_buffer("far object shapes", baked.data(), baked.size() * sizeof(FarVertex), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, fo_vb_, fo_mem_)) {   // B282
+            make_buffer(baked.size() * sizeof(FarVertex), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, fo_vb_, fo_mem_, &mp);
+            std::memcpy(mp, baked.data(), baked.size() * sizeof(FarVertex));
+        }
         fo_hid_run_.assign(fo_recs_.size(), 0), fo_hid_prev_.assign(fo_recs_.size(), 0), fo_cut_np_.assign(fo_recs_.size(), 0xFFFFu);
         if (fo_dtotal_ > 0) {
             void *dp = nullptr;
@@ -6927,6 +6931,7 @@ private:
         forest_stop();   // B232
         clutter_stop();   // B243
         if (dev_) vkDeviceWaitIdle(dev_);
+        if (dev_) fl_shutdown();
         skyo::rpt::shutdown();   // B146
         if (dev_ && pcache_) {   // B9: save the pipeline cache (to a temp file, then rename)
             std::size_t n = 0;

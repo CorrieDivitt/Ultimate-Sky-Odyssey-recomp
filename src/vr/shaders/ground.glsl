@@ -7,7 +7,9 @@ layout(set = 1, binding = 8, std140) uniform GroundU {
     vec4 eye;      // the eye in game world metres (y down)
     vec4 sun;      // to the sun (game axes, y down), w: share of the sun-lit bumps (0 at night)
     vec4 map;      // x, y: 1 / the valley map's size in metres
-    vec4 org[6];   // gr_org: layer * 2 + big
+    vec4 cl;       // B277 cliffs. x: strips shifted (0 / 1), y: relief amount, z: level (1 subtle, 2 strong), w: the game's ambient light (brightness)
+    vec4 lt[3];    // the game's three lights: to the light (world axes, y down), w: brightness
+    vec4 org[8];   // gr_org: layer * 2 + big (layer 3: the two rock-wall pictures)
 } gru;
 vec3 gr_tex(vec2 uv, vec2 dx, vec2 dy) { return textureGrad(sampler2D(tex, smp), uv, dx, dy).rgb * 255.0; }
 vec3 gr_mean() { return textureLod(sampler2D(tex, smp), vec2(0.5), 16.0).rgb * 255.0; }
@@ -18,8 +20,44 @@ vec3 gr_org(int layer, int big) { return gru.org[layer * 2 + big].xyz; }
 int ground_code() { return (pc.tint.a > 0.5 && pc.tint.a < 1.5 && pc.tint.b < 0.0 && pc.q.z <= 0.0 && pc.q.y <= 0.0) ? int(-pc.tint.b + 0.5) - 1 : -1; }
 // the texel of a textured land group: irregular sampling where the texture allows it. t: the plain texel, 0..255
 vec3 ground_texel(vec3 rel, vec2 uv, vec3 t) {
-    if (gru.k.x <= 0.0 || ground_code() < 8) return t;
-    return gr_vary(rel + gru.eye.xyz, uv, dFdx(uv), dFdy(uv));
+    const int code = ground_code();
+    if (code < 0) return t;
+    if ((code & 8) != 0) return gru.k.x > 0.0 ? gr_vary(rel + gru.eye.xyz, uv, dFdx(uv), dFdy(uv)) : t;
+    const int axis = (code >> 4) & 3;   // B277: a strip picture, shifted along the strip only
+    if (axis == 0 || gru.cl.x <= 0.0) return t;
+    return gr_strip(rel + gru.eye.xyz, uv, dFdx(uv), dFdy(uv), axis);
+}
+// B277: relief on walls. vn: the smooth vertex normal (any length, any side). Returns the colour's multiplier; keeps the new face and the hollows for the lamp. sunlit: 0..1, how much of the sun gets here
+vec3 gr_nr = vec3(0.0);
+float gr_has_nr = 0.0, gr_hollow = 1.0;
+vec3 ground_face(vec3 other) { return gr_has_nr > 0.5 ? gr_nr : other; }
+float ground_cliff(vec3 rel, vec3 vn, vec3 texel, float sunlit) {
+    if (gru.cl.y <= 0.0) return 1.0;
+    const int code = ground_code();
+    const bool coarse = pc.q.z > 0.0 && pc.q.y <= 0.0;   // the far albedo-map land has no picture to ask: any steep face there
+    if (!coarse && (code < 0 || (code & 64) == 0)) return 1.0;
+    const vec3 dpx = dFdx(rel), dpy = dFdy(rel);
+    vec3 fn = cross(dpx, dpy);
+    const float fl = length(fn);
+    if (fl < 1.0e-12) return 1.0;
+    fn /= fl;
+    if (dot(fn, rel) > 0.0) fn = -fn;   // towards the eye
+    const float vl = length(vn);
+    vec3 n = vl > 1.0e-4 ? vn / vl : fn;
+    if (dot(n, fn) < 0.0) n = -n;
+    if (dot(n, fn) < 0.5) n = fn;
+    const float wall = gr_wall(n) * (1.0 - smoothstep(0.55, 0.75, abs(fn.y)));   // the face itself too: the smoothed normal carries the wall onto the slope at its foot
+    const vec3 W = rel + gru.eye.xyz;
+    if (wall <= 0.0 || W.y > -0.6) return 1.0;   // level ground; sea level and below
+    const float amount = gru.cl.y * wall * (coarse ? 0.6 : mix(1.0, 0.5, gr_green(texel)))   // green walls (jungle): half
+        * (skyu.s0.x > 0.5 ? 1.0 - 0.3 * skyu.s0.z : 1.0);   // B278: a little weaker under an overcast sky
+    const vec4 c = gr_cliff(rel, W, dpx, dpy, n);
+    gr_nr = gr_cliff_normal(n, c, amount, gru.cl.z);
+    gr_has_nr = 1.0;
+    gr_hollow = clamp(1.0 + 0.4 * amount * c.x, 0.7, 1.2) * (1.0 + (gru.cl.z > 1.5 ? 0.15 : 0.11) * amount);   // (lamp) a bumpy face gets less of it on average: given back, the cave stays as dark as before
+    float share = gru.sun.w * sunlit;
+    if (skyu.s0.x > 0.5) share *= (1.0 - skyu.s0.z) * smoothstep(0.55, 0.95, cloud_shade(rel));   // overcast, rain, under a cloud: no sun on the relief
+    return gr_cliff_mul(n, gr_nr, c.x, gru.lt[0], gru.lt[1], gru.lt[2], gru.cl.w, share, amount, gru.cl.z);
 }
 // soft patches and fine detail: a multiplier. sunlit: 1 in the sun, less in a sun shadow. The coarse albedo-map land (q.z > 0) takes the patches only.
 vec3 ground_mul(vec3 rel, vec3 texel, float sunlit) {

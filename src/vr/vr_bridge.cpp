@@ -3708,6 +3708,7 @@ void opt_bridge_apply(const char *k, const char *v) {
     }
     else if (is("SKYO_VR_BRIEFING")) skyo::brief::set_option(iv);   // B210
     else if (is("SKYO_VR_CAVE_LAMP_AUTO")) skyo::cave::g_lamp_auto.store(iv != 0 ? 1 : 0);   // B276
+    else if (is("SKYO_VR_CLIFF_STRENGTH")) skyo::cliff::g_level.store(iv < 0 ? 0 : iv > 2 ? 2 : iv);   // B277
     else if (is("SKYO_VR_SMOOTH")) { if (smooth::available()) smooth::mode_atomic().store(iv != 0 ? 1 : 0); }
     else if (is("SKYO_VR_HIDE_PARTS")) { if (hp_on()) g_hp_mod = iv == 1; }
     else if (is("SKYO_VR_HORIZON_LOCK")) { if (vl_enabled()) { g_vl_h = iv != 0; vl_save(); } }

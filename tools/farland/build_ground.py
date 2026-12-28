@@ -1,9 +1,10 @@
 """Sky Odyssey, the ground up close (B240, docs\\GROUND.md). Own code, numpy only; everything from the player's disc or calculated.
+  (B277: the byte also has strip axis << 4 and cliff relief << 6; ground_detail.bin has 5 pictures, 4 and 5 = our own rock wall)
   ground_tex.bin    : 'SKGT', u32 1, u32 textures, u32 ring check, u32 0; one byte per texture of the far land file: kind (1 grass, 2 rock, 3 sand, 4 snow, 5 wood) | may_vary << 3
   ground_detail.bin : 'SKGM', u32 1, u32 512, u32 3, u32 0; three RGBA8 pictures (grass, rock, sand): tone and slopes, calculated here
   valley.bin        : 'SKVL', u32 1, u32 cell, u32 width, u32 height; per cell shade and surface height
 usage: python build_ground.py --ring farland_ring.bin --ground ground.bin --heightmap heightmap.bin --out-dir build\\farland"""
-import argparse, os, struct, sys
+import argparse, os, struct, sys, zlib
 import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import build_forest as bfo
@@ -61,7 +62,7 @@ def survey(ring, ground_path):
         aniso = np.sqrt((jxx - jyy) ** 2 + 4 * jxy ** 2) / (jxx + jyy + 1e-9)
         F = np.abs(np.fft.fft2(lum - lum.mean())) ** 2; F[0, 0] = 0
         peak = np.sort(F.ravel())[-8:].sum() / (F.sum() + 1e-9)
-        meas.append(dict(w=w, h=h, mean=rgb.mean((0, 1)), sd=sd, seam=max(sx, sy), big=big, aniso=aniso, peak=peak, alpha=al.min()))
+        meas.append(dict(w=w, h=h, mean=rgb.mean((0, 1)), sd=sd, seam=max(sx, sy), seam_x=sx, seam_y=sy, big=big, aniso=aniso, peak=peak, alpha=al.min()))
     for t in range(NT):
         meas[t].update(area=area[t].sum() / 1e6, by=area[t] / 1e6, flat=flat[t] / max(area[t].sum(), 1), steep=steep[t] / max(area[t].sum(), 1),
                        mpr=float(np.median(np.concatenate(mpr[t]))) if mpr[t] else 0, forest=t in ftex)
@@ -217,7 +218,150 @@ def sand():
 
 def detail(path):
     with open(path, 'wb') as f:
-        f.write(struct.pack('<4s4I', b'SKGM', 1, N, 3, 0) + b''.join(l.tobytes() for l in (grass(), rock(), sand())))
+        f.write(struct.pack('<4s4I', b'SKGM', 1, N, 5, 0) + b''.join(l.tobytes() for l in (grass(), rock(), sand()) + cliff_layers()))
+
+
+
+
+def cliff_layers(seed=277):
+    rng = np.random.default_rng(seed)
+    fy, fx = np.meshgrid(np.fft.fftfreq(N, 1 / N), np.fft.fftfreq(N, 1 / N), indexing='ij')
+
+    def noise(tile, lu, lv):
+        """periodic noise with features about lu m wide and lv m tall, -1..1 roughly"""
+        cu, cv = tile / lu / 1.6, tile / lv / 1.6
+        a = np.exp(-((np.hypot(fx / cu, fy / cv) - 1.0) / 0.55) ** 2); a[0, 0] = 0
+        v = np.fft.ifft2(a * np.exp(2j * np.pi * rng.random((N, N)))).real
+        return v / (2.2 * v.std())
+
+    def box(a, r, ax):
+        c = np.cumsum(np.concatenate([a.take(range(-r - 1, 0), ax), a, a.take(range(r), ax)], ax), ax, dtype=np.float64)
+        return (c.take(range(2 * r + 1, c.shape[ax]), ax) - c.take(range(0, c.shape[ax] - 2 * r - 1), ax)) / (2 * r + 1)
+
+    def pack(h, tile, extra):
+        m = tile / N
+        gu = (np.roll(h, -1, 1) - np.roll(h, 1, 1)) / (2 * m); gv = (np.roll(h, -1, 0) - np.roll(h, 1, 0)) / (2 * m)
+        r = max(int(round(18.0 / m)), 1) if tile > 50 else max(int(round(0.9 / m)), 1)
+        cav = h - box(box(h, r, 0), r, 1)
+        tone = np.tanh(cav / (2.4 if tile > 50 else 0.22)) * (0.6 if tile > 50 else 0.26) + extra
+        out = np.full((N, N, 4), 255, np.uint8)
+        for i, v in enumerate((tone - tone.mean(), gu / 2, gv / 2)):
+            out[..., i] = np.clip(np.round(128 + 127 * np.clip(v, -1, 1)), 0, 255).astype(np.uint8)
+        return out
+
+    def cells(tile, nu, nv, warp):
+        """periodic irregular blocks, nu x nv over the tile: (two random numbers per block, distance past the nearest centre in blocks, x and y from the centre)"""
+        x = (u / tile + warp * noise(tile, tile / 6, tile / 6)) * nu
+        y = (v / tile + warp * noise(tile, tile / 6, tile / 6)) * nv
+        jx = rng.uniform(0.15, 0.85, (nv, nu)); jy = rng.uniform(0.15, 0.85, (nv, nu)); val = rng.uniform(-1, 1, (2, nv, nu))
+        x = np.broadcast_to(x, (N, N)); y = np.broadcast_to(y, (N, N))
+        ix = np.floor(x).astype(int); iy = np.floor(y).astype(int)
+        best = np.full((N, N), 1e9); a = np.zeros((N, N)); b = np.zeros((N, N)); ox = np.zeros((N, N)); oy = np.zeros((N, N))
+        for dy in (-1, 0, 1):
+            for dx in (-1, 0, 1):
+                cx = (ix + dx) % nu; cy = (iy + dy) % nv
+                px = x - (ix + dx + jx[cy, cx]); py = y - (iy + dy + jy[cy, cx])
+                d = px * px + py * py; m = d < best
+                best = np.where(m, d, best); a = np.where(m, val[0, cy, cx], a); b = np.where(m, val[1, cy, cx], b)
+                ox = np.where(m, px, ox); oy = np.where(m, py, oy)
+        return a, b, np.sqrt(best), ox, oy
+
+    # large: buttresses, ledges, blocks, a few deep cracks
+    L = 163.0
+    u = np.arange(N)[None, :] / N * L; v = np.arange(N)[:, None] / N * L
+    # buttresses: broad rounded masses between narrower bays
+    h = 9.0 * np.tanh(1.8 * noise(L, 52, 90)) + 1.5 * noise(L, 24, 30)
+    # blocks of rock, each set forward or back and a little tilted: their places, widths and heights are all irregular (no rows, B278)
+    wx = u + 6.0 * noise(L, 30, 30); wy = v + 6.0 * noise(L, 30, 30)
+    wx = np.broadcast_to(wx, (N, N)); wy = np.broadcast_to(wy, (N, N))
+    best = np.full((N, N), 1e9); a = np.zeros((N, N)); b = np.zeros((N, N)); ox = np.zeros((N, N)); oy = np.zeros((N, N))
+    for k in range(22):
+        sx = rng.uniform(9, 34); sy = rng.uniform(9, 30)
+        du = (np.mod(wx - rng.uniform(0, L) + L / 2, L) - L / 2) / sx; dv = (np.mod(wy - rng.uniform(0, L) + L / 2, L) - L / 2) / sy
+        d = du * du + dv * dv; m = d < best; val = rng.uniform(-1, 1, 2)
+        best = np.where(m, d, best); a = np.where(m, val[0], a); b = np.where(m, val[1], b); ox = np.where(m, du, ox); oy = np.where(m, dv, oy)
+    h = h + 1.0 * a + 0.75 * b * np.clip(oy, -1, 1) + 0.4 * a * np.clip(ox, -1, 1)
+    # ledges: 6 layers of uneven thickness, their edges wander, each broken along its length
+    wob = 6.0 * noise(L, 70, 70) + 1.5 * noise(L, 18, 18)
+    cuts = np.sort((np.arange(5) + rng.uniform(-0.45, 0.45, 5)) * L / 5)
+    z = np.mod(v + wob, L)
+    lay = np.searchsorted(cuts, z) % 5
+    lo = np.concatenate([[cuts[-1] - L], cuts]); hi = np.concatenate([cuts, [cuts[0] + L]])
+    idx = np.searchsorted(cuts, z)
+    f = (z - lo[idx]) / (hi[idx] - lo[idx])
+    step = np.clip(f / 0.7, 0, 1) - np.clip((f - 0.84) / 0.16, 0, 1)
+    amp = rng.uniform(0.2, 1.3, 5)[lay]
+    br = np.clip(0.35 + 1.7 * noise(L, 45, 30), 0, 1)
+    h = h + 3.6 * amp * br * step
+    ledge_tone = (rng.uniform(-1, 1, 5)[lay]) * 0.08 * np.clip(f / 0.08, 0, 1) * (1 - np.clip((f - 0.92) / 0.08, 0, 1))
+    # three cracks, unevenly spaced, nearly straight, of changing width and depth, dying out along their length
+    wander = 1.2 * noise(L, 40, 60)
+    for u0 in (0.09 * L, 0.34 * L, 0.78 * L):
+        ph = rng.uniform(0, 2 * np.pi, 5); t = 2 * np.pi * v / L
+        line = u0 + 2.5 * np.sin(t + ph[0]) + 0.7 * np.sin(2 * t + ph[1]) + wander
+        wide = 2.6 + 1.6 * np.sin(2 * t + ph[2]) + 0.8 * np.sin(5 * t + ph[3])
+        deep = np.clip(0.55 + 0.75 * np.sin(t + ph[4]), 0, 1)
+        d = np.mod(u - line + L / 2, L) - L / 2
+        h = h - 6.0 * deep * np.clip(1 - np.abs(d) / np.maximum(wide, 0.8), 0, 1) ** 1.3
+    big = pack(box(box(h, 1, 0), 1, 1), L, ledge_tone)
+    # small: blocks and rough grain, no upright lines
+    S = 23.0
+    u = np.arange(N)[None, :] / N * S; v = np.arange(N)[:, None] / N * S
+    a, b, _, ox, oy = cells(S, 5, 7, 0.05)
+    h = 0.2 * a + 0.16 * b * oy + 0.32 * noise(S, 5, 5) + 0.13 * noise(S, 2.0, 2.0) + 0.06 * noise(S, 0.8, 0.8) + 0.025 * noise(S, 0.3, 0.3)
+    small = pack(box(box(h, 1, 0), 1, 1), S, 0.0)
+    return big, small
+
+
+# ---- cliffs (B277, docs\CLIFFS.md): which pictures may be shifted along their strip, and which walls get relief
+def cliff_survey(ring):
+    NT = len(ring.tex)
+    area = np.zeros(NT); steep = np.zeros(NT); ulev = np.zeros(NT); vlev = np.zeros(NT)
+    for i in range(ring.nc):
+        V, I, gtex, skirt = ring.chunk(i)
+        k = (~skirt) & (gtex >= 0)
+        I, t = I[k], gtex[k]
+        if not len(t): continue
+        p = V['p'][I].astype(float); uv = V['uv'][I].astype(float)
+        e1 = p[:, 1] - p[:, 0]; e2 = p[:, 2] - p[:, 0]
+        n = np.cross(e1, e2); a2 = np.linalg.norm(n, axis=1)
+        a = a2 / 2
+        wall = np.abs(n[:, 1]) / (a2 + 1e-9) < 0.643   # steeper than 50 degrees
+        np.add.at(area, t, a); np.add.at(steep, t, a * wall)
+        d1 = uv[:, 1] - uv[:, 0]; d2 = uv[:, 2] - uv[:, 0]
+        det = d1[:, 0] * d2[:, 1] - d1[:, 1] * d2[:, 0]
+        ok = wall & (np.abs(det) > 1e-7)
+        if not ok.any(): continue
+        e1, e2, d1, d2, det, a, t = e1[ok], e2[ok], d1[ok], d2[ok], det[ok], a[ok], t[ok]
+        tu = (e1 * d2[:, 1:2] - e2 * d1[:, 1:2]) / det[:, None]   # world step per unit of u
+        tv = (e2 * d1[:, 0:1] - e1 * d2[:, 0:1]) / det[:, None]
+        su = np.abs(tu[:, 1]) / (np.linalg.norm(tu, axis=1) + 1e-9); sv = np.abs(tv[:, 1]) / (np.linalg.norm(tv, axis=1) + 1e-9)
+        np.add.at(ulev, t, a * ((su < 0.35) & (sv > su))); np.add.at(vlev, t, a * ((sv < 0.35) & (su > sv)))
+    return area, steep, ulev, vlev
+
+
+# seen by eye on contact sheets (I277): walls that are man-made (temple blocks, carvings, pillars, buildings, houses with windows), lava, and pictures with one dark opening or a left / right split.
+# No shift and no relief on these. Named by the CRC32 of the picture's pixels, so that the list holds if the ring file numbers its textures differently.
+CLIFF_VETO = frozenset((
+    0x00a53987, 0x01b2e074, 0x054c9bb7, 0x101cb302, 0x12a1b1e1, 0x12e5c62f, 0x138bf19f, 0x19a79883, 0x1ad0d6a8, 0x24cf98b5,
+    0x252fbf77, 0x26abcf22, 0x28eefa0a, 0x2903201b, 0x2a928072, 0x39095d44, 0x3a5e787c, 0x45d8a406, 0x4bfa2371, 0x4fb65506,
+    0x52112f58, 0x524911a6, 0x5aa2cdab, 0x5bfc9bd3, 0x60a12dc3, 0x60fb1f65, 0x66e50024, 0x6f659e5b, 0x72b957c0, 0x7630949d,
+    0x7e7bdfcd, 0x800503d9, 0x82cb2061, 0x88a75bcc, 0x8951f789, 0x8a7b5124, 0x8e0180db, 0x9182590a, 0x92e5b403, 0x940eb724,
+    0x9516eb8b, 0x97679080, 0xa46783ca, 0xa52034f3, 0xc0117a7e, 0xc0f4591e, 0xc228a934, 0xc771f660, 0xd883cff4, 0xdb9bd060,
+    0xde39ac8e, 0xe44e185b, 0xe565639f, 0xee1b7295, 0xf12ec4c7, 0xf1376fad, 0xf5757c4f, 0xf69f8176, 0xfd5a56ac))
+
+
+def cliff_bits(t, m, vary, kind, why, area, steep, ulev, vlev, veto=False):
+    """bits to add to the texture's byte: strip axis << 4 (1 = shift u, 2 = shift v), relief << 6"""
+    if veto or why in ('tiny', 'lava / cloud', 'see-through') or kind in (0, 4) or area[t] <= 0: return 0
+    share = steep[t] / area[t]
+    bits = 0
+    if share >= 0.25: bits |= 64
+    if not vary and share >= 0.25:
+        axis = 1 if ulev[t] >= 0.8 * steep[t] else 2 if vlev[t] >= 0.8 * steep[t] else 0
+        # the picture's two edges across the shift must meet (the same measure as 'edges do not meet')
+        if axis and m['seam_' + ('x' if axis == 1 else 'y')] <= 1.55: bits |= axis << 4
+    return bits
 
 
 # ---- valleys
@@ -271,11 +415,12 @@ def main():
     meas = survey(ring, a.ground)
     code = bytearray()
     nv = 0
+    cs = cliff_survey(ring)
     for t, m in enumerate(meas):
-        v, kind, _ = classify(t, m)
+        v, kind, why = classify(t, m)
         if t in VETO: v = 0
         nv += v
-        code.append(kind | v << 3)
+        code.append(kind | v << 3 | cliff_bits(t, m, v, kind, why, *cs, veto=zlib.crc32(ring.texture(t).tobytes()) in CLIFF_VETO))
     with open(os.path.join(a.out_dir, 'ground_tex.bin'), 'wb') as f:
         f.write(struct.pack('<4s4I', b'SKGT', 1, len(code), ring.check, 0) + bytes(code))
     print('ground_tex.bin: %d textures, %d may be varied' % (len(code), nv))

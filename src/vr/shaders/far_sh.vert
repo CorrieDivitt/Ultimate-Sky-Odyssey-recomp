@@ -23,6 +23,7 @@ layout(location = 1) out vec4 col;
 layout(location = 2) out vec3 col0;   // the first light's part of the colour (same scale as col)
 layout(location = 3) out vec3 rel;    // position relative to the game's eye
 layout(location = 4) out float caveS;   // B274: daylight at the vertex
+layout(location = 6) out vec3 vnrm;   // B277: the smooth normal, for the cliffs
 layout(location = 5) out vec3 camb;     // B275: the colour in the cave's own light (the same scale as col)
 void main() {
     vec3 p = in_pos;
@@ -32,6 +33,7 @@ void main() {
     vec3 n = in_nrm.xyz;
     const float nl = length(n);
     n = nl > 1e-4 ? n / nl : vec3(0.0, -1.0, 0.0);
+    vnrm = n;
     const float d0 = max(0.0, dot(n, vec3(L.q0.x, L.q1.x, L.q2.x)));
     const float d1 = max(0.0, dot(n, vec3(L.q0.y, L.q1.y, L.q2.y)));
     const float d2 = max(0.0, dot(n, vec3(L.q0.z, L.q1.z, L.q2.z)));

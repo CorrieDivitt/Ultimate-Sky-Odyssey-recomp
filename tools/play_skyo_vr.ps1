@@ -26,7 +26,7 @@
 #       -AltCap <m>           B86 test: above 6000 m altitude the game's own far limit is capped at <m> metres (SKYO_FAR_ALT_CAP); our far land still draws
 #       -InputProbe           B150: log-only input probe for this run (SKYO_INPUT_PROBE=1): input_probe.txt in the run's log folder
 #       -Pause                wait for Enter before closing the window on an error (used by "Play Sky Odyssey VR.cmd")
-param([string]$Run = ("run_" + (Get-Date -Format "yyyy-MM-dd_HH-mm")), [switch]$CheckOnly, [string]$Build = "skyo_vr", [string]$Save = "", [switch]$Pause, [switch]$NoHotas, [switch]$NoLanding, [switch]$NoOpenWorld, [switch]$NoShadows, [switch]$NoLightning, [switch]$NoSharpMenus, [switch]$NoHighFlight, [switch]$NoUfoLook, [switch]$NoUfoGlow, [switch]$NoDensityHold, [switch]$NoSportsModel, [int]$AltCap = 0, [switch]$SrLog, [switch]$UnlockPlanes, [switch]$Speedrun, [switch]$LiveSplit, [switch]$Ghost, [switch]$InputProbe, [switch]$HudEyes, [switch]$HudQuad, [ValidateSet("manual","run","mission")][string]$SpeedrunMode = "run")
+param([string]$Run = ("run_" + (Get-Date -Format "yyyy-MM-dd_HH-mm")), [switch]$CheckOnly, [string]$Build = "skyo_vr", [string]$Save = "", [switch]$Pause, [switch]$NoHotas, [switch]$NoLanding, [switch]$NoOpenWorld, [switch]$NoShadows, [switch]$NoLightning, [switch]$NoSharpMenus, [switch]$NoHighFlight, [switch]$NoUfoLook, [switch]$NoUfoGlow, [switch]$NoDensityHold, [switch]$NoSportsModel, [int]$AltCap = 0, [switch]$SrLog, [switch]$UnlockPlanes, [switch]$Speedrun, [switch]$LiveSplit, [switch]$Ghost, [switch]$InputProbe, [switch]$HudEyes, [switch]$HudQuad, [switch]$NoCliffVary, [switch]$NoCliffRelief, [ValidateRange(1,2)][int]$CliffStrength = 2, [ValidateSet("manual","run","mission")][string]$SpeedrunMode = "run")
 
 $root = Split-Path -Parent $PSScriptRoot
 $proj = if (Test-Path -LiteralPath (Join-Path $root "external\ps2-native-recomp")) { $root } else { (Resolve-Path (Join-Path $root "..\..")).Path }   # a git worktree under <project>\build\: the runtime, data and saves live in the project
@@ -122,6 +122,9 @@ if ($HudEyes) { $settings["SKYO_VR_HUD_TARGET"] = "eyes" }   # menu panel inside
 if ($HudQuad) { $settings["SKYO_VR_HUD_TARGET"] = "quad" }   # B123: the way back to the XR quad layer (the default since B123 is eyes)
 if ($LiveSplit) { $settings["SKYO_LIVESPLIT"] = "1" }   # B111: also sends starttimer / split / reset to LiveSplit's pipe (LiveSplit running, its server started)
 if ($InputProbe) { $settings["SKYO_INPUT_PROBE"] = "1" }   # B150: log only
+if ($NoCliffVary) { $settings["SKYO_VR_CLIFF_VARY"] = "0" }   # B277 (docs\CLIFFS.md): no strip shifting on rock walls
+if ($NoCliffRelief) { $settings["SKYO_VR_CLIFF_RELIEF"] = "0" }   # B277: no relief on cliff faces
+if ($PSBoundParameters.ContainsKey("CliffStrength")) { $settings["SKYO_VR_CLIFF_STRENGTH"] = "$CliffStrength" }   # B277: 1 subtle, 2 strong; without it PC OPTIONS > PICTURE > CLIFFS decides
 foreach ($k in $settings.Keys) { Set-Item ("Env:" + $k) $settings[$k] }
 
 $saveDefault = (Join-Path $proj "saves\skyo_owner.ps2")

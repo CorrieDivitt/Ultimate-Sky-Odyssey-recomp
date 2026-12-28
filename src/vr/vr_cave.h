@@ -311,4 +311,7 @@ inline const char *craft_vblank(std::uint64_t frame, const std::uint8_t *ram) {
 }
 
 }  // namespace cave
+namespace cliff {
+inline std::atomic<int> g_level{-1};   // B277: PC OPTIONS "CLIFFS" (0 off, 1 subtle, 2 strong); -1 = as SKYO_VR_CLIFF_STRENGTH said at start
+}  // namespace cliff
 }  // namespace skyo

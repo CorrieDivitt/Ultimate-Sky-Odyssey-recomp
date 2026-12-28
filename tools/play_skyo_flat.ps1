@@ -1,6 +1,7 @@
 ﻿# Starts Sky Odyssey FLAT (the flat-screen build, docs\FLAT_MODE.md): one camera, our renderer in the window, no headset, no OpenXR.
 # Use:  powershell -ExecutionPolicy Bypass -File "F:\Sky Odyssey\tools\play_skyo_flat.ps1" flat01
 #       -CheckOnly            print what would be started, start nothing
+#       -NoCliffVary / -NoCliffRelief / -CliffStrength 1|2   B277 (docs\CLIFFS.md): rock walls without strip shifting / without relief; subtle (1) or strong (2, the default)
 #       -Speedrun             B111 / B112 (docs\SPEEDRUN.md): the speedrun timer ON (SKYO_SPEEDRUN=1) with the on-screen timer (SKYO_SPEEDRUN_HUD=1) and the start at Begin Mission (SKYO_SPEEDRUN_AUTOSTART); Numpad * = reset and start, Numpad / = reset
 #       -SpeedrunMode run|mission|manual   with -Speedrun: run (default) = Begin Mission starts a run if none is running (full-run practice, later missions split into it); mission = every Begin Mission restarts the timer (single-mission practice); manual = keys only
 #       -Ghost                B113 prototype (docs\SPEEDRUN.md "Ghost replays"): SKYO_GHOST=1: records your plane on every flight, saves the fastest clear per stage / mode / aircraft to saves\ghosts\, draws the best one as a ghost plane (flat chase views)
@@ -29,7 +30,7 @@
 #       skyo_flat8 = skyo_flat7 plus: calm shore foam (SKYO_VR_SEA_FOAM_STYLE), the minimap owner rule (SKYO_VR_MINIMAP_OWNER), F11 that always switches window / full screen (docs\FLAT_MODE.md fault 26)
 # Other settings are SKYO_FLAT_* variables (FOV, resolution scale, MSAA, vsync, limiter, HUD safe width): see docs\FLAT_MODE.md. This script clears every SKYO_*/PS2_* variable first.
 param([string]$Run = ("flat_" + (Get-Date -Format "yyyy-MM-dd_HH-mm")), [switch]$CheckOnly, [int]$Width = 0, [int]$Height = 0, [switch]$Windowed, [switch]$Fullscreen,
-      [string]$Save = "", [string]$Pnr = "", [string]$Data = "", [switch]$Pause, [string]$Build = "skyo_flat_beta", [string]$Landing = "", [switch]$NoLanding, [switch]$NoOpenWorld, [switch]$NoShadows, [switch]$NoLightning, [switch]$NoSharpMenus, [switch]$NoHighFlight, [switch]$NoUfoLook, [switch]$NoUfoGlow, [switch]$NoDensityHold, [switch]$NoSportsModel, [switch]$SrLog, [switch]$UnlockPlanes, [switch]$Speedrun, [switch]$LiveSplit, [switch]$Ghost, [switch]$InputProbe, [ValidateSet("manual","run","mission")][string]$SpeedrunMode = "run")
+      [string]$Save = "", [string]$Pnr = "", [string]$Data = "", [switch]$Pause, [string]$Build = "skyo_flat_beta", [string]$Landing = "", [switch]$NoLanding, [switch]$NoOpenWorld, [switch]$NoShadows, [switch]$NoLightning, [switch]$NoSharpMenus, [switch]$NoHighFlight, [switch]$NoUfoLook, [switch]$NoUfoGlow, [switch]$NoDensityHold, [switch]$NoSportsModel, [switch]$SrLog, [switch]$UnlockPlanes, [switch]$Speedrun, [switch]$LiveSplit, [switch]$Ghost, [switch]$InputProbe, [switch]$NoCliffVary, [switch]$NoCliffRelief, [ValidateRange(1,2)][int]$CliffStrength = 2, [ValidateSet("manual","run","mission")][string]$SpeedrunMode = "run")
 
 $root = Split-Path -Parent $PSScriptRoot
 if ($Data) { $data = $Data }
@@ -123,6 +124,9 @@ if ($Speedrun -or $LiveSplit) {   # B111 / B112 (docs\SPEEDRUN.md): the speedrun
 if ($Ghost) { $settings["SKYO_GHOST"] = "1" }   # B113: the ghost prototype (records, saves, draws in the flat chase views); off without the switch
 if ($LiveSplit) { $settings["SKYO_LIVESPLIT"] = "1" }   # B111: also sends starttimer / split / reset to LiveSplit's pipe (LiveSplit running, its server started)
 if ($InputProbe) { $settings["SKYO_INPUT_PROBE"] = "1" }   # B150: log only
+if ($NoCliffVary) { $settings["SKYO_VR_CLIFF_VARY"] = "0" }   # B277 (docs\CLIFFS.md): no strip shifting on rock walls
+if ($NoCliffRelief) { $settings["SKYO_VR_CLIFF_RELIEF"] = "0" }   # B277: no relief on cliff faces
+if ($PSBoundParameters.ContainsKey("CliffStrength")) { $settings["SKYO_VR_CLIFF_STRENGTH"] = "$CliffStrength" }   # B277: 1 subtle, 2 strong; without it PC OPTIONS > PICTURE > CLIFFS decides
 foreach ($k in $settings.Keys) { Set-Item ("Env:" + $k) $settings[$k] }
 
 if ($Save -and -not [IO.Path]::IsPathRooted($Save)) { $Save = Join-Path $data $Save }   # B153: a short path means the project folder (the game starts in another folder)

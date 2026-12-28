@@ -14,8 +14,8 @@ for name in names:
         b = open(spv, 'rb').read()
     words = struct.unpack('<%dI' % (len(b) // 4), b)
     out.append('static const std::uint32_t k_%s_spv[%d] = {' % (name.replace('.', '_'), len(words)))
-    for i in range(0, len(words), 8):
-        out.append('    ' + ', '.join('0x%08x' % w for w in words[i:i + 8]) + ',')
+    for i in range(0, len(words), 16):   # compact: the commit check stops files over 1 MB
+        out.append(','.join('0x%x' % w for w in words[i:i + 16]) + ',')
     out.append('};')
     out.append('')
 open(os.path.join(here, 'vr_shadow_spv.h'), 'w', newline='\n').write('\n'.join(out))

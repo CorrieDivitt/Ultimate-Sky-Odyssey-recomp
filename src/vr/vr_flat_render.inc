@@ -33,6 +33,180 @@
     // pacing and log
     Clock::time_point flat_next_{}, flat_last_present_{}, flat_stat_t_{};
     Percentiles flat_dt_, flat_cpu_ms_, flat_fence_ms_, flat_acq_ms_, flat_pres_ms_, flat_feed_ms_, flat_rec_ms_, flat_sub_ms_, flat_coll_ms_;
+    // B279 SKYO_FLAT_EVEN_CLOCK (default 1; 0 = the sample time is the loop's own now + lead, as before): under vsync the flat camera smoothing samples on an even clock (vr_evenclock.h). Key M (SKYO_FLAT_EVEN_CLOCK_KEY) switches it in flight.
+    skyo::EvenClock ec_;                 // SKYO_FLAT_EVEN_CLOCK=2: b280's clock (estimates the refresh length from the loop)
+    skyo::ScreenClock sck_;              // B281, =1 (default): refresh length from the screen
+    int ec_mode_ = 1, ec_shown_[3] = {};
+    void *ec_monitor_ = nullptr;
+    std::uint64_t ec_hz_resizes_ = ~0ull;
+    double ec_behind_max_ = 0.0;
+    Percentiles ec_behind_;
+    std::FILE *ec_trace_ = nullptr;      // SKYO_FLAT_EVEN_TRACE=<file>: one line per picture (for replaying the clock offline)
+    int ec_on_ = -1, ec_vk_ = 0;
+    bool ec_key_was_ = false;
+    std::vector<std::uint64_t> ec_key_test_;
+    std::uint64_t ec_last_present_ = ~0ull, ec_resizes_ = 0;
+    int ec_speed_ = -1;
+    Percentiles ec_step_, ec_lag_ms_, ec_vs_ms_;
+    double ec_prev_phi_ = 0.0;
+    std::uint64_t ec_prev_phi_present_ = ~0ull, ec_extra_said_ = 0;
+    // B279: one line for a present interval over 12 ms (at most 3 per second), written one picture later, when its GPU time is known
+    VkQueryPool ec_qp_ = VK_NULL_HANDLE;
+    bool ec_qp_tried_ = false, ec_gpu_pending_ = false, ec_iv_pending_ = false, ec_iv_new_ = false;
+    double ec_ts_period_ = 0.0, ec_gpu_ms_ = -1.0, ec_iv_ms_ = 0.0, ec_iv_fence_ = 0.0, ec_iv_acq_ = 0.0, ec_iv_gpu_before_ = -1.0;
+    std::uint64_t ec_iv_present_ = 0;
+    Clock::time_point ec_iv_window_{};
+    int ec_iv_count_ = 0, ec_iv_skipped_ = 0;
+
+    static std::string ec_wall() {
+        const auto n = std::chrono::system_clock::now();
+        const std::time_t s = std::chrono::system_clock::to_time_t(n);
+        const int ms = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(n.time_since_epoch()).count() % 1000);
+        char b[32] = "", out[40];
+        if (const std::tm *tm = std::localtime(&s)) std::strftime(b, sizeof b, "%H:%M:%S", tm);
+        std::snprintf(out, sizeof out, "%s.%03d", b, ms);
+        return out;
+    }
+    void ec_keys() {
+        if (ec_on_ < 0) {
+            const char *e = std::getenv("SKYO_FLAT_EVEN_CLOCK");
+            ec_on_ = e && e[0] == '0' ? 0 : 1;
+            ec_mode_ = e && e[0] == '2' ? 2 : 1;
+            sck_.whole = e && e[0] == '3';
+            if (const char *p = std::getenv("SKYO_FLAT_EVEN_TRACE")) {
+                ec_trace_ = std::fopen(p, "w");
+                if (ec_trace_) std::fprintf(ec_trace_, "present target_ms sample_ms fence_wait_ms refresh_ms\n");
+            }
+            const char *k = std::getenv("SKYO_FLAT_EVEN_CLOCK_KEY");
+            ec_vk_ = k ? std::atoi(k) : 'M';
+            if (const char *t = std::getenv("SKYO_FLAT_EVEN_CLOCK_KEY_TEST"))   // TEST ONLY (hidden runs cannot press keys): present numbers at which the key is taken as pressed
+                for (const char *c = t; *c;) { char *e2 = nullptr; const unsigned long long v = std::strtoull(c, &e2, 10); if (e2 == c) break; ec_key_test_.push_back(v); c = e2; while (*c == ',') ++c; }
+            std::fprintf(stderr, "[skyo-even] even motion %s at start (SKYO_FLAT_EVEN_CLOCK; 0 = the sample time is the loop's now; 1 = refresh from the screen; 2 = the b280 clock; 3 = as 1 with whole refreshes also under load); key with virtual-key code %d switches it (SKYO_FLAT_EVEN_CLOCK_KEY, 0 = none); used only with FIFO vsync and camera smoothing on\n", ec_on_ ? "ON" : "OFF", ec_vk_);
+        }
+        bool press = std::find(ec_key_test_.begin(), ec_key_test_.end(), flat_presents_) != ec_key_test_.end();
+        if (press) ec_key_test_.erase(std::find(ec_key_test_.begin(), ec_key_test_.end(), flat_presents_));
+#ifdef _WIN32
+        if (ec_vk_) {   // only when our window is in front
+            DWORD front = 0;
+            GetWindowThreadProcessId(GetForegroundWindow(), &front);
+            const bool k = front == GetCurrentProcessId() && (GetAsyncKeyState(ec_vk_) & 0x8000) != 0;
+            if (k && !ec_key_was_) press = true;
+            ec_key_was_ = k;
+        }
+#endif
+        if (!press) return;
+        ec_print();   // the numbers of the state that ends here
+        ec_on_ = ec_on_ ? 0 : 1;
+        ec_.reset(), sck_.reset();
+        skyo::opt::toast(ec_on_ ? "EVEN MOTION: ON" : "EVEN MOTION: OFF", skyo::opt::kToastCave, 2500);
+        std::fprintf(stderr, "[skyo-even] %s even motion %s (key), present %llu, mesh field %llu\n", ec_wall().c_str(), ec_on_ ? "ON" : "OFF", static_cast<unsigned long long>(flat_presents_), static_cast<unsigned long long>(mesh_ ? mesh_->field : 0));
+    }
+    // B281: the refresh length of the monitor the window is on, from its current display mode (never from the frame rate). Asked again when the window changes monitor or the swapchain is rebuilt.
+    void ec_screen_refresh() {
+#ifdef _WIN32
+        const HMONITOR mon = MonitorFromWindow(static_cast<HWND>(g_flat.hwnd.load()), MONITOR_DEFAULTTONEAREST);
+        if (mon == ec_monitor_ && ec_hz_resizes_ == flat_resizes_) return;
+        ec_monitor_ = mon, ec_hz_resizes_ = flat_resizes_;
+        double hz = 0.0;
+        MONITORINFOEXW mi{};
+        mi.cbSize = sizeof mi;
+        UINT32 np = 0, nm = 0;
+        if (GetMonitorInfoW(mon, &mi) && GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &np, &nm) == ERROR_SUCCESS) {
+            std::vector<DISPLAYCONFIG_PATH_INFO> paths(np);
+            std::vector<DISPLAYCONFIG_MODE_INFO> modes(nm);
+            if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &np, paths.data(), &nm, modes.data(), nullptr) == ERROR_SUCCESS)
+                for (UINT32 i = 0; i < np && hz <= 0.0; ++i) {
+                    DISPLAYCONFIG_SOURCE_DEVICE_NAME sn{};
+                    sn.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, sn.header.size = sizeof sn;
+                    sn.header.adapterId = paths[i].sourceInfo.adapterId, sn.header.id = paths[i].sourceInfo.id;
+                    const DISPLAYCONFIG_RATIONAL r = paths[i].targetInfo.refreshRate;
+                    if (DisplayConfigGetDeviceInfo(&sn.header) == ERROR_SUCCESS && !wcscmp(sn.viewGdiDeviceName, mi.szDevice) && r.Numerator && r.Denominator)
+                        hz = static_cast<double>(r.Numerator) / r.Denominator;
+                }
+        }
+        const double t = hz > 20.0 && hz < 1000.0 ? 1e9 / hz : 0.0;
+        if (std::fabs(t - sck_.period_ns) > 1e3) {
+            sck_.period_ns = t, sck_.reset();
+            if (t > 0.0) std::fprintf(stderr, "[skyo-even] screen refresh %.3f Hz = %.3f ms (from the display mode)\n", hz, t / 1e6);
+            else std::fprintf(stderr, "[skyo-even] the screen's refresh rate could not be read: using the b280 clock\n");
+        }
+#endif
+    }
+    // the sample time for this picture
+    double ec_time(double target_ns) {
+        const int speed = skyo::opt::g_clk_on.load() && skyo::opt::g_clk_active.load() ? skyo::opt::g_clk_idx.load() : -1;
+        if (flat_resizes_ != ec_resizes_) ec_resizes_ = flat_resizes_, ec_.forget(), sck_.reset();
+        if (speed != ec_speed_ || flat_presents_ != ec_last_present_ + 1) ec_.reset(), sck_.reset();   // another clock speed; pictures that were not ours in between (loading, menu, held)
+        ec_speed_ = speed, ec_last_present_ = flat_presents_;
+        if (!ec_on_ || sc_mode_ != VK_PRESENT_MODE_FIFO_KHR) { ec_.reset(), sck_.reset(); return target_ns; }
+        if (ec_mode_ == 1) {
+            ec_screen_refresh();
+            if (sck_.period_ns > 0.0) {
+                const double t = sck_.step(target_ns);
+                ++ec_shown_[std::min(sck_.refreshes, 3) - 1];
+                const double behind = (target_ns - t) / 1e6;
+                ec_behind_.add(behind), ec_behind_max_ = std::max(ec_behind_max_, behind);
+                return t;
+            }
+        }
+        return ec_.step(target_ns);
+    }
+    void ec_note(double target_ns, double t_ns, double fence_ms) {
+        if (!sm_active_) return;
+        if (ec_trace_) std::fprintf(ec_trace_, "%llu %.4f %.4f %.3f %.4f\n", static_cast<unsigned long long>(flat_presents_), target_ns / 1e6, t_ns / 1e6, fence_ms, sck_.period_ns / 1e6);
+        if (ec_prev_phi_present_ + 1 == flat_presents_) {
+            const double step = (sm_phi_ - ec_prev_phi_) * smooth::kFieldNs / 1e6;
+            if (step > -100.0 && step < 100.0) ec_step_.add(step);
+        }
+        ec_prev_phi_ = sm_phi_, ec_prev_phi_present_ = flat_presents_;
+        ec_lag_ms_.add((sm_newest_ - sm_phi_) * smooth::kFieldNs / 1e6);
+        ec_vs_ms_.add((t_ns - target_ns) / 1e6);
+    }
+    void ec_print() {
+        if (!ec_step_.v.empty()) {
+            const double m = ec_step_.mean();
+            double s2 = 0, mx = 0;
+            for (double v : ec_step_.v) s2 += (v - m) * (v - m), mx = std::max(mx, std::fabs(v - m));
+            std::fprintf(stderr, "[skyo-even] %s even motion %s | sample step per picture ms: mean %.2f, spread rms %.3f max %.2f (n %zu) | sample %.2f ms behind the newest field | sample time minus today's (now + lead) %+.3f ms (plus = newer, less delay) | refresh %.3f ms, refreshes counted as missed %llu\n", ec_wall().c_str(),
+                         ec_on_ ? "ON" : "OFF", m, std::sqrt(s2 / static_cast<double>(ec_step_.v.size())), mx, ec_step_.v.size(), ec_lag_ms_.mean(), ec_vs_ms_.mean(), (ec_mode_ == 1 && sck_.period_ns > 0.0 ? sck_.period_ns : ec_.period_ns) / 1e6, static_cast<unsigned long long>(ec_mode_ == 1 && sck_.period_ns > 0.0 ? static_cast<std::uint64_t>(ec_shown_[1] + 2 * ec_shown_[2]) : ec_.extra_total - ec_extra_said_));
+        }
+        const int shown = ec_shown_[0] + ec_shown_[1] + ec_shown_[2];
+        if (shown) std::fprintf(stderr, "[skyo-even] pictures by refreshes (MODELLED from the loop's intervals, not measured): 1 %.1f %%, 2 %.1f %%, 3+ %.1f %% | sample older than today's mean %+.2f max %+.2f ms | %s\n",
+                                100.0 * ec_shown_[0] / shown, 100.0 * ec_shown_[1] / shown, 100.0 * ec_shown_[2] / shown, ec_behind_.mean(), ec_behind_max_, sck_.over ? "not keeping up" : "keeping up");
+        ec_shown_[0] = ec_shown_[1] = ec_shown_[2] = 0, ec_behind_max_ = 0.0, ec_behind_.clear();
+        if (ec_trace_) std::fflush(ec_trace_);
+        ec_extra_said_ = ec_.extra_total;
+        ec_step_.clear(), ec_lag_ms_.clear(), ec_vs_ms_.clear();
+    }
+    // GPU time of a whole submission: a time stamp at the start and one at the end of the command buffer
+    void ec_gpu_read() {
+        ec_gpu_ms_ = -1.0;
+        if (!ec_gpu_pending_) return;
+        std::uint64_t r[2] = {};
+        if (vkGetQueryPoolResults(dev_, ec_qp_, 0, 2, sizeof r, r, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) ec_gpu_ms_ = static_cast<double>(r[1] - r[0]) * ec_ts_period_ * 1e-6;
+        ec_gpu_pending_ = false;
+    }
+    void ec_gpu_begin() {
+        if (!ec_qp_tried_) {
+            ec_qp_tried_ = true;
+            VkPhysicalDeviceProperties pr{};
+            vkGetPhysicalDeviceProperties(gpu_, &pr);
+            ec_ts_period_ = pr.limits.timestampPeriod;
+            VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+            qi.queryType = VK_QUERY_TYPE_TIMESTAMP, qi.queryCount = 2;
+            if (!pr.limits.timestampComputeAndGraphics || !(ec_ts_period_ > 0.0) || vkCreateQueryPool(dev_, &qi, nullptr, &ec_qp_) != VK_SUCCESS) ec_qp_ = VK_NULL_HANDLE;
+        }
+        if (!ec_qp_) return;
+        vkCmdResetQueryPool(cmd_, ec_qp_, 0, 2);
+        vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, ec_qp_, 0);
+    }
+    void ec_interval_print() {
+        if (!ec_iv_pending_) return;
+        ec_iv_pending_ = false;
+        std::fprintf(stderr, "[skyo-flat] long interval: present %llu, %.2f ms | fence wait %.2f, acquire %.2f ms | GPU time of its submission %.2f ms (the one before %.2f) | new game field: %s | even motion %s%s\n", static_cast<unsigned long long>(ec_iv_present_), ec_iv_ms_, ec_iv_fence_, ec_iv_acq_,
+                     ec_gpu_ms_, ec_iv_gpu_before_, ec_iv_new_ ? "yes" : "no", ec_on_ ? "ON" : "OFF", ec_iv_skipped_ ? " (more long intervals not listed)" : "");
+        ec_iv_skipped_ = 0;
+    }
     std::uint64_t flat_presents_ = 0, flat_ours_ = 0, flat_pnr_ = 0, flat_new_mesh_ = 0, flat_new_pnr_ = 0, flat_resizes_ = 0, flat_last_mesh_field_ = ~0ull;
     std::uint64_t flat_dbg_errors_ = 0;
     bool flat_val_layer_ = false;   // B62: the validation layer really is in this instance (the shutdown line says so: 0 messages mean nothing with the layer off)
@@ -87,6 +261,56 @@
     bool flat_want_full_ = false, flat_margin_user_ = false;
     std::string flat_snap_what_;   // B80 test only
     float flat_margin_now_ = -1.0f, flat_margin_v_now_ = -1.0f;
+    // B280 SKYO_FLAT_FRAMES=2: what each of the two frames has of its own (the live members hold the current frame's; the other's wait here)
+    struct FlFrame {
+        VkFence fence = VK_NULL_HANDLE;
+        VkCommandBuffer cmd = VK_NULL_HANDLE;
+        VkSemaphore acq = VK_NULL_HANDLE;
+        VkBuffer rb = VK_NULL_HANDLE, thumb = VK_NULL_HANDLE;
+        VkDeviceMemory rb_mem = VK_NULL_HANDLE, thumb_mem = VK_NULL_HANDLE;
+        std::uint8_t *rb_ptr = nullptr, *thumb_ptr = nullptr;
+        VkDeviceSize rb_cap = 0;
+        bool thumb_pending = false, dump_pending = false, qp_tried = false, gpu_pending = false;
+        FlatMeta meta{};
+        std::uint32_t w = 0, h = 0;
+        VkQueryPool qp = VK_NULL_HANDLE;
+        Clock::time_point started{};
+    } fl_o_;
+    Clock::time_point fl_started_{};
+    Percentiles fl_age_ms_;
+    void fl_swap_frame() {
+        if (!fl_two()) return;
+        if (!fl_o_.fence) {
+            VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+            fci.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+            vk_check(vkCreateFence(dev_, &fci, nullptr, &fl_o_.fence), "vkCreateFence");
+            VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+            cai.commandPool = pool_, cai.commandBufferCount = 1;
+            vk_check(vkAllocateCommandBuffers(dev_, &cai, &fl_o_.cmd), "vkAllocateCommandBuffers");
+        }
+        if (!fl_o_.acq) {
+            VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+            vk_check(vkCreateSemaphore(dev_, &sci, nullptr, &fl_o_.acq), "vkCreateSemaphore");
+        }
+        std::swap(fence_, fl_o_.fence), std::swap(cmd_, fl_o_.cmd), std::swap(acq_sem_, fl_o_.acq);
+        std::swap(flat_rb_, fl_o_.rb), std::swap(flat_rb_mem_, fl_o_.rb_mem), std::swap(flat_rb_ptr_, fl_o_.rb_ptr), std::swap(flat_rb_cap_, fl_o_.rb_cap);
+        std::swap(thumb_buf_, fl_o_.thumb), std::swap(thumb_buf_mem_, fl_o_.thumb_mem), std::swap(thumb_ptr_, fl_o_.thumb_ptr);
+        std::swap(flat_thumb_pending_, fl_o_.thumb_pending), std::swap(flat_dump_pending_, fl_o_.dump_pending), std::swap(flat_meta_, fl_o_.meta), std::swap(flat_ring_w_, fl_o_.w), std::swap(flat_ring_h_, fl_o_.h);
+        std::swap(ec_qp_, fl_o_.qp), std::swap(ec_qp_tried_, fl_o_.qp_tried), std::swap(ec_gpu_pending_, fl_o_.gpu_pending), std::swap(fl_started_, fl_o_.started);
+        fl_other_fence_ = fl_o_.fence;
+        // test output only: each frame needs its own copy targets (the other's were made with the swapchain)
+        if ((fset_.dump_dir || flat_trace_) && sc_ext_.width && (!thumb_buf_ || flat_rb_cap_ < static_cast<VkDeviceSize>(sc_ext_.width) * sc_ext_.height * 4)) flat_make_readback(static_cast<VkDeviceSize>(sc_ext_.width) * sc_ext_.height * 4);
+    }
+    void fl_free_frame() {   // the device is idle
+        if (!fl_o_.fence) return;
+        fl_other_fence_ = VK_NULL_HANDLE;
+        vkDestroyFence(dev_, fl_o_.fence, nullptr);
+        if (fl_o_.acq) vkDestroySemaphore(dev_, fl_o_.acq, nullptr);
+        if (fl_o_.rb) vkDestroyBuffer(dev_, fl_o_.rb, nullptr), vkFreeMemory(dev_, fl_o_.rb_mem, nullptr);
+        if (fl_o_.thumb) vkDestroyBuffer(dev_, fl_o_.thumb, nullptr), vkFreeMemory(dev_, fl_o_.thumb_mem, nullptr);
+        if (fl_o_.qp) vkDestroyQueryPool(dev_, fl_o_.qp, nullptr);
+        fl_o_ = FlFrame{};
+    }
     bool flat_ring_on_ = !std::getenv("SKYO_FLAT_DUMP_RING") || std::getenv("SKYO_FLAT_DUMP_RING")[0] != '0';   // SKYO_FLAT_DUMP_RING=0: no copy of every frame (no pictures around the hand-overs), only the asked fields: much faster
     VkDebugUtilsMessengerEXT flat_dbg_ = VK_NULL_HANDLE;
 #include "vr_flat_menu.inc"   // docs\MENUS.md (B60): sharp menus (SKYO_FLAT_MENU3D) and the side areas (SKYO_FLAT_SIDES)
@@ -686,10 +910,19 @@
             const std::uint32_t tw = static_cast<std::uint32_t>(std::lround(sc_ext_.width * fset_.scale)), th = static_cast<std::uint32_t>(std::lround(sc_ext_.height * fset_.scale));
             if (eyes_[0].images.empty() || ((tw + 1) & ~1u) != eyes_[0].w || ((th + 1) & ~1u) != eyes_[0].h) create_flat_targets(sc_ext_.width, sc_ext_.height);
 
-            // the previous frame must be finished (one frame in flight) before its semaphore and buffers are used again
+            // the frame that used this command buffer, semaphore and read-back last must be finished: the previous one (SKYO_FLAT_FRAMES=1) or the one before it (2)
+            fl_swap_frame();   // B280
+            ec_keys();   // B279
             const auto t_f0 = Clock::now();
             vk_check(vkWaitForFences(dev_, 1, &fence_, VK_TRUE, UINT64_MAX), "vkWaitForFences");
-            flat_fence_ms_.add(ms_between(t_f0, Clock::now()));
+            const double ec_fence_now = ms_between(t_f0, Clock::now());
+            flat_fence_ms_.add(ec_fence_now);
+            if (fl_started_ != Clock::time_point{}) fl_age_ms_.add(ms_between(fl_started_, Clock::now())), fl_started_ = {};   // B280: from a picture's sample to its GPU work being seen finished
+            if (skyo::rpt::box().state.load(std::memory_order_relaxed) == skyo::rpt::kRecorded) fl_drain();   // B280: a report picture is read by the next begin_cmd
+            if (ec_gpu_pending_) {   // the last submission is finished: its GPU time, and the line that waited for it
+                ec_gpu_read();
+                ec_interval_print();
+            }
             const auto t_c0 = Clock::now();
             flat_collect();
             cloud_poll();   // B242
@@ -704,8 +937,11 @@
                 if (ar != VK_SUCCESS && ar != VK_SUBOPTIMAL_KHR) fail("vkAcquireNextImageKHR failed: VkResult " + std::to_string(int(ar)));
                 if (ar == VK_SUBOPTIMAL_KHR) sc_dirty_ = true;   // drawn this frame, the next one makes a new swapchain
             }
-            flat_acq_ms_.add(ms_between(t_a0, Clock::now()));
+            const double ec_acq_now = ms_between(t_a0, Clock::now());
+            flat_acq_ms_.add(ec_acq_now);
             begin_cmd();   // (waits the fence again: signalled already) resets it and starts the command buffer
+            ec_gpu_begin();   // B279
+            const std::uint64_t ec_mesh0 = flat_new_mesh_;
             bool changed = false;
             const auto t_feed0 = Clock::now();
             flat_pump_mesh_for_gate();
@@ -813,8 +1049,12 @@
                 std::array<Mat4, 2> proj, view, sky, view_own, view_sh, view_tr;
                 proj[0] = projection(fov, 0.05f, host_far_plane());
                 const Mat4 a4 = anchor4();
-                smooth_frame(static_cast<double>(now_ns()) + sm_dpred_ms_ * 1e6);   // SKYO_VR_SMOOTH (flat3): the world at the present's time; sm_active_ / sm_D_ / the own aircraft's and the shadow's matrices
+                fl_started_ = Clock::now();   // B280
+                const double ec_target = static_cast<double>(now_ns()) + sm_dpred_ms_ * 1e6;
+                const double ec_t = ec_time(ec_target);   // B279 SKYO_FLAT_EVEN_CLOCK: an even sample time under vsync
+                smooth_frame(ec_t);   // SKYO_VR_SMOOTH (flat3): the world at the present's time; sm_active_ / sm_D_ / the own aircraft's and the shadow's matrices
                 if (ovl_preview_now() || pz_force) sm_active_ = false;   // B69: the frozen preview picture is not predicted (B78: nor the held pause picture)
+                ec_note(ec_target, ec_t, ec_fence_now);
                 view[0] = a4, sky[0] = view[0], view_own[0] = view_sh[0] = view_tr[0] = a4;
                 if (sm_active_) {
                     view[0] = mul(sm_D_, a4), sky[0] = mul(sm_Drot_, a4);
@@ -918,6 +1158,7 @@
                 flat_barrier(sc_img_[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_ACCESS_TRANSFER_WRITE_BIT, 0, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
             }
             // ---- submit and present
+            if (ec_qp_) vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, ec_qp_, 1);
             vk_check(vkEndCommandBuffer(cmd_), "vkEndCommandBuffer");
             const VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
             VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
@@ -925,6 +1166,7 @@
             const auto t_sub0 = Clock::now();
             vk_check(vkQueueSubmit(queue_, 1, &si, fence_), "vkQueueSubmit");
             flat_sub_ms_.add(ms_between(t_sub0, Clock::now()));
+            ec_gpu_pending_ = ec_qp_ != VK_NULL_HANDLE;
             VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
             pi.waitSemaphoreCount = 1, pi.pWaitSemaphores = &sc_done_[idx], pi.swapchainCount = 1, pi.pSwapchains = &sc_, pi.pImageIndices = &idx;
             const auto t_p0 = Clock::now();
@@ -934,7 +1176,18 @@
             else if (pr == VK_ERROR_DEVICE_LOST) fail("the Vulkan device was lost");
             else if (pr != VK_SUCCESS && pr != VK_ERROR_SURFACE_LOST_KHR) fail("vkQueuePresentKHR failed: VkResult " + std::to_string(int(pr)));
             const auto t_after = Clock::now();
-            if (flat_last_present_ != Clock::time_point{}) flat_dt_.add(ms_between(flat_last_present_, t_after));
+            if (flat_last_present_ != Clock::time_point{}) {
+                const double iv = ms_between(flat_last_present_, t_after);
+                flat_dt_.add(iv);
+                if (iv > 12.0) {   // B279
+                    if (ms_between(ec_iv_window_, t_after) >= 1000.0) ec_iv_window_ = t_after, ec_iv_count_ = 0;
+                    if (ec_iv_count_ < 3) {
+                        ++ec_iv_count_;
+                        ec_iv_pending_ = true, ec_iv_present_ = flat_presents_, ec_iv_ms_ = iv, ec_iv_fence_ = ec_fence_now, ec_iv_acq_ = ec_acq_now, ec_iv_new_ = flat_new_mesh_ != ec_mesh0, ec_iv_gpu_before_ = ec_gpu_ms_;
+                        if (!ec_gpu_pending_) ec_gpu_ms_ = -1.0, ec_interval_print();
+                    } else ++ec_iv_skipped_;
+                }
+            }
             flat_last_present_ = t_after;
             flat_cpu_ms_.add(ms_between(t_loop, t_after));
             ++flat_presents_, ++frames_, ++frames_total_;
@@ -942,6 +1195,8 @@
             flat_stats();
         }
         vkDeviceWaitIdle(dev_);
+        fl_free_frame();   // B280
+        if (ec_qp_) vkDestroyQueryPool(dev_, ec_qp_, nullptr), ec_qp_ = VK_NULL_HANDLE, ec_gpu_pending_ = false;
         if (flat_trace_) std::fclose(flat_trace_), flat_trace_ = nullptr;
     }
 
@@ -950,14 +1205,19 @@
         if (ms_between(flat_stat_t_, now) < 5000.0) return;
         const double s = ms_between(flat_stat_t_, now) / 1000.0;
         flat_stat_t_ = now;
-        std::fprintf(stderr, "[skyo-flat] pacing: %.1f presents/s, interval ms mean %.2f p50 %.2f p99 %.2f max %.2f, loop cpu ms mean %.2f max %.2f (fence wait mean %.2f, acquire %.2f, present %.2f, feed+mesh upload %.2f max %.2f, record world+HUD %.2f max %.2f, submit %.2f, test readback %.2f) | shown: ours %llu pnr %llu | new meshes %.1f/s, new PNR pictures %.1f/s | skip3d fields %llu, drawn fields %llu | window %ux%u, target %ux%u%s\n",
-                     static_cast<double>(flat_dt_.v.size()) / s, flat_dt_.mean(), flat_dt_.pct(0.5), flat_dt_.pct(0.99), flat_dt_.max(), flat_cpu_ms_.mean(), flat_cpu_ms_.max(), flat_fence_ms_.mean(), flat_acq_ms_.mean(), flat_pres_ms_.mean(), flat_feed_ms_.mean(), flat_feed_ms_.max(), flat_rec_ms_.mean(), flat_rec_ms_.max(), flat_sub_ms_.mean(), flat_coll_ms_.mean(), static_cast<unsigned long long>(flat_ours_), static_cast<unsigned long long>(flat_pnr_),
+        std::fprintf(stderr, "[skyo-flat] pacing: %.1f presents/s, interval ms mean %.2f p50 %.2f p99 %.2f max %.2f, loop cpu ms mean %.2f max %.2f (fence wait mean %.2f max %.2f, acquire %.2f max %.2f, present %.2f max %.2f, feed+mesh upload %.2f max %.2f, record world+HUD %.2f max %.2f, submit %.2f, test readback %.2f) | shown: ours %llu pnr %llu | new meshes %.1f/s, new PNR pictures %.1f/s | skip3d fields %llu, drawn fields %llu | window %ux%u, target %ux%u%s\n",
+                     static_cast<double>(flat_dt_.v.size()) / s, flat_dt_.mean(), flat_dt_.pct(0.5), flat_dt_.pct(0.99), flat_dt_.max(), flat_cpu_ms_.mean(), flat_cpu_ms_.max(), flat_fence_ms_.mean(), flat_fence_ms_.max(), flat_acq_ms_.mean(), flat_acq_ms_.max(), flat_pres_ms_.mean(), flat_pres_ms_.max(), flat_feed_ms_.mean(), flat_feed_ms_.max(), flat_rec_ms_.mean(), flat_rec_ms_.max(), flat_sub_ms_.mean(), flat_coll_ms_.mean(), static_cast<unsigned long long>(flat_ours_), static_cast<unsigned long long>(flat_pnr_),
                      static_cast<double>(flat_new_mesh_) / s, static_cast<double>(flat_new_pnr_) / s, static_cast<unsigned long long>(g_flat.skip_fields.load()), static_cast<unsigned long long>(g_flat.draw_fields.load()), sc_ext_.width, sc_ext_.height,
                      eyes_[0].w, eyes_[0].h, fset_.validate ? (flat_dbg_errors_ ? " | VALIDATION MESSAGES SEEN" : " | validation clean") : "");
         if (menu3d_ || sides_ != 0) std::fprintf(stderr, "[skyo-flat] menus: our picture shown %llu presents, GS picture %llu | %llu menu pictures drawn (CPU record ms mean %.2f max %.2f, panel GPU ms mean %.3f max %.3f, 2560x1792 + mips) | source switches so far %llu | now %s, verdict %d (%s), good run %d | sides %s (auto: %s)\n",
                      static_cast<unsigned long long>(menu_shown_), static_cast<unsigned long long>(menu_gs_shown_), static_cast<unsigned long long>(menu_pics_), menu_rec_ms_.mean(), menu_rec_ms_.max(), panel_gpu_ms_.mean(), panel_gpu_ms_.max(), static_cast<unsigned long long>(menu_switches_), menu_ours_ ? "ours" : "GS", menu_verdict_, menu_reason_, menu_run_, sides_name(sides_), side_mode_ == 2 ? "blur" : "edge");
         menu_rec_ms_.clear(), panel_gpu_ms_.clear(), menu_shown_ = menu_gs_shown_ = menu_pics_ = 0;
         print_smooth_stats();   // SKYO_VR_SMOOTH: per-interval line (frames, corrected, snaps and why)
+        if (!fl_age_ms_.v.empty())   // B280
+            std::fprintf(stderr, "[skyo-flat] frames in flight %d: sample to GPU done mean %.2f p99 %.2f ms | waits for the frames in flight (objects changed) %llu, %.1f ms | copied to the GPU %.1f MB\n", fl_two() ? 2 : 1, fl_age_ms_.mean(), fl_age_ms_.pct(0.99),
+                         static_cast<unsigned long long>(fl_drains_), fl_drain_ms_, static_cast<double>(fl_bytes_) / 1048576.0);
+        fl_age_ms_.clear(), fl_drains_ = 0, fl_drain_ms_ = 0, fl_bytes_ = 0;
+        ec_print();   // B279
         print_far_stats();      // far land / far objects / SKYO_VR_LAND_OWN: counts, GPU timestamps (far land, whole eye pass), CPU record ms (stderr only)
         flat_dt_.clear(), flat_cpu_ms_.clear(), flat_fence_ms_.clear(), flat_acq_ms_.clear(), flat_pres_ms_.clear(), flat_feed_ms_.clear(), flat_rec_ms_.clear(), flat_sub_ms_.clear(), flat_coll_ms_.clear();
         flat_ours_ = flat_pnr_ = flat_new_mesh_ = flat_new_pnr_ = 0;

@@ -199,8 +199,10 @@ void create_river() {
         }
     } catch (...) { std::fprintf(stderr, "[skyo-river] OFF: out of memory\n"); return; }
     void *mp = nullptr;
-    if (out.empty() || test_alloc_fail("river") || !try_buffer(sizeof(RvV) * out.size(), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, true, rv_vb_, rv_vb_mem_, &mp)) { std::fprintf(stderr, "[skyo-river] OFF: no graphics memory\n"); return; }
-    std::memcpy(mp, out.data(), sizeof(RvV) * out.size());
+    if (out.empty() || test_alloc_fail("river") || !try_local_buffer("river shapes", out.data(), sizeof(RvV) * out.size(), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, rv_vb_, rv_vb_mem_)) {   // B282
+        if (out.empty() || test_alloc_fail("river") || !try_buffer(sizeof(RvV) * out.size(), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, true, rv_vb_, rv_vb_mem_, &mp)) { std::fprintf(stderr, "[skyo-river] OFF: no graphics memory\n"); return; }
+        std::memcpy(mp, out.data(), sizeof(RvV) * out.size());
+    }
     rv_nv_ = static_cast<std::uint32_t>(out.size());
     const VkPushConstantRange pcr{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(RvPC)};
     VkDescriptorSetLayoutCreateInfo dl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};

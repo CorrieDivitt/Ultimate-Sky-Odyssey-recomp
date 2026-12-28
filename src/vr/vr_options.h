@@ -287,6 +287,7 @@ struct Model {
             C("SKYO_UFO_GLOW", "common", "UFO GLOW", offon, "0", kLive, "The blue glow under the UFOs' engines."),
             C("SKYO_VR_CAVE", "common", "CAVE LIGHT", offon, "1", kAfterRestart, "Caves and tunnels get dark inside, and the aircraft has a lamp (H, or left stick click + Y)."),   // B276
             C("SKYO_VR_CAVE_LAMP_AUTO", "common", "LAMP AUTOMATIC", offon, "1", kLive, "The lamp comes on by itself in the dark. OFF: only when you switch it on."),
+            C("SKYO_VR_CLIFF_STRENGTH", "common", "CLIFFS", {{"0", "OFF"}, {"1", "SUBTLE"}, {"2", "STRONG"}}, "2", kLive, "Rock faces: ledges and cracks that catch the light, and less of the same picture repeating."),   // B277
         };
         view.items = {
             N("SKYO_FLAT_FOV", "flat", "FIELD OF VIEW", 0.60, 1.80, 0.05, 2, "1.00", kLive, "Width of the view. 1.00 is the game's own angle."),

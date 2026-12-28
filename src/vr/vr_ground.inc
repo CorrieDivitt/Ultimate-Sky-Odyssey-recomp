@@ -1,7 +1,8 @@
 // B240 (docs\GROUND.md): the renderer's side of the ground up close (included inside class Renderer in vr_render.cpp, after vr_forest.inc).
 // Switches: SKYO_VR_GROUND_VARY, SKYO_VR_GROUND_DETAIL, SKYO_VR_VALLEY_SHADE: strength 0..2, default 1, 0 = off. Data (tools\farland\build_ground.py, beside the far land file
 // or in SKYO_VR_GROUND_DIR): ground_tex.bin, ground_detail.bin, valley.bin. Without a file its part is off; the bindings are then filled with 1 x 1 pictures.
-struct GrU { float k[4], eye[4], sun[4], map[4], org[6][4]; };
+struct GrU { float k[4], eye[4], sun[4], map[4], cl[4], lt[3][4], org[8][4]; };
+float gr_cliff_[3] = {0.0f, 0.0f, 1.0f};   // B277: SKYO_VR_CLIFF_VARY, SKYO_VR_CLIFF_RELIEF, SKYO_VR_CLIFF_STRENGTH (0 off, 1 subtle, 2 strong)
 VkBuffer gr_ubo_ = VK_NULL_HANDLE, gr_stage_[2] = {};
 VkDeviceMemory gr_ubo_mem_ = VK_NULL_HANDLE, gr_stage_mem_[2] = {}, gr_mem_[2] = {};
 VkImage gr_img_[2] = {};   // 0: detail (array, mips), 1: valleys
@@ -15,9 +16,11 @@ bool gr_uploaded_ = false, gr_logged_ = false;
 
 // pc.tint.b of a textured land group: -(1 + kind + 8 * may_vary); 1 (as before) without the list. wrap: a clamped picture is never sampled irregularly
 float gr_code_of(std::uint32_t tex, std::uint32_t wrap) const {
-    if (tex >= gr_tex_code_.size() || (gr_k_[0] <= 0.0f && gr_k_[1] <= 0.0f)) return 1.0f;
+    if (tex >= gr_tex_code_.size() || (gr_k_[0] <= 0.0f && gr_k_[1] <= 0.0f && gr_cliff_[0] <= 0.0f && gr_cliff_[1] <= 0.0f)) return 1.0f;
     int c = gr_tex_code_[tex];
-    if (wrap & 3u) c &= 7;
+    if (wrap & 3u) c &= ~8;
+    const int axis = (c >> 4) & 3;   // B277: never shifted along a clamped side (wrap bit 0 = u, bit 1 = v)
+    if ((axis == 1 && (wrap & 1u)) || (axis == 2 && (wrap & 2u))) c &= ~0x30;
     return -static_cast<float>(1 + c);
 }
 
@@ -108,6 +111,10 @@ void create_ground() {   // after create_farland and the sampler sets; ALWAYS wr
     else { const std::string fp = far_file_path(); const std::size_t k = fp.find_last_of("/\\"); dir = k == std::string::npos ? std::string() : fp.substr(0, k + 1); }
     const char *names[3] = {"SKYO_VR_GROUND_VARY", "SKYO_VR_GROUND_DETAIL", "SKYO_VR_VALLEY_SHADE"};
     for (int i = 0; i < 3; ++i) gr_k_[i] = far_ready_ && land_own_requested() ? static_cast<float>(std::min(2.0, std::max(0.0, env_num(names[i], 1.0)))) : 0.0f;
+    const bool cl_ok = far_ready_ && land_own_requested();   // B277
+    gr_cliff_[0] = cl_ok && env_num("SKYO_VR_CLIFF_VARY", 1.0) > 0.0 ? 1.0f : 0.0f;
+    gr_cliff_[1] = cl_ok ? static_cast<float>(std::min(1.5, std::max(0.0, env_num("SKYO_VR_CLIFF_RELIEF", 1.0)))) : 0.0f;
+    gr_cliff_[2] = static_cast<float>(std::min(2.0, std::max(0.0, std::floor(env_num("SKYO_VR_CLIFF_STRENGTH", 2.0) + 0.5))));   // 0 = off: the pictures stay loaded, so the menu can turn it on
     auto load = [&](const char *name, const char *magic, std::uint32_t (&h)[5], std::vector<std::uint8_t> &d, auto size_of) {
         std::FILE *f = std::fopen((dir + name).c_str(), "rb");
         bool ok = f && fr_read_at(f, 0, h, 20) && !std::memcmp(h, magic, 4) && h[1] == 1;
@@ -121,14 +128,16 @@ void create_ground() {   // after create_farland and the sampler sets; ALWAYS wr
     std::uint32_t h[5] = {};
     std::vector<std::uint8_t> det, val;
     // ground_tex.bin: 'SKGT', u32 1, u32 n, u32 ring check, u32 0, n bytes
-    if ((gr_k_[0] > 0.0f || gr_k_[1] > 0.0f) && load("ground_tex.bin", "SKGT", h, gr_tex_code_, [](const std::uint32_t *x) { return static_cast<std::uint64_t>(x[2]); }) && h[3] != fr_ring_check()) {
+    if ((gr_k_[0] > 0.0f || gr_k_[1] > 0.0f || gr_cliff_[0] > 0.0f || gr_cliff_[1] > 0.0f) && load("ground_tex.bin", "SKGT", h, gr_tex_code_, [](const std::uint32_t *x) { return static_cast<std::uint64_t>(x[2]); }) && h[3] != fr_ring_check()) {
         std::fprintf(stderr, "[skyo-ground] ground_tex.bin is of another far land file: no irregular sampling, no detail\n");
         gr_tex_code_.clear();
     }
-    if (gr_tex_code_.empty()) gr_k_[0] = gr_k_[1] = 0.0f;
-    // ground_detail.bin: 'SKGM', u32 1, u32 size, u32 layers, u32 0, RGBA8 layers
-    if (gr_k_[1] > 0.0f && load("ground_detail.bin", "SKGM", h, det, [](const std::uint32_t *x) { return x[2] == 512 && x[3] == 3 ? 4ull * 512 * 512 * 3 : 0ull; })) gr_dw_ = 512, gr_dn_ = 3, gr_dmips_ = 10;
-    else gr_k_[1] = 0.0f, det.assign(12, 128), gr_dw_ = 1, gr_dn_ = 3, gr_dmips_ = 1;
+    if (gr_tex_code_.empty()) gr_k_[0] = gr_k_[1] = gr_cliff_[0] = gr_cliff_[1] = 0.0f;
+    // ground_detail.bin: 'SKGM', u32 1, u32 size, u32 layers, u32 0, RGBA8 layers. B277: layers 4 and 5 = the rock wall (an older file has 3: no cliff relief)
+    if ((gr_k_[1] > 0.0f || gr_cliff_[1] > 0.0f) && load("ground_detail.bin", "SKGM", h, det, [](const std::uint32_t *x) { return x[2] == 512 && (x[3] == 3 || x[3] == 5) ? 4ull * 512 * 512 * x[3] : 0ull; })) {
+        gr_dw_ = 512, gr_dn_ = h[3], gr_dmips_ = 10;
+        if (gr_dn_ < 5) gr_cliff_[1] = 0.0f;
+    } else gr_k_[1] = gr_cliff_[1] = 0.0f, det.assign(12, 128), gr_dw_ = 1, gr_dn_ = 3, gr_dmips_ = 1;
     // valley.bin: 'SKVL', u32 1, u32 cell, u32 width, u32 height, RG8
     if (gr_k_[2] > 0.0f && load("valley.bin", "SKVL", h, val, [](const std::uint32_t *x) { return x[3] <= 8192 && x[4] <= 8192 ? 2ull * x[3] * x[4] : 0ull; })) gr_vcell_ = h[2], gr_vw_ = h[3], gr_vh_ = h[4];
     else gr_k_[2] = 0.0f, val = {128, 0}, gr_vw_ = gr_vh_ = 1;
@@ -137,7 +146,7 @@ void create_ground() {   // after create_farland and the sampler sets; ALWAYS wr
     if (env_num("SKYO_VR_GROUND_TEST_NOMEM", 0.0) != 0.0 || !gr_make_all(det, val, false)) {
         gr_free();
         std::fprintf(stderr, "[skyo-ground] not enough video memory for the detail pictures and the valley map: the ground up close stays off, the rest of the picture is unchanged\n");
-        gr_k_[0] = gr_k_[1] = gr_k_[2] = 0.0f;
+        gr_k_[0] = gr_k_[1] = gr_k_[2] = gr_cliff_[0] = gr_cliff_[1] = 0.0f;
         gr_dw_ = gr_vw_ = gr_vh_ = 1, gr_dn_ = 3, gr_dmips_ = 1;
         vk_check(gr_make_all(std::vector<std::uint8_t>(12, 128), {128, 0}, true) ? VK_SUCCESS : VK_ERROR_OUT_OF_DEVICE_MEMORY, "1 x 1 pictures of the switched-off ground");
     }
@@ -154,6 +163,7 @@ void create_ground() {   // after create_farland and the sampler sets; ALWAYS wr
         w[2].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, w[2].pBufferInfo = &bi;
         vkUpdateDescriptorSets(dev_, 3, w, 0, nullptr);
     }
+    std::fprintf(stderr, "[skyo-cliff] %s: strips %.0f (SKYO_VR_CLIFF_VARY) | relief %.2f (SKYO_VR_CLIFF_RELIEF) | strength %.0f (SKYO_VR_CLIFF_STRENGTH, 0 off 1 subtle 2 strong)\n", (gr_cliff_[0] > 0.0f || gr_cliff_[1] > 0.0f) && gr_cliff_[2] > 0.5f ? "ON" : "off", gr_cliff_[0], gr_cliff_[1], gr_cliff_[2]);
     std::fprintf(stderr, "[skyo-ground] %s: vary %.2f (SKYO_VR_GROUND_VARY) | detail %.2f (SKYO_VR_GROUND_DETAIL) | valleys %.2f (SKYO_VR_VALLEY_SHADE) | %zu textures listed, valley map %u x %u\n",
                  gr_k_[0] > 0.0f || gr_k_[1] > 0.0f || gr_k_[2] > 0.0f ? "ON" : "off", gr_k_[0], gr_k_[1], gr_k_[2], gr_tex_code_.size(), gr_vw_, gr_vh_);
 }
@@ -184,6 +194,10 @@ void ground_frame() {
     GrU &U = *gr_ptr_;
     const bool world = mesh_ && !stale_ && mesh_->far_valid && !br_on_;   // without the far land's camera frame nothing of this is drawn
     for (int i = 0; i < 3; ++i) U.k[i] = world ? gr_k_[i] : 0.0f;
+    const int cl_menu = skyo::cliff::g_level.load();   // B277: PC OPTIONS, applies at once
+    const float cl_level = cl_menu < 0 ? gr_cliff_[2] : static_cast<float>(cl_menu);
+    const bool cl_on = world && cl_level > 0.5f;
+    U.cl[0] = cl_on ? gr_cliff_[0] : 0.0f, U.cl[1] = cl_on ? gr_cliff_[1] : 0.0f, U.cl[2] = cl_level;
     U.map[0] = 1.0f / (static_cast<float>(gr_vcell_) * gr_vw_), U.map[1] = 1.0f / (static_cast<float>(gr_vcell_) * gr_vh_);
     if (!world) return;
     const double *e = mesh_->far_eye;   // game world metres, y down
@@ -201,5 +215,19 @@ void ground_frame() {
             const double o[3] = {b ? 0.8 * e[0] - 0.6 * e[2] : e[0], e[1], b ? 0.6 * e[0] + 0.8 * e[2] : e[2]};
             for (int i = 0; i < 3; ++i) U.org[l * 2 + b][i] = static_cast<float>(o[i] / t - std::floor(o[i] / t));
         }
+    {   // B277: the game's three lights as the land is lit with them (far_light: columns = lights; rows 3..5 colours, 6 ambient)
+        auto lum = [&](int at) { return (0.3f * fl[at] + 0.59f * fl[at + 1] + 0.11f * fl[at + 2]); };
+        for (int k = 0; k < 3; ++k) {
+            const float d[3] = {fl[k], fl[4 + k], fl[8 + k]};
+            const float n = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+            for (int i = 0; i < 3; ++i) U.lt[k][i] = n > 1e-3f ? d[i] / n : 0.0f;
+            U.lt[k][3] = n > 1e-3f ? std::max(0.0f, lum(12 + 4 * k)) * n : 0.0f;
+        }
+        U.cl[3] = std::max(0.0f, lum(24));
+    }
+    for (int b = 0; b < 2; ++b) {   // B277: the rock-wall pictures, 163 m and 23 m
+        const double t = b ? 23.0 : 163.0;
+        for (int i = 0; i < 3; ++i) U.org[6 + b][i] = static_cast<float>(e[i] / t - std::floor(e[i] / t));
+    }
     if (!gr_logged_) gr_logged_ = true, std::fprintf(stderr, "[skyo-ground] drawn from field %llu (eye %.0f, %.0f, %.0f; sun bumps %.2f)\n", static_cast<unsigned long long>(mesh_->field), e[0], e[1], e[2], U.sun[3]);
 }

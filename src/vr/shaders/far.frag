@@ -30,6 +30,7 @@ vec3 to_linear(vec3 c) {
 #include "cave.glsl"   // B274
 layout(location = 4) in float caveS;
 layout(location = 5) in vec3 camb;
+layout(location = 6) in vec3 vnrm;   // B277
 // B234: the colour distant things fade into: the game's one colour, or with the new sky the sky behind the pixel
 vec3 far_fog_colour(vec3 r) {
     if (skyu.s0.x > 0.5) return sky_behind(r) * 255.0;
@@ -86,7 +87,7 @@ void main() {
         if (pc.tint.a > 0.0) a *= pc.tint.a * 2.0;   // B191: water 339 / 340, blended over the bed (tint.a is 0 everywhere else)
     }
     // B240: valleys, soft patches and fine detail: land only (not objects, not water)
-    if (pc.q.y <= 0.0 && pc.org.w >= 0.0 && !(pc.tint.a < -0.5 || (pc.tint.a > 0.001 && pc.tint.a < 0.9))) c *= ground_valley(frel) * ground_mul(frel, gr_t, 1.0);
+    if (pc.q.y <= 0.0 && pc.org.w >= 0.0 && !(pc.tint.a < -0.5 || (pc.tint.a > 0.001 && pc.tint.a < 0.9))) { c *= ground_valley(frel) * ground_mul(frel, gr_t, 1.0); c *= ground_cliff(frel, vnrm, gr_t, cave_w(caveS)); }
     c = min(c, vec3(255.0));
     if (pc.tint.a > 0.5 && pc.tint.a < 1.5 && pc.tint.r < 0.999) c *= mix(pc.tint.r, 1.0, smoothstep(600.0, 3500.0, length(frel)));   // B232: the forest floor under the near tree crowns (vr_forest.inc)
     const float cw = cave_w(caveS);
@@ -95,7 +96,7 @@ void main() {
         if (pc.tint.a > 0.5) la = pc.q.z > 0.0 ? gr_t * pc.q.z / 256.0 : gr_t / 256.0;
         else if (pc.tint.a < -0.5 || pc.tint.a > 0.0) la = vec3(0.12, 0.16, 0.18);   // water
         else la = pc.tint.rgb * 0.5;
-        c = min(c + cave_lamp_lit(la, frel, cave_face(frel)) * 255.0, vec3(255.0));
+        c = min(c + cave_lamp_lit(la * gr_hollow, frel, ground_face(cave_face(frel))) * 255.0, vec3(255.0));
     }
     cave_hz = cave_haze(caveS);
     const vec3 fcl = far_fog_colour(frel) * cave_hz;

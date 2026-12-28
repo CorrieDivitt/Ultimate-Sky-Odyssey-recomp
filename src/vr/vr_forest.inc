@@ -69,6 +69,64 @@ void free_buffer(VkBuffer &buf, VkDeviceMemory &mem) {
     buf = VK_NULL_HANDLE, mem = VK_NULL_HANDLE;
 }
 
+// B282 (from B265): a buffer the graphics card reads at every picture and nobody writes again, filled once through a passing buffer into the card's own memory
+// (SKYO_VR_GPU_COPY=0 = as before). false = off or refused (nothing is left allocated): the caller keeps its host-visible buffer. The passing buffer uses the Vulkan
+// calls directly (::vk..., past vr_flight.inc): nothing else reads it, and the queue is waited for before it is freed, so the data is complete before the first draw.
+VkDeviceSize gpu_copy_bytes_ = 0;
+bool try_local_buffer(const char *what, const void *data, VkDeviceSize size, VkBufferUsageFlags usage, VkBuffer &buf, VkDeviceMemory &mem) {
+    if (const char *v = env("SKYO_VR_GPU_COPY"); v && v[0] == '0' && !v[1]) {
+        std::fprintf(stderr, "[skyo-gpucopy] %s: host-visible memory (SKYO_VR_GPU_COPY=0)\n", what);
+        return false;
+    }
+    VkBuffer sb = VK_NULL_HANDLE;
+    VkDeviceMemory sm = VK_NULL_HANDLE;
+    VkCommandBuffer c = VK_NULL_HANDLE;
+    const VkDeviceSize piece = std::min<VkDeviceSize>(size, 16u << 20);
+    bool ok = !test_alloc_fail("gpu_copy") && try_buffer(size, usage | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false, buf, mem, nullptr);
+    void *sp = nullptr;
+    if (ok) {
+        VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        bi.size = piece, bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+        ok = ::vkCreateBuffer(dev_, &bi, nullptr, &sb) == VK_SUCCESS;
+        if (ok) {
+            VkMemoryRequirements rq;
+            vkGetBufferMemoryRequirements(dev_, sb, &rq);
+            VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+            ai.allocationSize = rq.size;
+            ai.memoryTypeIndex = mem_type(rq.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+            ok = vkAllocateMemory(dev_, &ai, nullptr, &sm) == VK_SUCCESS && ::vkBindBufferMemory(dev_, sb, sm, 0) == VK_SUCCESS && ::vkMapMemory(dev_, sm, 0, piece, 0, &sp) == VK_SUCCESS;
+        }
+        VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        cai.commandPool = pool_, cai.commandBufferCount = 1;
+        ok = ok && vkAllocateCommandBuffers(dev_, &cai, &c) == VK_SUCCESS;
+    }
+    for (VkDeviceSize at = 0; ok && at < size; at += piece) {
+        const VkDeviceSize n = std::min(piece, size - at);
+        std::memcpy(sp, static_cast<const std::uint8_t *>(data) + at, static_cast<std::size_t>(n));
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        vk_check(vkBeginCommandBuffer(c, &bi), "vkBeginCommandBuffer(gpu copy)");
+        const VkBufferCopy r{0, at, n};
+        vkCmdCopyBuffer(c, sb, buf, 1, &r);
+        VkBufferMemoryBarrier br{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+        br.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, br.dstAccessMask = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_SHADER_READ_BIT;
+        br.srcQueueFamilyIndex = br.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, br.buffer = buf, br.offset = at, br.size = n;
+        ::vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, 0, 0, nullptr, 1, &br, 0, nullptr);
+        vk_check(vkEndCommandBuffer(c), "vkEndCommandBuffer(gpu copy)");
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        si.commandBufferCount = 1, si.pCommandBuffers = &c;
+        vk_check(::vkQueueSubmit(queue_, 1, &si, VK_NULL_HANDLE), "vkQueueSubmit(gpu copy)");
+        vk_check(vkQueueWaitIdle(queue_), "vkQueueWaitIdle(gpu copy)");
+    }
+    if (c) vkFreeCommandBuffers(dev_, pool_, 1, &c);
+    if (sb) ::vkDestroyBuffer(dev_, sb, nullptr);
+    if (sm) ::vkFreeMemory(dev_, sm, nullptr);
+    if (!ok) free_buffer(buf, mem);
+    else gpu_copy_bytes_ += size;
+    std::fprintf(stderr, "[skyo-gpucopy] %s: %.1f MB %s (%.1f MB in all)\n", what, size / 1048576.0, ok ? "in the graphics card's own memory" : "REFUSED, host-visible as before", gpu_copy_bytes_ / 1048576.0);
+    return ok;
+}
+
 // B242: before any tree is drawn: free what was made; only the forest is off
 void fr_give_up(const char *what) {
     free_buffer(fr_vb_, fr_vb_mem_), free_buffer(fr_stage_, fr_stage_mem_), free_buffer(fr_shape_, fr_shape_mem_), free_buffer(fr_ubo_, fr_ubo_mem_);
@@ -162,8 +220,10 @@ void create_forest() {
         std::fprintf(stderr, "[skyo-forest] no memory for the loading buffer: no tree crowns\n");
         return;
     }
-    if (test_alloc_fail("forest_small") || !try_buffer(verts.size(), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true, fr_shape_, fr_shape_mem_, &mp)) { fr_give_up("the tree shapes"); return; }   // small (under 1 MB)
-    std::memcpy(mp, verts.data(), verts.size());
+    if (test_alloc_fail("forest_small") || !try_local_buffer("tree shapes", verts.data(), verts.size(), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, fr_shape_, fr_shape_mem_)) {   // B282
+        if (test_alloc_fail("forest_small") || !try_buffer(verts.size(), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true, fr_shape_, fr_shape_mem_, &mp)) { fr_give_up("the tree shapes"); return; }   // small (under 1 MB)
+        std::memcpy(mp, verts.data(), verts.size());
+    }
     if (!try_buffer(sizeof(FrParams), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, true, fr_ubo_, fr_ubo_mem_, &mp)) { fr_give_up("the tree settings"); return; }
     fr_ubo_ptr_ = static_cast<FrParams *>(mp);
     std::memset(fr_ubo_ptr_, 0, sizeof(FrParams));
@@ -380,7 +440,7 @@ void fr_frame() {
     }
     for (int e = 0; e < 2; ++e) if (fr_qp_ && fr_ts_pending_[e]) {
         std::uint64_t r[2] = {};
-        if (vkGetQueryPoolResults(dev_, fr_qp_, 2 * e, 2, sizeof r, r, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) fr_gpu_.add(static_cast<double>(r[1] - r[0]) * far_ts_period_ * 1e-6), fr_ts_pending_[e] = false;
+        if (vkGetQueryPoolResults(dev_, fr_qp_, 2 * e, 2, sizeof r, r, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS && r[1] >= r[0]) fr_gpu_.add(static_cast<double>(r[1] - r[0]) * far_ts_period_ * 1e-6), fr_ts_pending_[e] = false;
     }
     if (!mesh_) return;
     FrParams &P = *fr_ubo_ptr_;
