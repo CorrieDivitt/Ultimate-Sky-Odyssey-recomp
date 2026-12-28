@@ -192,7 +192,7 @@ function Get-PresetName($values, [bool]$farOk) {
 # Where a build_beta.ps1 step sits between the four stops: 0 = your disc, 1 = tools ready, 2 = game built, 3 = ready to fly
 function Get-RoutePosition([string]$id) {
     $at = @{ 'iso' = 0; 'portable' = 0.1; 'extract' = 0.35; 'pnr' = 0.5; 'vulkan' = 0.65; 'openxr' = 0.75; 'numpy' = 0.85; 'setup' = 0.9
-             'aot' = 1.0; 'synth' = 1.3; 'farland' = 1.4; 'smartmist' = 1.55; 'heights' = 1.55; 'farobj' = 1.6; 'build-vr' = 1.65; 'build-flat' = 1.85; 'ra' = 1.95; 'stamp' = 2.0; 'plane' = 2.15; 'selftest' = 2.3 }
+             'aot' = 1.0; 'synth' = 1.3; 'farland' = 1.4; 'smartmist' = 1.55; 'heights' = 1.55; 'farobj' = 1.6; 'build-vr' = 1.65; 'build-flat' = 1.85; 'runtime-dll' = 1.9; 'ra' = 1.95; 'stamp' = 2.0; 'plane' = 2.15; 'selftest' = 2.3 }
     if ($at.ContainsKey($id)) { [double]$at[$id] } else { -1.0 }
 }
 

@@ -699,6 +699,26 @@ if ($Build -ne 'vr') {
     }
 }
 
+# The programs import libwinpthread-1.dll (llvm-mingw). A player's PC does not have it, so it is copied from this install's own toolchain to
+# beside each ps2run.exe. Runs at every install and update, also when nothing is rebuilt (a rebuild removes the folder: Reset-GameDir).
+Add-Step 'runtime-dll' 'Put the library the game needs beside it (libwinpthread-1.dll)' { "always|$(Get-Date)" } { $false } {
+    $src = Join-Path $Tools 'llvm-mingw\x86_64-w64-mingw32\bin\libwinpthread-1.dll'
+    foreach ($g in @($Beta.VrGame, $Beta.FlatGame)) {
+        $dir = Join-Path $Pnr "build\native-$g"
+        if (-not (Test-Path -LiteralPath (Join-Path $dir 'ps2run.exe'))) { continue }
+        $dst = Join-Path $dir 'libwinpthread-1.dll'
+        if (-not (Test-Path -LiteralPath $src)) {
+            if (Test-Path -LiteralPath $dst) { Say "  ${g}: already there (the build tools were removed earlier)"; continue }
+            Invoke-ToolOk 'The tool download' "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $PSScriptRoot 'vendor\portable.ps1'), '-Dir', $Tools)
+            Remove-Item -LiteralPath $ToolsGoneFlag -ErrorAction SilentlyContinue
+            Set-ToolPath
+        }
+        if (-not (Test-Path -LiteralPath $src)) { Fail "libwinpthread-1.dll is missing from the build tools: $src. The game cannot start without it. Delete the folder external\portable\llvm-mingw and press Install again." }
+        if (-not (Test-Path -LiteralPath $dst) -or (Get-FileHash -LiteralPath $dst).Hash -ne (Get-FileHash -LiteralPath $src).Hash) { Copy-Item -LiteralPath $src -Destination $dst -Force }
+        Say "  ${g}: libwinpthread-1.dll is beside ps2run.exe"
+    }
+}
+
 # B164: the launcher's RetroAchievements helper. Optional: whatever goes wrong here, the install goes on.
 $RaExe = Get-RaExe $Root
 # The helper's stamp (beside it) holds the key it was built from and is written only on success: an old helper never hides a failed rebuild.

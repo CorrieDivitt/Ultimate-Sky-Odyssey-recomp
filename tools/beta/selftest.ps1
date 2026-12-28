@@ -34,11 +34,17 @@ Write-Host "  logs: $out"
 foreach ($n in $launch.Notes) { Write-Host "  $n" }
 Write-Host ("  settings file read by the game: {0}" -f $launch.ReadsFile)
 $t0 = Get-Date
-$p = Start-GameProcess $launch
+# The program is started with a plain Windows PATH, as on a player's PC: a library that is only found on the build tools' PATH makes the test fail here.
+# (SetErrorMode: a missing library ends the program at once instead of showing a Windows message box; the program inherits it.)
+try { (Add-Type -Name ErrMode -Namespace SkyoTest -PassThru -MemberDefinition '[DllImport("kernel32.dll")] public static extern uint SetErrorMode(uint mode);')::SetErrorMode(0x8003) | Out-Null } catch { }
+$savedPath = $env:Path
+$env:Path = "$env:SystemRoot\System32;$env:SystemRoot;$env:SystemRoot\System32\WindowsPowerShell\v1.0"
+try { $p = Start-GameProcess $launch } finally { $env:Path = $savedPath }
 if (-not $p.WaitForExit($TimeoutSec * 1000)) { try { & taskkill.exe /PID $p.Id /T /F | Out-Null } catch { }; Write-Host "SELFTEST FAIL: still running after $TimeoutSec s (killed)"; exit 1 }
 $code = $p.ExitCode
 Write-Host ("  the program ended after {0:N0} s with exit code {1}" -f ((Get-Date) - $t0).TotalSeconds, $code)
 
+if ($code -eq -1073741515) { Write-Host "SELFTEST FAIL: a library (DLL) the $Mode program needs was not found next to it or in Windows (0xC0000135). Press Install / update again."; exit 1 }
 $info = New-Object 'Collections.Generic.List[string]'
 $fail = (Test-RunLog $out $Mode $launch $code $info)
 foreach ($l in $info) { Write-Host "  $l" }
