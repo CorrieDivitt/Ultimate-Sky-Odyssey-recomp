@@ -1,4 +1,4 @@
-# Status: version 0.5.0-beta
+# Status: version 0.5.1-beta
 
 ## Tested by playing
 
@@ -19,7 +19,7 @@
 | One open world in Free Flight | Works; the edge of the map still turns you back |
 | HOTAS (T.Flight Hotas X) | Works |
 
-Only one PC has been used so far. AMD and Intel graphics cards and other headsets are untested.
+Only one PC has been used for playing so far; short automatic tests also ran on a GTX 1080 Ti and a GTX 1650. AMD and Intel graphics cards and other headsets are untested.
 
 ## Known faults and limits
 
@@ -31,7 +31,7 @@ Only one PC has been used so far. AMD and Intel graphics cards and other headset
 - Some objects still appear late at long draw distances.
 - There can be a short slowdown in the mine.
 - In Sky Canvas briefings the PC OPTIONS hint still shows for about a second.
-- Some testers' crashes point at the NVIDIA shader compiler; still being investigated.
+- Some testers' crashes point at the NVIDIA shader compiler. 0.5.1 fixes one such crash, found on a GTX 1080 Ti; if yours still crashes, please send the logs.
 - The Controls tab was tested mostly with virtual devices; two identical USB controllers can swap places after unplugging.
 - In the cockpit view the ghost shows only its landing gear; in flat first person with a ghost loaded, your own shadow and trails are hidden.
 - Only the boot movie is confirmed sharp.

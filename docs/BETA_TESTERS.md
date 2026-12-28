@@ -14,7 +14,7 @@ You make it on your own PC from your own disc, once. The launcher does this for 
 - An internet connection for the first install: it downloads about 0.3 GB of build tools and a few small libraries (from GitHub and PyPI; the files are checked against fixed checksums).
 - For VR: SteamVR (the headset connected as usual). Not needed for the flat-screen version.
 - Time: the first install takes about 20 minutes with the far land and clearly less without it on a fast PC; allow longer on a slower one.
-- Version 0.5.0 draws much more than 0.4.0 and needs more graphics power and graphics memory for it. The new things can be turned down or off (see the settings below). It has been tested on one PC with an RTX 4090 and on the Steam Frame only.
+- Version 0.5.0 draws much more than 0.4.0 and needs more graphics power and graphics memory for it. The new things can be turned down or off (see the settings below). It has been played on one PC with an RTX 4090 and the Steam Frame only; short automatic tests also ran on a GTX 1080 Ti and a GTX 1650.
 
 ## Steps
 
@@ -41,7 +41,7 @@ You make it on your own PC from your own disc, once. The launcher does this for 
 
 ## Updating to a new version
 
-You can update in the same folder. Your memory card, settings and buttons stay where they are. **Quick saves made with older versions will not load** in 0.5.0 (the game says so), so save to the memory card before you update.
+You can update in the same folder. Your memory card, settings and buttons stay where they are. **Quick saves made before 0.5.0 will not load** (the game says so), so save to the memory card before you update.
 1. Close the game and the launcher.
 2. Unzip into the place where your `SkyOdysseyBeta` folder is, so the new `SkyOdysseyBeta` folder goes over the old one, and choose **Replace the files**. If Windows never asks about replacing files, it went into a different folder (Extract All suggests a new one: change the path it shows).
 3. Start the launcher. From 0.4.0 on it notices that the installed game is older, opens the Install tab with **Update ready**, and the button says **UPDATE**. Press it. Only the parts that changed are made again, so it is usually quicker than a first install. Until then Play still starts the older version.

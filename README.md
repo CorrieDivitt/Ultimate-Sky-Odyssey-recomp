@@ -30,7 +30,7 @@ This is work in progress. Please consider it experimental for the time being.
 - A landing guide for any runway.
 - Sharper full-frame intro movies ([docs/MOVIES.md](docs/MOVIES.md)); so far only the boot movie is confirmed sharp.
 
-The 0.5.0 graphics need more graphics power than 0.4.0. Each of the big ones can be turned down or off ([release notes](docs/RELEASE_NOTES_0.5.0.md#good-to-know)).
+The 0.5.0 graphics need more graphics power than 0.4.0. Each of the big ones can be turned down or off ([release notes](docs/RELEASE_NOTES_0.5.0.md#good-to-know)). Version 0.5.1 fixes a crash on the GeForce GTX 1080 Ti and a game that did not start on some PCs ([notes](docs/RELEASE_NOTES_0.5.1.md)).
 
 **Controls and VR cockpit**
 - A seat, gauges and controls for each plane in VR, plus horizon lock and pitch lock.
@@ -70,7 +70,7 @@ The easiest way is the launcher in the [latest release](https://github.com/Corri
 3. In the **Install** tab press **Browse** and pick your own USA disc image (one `.iso` file). Choose VR, flat or both, and press **Install**. The launcher makes the program from your disc on your PC; the first install takes about 20 minutes on a fast PC (longer on slower ones), needs about 6 GB free while it builds and keeps about 2.8 GB. Far land is optional (tick box), and new installs start on low-end settings you can raise in the launcher.
 4. The **Play** tab starts the game; **Controls** and **Graphics** hold the settings. Press **Play**.
 
-**Updating:** unzip the new version over your old folder (replace the files), start the launcher and press **UPDATE**. Your memory card, settings and buttons stay; **quick saves made with older versions will not load** in 0.5.0. *(The launcher shows the UPDATE button from 0.4.0 on.)*
+**Updating:** unzip the new version over your old folder (replace the files), start the launcher and press **UPDATE**. Your memory card, settings and buttons stay; **quick saves made before 0.5.0 will not load**. *(The launcher shows the UPDATE button from 0.4.0 on.)*
 
 The release holds only our launcher and scripts, never the game. Full steps, requirements and how to report a problem: [docs/BETA_TESTERS.md](docs/BETA_TESTERS.md).
 
