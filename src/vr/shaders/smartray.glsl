@@ -29,8 +29,8 @@ float smart_tau(vec2 exz, float he, vec2 pxz, float hp, vec2 corner, float invt,
         const float s = s0 + (s1 - s0) * (float(i) + j) / float(n);
         const vec4 t = smart_bil(mix(pxz, exz, s), corner, invt, sz);
         const float top = t.g * 5100.0;
-        if (top <= 0.0) continue;
-        acc += t.r * (1.0 - smoothstep(prm.z * top, top, mix(hp, he, s)));
+        // no `continue` here: it crashes NVIDIA's compiler on GTX 10-series (driver 582.28) when the pipeline writes no colour
+        if (top > 0.0) acc += t.r * (1.0 - smoothstep(prm.z * top, top, mix(hp, he, s)));
     }
     return acc * (len / float(n)) * prm.y;
 }
