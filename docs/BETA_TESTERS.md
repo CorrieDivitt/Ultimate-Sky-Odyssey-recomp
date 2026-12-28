@@ -10,10 +10,11 @@ You make it on your own PC from your own disc, once. The launcher does this for 
   The launcher accepts only that image (MD5 `c2c0bc4a5bd51cef46d7aafb1386530f`); other regions, compressed images (.chd, .cso, .bin/.cue) and other dumps are refused with a message.
 - Windows 10 or 11, 64-bit. No administrator rights are needed, and nothing is installed into Windows.
 - A graphics card and driver with Vulkan (NVIDIA, AMD or Intel; a driver from the last few years is fine). If the build says "Vulkan is not installed", update the graphics driver.
-- About **6 GB** free disk space in the folder you unpack into while installing (measured on a test run: 3.1 GB at the peak, 2.1 GB stay; see "Disk use" below).
+- About **6 GB** free disk space in the folder you unpack into while installing (up to about 3.8 GB is used on the way and about 2.8 GB stays; see "Disk use" below).
 - An internet connection for the first install: it downloads about 0.3 GB of build tools and a few small libraries (from GitHub and PyPI; the files are checked against fixed checksums).
 - For VR: SteamVR (the headset connected as usual). Not needed for the flat-screen version.
-- Time: the first install took about 8 minutes on a fast PC (7 min 48 s with VR, flat and the far land; about 3 min without the far land); allow 30 to 60 minutes on a slower one.
+- Time: the first install takes about 20 minutes with the far land and clearly less without it on a fast PC; allow longer on a slower one.
+- Version 0.5.0 draws much more than 0.4.0 and needs more graphics power and graphics memory for it. The new things can be turned down or off (see the settings below). It has been tested on one PC with an RTX 4090 and on the Steam Frame only.
 
 ## Steps
 
@@ -26,7 +27,7 @@ You make it on your own PC from your own disc, once. The launcher does this for 
 3. **Disc** (Install tab): press Browse and choose your `.iso`. The launcher checks it and says so in green or red.
 4. **Install**: choose VR and flat, VR only, or Flat only, then press **Install**. A progress bar shows the steps (**Show details** gives the full text). You can close the window or stop (Cancel) at any time; pressing Install again continues where it stopped.
    Two ticks belong to the install:
-   - **Far land (recommended, about 0.7 GB, a few minutes)**, ticked by default: the far terrain, the far scenery, the sea-level cliffs and the mist map of the SMART step. Untick it to save the space and about 4 minutes. The game then runs without it: the land is drawn only as far as the game draws it, and the PC OPTIONS menu hides SHADOWS (sun shadows of the land), CLIFF FACES and the SMART step of DRAW DISTANCE (they need the far land). The landing guide still checks the terrain (its heights are always made).
+   - **Far land (recommended, about 1.3 GB and most of the install time)**, ticked by default: the far terrain, the far scenery, the sea-level cliffs, the mist map of the SMART step, and the data for the forests, ground detail and cave light. Untick it to save the space and time (you then get no new woods, ground detail, sun shadows, cave darkness or lamp). The game then runs without it: the land is drawn only as far as the game draws it, and the PC OPTIONS menu hides SHADOWS (sun shadows of the land), CLIFF FACES and the SMART step of DRAW DISTANCE (they need the far land). The landing guide still checks the terrain (its heights are always made).
      You can add the far land later: the **Build far land** button appears under the install box while it is missing (pressing Install with the tick set does the same).
    - **Remove build tools after install** (off by default): deletes the compiler, CMake and Git of the install (about 0.9 GB). Installing again or updating downloads them again when a step needs them.
    At the end the launcher starts the program once without a window as a self-test (a few seconds).
@@ -40,7 +41,7 @@ You make it on your own PC from your own disc, once. The launcher does this for 
 
 ## Updating to a new version
 
-You can update in the same folder. Your saves, settings and buttons stay where they are.
+You can update in the same folder. Your memory card, settings and buttons stay where they are. **Quick saves made with older versions will not load** in 0.5.0 (the game says so), so save to the memory card before you update.
 1. Close the game and the launcher.
 2. Unzip into the place where your `SkyOdysseyBeta` folder is, so the new `SkyOdysseyBeta` folder goes over the old one, and choose **Replace the files**. If Windows never asks about replacing files, it went into a different folder (Extract All suggests a new one: change the path it shows).
 3. Start the launcher. From 0.4.0 on it notices that the installed game is older, opens the Install tab with **Update ready**, and the button says **UPDATE**. Press it. Only the parts that changed are made again, so it is usually quicker than a first install. Until then Play still starts the older version.
@@ -49,12 +50,14 @@ It is wise to keep a copy of your `saves` folder first. If an update goes wrong,
 
 ## The settings and their defaults (B90)
 
-A **new** settings file starts on the low-end choices, so the beta runs on a modest PC. Raise them one at a time. A settings file that already exists keeps your choices (the launcher only writes what you change; the quick choice **Runs on most PCs** sets all the speed choices to the values below).
+A **new** settings file starts on mostly low-end choices (clouds Normal and forest Light are the exceptions), so the beta runs on a modest PC. Raise them one at a time. A settings file that already exists keeps your choices (the launcher only writes what you change; the quick choice **Runs on most PCs** sets all the speed choices to the values below).
 
 | Choice | Default | Other choices |
 |---|---|---|
 | Draw distance (`SKYO_FAR`) | STOCK (the game's own 2 km) | 4, 8, 12, 20, 30 km, SMART (needs far land), MAX |
 | Sun shadows (`SKYO_VR_SHADOW_START`) | Off | On (needs far land) |
+| Clouds (`SKYO_VR_CLOUD_AMOUNT`) | Normal | None, Few, Many (Runs on most PCs: None) |
+| Forest (`SKYO_VR_FOREST_LEVEL`) | Light | Off, Normal, Full (needs far land; Runs on most PCs: Off) |
 | Cliff faces (`SKYO_FAR_SKIRT_SEA`) | Off | On (needs far land) |
 | Lightning light (`SKYO_LIGHTNING`) | Off | Low, Full |
 | Smooth motion (`SKYO_VR_SMOOTH`) | Off | On |
@@ -69,7 +72,9 @@ A **new** settings file starts on the low-end choices, so the beta runs on a mod
 | Flat: render scale (`SKYO_FLAT_SCALE`) | 1.00 | 0.50 to 2.00 |
 | Flat: texture detail (`SKYO_FLAT_ANISO`) | 4x | Off, 8x, 16x |
 
-The far land is still ticked by default at install (it only costs disk space and install time); nothing that needs it is on at run time until you choose it.
+The far land is ticked by default at install. Of the things that need it, the forests and the cave light are on from the start; long draw distances, sun shadows and cliff faces wait until you choose them.
+
+Three more settings are only in the game, under PC OPTIONS > PICTURE: **CLIFFS** (Off / Subtle / Strong, default Strong), **CAVE LIGHT** (default On; takes effect after a restart) and **LAMP AUTOMATIC** (default Off: the lamp only comes on when you switch it on). The quick choices do not change them.
 
 Your save card is `saves\skyo_card.ps2` inside the install folder; the launcher makes an empty one if it is missing. Keep a copy of it if you care about your progress, because this is a beta.
 The launcher never changes the system's OpenXR runtime or any Windows setting; the SteamVR choice only applies to the game process it starts.
@@ -90,6 +95,7 @@ When you earn one, a message pops up in the game. The list is in the Achievement
 **What to know**
 - Casual mode only: nothing counts as hardcore and there are no leaderboards.
 - Earning pauses once you switch **UNLOCK ALL PLANES** on, until you close the game and start it again.
+- Earning pauses while you fly the **Sports Model**, until the mission ends.
 - Earning pauses after you load an older quick save (one made before 0.5.0, or while earning was off), until your next flight.
 - If an unlock cannot be sent before you close the game (for example the internet is down), it is lost. Earn it again later.
 - **Shinden** and **Shinden-Kai** cannot unlock on a save card that already has every aircraft. A new career fixes that.
@@ -97,6 +103,10 @@ When you earn one, a message pops up in the game. The list is in the Achievement
 - Your password is not saved. This PC keeps a sign-in token, encrypted for your Windows account. **Log out** deletes it.
 
 **Problems with achievements in this PC version: report them to us, not to RetroAchievements.** Use **Make bug report** in the Help tab and say: flat or VR, the name of the achievement, what you did, whether you saw a pop-up, whether it shows on the website, and whether you had loaded a quick save. Never send your password.
+
+## What to try in 0.5.0
+
+Woods, clouds, night, sun shadows, rivers and lakes, caves with the lamp (H, or left stick click + Triangle / Y), HIDE ALL on the HUD page, the wind display, and in VR the table-top mission briefing. All keys and buttons: the [README](../README.md#controls). Known faults: [STATUS.md](STATUS.md).
 
 ## What the beta does not have yet
 
@@ -193,16 +203,15 @@ If the game is killed or the PC loses power, the thinning happens at the next st
 
 The install folder can be on an NTFS drive (best) or an exFAT drive (external disks are often exFAT). A FAT32 drive is refused with a message: files stop at 4 GB, there are no hard links, and the build writes many small files.
 - On exFAT nothing needs to be set up by hand: tools unpack without file times (tar `-m`; if `tar.exe` still fails the .NET unpacker takes over), git is told that this install's two folders are safe (environment variables for this run only; your git settings are never changed), and where a hard link of the disc image is impossible the image is copied instead (checked for the right size).
-- The copies cost space: the 2.3 GB disc image exists once in `gamefiles\` and once in each of three game folders, so an exFAT install needs about 7 GB more than an NTFS one (about 13 GB free in all, 15 GB when the image still has to be copied into `gamefiles\`; the installer checks).
+- The copies cost space: the 2.3 GB disc image exists once in `gamefiles\` and once in each of three game folders, so an exFAT install needs about 7 GB more than an NTFS one (allow about 13 GB; the installer checks).
 - The log (`build\beta\logs`) starts with the install drive's file system, free space and whether hard links work, and says for each disc image whether a hard link or a copy was made.
 - Reports from exFAT testers are welcome: please attach that log.
 
-## Disk use (measured, B88)
+## Disk use
 
-On the owner's PC, from the zip, VR and flat: **3.1 GB at the peak and 2.1 GB after the clean-up with the far land; 1.2 GB if "Remove build tools" is ticked too; 1.5 GB without the far land (0.6 GB with the tools removed).**
-The disc image is not counted: it is linked into the install folder when it is on the same drive (no extra space), otherwise it is copied (2.3 GB more).
-Before B88 the same install took 5.1 GB (without the disc image): the unpacked disc 2.2 GB, farland.bin 0.7 GB, and leftovers of the build.
-Where the 2.1 GB are: build tools 1.0 GB (llvm-mingw 0.74, CMake 0.15, Git 0.10, Python and others 0.03), far land and terrain heights 0.8 GB (heights alone 0.14), the translated game, recompiler and the two programs 0.3 GB, libraries 0.07 GB.
+Measured for VR and flat together: about 3.8 GB at most while installing, and about 2.8 GB kept with the far land. Estimated: about 1.5 GB kept without the far land, and about 1.8 GB kept with the far land after "Remove build tools".
+
+The disc image is not counted: it is linked into the install folder when it is on the same drive (no extra space), otherwise it is copied (2.3 GB more). Most of the space goes to the build tools and the far land data; 0.5.0 adds the forest, ground and cave data to the latter.
 
 ## Command line (optional)
 

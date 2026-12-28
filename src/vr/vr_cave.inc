@@ -78,8 +78,9 @@ void cave_read_file() {
     if (std::fread(h, 1, 64, f) != 64 || std::memcmp(h, "SKCL", 4) || rd32(h + 4) != 1) return bad("not a version 1 cave light file");
     if (rd64(h + 16) != ring_bytes) return bad("made for another far land file");
     const std::uint32_t entries = rd32(h + 12);
+    if (entries > 2800) return bad("too many land squares");   // B284: checked before anything is sized from the file
     std::vector<std::uint8_t> dir(48ull * entries);
-    if (entries > 2800 || std::fread(dir.data(), 1, dir.size(), f) != dir.size()) return bad("truncated");
+    if (std::fread(dir.data(), 1, dir.size(), f) != dir.size()) return bad("truncated");
     for (std::uint32_t i = 0; i < entries; ++i) {
         const std::uint8_t *e = dir.data() + 48ull * i;
         CaveLand L;
@@ -90,9 +91,10 @@ void cave_read_file() {
     std::uint8_t mh[32] = {};
     if (std::fread(mh, 1, 32, f) != 32 || std::memcmp(mh, "SKCM", 4) || rd32(mh + 4) != 20 || rd32(mh + 8) != 500 || rd32(mh + 12) != 875 || rd32(mh + 16) != 16 || rd32(mh + 24) != 3) return bad("the map is not the one this build reads");
     const std::uint32_t pages = rd32(mh + 20);
+    if (pages > 20000) return bad("too many map pages");
     std::vector<std::uint16_t> page(500u * 875u);
     std::vector<std::uint8_t> tx(static_cast<std::size_t>(pages) * 256u * 3u * 6u);
-    if (pages > 20000 || std::fread(page.data(), 2, page.size(), f) != page.size() || std::fread(tx.data(), 1, tx.size(), f) != tx.size()) return bad("truncated map");
+    if (std::fread(page.data(), 2, page.size(), f) != page.size() || std::fread(tx.data(), 1, tx.size(), f) != tx.size()) return bad("truncated map");
     auto &m = skyo::cave::map();
     m.w.assign(500u * 875u + static_cast<std::size_t>(pages) * 256u * 3u * 2u, 0u);
     for (std::size_t i = 0; i < page.size(); ++i) m.w[i] = page[i] == 0xFFFFu || page[i] >= pages ? 0xFFFFFFFFu : page[i];
@@ -126,7 +128,7 @@ void create_cave() {
     for (int i = 0; i < 8; ++i) cave_bind(smp_sets_[i], 9);
 }
 void cave_bind(VkDescriptorSet set, std::uint32_t at) {
-    const VkDescriptorBufferInfo u{cave_ubo_, 0, 112}, s{cave_map_, 0, VK_WHOLE_SIZE};
+    const VkDescriptorBufferInfo u{cave_ubo_, 0, 128}, s{cave_map_, 0, VK_WHOLE_SIZE};
     VkWriteDescriptorSet w[2] = {{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
     w[0].dstSet = set, w[0].dstBinding = at, w[0].descriptorCount = 1, w[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, w[0].pBufferInfo = &u;
     w[1].dstSet = set, w[1].dstBinding = at + 1, w[1].descriptorCount = 1, w[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, w[1].pBufferInfo = &s;
@@ -143,7 +145,7 @@ void cave_frame() {
         vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 1, &b, 0, nullptr, 0, nullptr);
         cave_upload_ = false;
     }
-    float u[28] = {};
+    float u[32] = {};
     cave_plane_S_ = 1.0f;
     const bool fly = mesh_ && mesh_->flight && mesh_->far_valid && skyo::cave::map().ready.load();
     if (fly) {
@@ -183,8 +185,11 @@ void cave_frame() {
             for (int i = 0; i < 3; ++i) u[16 + i] = d[i] / std::sqrt(std::fmax(n2, 1e-6f));
             u[19] = mix(6);
             u[20] = mix(1) * rad, u[21] = mix(2) * rad, u[22] = mix(3), u[23] = mix(4) * rad;
+            u[28] = skyo::cave::water_on() ? 1.0f : 0.0f, u[29] = static_cast<float>(std::fmod(static_cast<double>(ms.field), 215784.0) / 59.94);   // B285
             u[24] = 1.0f, u[25] = 0.92f, u[26] = 0.78f, u[27] = mix(5);
         }
     }
     std::memcpy(cave_ubo_ptr_, u, sizeof u);
+    cave_water_lit_ = u[15] > 0.0f && u[28] > 0.0f && cave_plane_S_ < 1.0f;
 }
+bool cave_water_lit_ = false;   // B285: the lamp is on under rock: lake sheets that count as the aircraft's own are drawn as water, not with the aircraft's light

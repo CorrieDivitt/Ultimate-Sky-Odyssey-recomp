@@ -128,7 +128,7 @@ function Get-LowEndValues($desk, [string[]]$keep = @()) {   # $keep = ids it lea
     foreach ($o in (Get-BetaOptions)) {
         if ($o.Id -eq 'hotas' -or $o.Id -eq 'steamvr' -or $o.Id -eq 'resw' -or $o.Id -eq 'resh' -or $o.Id -eq 'skipintro' -or $o.Id -eq 'borderless' -or $keep -contains $o.Id) { continue }
         $sec = $(if ($o.Sec -eq 'common') { $low.common } elseif ($o.Sec -eq 'flat') { $low.flat } else { $low.vr })
-        $v[$o.Id] = [string]$sec[$o.Key]
+        $v[$o.Id] = [string]$(if ($o.Contains('New')) { $o.Low } else { $sec[$o.Key] })   # B242: a new file gets New, 'Runs on most PCs' gets Low
         Set-Dirty $o.Id
     }
     Set-Dirty 'res'

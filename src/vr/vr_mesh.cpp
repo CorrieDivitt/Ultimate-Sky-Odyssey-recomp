@@ -4,6 +4,7 @@
 #include "vr_mesh.h"
 #include "vr_nightblend.h"   // B257 / B259: the sun wash at 06:00 / 18:00
 #include "vr_plane.h"   // B241
+#include "vr_cave.h"   // B285
 #include "vr_river.h"   // B243 (docs\CLUTTER.md)
 #include "vr_briefing.h"   // B193 (docs\BRIEFING_VR.md)
 #include "vr_movie.h"   // B117 (docs\MOVIES.md): the movies woven from their fields
@@ -2113,6 +2114,11 @@ void build_mesh(const std::uint8_t *records, std::uint32_t count, const SkyoVrCa
                 if ((n++ % 5000000) == 0) std::fprintf(stderr, "[skyo-river] the game's river triangles are left out (%llu so far)\n", static_cast<unsigned long long>(n));
                 continue;
             }
+        }
+        if (tme && !sky && out.flight && out.far_valid && skyo::cave::water_on() && land_water_tex(tex0)) {   // B285: a level triangle of the game's lake water
+            double y[3];
+            for (int i = 0; i < 3; ++i) y[i] = out.far_m[3] * px[i] + out.far_m[4] * py[i] + out.far_m[5] * pw[i];
+            if (std::fmax(y[0], std::fmax(y[1], y[2])) - std::fmin(y[0], std::fmin(y[1], y[2])) < 1.0) k.pad = 1;
         }
         if (out.trail && out.far_valid && tme && (tex0 & 0x3FFF) == 0x2EEF && (alpha & 0xFF) == 0x48) continue;   // B247: our own trail ribbons are drawn instead (vr_trails.inc)
         if (!sky) {   // far statistics: max w per drawn prim; "big" (longest edge >= 40 m in view space) is a guess for terrain, the rest for objects

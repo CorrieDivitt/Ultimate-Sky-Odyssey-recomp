@@ -117,7 +117,7 @@ function Get-BetaOptions {
         @{ Id = 'cliff';     Key = 'SKYO_FAR_SKIRT_SEA';     Sec = 'common'; Low = '0';      Built = '0' },
         @{ Id = 'lightning'; Key = 'SKYO_LIGHTNING';         Sec = 'common'; Low = '0';      Built = 'full'; BuiltVr = 'reduced' },
         @{ Id = 'clouds';    Key = 'SKYO_VR_CLOUD_AMOUNT';   Sec = 'common'; Low = '0';      Built = '2'; New = '2' },   # B239: 0 none, 1 few, 2 normal, 3 many (docs\SKY.md); B242: 0 also skips the cloud memory
-        @{ Id = 'forest';    Key = 'SKYO_VR_FOREST_LEVEL';   Sec = 'common'; Low = '0';      Built = '1'; New = '1' },   # B242: tree crowns, 0 off, 1 light, 2 normal, 3 full (docs\FOREST.md)
+        @{ Id = 'forest';    Key = 'SKYO_VR_FOREST_LEVEL';   Sec = 'common'; Low = '0';      Built = '3'; New = '1' },   # B284: the program's own level is 3, a new file starts light; B242: tree crowns, 0 off, 1 light, 2 normal, 3 full (docs\FOREST.md)
         @{ Id = 'smooth';    Key = 'SKYO_VR_SMOOTH';         Sec = 'common'; Low = '0';      Built = '1' },
         @{ Id = 'ufo';       Key = 'SKYO_UFO_LOOK';          Sec = 'common'; Low = '0';      Built = '2'; Also = @{ SKYO_UFO_GLOW = @('0', '1') } },
         @{ Id = 'texpack';   Key = 'SKYO_VR_TEXPACK_START';  Sec = 'common'; Low = '0';      Built = '1' },

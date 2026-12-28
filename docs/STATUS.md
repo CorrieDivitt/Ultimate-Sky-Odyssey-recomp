@@ -1,4 +1,4 @@
-# Status, 2026-12-17
+# Status: version 0.5.0-beta
 
 ## Tested by playing
 
@@ -6,11 +6,14 @@
 | --- | --- |
 | VR in all camera views | Works (SteamVR, Steam Frame headset, RTX 4090) |
 | Flat screen, wide and ultrawide | Works |
-| Smooth motion above 60 | Works in VR first person and in the flat version's outside views |
+| Smooth motion above 60, with even motion in flat | Works |
 | Far land and scenery, no fog | Works |
-| New sea, birds, rain, sun behind land | Works |
+| Forests, sky and clouds, night and moon, sun shadows, plane light | Works in both |
+| New sea, rivers and lakes, birds, rain, sun behind land | Works |
+| Dark caves with the lamp, stronger cliffs, HIDE ALL | Tried in flat and in VR (Steam Frame) |
+| Table-top briefings (VR only), wind display | Work |
+| Achievements (casual mode, optional) | Work |
 | Sharper textures (4x) | Works in both; you make the pack from your own disc |
-| Sun shadows of mountains and canyons | Works in both. Trees, buildings and aircraft do not cast them yet |
 | Lightning that lights up land, sea and sky | Works in both, softer in VR, with an off switch |
 | Landing guide on any runway | Works in both (F12) |
 | One open world in Free Flight | Works; the edge of the map still turns you back |
@@ -18,20 +21,26 @@
 
 Only one PC has been used so far. AMD and Intel graphics cards and other headsets are untested.
 
-## Known faults
+## Known faults and limits
 
-- **Foam along the shore:** calmer since the latest builds, and no longer like static in caves, but the shoreline still needs work. Set aside for now ([NEW_SEA.md](NEW_SEA.md)).
-- **Saving in the flat version** can pause the picture for about 0.6 seconds.
+- **VR speed:** in dense woods the frame rate can fall well below the headset's rate, even on an RTX 4090. Lower Forest, sun shadows or the resolution.
+- **Flat, full screen:** the very heaviest places may still stutter now and then.
+- **Caves:** not every mission with a cave has been flown with the new cave light.
+- **Foam along the shore** still needs work ([NEW_SEA.md](NEW_SEA.md)).
+- **Saving in the flat version** can pause the picture for a moment.
+- Some objects still appear late at long draw distances.
+- There can be a short slowdown in the mine.
+- In Sky Canvas briefings the PC OPTIONS hint still shows for about a second.
+- Some testers' crashes point at the NVIDIA shader compiler; still being investigated.
+- The Controls tab was tested mostly with virtual devices; two identical USB controllers can swap places after unplugging.
+- In the cockpit view the ghost shows only its landing gear; in flat first person with a ghost loaded, your own shadow and trails are hidden.
+- Only the boot movie is confirmed sharp.
+- The ANY% New Game auto-start is not built yet; LiveSplit output is untested.
+- Sports Model steep dives with a long draw distance can slow the game for a moment; dotted white patterns can show on far islands; the first minute of the first start can stutter.
 
-## Planned
+## Next
 
-1. Sharper menus and mission briefings in the flat version. Being built.
-2. A much higher altitude limit in Free Flight ([ALTITUDE.md](ALTITUDE.md)).
-3. A settings menu ([PC_FEATURES.md](PC_FEATURES.md)).
-4. Smooth motion in the outside views in VR ([SMOOTH_OUTSIDE.md](SMOOTH_OUTSIDE.md)).
-5. Widescreen pause screen, an on-screen clock, lit windows at night, quality presets.
-6. A setup that builds the game from a player's disc without any command line.
-7. Later: the headsets' own hardware (Steam Frame without a PC, Quest 3).
+Cockpits, and a round of VR testing of the newest graphics.
 
 ## Good places to help
 

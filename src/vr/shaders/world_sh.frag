@@ -22,6 +22,7 @@ layout(location = 3) in vec3 mpos;
 #define SKY_SET 1
 #define SKY_BIND 3
 #include "sky_common.glsl"
+#define CAVE_WATER   // B285
 #define CAVE_FRAGMENT
 #include "cave.glsl"   // B274
 layout(location = 0) out vec4 outc;
@@ -86,6 +87,7 @@ void main() {
     float cw = 1.0;
     if (cave.c1.y > 0.5 && pc.q.z < 0.5 && ((f >> 27) & 1u) == 0u) {   // B274: things that arrive already lit take the daylight where they are; glowing effects, HUD and panel do not
         const vec3 crel = vec3(dot(skyu.w0.xyz, mpos), dot(skyu.w1.xyz, mpos), dot(skyu.w2.xyz, mpos));
+        const float cv_fp = max(length(dFdx(crel.xz)), length(dFdy(crel.xz)));   // B285
 #ifdef PL_SET
         const float S = cave.eye.w;   // the player's plane: one value, smoothed
 #else
@@ -97,7 +99,17 @@ void main() {
 #ifdef PL_SET
         if (cave.lp.w > 0.0) c = min(c + alb * cave.lc.rgb * (255.0 * 0.5 * 0.34 * (1.0 - cw)), vec3(255.0));   // B275: a little of the lamp comes back to the plane
 #else
-        if (cave.lp.w > 0.0) c = min(c + cave_lamp_lit(alb * 0.5, crel, cave_face(crel)) * 255.0, vec3(255.0));
+        if (cave.lp.w > 0.0) {
+            const float ck = ((f >> 28) & 1u) != 0u ? cave.wt.x * (1.0 - cw) : 0.0;   // B285: bit 28 = a flat sheet of the game's lake water
+            vec3 la = vec3(0.0);
+            if (ck < 1.0) la = cave_lamp_lit(alb * 0.5, crel, cave_face(crel));
+            if (ck > 0.0) {
+                const vec3 me = cv_eye(pc.vp) - mpos;
+                const vec2 cwp = mod(cave.eye.xz + crel.xz, 4096.0);
+                la = mix(la, cave_water(crel, normalize(vec3(dot(skyu.w0.xyz, me), dot(skyu.w1.xyz, me), dot(skyu.w2.xyz, me))), cv_ripple(cwp, cv_fp)), ck);
+            }
+            c = min(c + la * 255.0, vec3(255.0));
+        }
 #endif
     }
     if (((f >> 26) & 1u) != 0u) c = mix(c, land_lift(c), cw);   // B234 SKYO_VR_LAND_LIFT

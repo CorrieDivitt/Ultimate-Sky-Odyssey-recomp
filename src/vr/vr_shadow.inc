@@ -650,7 +650,24 @@ void create_shadow() {
         d.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, d.initialLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
         vk_check(vkCreateRenderPass(dev_, &ri, nullptr, &sh_rp_load_), "vkCreateRenderPass(shadow load)");
     }
-    for (int k = 0; k < 3; ++k) sh_make_depth_image(nn[k], sh_map_[k]);
+    {   // B284: refused memory for the maps at start = shadows off and 16 x 16 stand-ins, not the end of the renderer (switching them on in the game retries, sh_lazy_alloc)
+        const VkDeviceSize before = sh_bytes_;
+        bool ok = !test_alloc_fail("shadow_start");
+        for (int k = 0; ok && k < 3; ++k) ok = sh_try_depth_image(nn[k], sh_map_[k]);
+        if (!ok) {
+            for (ShMap &m : sh_map_) {
+                if (m.fb) vkDestroyFramebuffer(dev_, m.fb, nullptr);
+                if (m.view) vkDestroyImageView(dev_, m.view, nullptr);
+                if (m.img) vkDestroyImage(dev_, m.img, nullptr);
+                if (m.mem) vkFreeMemory(dev_, m.mem, nullptr);
+                m = ShMap{};
+            }
+            sh_bytes_ = before, sh_live_ = false;
+            if (!sh_freed_) sh_lazy_ = true;
+            for (int k = 0; k < 3; ++k) { if (!sh_freed_) sh_full_n_[k] = nn[k]; nn[k] = 16; sh_make_depth_image(16, sh_map_[k]); }
+            std::fprintf(stderr, "[skyo-shadow] not enough graphics memory for the shadow maps: the shadows stay OFF\n");
+        }
+    }
     // samplers: bilinear depth compare (a smooth step per tap) and a raw nearest read for the blocker's height; the border is white = the sun's side of everything (outside a map: lit)
     {
         VkSamplerCreateInfo si{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
@@ -922,7 +939,7 @@ bool sh_stage_slice(const Mesh &ms, const double sun[3], const char *why) {
             sh_geometry(k, sh_fr_, m);
             for (std::size_t ci = 0; ci < far_chunks_.size(); ++ci) {
                 const FarChunk &c = far_chunks_[ci];
-                if (!sh_cull(m, c)) continue;
+                if (far_tunnel_hidden(ms, c.x, c.z) || !sh_cull(m, c)) continue;   // B283
                 const int lv = sh_level_c(c);
                 if (!c.lod[lv].nidx) continue;
                 const std::uint64_t t = sh_chunk_tris(c, lv);
@@ -986,7 +1003,7 @@ void sh_redraw(const Mesh &ms, const double sun[3], const char *why, int kmask =
         sh_pass_begin(m, false);
         for (std::size_t ci = 0; ci < far_chunks_.size(); ++ci) {
             const FarChunk &c = far_chunks_[ci];
-            if (!sh_cull(m, c)) continue;
+            if (far_tunnel_hidden(ms, c.x, c.z) || !sh_cull(m, c)) continue;   // B283
             const int lv = sh_level_c(c);
             if (!c.lod[lv].nidx) continue;
             ++m.chunks;
@@ -1014,6 +1031,10 @@ void sh_redraw(const Mesh &ms, const double sun[3], const char *why, int kmask =
 void shadow_frame() {
     sh_use_ = sh_world_on_ = sh_sea_on_ = sh_farobj_on_ = sh_lt_frame_ = false;
     if (!sh_ready_ || !mesh_ || stale_) return;
+    if (static const int fail_at = static_cast<int>(env_num("SKYO_VR_TEST_FAIL_FRAME", 0)); fail_at > 0) {   // TEST ONLY (B284): the renderer fails at this flight picture
+        static int n = 0;
+        if (++n == fail_at) throw std::runtime_error("test switch SKYO_VR_TEST_FAIL_FRAME");
+    }
     const Mesh &ms = *mesh_;
     if (sh_lazy_ && sh_live_) sh_lazy_alloc();   // B259
     if (!sh_lay_done_) sh_init_layouts();   // B242: also without lightning

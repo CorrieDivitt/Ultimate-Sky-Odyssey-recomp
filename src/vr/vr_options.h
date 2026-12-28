@@ -286,7 +286,7 @@ struct Model {
             C("SKYO_UFO_LOOK", "common", "UFO LOOK", {{"0", "OFF"}, {"2", "ON"}}, "0", kOnResume, "Round shiny silver and gold UFOs (OFF: the game's own UFO)."),
             C("SKYO_UFO_GLOW", "common", "UFO GLOW", offon, "0", kLive, "The blue glow under the UFOs' engines."),
             C("SKYO_VR_CAVE", "common", "CAVE LIGHT", offon, "1", kAfterRestart, "Caves and tunnels get dark inside, and the aircraft has a lamp (H, or left stick click + Y)."),   // B276
-            C("SKYO_VR_CAVE_LAMP_AUTO", "common", "LAMP AUTOMATIC", offon, "1", kLive, "The lamp comes on by itself in the dark. OFF: only when you switch it on."),
+            C("SKYO_VR_CAVE_LAMP_AUTO", "common", "LAMP AUTOMATIC", offon, "0", kLive, "ON: the lamp comes on by itself in the dark. OFF: only when you switch it on."),
             C("SKYO_VR_CLIFF_STRENGTH", "common", "CLIFFS", {{"0", "OFF"}, {"1", "SUBTLE"}, {"2", "STRONG"}}, "2", kLive, "Rock faces: ledges and cracks that catch the light, and less of the same picture repeating."),   // B277
         };
         view.items = {

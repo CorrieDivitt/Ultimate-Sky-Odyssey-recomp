@@ -104,7 +104,7 @@ inline const ActDef &def(int i) {
         {"speedrun_reset", "SPEEDRUN: RESET", kOwn, 0, 0, 0, 0, 0},
         {"full_screen", "FULL SCREEN", kOwn, 0, 0, 0, 0, 2},
         {"picture_look", "PICTURE LOOK", kOwn, 0, 0, 0, 0, 2},
-        {"cave_lamp", "CAVE LAMP (LOW / HIGH / OFF; HOLD: AUTO)", kChord, 0, 0, kModifier, kGear, 0},
+        {"cave_lamp", "CAVE LAMP (LOW / HIGH / OFF)", kChord, 0, 0, kModifier, kGear, 0},
     };
     return d[i];
 }

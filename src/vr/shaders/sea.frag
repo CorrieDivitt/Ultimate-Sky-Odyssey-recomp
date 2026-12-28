@@ -70,6 +70,7 @@ float vnoise(vec2 p) {
 #include "sky_common.glsl"
 #define CAVE_SET 0
 #define CAVE_BIND 8
+#define CAVE_WATER   // B285
 #define CAVE_FRAGMENT
 #include "cave.glsl"   // B274
 // the sky as seen in direction d (y up): the game's clear colour at the horizon, darker and bluer overhead, plus a soft glow round the sun
@@ -126,6 +127,7 @@ void main() {
     const float dist = length(dv);
     const vec3 V = dv / dist;
     const float wave = u.sunc.w;
+    const float cv_fp = max(length(dFdx(p)), length(dFdy(p)));   // B285
     const bool st1 = u.misc.w > 0.5;   // foam style 1 (SKYO_VR_SEA_FOAM_STYLE): calm shore foam, and calmer water in shallow and enclosed places
     vec3 bi = vec3(500.0, 1.0, 255.0);
     if (hi) bi = bed_info(p);
@@ -272,11 +274,18 @@ void main() {
     // B234: the far sea goes over into the sky behind it (no line and no ring at the horizon), and the thin haze
     if (cave.lp.w > 0.0) {   // B274: the lamp on the water: a soft body light and its narrow reflection
         const vec3 ll = cave_lamp(crel, vec3(0.0, -1.0, 0.0));
-        if (ll.r > 0.0) {
+        const float ck = cave.wt.x * (1.0 - cave_w(caveS));
+        vec3 was = vec3(0.0);
+        if (ck < 1.0 && ll.r > 0.0) {
             const vec3 tl = normalize(cave.lp.xyz - crel);
             const float sp = pow(max(dot(r, vec3(tl.x, -tl.y, tl.z)), 0.0), 60.0);
-            col += to_linear(min(vec3(0.15, 0.19, 0.20) * ll, vec3(0.6))) + to_linear(min(vec3(1.0, 0.93, 0.8) * (sp * ll.r * 1.2), vec3(0.9)));
+            was = to_linear(min(vec3(0.15, 0.19, 0.20) * ll, vec3(0.6))) + to_linear(min(vec3(1.0, 0.93, 0.8) * (sp * ll.r * 1.2), vec3(0.9)));
         }
+        if (ck > 0.0) {   // B285
+            const vec2 cwp = mod(cave.eye.xz + crel.xz, 4096.0);
+            was = mix(was, to_linear(cave_water(crel, vec3(V.x, -V.y, V.z), mean + 0.7 * cv_ripple(cwp, cv_fp))), ck);
+        }
+        col += was;
     }
     col *= pow(cloud_shade(vec3(-V.x, V.y, -V.z) * dist), 2.2);   // B236
     const vec3 behind = skyu.s0.x > 0.5 ? sky_colour(vec3(-V.x, 0.0, -V.z)) : vec3(0.0);

@@ -218,6 +218,7 @@ void record_nightwin(const Mat4 &proj, const Mat4 &view) {
     pc.scr[0] = 2.0f / static_cast<float>(rw_), pc.scr[1] = 2.0f / static_cast<float>(rh_), pc.scr[2] = 0.5f * static_cast<float>(rh_) * std::fabs(proj.m[5]), pc.scr[3] = srgb_ ? 1.0f : 0.0f;
     bool bound = false;
     for (const NwChunk &ch : nw_chunks_) {
+        if (far_tunnel_hidden(ms, ch.x, ch.z)) continue;   // B283
         const double t[3] = {ch.x * 4000.0 - ms.far_eye[0], -ms.far_eye[1], ch.z * 4000.0 - ms.far_eye[2]};
         const double cx = t[0] + 2000.0, cz = t[2] + 2000.0;
         if (std::sqrt(cx * cx + cz * cz) - 2900.0 > lim) continue;

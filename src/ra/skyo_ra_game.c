@@ -36,7 +36,7 @@
 #include "rc_api_runtime.h"
 #include "skyo_ra_game.h"
 
-/* One constant each: 1 makes it pause the achievements. RetroAchievements' answer on these three is pending. */
+/* One constant each: 1 makes it pause the achievements. RetroAchievements approved leaving these three at 0 (2026-12-27). */
 #define PAUSE_ON_CLOCK_CONTROL 0
 #define PAUSE_ON_LANDING_GUIDE 0
 #define PAUSE_ON_FAR_MARKERS   0

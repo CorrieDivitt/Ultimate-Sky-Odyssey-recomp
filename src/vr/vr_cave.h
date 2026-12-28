@@ -31,13 +31,14 @@ inline bool on() { static const bool k = master() && env_on("SKYO_VR_CAVE_SKY");
 inline bool land_on() { static const bool k = master() && env_on("SKYO_VR_CAVE_LAND"); return k; }
 inline bool near_on() { static const bool k = master() && env_on("SKYO_VR_CAVE_NEAR"); return k; }
 inline bool lamp_on() { static const bool k = master() && env_on("SKYO_VR_CAVE_LAMP"); return k; }
-inline std::atomic<int> g_lamp_auto{-1};   // B276: PC OPTIONS "LAMP AUTOMATIC" (SKYO_VR_CAVE_LAMP_AUTO=0: the lamp comes on by hand only); -1 = not read yet
+inline bool water_on() { static const bool k = master() && env_on("SKYO_VR_CAVE_WATER"); return k; }   // B285: ripples, glints and mirrored rock where the lamp lights cave water (0 = the even patch of B284)
+inline float env_f(const char *n, float def) { const char *v = std::getenv(n); return v && *v ? static_cast<float>(std::atof(v)) : def; }
+inline std::atomic<int> g_lamp_auto{-1};   // B276: PC OPTIONS "LAMP AUTOMATIC" (SKYO_VR_CAVE_LAMP_AUTO, default 0: the lamp comes on by hand only; 1: by itself in the dark); -1 = not read yet
 inline bool lamp_auto() {
     int v = g_lamp_auto.load();
-    if (v < 0) v = env_on("SKYO_VR_CAVE_LAMP_AUTO") ? 1 : 0, g_lamp_auto.store(v);
+    if (v < 0) v = env_f("SKYO_VR_CAVE_LAMP_AUTO", 0.0f) != 0.0f ? 1 : 0, g_lamp_auto.store(v);
     return v != 0;
 }
-inline float env_f(const char *n, float def) { const char *v = std::getenv(n); return v && *v ? static_cast<float>(std::atof(v)) : def; }
 
 // ---- the map of cave air (20 m columns, up to 3 floors), as the shaders read it: 500 x 875 page numbers, then per page 16 x 16 columns x 3 floors x 2 words (floor | ceiling << 16, in 1/8 m;
 // brightness at the floor | at the ceiling << 8, 0..255). Heights are metres UP; x, z are game world metres.

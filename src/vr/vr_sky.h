@@ -70,7 +70,7 @@ struct Out {
 // it uses is the real one times SKYO_VR_SKY_DUSK (B259; default 0.5 = the look so far, 0.33 = a longer dusk; dawn is the same by construction). Sky colours, clouds,
 // stars and the night value the sea and the plane follow all take it from here. Continuous at the horizon (0 both ways).
 inline float dusk_el(float sun_el) {
-    static const float k = std::min(1.0f, std::max(0.1f, env_f("SKYO_VR_SKY_DUSK", 0.5f)));
+    static const float k = std::min(1.0f, std::max(0.1f, env_f("SKYO_VR_SKY_DUSK", 0.33f)));
     return sun_el >= 0.0f ? sun_el : k * sun_el;
 }
 

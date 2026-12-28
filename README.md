@@ -11,27 +11,45 @@ This is work in progress. Please consider it experimental for the time being.
 **Picture and view**
 - **VR:** every camera view in stereo, through SteamVR. It is tested on one headset, the Steam Frame. The game's menus are drawn inside each eye.
 - **Flat screen:** any window shape up to ultrawide, with the gauges at the edges of the screen.
-- **Smooth motion** above the original 60 pictures a second, in both versions.
+- **Smooth motion** above the original 60 pictures a second, in both versions. *(New in 0.5.0, flat only:* **even motion**, which keeps that movement steady at your screen's refresh rate; key M switches it.)
 - Land and scenery drawn to the edge of the world, with a draw distance and fog you choose ([docs/DRAW_DISTANCE.md](docs/DRAW_DISTANCE.md)); one open world in Free Flight.
-- New sea, birds and rain, sharper textures made from your own disc, a sun that hides behind land, sun shadows from mountains and canyons, lightning that lights the land, and the game's night stars drawn in the sky for every aircraft.
-- A day-night clock you can speed up, stop or set (PC OPTIONS > TIME OF DAY), and a landing guide for any runway.
+
+**New in the picture in 0.5.0** (what is marked * needs the far land, which is ticked by default at install)
+- **Woods made of millions of 3D trees**\*, with bushes, stones and grass tufts. Choose how full in the launcher's **Graphics** tab (Forest: Off, Light, Normal, Full).
+- **A new sky with real clouds** that shade the land. Choose how many in the **Graphics** tab (Clouds: None, Few, Normal, Many); key **N** steps through three cloud styles. Storms stay as they were.
+- **Night:** a moon that rises and sets, stars, town windows that light up, and a smoother change at dusk and dawn.
+- **Sun shadows**\* from the land, aircraft, buildings and turning windmills, with soft shading where walls meet the ground. Off on a new install: switch them on in the **Graphics** tab or under PC OPTIONS > PICTURE > SHADOWS.
+- **Your plane** catches real light and shades itself, and its paint keeps its colour in bright sun. **Wing-tip trails** are softer and follow the light; they appear when the game's own would.
+- **Ground** with finer detail\*, and **cliffs** with ledges and cracks (PC OPTIONS > PICTURE > CLIFFS: Off, Subtle, Strong).
+- **Rivers and lakes** now reach the horizon in their own colour, lakes have shallow edges, and the **sea** has a new look.
+- **Dark caves and a lamp**\* on your plane, with a low and a high beam (**H**, or hold the left stick click and press Triangle / Y). Each press steps through low, high and off. It never comes on by itself unless you switch on LAMP AUTOMATIC (PC OPTIONS > PICTURE).
+- Waterfall foam, mist, surf, chimney smoke and air currents show from 4 km, and windmill blades no longer jump as you approach.
+
+**Also in the picture**
+- New birds and rain, optional sharper textures (a separate step that you build from your own disc), a sun that hides behind land, lightning that lights the land, and a day-night clock you can speed up, stop or set (PC OPTIONS > TIME OF DAY).
+- A landing guide for any runway.
 - Sharper full-frame intro movies ([docs/MOVIES.md](docs/MOVIES.md)); so far only the boot movie is confirmed sharp.
+
+The 0.5.0 graphics need more graphics power than 0.4.0. Each of the big ones can be turned down or off ([release notes](docs/RELEASE_NOTES_0.5.0.md#good-to-know)).
 
 **Controls and VR cockpit**
 - A seat, gauges and controls for each plane in VR, plus horizon lock and pitch lock.
 - Right-stick camera, gamepad, keyboard, and HOTAS. See [Controls](#controls).
+- **Briefings on a table** *(new in 0.5.0, VR only, off by default)*: PC OPTIONS > VR > MISSION BRIEFING: TABLETOP. Turn, tilt and zoom the map; INSIDE puts you in the scene instead.
+- **Wind display** *(new in 0.5.0, off by default)*: PC OPTIONS > FLIGHT AIDS > WIND shows the wind on your aircraft, its strength and whether the air is rising or sinking.
 - **Your own buttons:** set them in the launcher's **Controls** tab *(new in 0.4.0: gamepad, HOTAS, keyboard and mouse)*, or in the game under PC OPTIONS > CONTROLS, which has a page for the gamepad and one for a HOTAS or any other USB joystick, throttle or pedals ([docs/CONTROLS.md](docs/CONTROLS.md)).
 - **The Sports Model:** a new aircraft added by this port, a third UFO for Free Flight. It is the extra entry after the last UFO on the Select Aircraft screen (offered in Free Flight only; in Adventure the list ends at the last UFO). It hovers at zero throttle, never stalls, flies straight up and down, has a warp drive to very high altitude, and lands softly ([controls](#controls)).
 
 **Menus and settings**
 - **PC OPTIONS:** the port's own settings menu, in the game's style. Press Select (Tab on the keyboard) in the pause screen, on the game's Options page or on most of the game's menu screens. Pages for flight aids, picture, draw distance, view, time of day, game, controls, speedrun and the HUD. It fits without scrolling, shows most changes at once and saves them ([docs/PC_OPTIONS.md](docs/PC_OPTIONS.md)).
-- **HUD menu:** show, hide, move and resize each part of the HUD ([docs/HUD_LAYOUT.md](docs/HUD_LAYOUT.md)).
+- **HUD menu:** show, hide, move and resize each part of the HUD ([docs/HUD_LAYOUT.md](docs/HUD_LAYOUT.md)). *New in 0.5.0:* **HIDE ALL** clears the whole screen at once; switching it off brings your own layout back.
 - **Quick save and quick load** from anywhere in a level, flat and VR ([docs/QOL.md](docs/QOL.md); keys in [Controls](#controls)).
 - **Small conveniences** ([docs/QOL.md](docs/QOL.md)): an EXIT item on the title menu, QUIT GAME in PC OPTIONS, and an option (on by default) that skips the "save the replay?" question after a flight.
 
 **Achievements** ([RetroAchievements](https://retroachievements.org)) *(new in 0.5.0, optional, off by default)*
 - Log in with a free RetroAchievements account in the launcher's **Achievements** tab and switch **Earn achievements while playing** on. It works in flat and VR, with a pop-up when you earn one.
-- Casual mode only: no hardcore and no leaderboards.
+- Casual mode only: no hardcore and no leaderboards. RetroAchievements has approved the port for casual play. The landing guide, the far markers and the time of day control may stay on while you earn.
+- Earning pauses while you use Unlock All Planes (until you restart the game), the Sports Model or the wind display (until the mission ends), and after loading an older quick save (until your next flight).
 - Your list is in the launcher, and as text in the game under PC OPTIONS > ACHIEVEMENTS. How it works and what to report: [docs/BETA_TESTERS.md](docs/BETA_TESTERS.md#achievements-retroachievements).
 
 **Speedrun timer and ghosts** ([docs/SPEEDRUN.md](docs/SPEEDRUN.md)) *(new in 0.3.0, still in testing, off by default; turn them on in PC OPTIONS > SPEEDRUN)*
@@ -49,16 +67,16 @@ The easiest way is the launcher in the [latest release](https://github.com/Corri
 
 1. Download `SkyOdysseyBeta-<version>.zip` and unpack it into a folder of its own with a short path, such as `C:\SkyOdyssey` (not inside OneDrive).
 2. Double-click **`Start Sky Odyssey Beta.cmd`**.
-3. In the **Install** tab press **Browse** and pick your own USA disc image (one `.iso` file). Choose VR, flat or both, and press **Install**. The launcher makes the program from your disc on your PC; the first install takes about 8 minutes on a fast PC (longer on slower ones), needs about 6 GB free while it builds and keeps about 2.1 GB. Far land is optional (tick box), and new installs start on low-end settings you can raise in the launcher.
+3. In the **Install** tab press **Browse** and pick your own USA disc image (one `.iso` file). Choose VR, flat or both, and press **Install**. The launcher makes the program from your disc on your PC; the first install takes about 20 minutes on a fast PC (longer on slower ones), needs about 6 GB free while it builds and keeps about 2.8 GB. Far land is optional (tick box), and new installs start on low-end settings you can raise in the launcher.
 4. The **Play** tab starts the game; **Controls** and **Graphics** hold the settings. Press **Play**.
 
-**Updating:** unzip the new version over your old folder (replace the files), start the launcher and press **UPDATE**. Your saves, settings and buttons stay. *(The launcher shows this from 0.4.0 on.)*
+**Updating:** unzip the new version over your old folder (replace the files), start the launcher and press **UPDATE**. Your memory card, settings and buttons stay; **quick saves made with older versions will not load** in 0.5.0. *(The launcher shows the UPDATE button from 0.4.0 on.)*
 
 The release holds only our launcher and scripts, never the game. Full steps, requirements and how to report a problem: [docs/BETA_TESTERS.md](docs/BETA_TESTERS.md).
 
 | You want to | Read |
 | --- | --- |
-| Install and play with the launcher (about 8 minutes, 2.1 GB; 1.5 GB without the far land) | [docs/BETA_TESTERS.md](docs/BETA_TESTERS.md) |
+| Install and play with the launcher (about 20 minutes, 2.8 GB; about 1.5 GB without the far land) | [docs/BETA_TESTERS.md](docs/BETA_TESTERS.md) |
 | Build it by hand, for developers | [docs/BUILDING.md](docs/BUILDING.md) |
 | Find the keys and buttons | [Controls](#controls), below |
 | Help | [CONTRIBUTING.md](CONTRIBUTING.md) |
@@ -102,9 +120,12 @@ Keys the port adds:
 | F4 | Pitch lock on / off | VR, first-person flight only |
 | F7 | Hides or shows the cockpit parts (frame, glass, propeller, struts) | VR, first-person flight |
 | F6 | Smooth motion: off, then interpolate, then extrapolate, then off again | Flight; flat and VR |
-| Shift + F6 | Smooth motion in the outside views (chase and the others) on / off. Off by default in VR, on in flat | Flight; flat and VR |
+| Shift + F6 | Smooth motion in the outside views (chase and the others) on / off. On by default | Flight; flat and VR |
+| H | Cave lamp: each press low beam, high beam, off; hold half a second for off (or automatic, if LAMP AUTOMATIC is ON) | Flight; flat and VR |
+| N | Next cloud style: loose groups, large groups (the default), medium groups | Flight; flat, and VR with the game window in front |
+| M | Even motion on / off (works with smooth motion and vsync on) | Flat only |
 | F12 | Landing guide on / off (remembered between runs) | Flight; flat and VR |
-| Shift + F10 | Sun shadows on / off | Flat and VR |
+| Shift + F10 | Sun shadows on / off (needs the far land) | Flat and VR |
 | F10 | Texture packs on / off (only does something if you built the texture packs) | Flat and VR |
 | Shift + F8 | Lightning light on / off. It no longer also loads the quick save (it did before B101) | Flat and VR |
 | F5 | Quick save: the whole game, from anywhere in a level (about 56 MB, the newest 20 are kept in `states\` beside the memory card). A message shows for 2 seconds: over the picture in flat, on the HUD board in VR | Flat and VR |
@@ -130,6 +151,8 @@ The game's own buttons are unchanged until you change them in PC OPTIONS > CONTR
 | --- | --- | --- |
 | Select | Opens PC OPTIONS (up / down move, left / right change a value, Cross enters, Triangle goes back, Select closes and saves). Everywhere else Select is still the game's | Pause screen, the game's Options page and (B108) the game's other menu screens (not the title, loading screens, movies, replays); flat and VR |
 | Right stick, flat and VR | The chase views (the 1st and 3rd outside views; the same in flat and VR): left / right orbits round the aircraft, up / down moves the camera up / down round it. The 2nd outside view (locked to the aircraft): up / down = zoom, left / right = camera height, no L3 needed. First person, flat: looks around, and goes back straight ahead when you let go | Flight; flat and VR |
+| L3 held + Triangle (Y) | Cave lamp: as H above | Flight; flat and VR |
+| Right stick, briefing table | Left / right turns the table, up / down tilts it. R1 / R2 zoom in, L1 / L2 zoom out. A short press of L3 puts it back | Tabletop briefing; VR only |
 | Right stick, VR first person | Up / down moves your eye forward / back (about half a metre), left / right moves it down / up | Flight; VR |
 | L3 held + right stick up / down | Zoom in / out in the 1st and 3rd outside views (up = closer; flat and VR). World size is in PC OPTIONS > VR > WORLD SCALE now | Flight |
 | L3 held + right stick left / right | Camera height in the 1st and 3rd outside views (right = up; flat and VR). The VR fog-edge shortcut is gone (the fog rows are in PC OPTIONS) | Flight |
@@ -155,7 +178,7 @@ The Sports Model is the extra entry after the last UFO on the Select Aircraft sc
 | Title menu, third item EXIT | Choose it (Cross, as for the other items): the memory card is written and the game closes. Flat and VR. With the switch at 0 the item stays and does nothing | `SKYO_QUIT_ITEM` (default 1) |
 | After a flight | The "Do you want to save the replay?" screen is skipped (the game goes on as if you had answered No; the career save is not affected). Launcher: graphics tab, "Skip the save replay screen"; in game: PC OPTIONS (Select), GAME, SAVE REPLAY QUESTION: SKIP / ASK (live, saved to the same settings file; the last change wins); the settings file key is the switch | `SKYO_SKIP_REPLAY_SAVE` (default 1 in the beta; 0 = the original screen) |
 
-### B131 additions
+### Camera, stage clear and HUD switches
 
 | What | Switch |
 | --- | --- |
@@ -169,7 +192,7 @@ The Sports Model is the extra entry after the last UFO on the Select Aircraft sc
 
 Details: docs\VR_SCENES.md.
 
-### B133 additions
+### Subtitle, crash view and pause switches
 
 | What | Switch |
 | --- | --- |
@@ -183,7 +206,7 @@ Details: docs\VR_SCENES.md.
 
 Details: docs\VR_SCENES.md.
 
-### B135 additions
+### Map-piece scene switch
 
 | What | Switch |
 | --- | --- |
@@ -191,7 +214,7 @@ Details: docs\VR_SCENES.md.
 
 Details: docs\VR_SCENES.md.
 
-### B136 additions
+### Far water and waterfall switches
 
 | What | Switch |
 | --- | --- |

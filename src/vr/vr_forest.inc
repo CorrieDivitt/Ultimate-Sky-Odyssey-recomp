@@ -1,7 +1,7 @@
 // ------------------------------------------------------------------------------------------------ SKYO_VR_FOREST (B232, docs\FOREST.md): tree crowns on the forest ground
 // Included inside class Renderer (after vr_shadow.inc). forest.bin / ground.bin are built from the owner's disc by tools\farland\build_forest.py. One instance per tree (8 bytes), 250 m squares,
 // four detail steps chosen by the distance from the game's eye (the same for both eyes; nothing turns with the head). Switches: SKYO_VR_FOREST (default 1; 0 = as before),
-// SKYO_VR_FOREST_LEVEL 3 / 2 / 1 (B242: default 1 = light), SKYO_VR_FOREST_SWAY (1), SKYO_VR_FOREST_SHADE (0.6 = the floor under near crowns; 1 = none), SKYO_VR_FOREST_SHADOWS (1: trees into the objects' sun map), SKYO_VR_FOREST_FILE.
+// SKYO_VR_FOREST_LEVEL 3 / 2 / 1 (B284: default 3 = full, as the owner tested; 1 = light), SKYO_VR_FOREST_SWAY (1), SKYO_VR_FOREST_SHADE (0.6 = the floor under near crowns; 1 = none), SKYO_VR_FOREST_SHADOWS (1: trees into the objects' sun map), SKYO_VR_FOREST_FILE.
 struct FrCell { float x0, z0, ymin, ymax; std::uint32_t first, count, n0; };
 struct FrChunk { float x0, z0, ymin, ymax; std::uint32_t first, count; };
 struct FrParams { float pal[256][4]; std::uint32_t mofs[8][4]; float ld[4], thin[4], wind[4], tune[4], farp[4]; };
@@ -202,7 +202,14 @@ void create_forest() {
         fr_chunks_.push_back(C);
     }
     // (SKYO_VR_FOREST_LEVEL=0, the launcher's "Off", has already returned above)
-    fr_level_ = std::min(3, std::max(1, static_cast<int>(env_num("SKYO_VR_FOREST_LEVEL", 1))));
+    if (!env("SKYO_VR_FOREST_LEVEL") && !env("SKYO_VR_FOREST")) {   // B284: under about 4 GB of card memory no forest unless the player (or the settings file) asked for it
+        VkPhysicalDeviceMemoryProperties pm;
+        vkGetPhysicalDeviceMemoryProperties(gpu_, &pm);
+        VkDeviceSize own = 0;
+        for (std::uint32_t i = 0; i < pm.memoryHeapCount; ++i) if (pm.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) own = std::max(own, pm.memoryHeaps[i].size);
+        if (own < 3584ull << 20) { std::fprintf(stderr, "[skyo-forest] the graphics card has %.1f GB of its own memory: no tree crowns (SKYO_VR_FOREST_LEVEL=1..3 turns them on)\n", static_cast<double>(own) / 1073741824.0); return; }
+    }
+    fr_level_ = std::min(3, std::max(1, static_cast<int>(env_num("SKYO_VR_FOREST_LEVEL", 3))));
     fr_sway_ = env_switch("SKYO_VR_FOREST_SWAY");
     fr_far_ = env_switch("SKYO_VR_FOREST_FAR");                    // B233: 0 = the far distances of B232
     fr_tint_ = env_num("SKYO_VR_FOREST_TINT", 0) != 0;             // TEST: each detail step in its own colour

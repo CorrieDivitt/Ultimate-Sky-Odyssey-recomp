@@ -2192,13 +2192,20 @@ extern "C" void skyo_flat_window_handle(void *hwnd, void *hinstance, int w, int 
 extern "C" void skyo_flat_window_resized(int w, int h) { skyovr::g_flat.win_w = w, skyovr::g_flat.win_h = h; }
 #endif
 extern "C" int skyo_flat_picture_in(const uint32_t *rgba, uint32_t w, uint32_t h, uint32_t tag) {
-    if (skyovr::g_started.load() && skyovr::g.state.load() == skyovr::kFailed) return 0;   // the flat renderer could not start (or died): the host shows PNR's picture itself
+    if (skyovr::g_started.load() && skyovr::g.state.load() == skyovr::kFailed) {   // the flat renderer could not start (or died): the host shows PNR's picture itself
+        if (static const char *to = std::getenv("SKYO_VR_TEST_FAIL_DUMP"); to && *to && rgba && w && h && w <= 4096 && h <= 4096) {   // TEST ONLY (B284): the host's picture, one in 120, overwritten
+            static unsigned n = 0;
+            if (n++ % 120 == 0) if (std::FILE *f = std::fopen(to, "wb")) { std::fprintf(f, "P6\n%u %u\n255\n", w, h); for (std::uint32_t i = 0; i < w * h; ++i) std::fwrite(&rgba[i], 1, 3, f); std::fclose(f); }
+        }
+        return 0;
+    }
     if (!rgba || !w || !h || w > 4096 || h > 4096) return 1;
     skyovr::g_flat.pic.put(rgba, w, h, tag);
     return 1;
 }
 extern "C" int skyo_flat_skip3d(uint64_t field) {
     using namespace skyovr;
+    if (g_started.load() && g.state.load() == kFailed) return 0;   // B284: our renderer is gone: the game's picture is what is shown (flat window, or the desktop window in VR), so it draws its 3D world again
     if (!flat::Settings::get().on) return 1;   // the VR build: as before (SKYO_VR_SKIP_GS3D alone decides)
     const bool want = g_flat.skip_want.load(std::memory_order_acquire);
     g_flat.hist.note(field, want);

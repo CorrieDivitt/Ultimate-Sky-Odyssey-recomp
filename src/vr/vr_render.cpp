@@ -159,7 +159,7 @@ struct PushConstants {
 static_assert(sizeof(PushConstants) == 112, "push constants");
 
 [[noreturn]] void fail(const std::string &what) { throw std::runtime_error(what); }
-// TEST (B242): SKYO_VR_TEST_ALLOC_FAIL=clouds,blades,forest_video,forest_stage,forest_read = that feature's allocation or read fails
+// TEST (B242): SKYO_VR_TEST_ALLOC_FAIL=clouds,shadow_start,shadow_maps,blades,forest_video,forest_stage,forest_read = that feature's allocation or read fails
 bool test_alloc_fail(const char *feature) {
     const char *v = std::getenv("SKYO_VR_TEST_ALLOC_FAIL");
     if (!v || !std::strstr(v, feature)) return false;
@@ -2067,11 +2067,13 @@ private:
             if (nf_tree) pc.p[0] = (pc.p[0] & ~((7u << 6) | (255u << 9))) | 1u << 5 | 5u << 6 | 64u << 9 | 1u << 25;   // B229: alpha test ">= half opacity" (the far copy's cut; OBJECT_POPIN.md O5), and bit 25 = a tree card: lit as if facing up (the far copy's normals)
             if (!sky && !k.sky && shadow_ok_or_land_ && k.color_write && !k.alpha_mode && blend <= 1 && d.own != 3 && d.own != 4) pc.p[0] |= 1u << 26;   // B234 SKYO_VR_LAND_LIFT
             if (sky || k.sky) pc.p[0] |= 1u << 27;
+            const bool lake = k.pad == 1 && !sky && !k.sky;   // B285
+            if (lake) pc.p[0] |= 1u << 28;
             pc.p[1] = k.fogcol;
             pc.p[2] = tus != 1.0f ? texpack::float_bits(tus) : 0u, pc.p[3] = tvs != 1.0f ? texpack::float_bits(tvs) : 0u;
             pc.q[1] = static_cast<float>(k.alpha_fix) / 128.0f;
             if (gfade) pc.p[0] = (pc.p[0] | (1u << 17)) & ~(1u << 19), pc.q[1] = ghost_alpha_;
-            if (plane_draw(d, sky)) {   // B241 (also the ghost pass: the ghost looks like the plane)
+            if (plane_draw(d, sky) && !(lake && cave_water_lit_)) {   // B241 (also the ghost pass: the ghost looks like the plane)
                 if (skyo::plane::paint() > 0 && k.tme) {
                     plane_painter_.want(k.tex);
                     const auto pt = plane_tex_.find(k.tex);
@@ -2694,10 +2696,10 @@ private:
         // the disc (a fan of 24 triangles, 100 m ahead, radius for 1.5 deg), then the flare, then the fade
         std::uint32_t n = 0;
         auto put = [&](const Vertex &v) -> Vertex * { return n < kSunVerts ? &(sun_ptr_[n++] = v) : nullptr; };
-        // I245 (SKYO_VR_SUN_ALIGN, default 0; 1 = on): the game places its sun about 48 km from the sea-level point under the plane, so the higher the plane, the lower its star stands (1 deg at 900 m, 11 deg at 9 km).
+        // I245 (SKYO_VR_SUN_ALIGN, default 1 since B284; 0 = off): the game places its sun about 48 km from the sea-level point under the plane, so the higher the plane, the lower its star stands (1 deg at 900 m, 11 deg at 9 km).
         // The whole flare is moved to the light's own direction, where our sky's sun, the glitter and the shadows are.
         float alx = 0.0f, aly = 0.0f;
-        static const bool sun_align = env_num("SKYO_VR_SUN_ALIGN", 0.0) != 0.0;
+        static const bool sun_align = env_num("SKYO_VR_SUN_ALIGN", 1.0) != 0.0;
         if (sun_align && mesh_->sun_valid && mesh_->far_valid) {
             const float *fl = mesh_->far_light, *m = mesh_->far_m, l[3] = {fl[0], fl[4], fl[8]};
             const float dx = l[0] * m[0] + l[1] * m[3] + l[2] * m[6], dy = -(l[0] * m[1] + l[1] * m[4] + l[2] * m[7]), dz = -(l[0] * m[2] + l[1] * m[5] + l[2] * m[8]);
@@ -2863,6 +2865,14 @@ private:
     }
     bool far_water_on_ = true;   // SKYO_VR_FARWATER_COLOR (default 1; 0 = the rock colour, as before)
     std::vector<FarChunk> far_chunks_;
+    // B283 SKYO_VR_FAR_TUNNEL (0 = default; 1 = as before): land squares x 32..39, z 9 are the storm tunnel (another place in the story, 865..2118 m up with no land beneath;
+    // docs\OPEN_WORLD.md section 5). Seen from the rest of the world it floats in the sky, so it is drawn and shadowed only while the eye is in its own area (squares x >= 31, z <= 10).
+    bool far_tunnel_hidden(const Mesh &ms, int x, int z) const {
+        static const bool all = [] { const char *v = std::getenv("SKYO_VR_FAR_TUNNEL"); const bool on = v && v[0] == '1';
+            std::fprintf(stderr, "[skyo-far] storm tunnel squares (SKYO_VR_FAR_TUNNEL=%d): %s\n", on ? 1 : 0, on ? "drawn from everywhere, as before" : "drawn only from their own area"); return on; }();
+        if (all || z != 9 || x < 32 || x > 39) return false;
+        return ms.far_eye[0] < 31 * 4000.0 || ms.far_eye[2] >= 11 * 4000.0;
+    }
     std::vector<FarGroup> far_groups_;
     // B80: sea-level skirts (build\farland\farland_seaskirt.bin, tools\farland\build_seaskirt.py): an extension of the ring file, extra faces on the chunk sides that face open sea. Drawn after the land when
     // skyo::opt::smart_skirts_on() (SKYO_FAR_SKIRT_SEA, or the DRAW DISTANCE step SMART). The ring file is not touched.
@@ -3965,6 +3975,7 @@ private:
         std::uint32_t drawn = 0, hidden = 0, overlap = 0, culled = 0, farc = 0, draws = 0, part = 0, part_tris = 0, part_all = 0;
         std::uint64_t tris = 0;
         for (const FoChunk &ch : fo_chunks_) {
+            if (far_tunnel_hidden(ms, ch.x, ch.z)) continue;   // B283
             const bool in_ring = ch.x < 40 && ch.z < 70 && game_draws[ch.z * 40 + ch.x];
             if (overlay && !in_ring) continue;
             if (far_ring_ && !overlay && in_ring) continue;   // RING test: those are drawn by the overlay pass
@@ -4530,6 +4541,7 @@ private:
         std::uint32_t nch = 0, ntri = 0, nring = 0, ncull = 0, lodn[3] = {}, ndraw = 0, gtex = 0, gtint = 0, gmap = 0, gflat = 0, miss_tex = 0, miss_alb = 0;
         for (std::size_t ci = 0; ci < far_chunks_.size(); ++ci) {
             const FarChunk &c = far_chunks_[ci];
+            if (far_tunnel_hidden(ms, c.x, c.z)) continue;   // B283
             const bool in_ring = game_draws[c.z * 40 + c.x];
             const bool ring_own = in_ring && land_use_own_ && !overlay;   // SKYO_VR_LAND_OWN: our L0 is the land of the game's ring chunks this frame
             if (in_ring && !far_ring_ && !ring_own) { ++nring; continue; }
@@ -4679,6 +4691,7 @@ private:
                 const XChunk &X = far_x_[ci];
                 if (!X.has) continue;
                 const FarChunk &c = far_chunks_[ci];
+                if (far_tunnel_hidden(ms, c.x, c.z)) continue;   // B283
                 const bool in_ring = game_draws[c.z * 40 + c.x];
                 const bool ring_own = in_ring && land_use_own_;
                 const double tx = c.x * 4000.0 - ms.far_eye[0], ty = -ms.far_eye[1], tz = c.z * 4000.0 - ms.far_eye[2];
