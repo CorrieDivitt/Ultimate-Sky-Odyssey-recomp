@@ -490,6 +490,13 @@ void builder_main() {
             r.has_cam = g_raw.has_cam;
             g_raw.full = false;
         }
+        // B327: never read more records than the buffer holds (this happened after a hand-back that replaced a waiting field, see below)
+        if (static_cast<std::size_t>(r.count) * SKYO_VR_REC_BYTES > r.bytes.size()) {
+            static unsigned n_short = 0;
+            const std::uint32_t fit = static_cast<std::uint32_t>(r.bytes.size() / SKYO_VR_REC_BYTES);
+            if (++n_short <= 12 || n_short % 500 == 0) std::fprintf(stderr, "[skyo-vr] RECORD COUNT %u is more than the %u records in the buffer: cut to that (%u times so far)\n", r.count, fit, n_short);
+            r.count = fit;
+        }
         // B86 TEST ONLY (SKYO_SPLIT_TEST_FRAC=<0..1>, never set by a launcher): makes the half-rate split frame of FAULT 43 offscreen: every second big flight field is dropped, the others are cut into a HEAD (the first FRAC of the records, camera build) and a TAIL (the rest,
         // with the HUD; no camera build; the next field number), as the game's vblank cut does at half rate.
         auto process = [&](Raw &r) {
@@ -536,7 +543,19 @@ void builder_main() {
         }
         {   // give the allocation back so the producer's next copy needs no allocation
             ps2::blk::Lock<std::mutex> l(g_raw_m, "g_raw_m");
-            if (g_raw.bytes.capacity() < r.bytes.capacity()) g_raw.bytes.swap(r.bytes);
+            // B327 (SKYO_RAW_HANDBACK_FIX, default 1; 0 = as before): when a NEW field already waits there, its records stay. Swapping them out gave the old records the new field's camera words and count
+            static const bool fix = [] { const char *v = std::getenv("SKYO_RAW_HANDBACK_FIX"); const bool k = !(v && v[0] == '0' && !v[1]);
+                std::fprintf(stderr, "[skyo-vr] hand-back repair %s (SKYO_RAW_HANDBACK_FIX; 0 = as before)\n", k ? "ON" : "off"); return k; }();
+            // how often a new field was already waiting (each one is a fault avoided; with the switch off, a fault): at most one log line per second
+            static unsigned long long n_waiting = 0, n_logged = 0;
+            static Clock::time_point logged_at{};
+            if (g_raw.full) ++n_waiting;
+            if (n_waiting != n_logged && Clock::now() - logged_at >= std::chrono::seconds(1)) {
+                std::fprintf(stderr, "[skyo-vr]   hand-back: a new field was already waiting %llu times since the last such line (%llu in all)\n", n_waiting - n_logged, n_waiting);
+                n_logged = n_waiting;
+                logged_at = Clock::now();
+            }
+            if ((!fix || !g_raw.full) && g_raw.bytes.capacity() < r.bytes.capacity()) g_raw.bytes.swap(r.bytes);
         }
         };
         static const float test_frac = [] { const char *v = std::getenv("SKYO_SPLIT_TEST_FRAC"); return v && *v ? static_cast<float>(std::atof(v)) : 0.0f; }();

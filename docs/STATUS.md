@@ -1,4 +1,4 @@
-# Status: version 0.5.1-beta
+# Status: version 0.5.2-beta
 
 ## Tested by playing
 

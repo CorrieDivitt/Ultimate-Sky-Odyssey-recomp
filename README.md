@@ -30,7 +30,7 @@ This is work in progress. Please consider it experimental for the time being.
 - A landing guide for any runway.
 - Sharper full-frame intro movies ([docs/MOVIES.md](docs/MOVIES.md)); so far only the boot movie is confirmed sharp.
 
-The 0.5.0 graphics need more graphics power than 0.4.0. Each of the big ones can be turned down or off ([release notes](docs/RELEASE_NOTES_0.5.0.md#good-to-know)). Version 0.5.1 fixes a crash on the GeForce GTX 1080 Ti and a game that did not start on some PCs ([notes](docs/RELEASE_NOTES_0.5.1.md)).
+The 0.5.0 graphics need more graphics power than 0.4.0. Each of the big ones can be turned down or off ([release notes](docs/RELEASE_NOTES_0.5.0.md#good-to-know)). Version 0.5.1 fixes a crash on the GeForce GTX 1080 Ti and a game that did not start on some PCs ([notes](docs/RELEASE_NOTES_0.5.1.md)). Version 0.5.2 fixes single pictures in which the cockpit frame and the map jumped or flickered when the processor was busy ([notes](docs/RELEASE_NOTES_0.5.2.md)).
 
 **Controls and VR cockpit**
 - A seat, gauges and controls for each plane in VR, plus horizon lock and pitch lock.
